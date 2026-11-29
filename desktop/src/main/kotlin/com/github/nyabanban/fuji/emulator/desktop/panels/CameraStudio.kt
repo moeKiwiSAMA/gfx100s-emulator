@@ -889,7 +889,6 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
             readbackCard,
             viewfinderCard,
             facesCard,
-            opticalFilterPane.root,
             batteryChargingPane.root,
         )
         root.center = controlsBox
@@ -3363,7 +3362,9 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
         lastSnapshot = snapshot
         shootingControlsPane.observeSnapshot(snapshot)
         sourceSelectorPane.observeSnapshot(snapshot)
-        opticalFilterPane.observeSnapshot(snapshot)
+        if (opticalFilterPane.root.scene != null) {
+            opticalFilterPane.observeSnapshot(snapshot)
+        }
         batteryChargingPane.observeSnapshot(snapshot)
         applyLayersFromSnapshot(snapshot)
     }
@@ -3447,9 +3448,14 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
     fun observePowerStatus(status: Map<String, Any?>?) {
         batteryChargingPane.observeStatusMap(status)
     }
-    fun attachControlsCard(node: Node) {
+    fun attachControlsCard(node: Node, afterPhysicalControls: Boolean = false) {
         if (node !in controlsBox.children) {
-            val idx = controlsBox.children.indexOf(opticalFilterPane.root).let { if (it >= 0) it else controlsBox.children.size }
+            val anchor = if (afterPhysicalControls) {
+                controlsBox.children.indexOfFirst { it.id == "physical-controls-card" }.let { if (it >= 0) it + 1 else -1 }
+            } else {
+                controlsBox.children.indexOf(batteryChargingPane.root)
+            }
+            val idx = if (anchor >= 0) anchor else controlsBox.children.size
             controlsBox.children.add(idx, node)
         }
     }

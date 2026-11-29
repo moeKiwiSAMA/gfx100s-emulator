@@ -7,6 +7,7 @@ import com.github.nyabanban.fuji.emulator.runtime.RelaxedPeripheralFallback
 import javafx.application.Platform
 import javafx.scene.control.Button
 import javafx.scene.control.CheckBox
+import javafx.scene.control.ScrollPane
 import javafx.scene.control.TabPane
 import javafx.stage.Stage
 import javafx.stage.Window
@@ -78,7 +79,52 @@ class EmulatorAppStartupSmokeTest {
                     // Exercise selecting every tab (0..7) so Scene, Controls+IBIS, Lens, Filters, Audio+Quick, Wi-Fi, Clock & Perf, and Components are proven live
                     for (idx in 0 until tabPane.tabs.size) {
                         tabPane.selectionModel.select(idx)
+                        val scroll = assertNotNull(
+                            tabPane.tabs[idx].content as? ScrollPane,
+                            "Sidebar tab $idx must be wrapped in a ScrollPane",
+                        )
+                        assertEquals(
+                            ScrollPane.ScrollBarPolicy.NEVER,
+                            scroll.hbarPolicy,
+                            "Sidebar tab $idx must disable horizontal scrollbar",
+                        )
                     }
+                    // Verify Scene tab hides misplaced Lens Profile shortcut button
+                    tabPane.selectionModel.select(0)
+                    val sceneContent = (tabPane.tabs[0].content as ScrollPane).content
+                    val openLensBtn = sceneContent.lookup("#source-open-lens-btn")
+                    assertTrue(
+                        openLensBtn == null || (!openLensBtn.isVisible && !openLensBtn.isManaged),
+                        "Scene tab must not show a visible Lens Profile button",
+                    )
+                    // Verify Controls tab contains Orientation/IBIS + Latch/Release card and excludes compact Filter Rack
+                    tabPane.selectionModel.select(1)
+                    val controlsContent = (tabPane.tabs[1].content as ScrollPane).content
+                    assertNotNull(controlsContent.lookup("#controls-latch-release-card"), "Controls tab must contain latch/release card")
+                    assertNotNull(controlsContent.lookup("#orientation-accel-enabled"), "Controls tab must contain Orientation/IBIS card")
+                    assertTrue(
+                        controlsContent.lookup("#filter-compact-quick-uv-pro") == null,
+                        "Controls tab must not embed duplicate compact Optical Filter rack",
+                    )
+                    // Verify Filters tab hosts the detailed Filter Rack
+                    tabPane.selectionModel.select(3)
+                    val filterContent = (tabPane.tabs[3].content as ScrollPane).content
+                    assertNotNull(filterContent.lookup("#optical-filter-detailed-pane"), "Filters tab must host detailed Optical Filter rack")
+                    // Verify Audio tab hides self-referential Open Audio Panel button
+                    tabPane.selectionModel.select(4)
+                    val audioContent = (tabPane.tabs[4].content as ScrollPane).content
+                    val openAudioBtn = audioContent.lookup("#quick-open-audio-panel-btn")
+                    assertTrue(
+                        openAudioBtn == null || (!openAudioBtn.isVisible && !openAudioBtn.isManaged),
+                        "Audio tab must not show a self-referential Open Audio Panel button",
+                    )
+                    // Verify Components tab excludes latch/release card
+                    tabPane.selectionModel.select(7)
+                    val componentsContent = (tabPane.tabs[7].content as ScrollPane).content
+                    assertTrue(
+                        componentsContent.lookup("#controls-latch-release-card") == null,
+                        "Components tab must stay pure component settings without latch/release controls",
+                    )
                     tabPane.selectionModel.select(6)
                     assertNotNull(scene.root.lookup("#emulation-speed-panel"), "Clock & Perf panel must be mounted in sidebar tab 6")
                     assertTrue(scene.root.lookup("#diagnostics-state-text") == null, "Legacy Diagnostics state TextArea must be removed")

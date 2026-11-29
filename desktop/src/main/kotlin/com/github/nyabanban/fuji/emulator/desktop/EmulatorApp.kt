@@ -881,6 +881,7 @@ class EmulatorApp : Application() {
             textProperty().bind(I18n.bind("app.tab.components"))
             content = ScrollPane(configPane).apply {
                 isFitToWidth = true
+                hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
                 configurationScroll = this
             }
             isClosable = false
@@ -977,9 +978,9 @@ class EmulatorApp : Application() {
                 showControls(true)
                 side.selectionModel.select(filterTab)
             },
-            onOpenLensProfile = { lensProfileWindow.setVisible(true) },
+            onOpenLensProfile = null,
             applyAudioPatch = audioAdapter::applyPatchAsync,
-            onOpenAudioPanel = { showControls(true); side.selectionModel.select(audioTab) },
+            onOpenAudioPanel = null,
             applyPowerPatch = { patch -> runtime.powerRuntime.reconfigureAsync(patch) },
             onStatusMessage = updateStatusText,
             initialBodyTheme = themeController.bodyTheme,
@@ -1075,12 +1076,14 @@ class EmulatorApp : Application() {
             tooltip = Tooltip().apply { textProperty().bind(I18n.bind("app.release_all.tooltip")) }
             setOnAction { studio.releaseAll(includeLatching = false) }
         }
-        configPane.padding = Insets(8.0, 0.0, 10.0, 0.0)
-        configPane.children += HBox(8.0, studio.latch, Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }, release).apply {
+        val latchReleaseCard = HBox(8.0, studio.latch, Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }, release).apply {
+            id = "controls-latch-release-card"
             alignment = javafx.geometry.Pos.CENTER_LEFT
             styleClass += "studio-card"
-            VBox.setMargin(this, Insets(0.0, 8.0, 4.0, 8.0))
         }
+        studio.attachControlsCard(latchReleaseCard, afterPhysicalControls = true)
+        configPane.padding = Insets(8.0)
+        configPane.styleClass += "camera-studio"
         controlsTab = Tab().apply {
             textProperty().bind(I18n.bind("app.tab.controls"))
             content = ScrollPane(studio.root).apply {
@@ -1458,7 +1461,7 @@ class EmulatorApp : Application() {
             }
             save(path.resolveSibling("ui-interactions.json"), interactions)
             save(path.resolveSibling("ui-window-drag.json"), studio.dragSmoke { runtime.owner.submit { val p=requireNotNull(runtime.host.ports.find("buttons",ButtonPort::class.java));PanelCatalog.buttonKeys.associateWith { p.pressed(it) } }.join() })
-            side.selectionModel.select(0)
+            side.selectionModel.select(controlsTab)
             save(path.resolveSibling("ui-window-lifecycle.json"), studio.lifecycleSmoke(path.parent) { runtime.owner.submit { val p=requireNotNull(runtime.host.ports.find("buttons",ButtonPort::class.java));PanelCatalog.buttonKeys.associateWith { p.pressed(it) } }.join() })
             studio.latch.isSelected = true
             patchLatest("battery", mapOf("chargePercent" to 37.0))
@@ -1466,7 +1469,7 @@ class EmulatorApp : Application() {
             after(200.0) { studio.setFaceVisible("rear",false); after(250.0) {
                 screenshot(stage,path.resolveSibling("ui-face-hidden.png")); studio.setFaceVisible("rear",true)
                 after(250.0) {
-                    screenshot(stage,path.resolveSibling("ui-face-reopened.png"));side.selectionModel.select(0);screenshot(stage,path.resolveSibling("ui-window-controls.png"))
+                    screenshot(stage,path.resolveSibling("ui-face-reopened.png"));side.selectionModel.select(controlsTab);screenshot(stage,path.resolveSibling("ui-window-controls.png"))
                     after(150.0) {
                         studio.beginFrontHitSmoke { runtime.owner.submit { val p=requireNotNull(runtime.host.ports.find("buttons",ButtonPort::class.java));PanelCatalog.buttonKeys.associateWith { p.pressed(it) } }.join() }
                         // Relative phases allow real window skin/picking pulses after every show/hide/native input.
