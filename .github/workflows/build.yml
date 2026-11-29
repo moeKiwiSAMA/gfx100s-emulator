@@ -77,6 +77,26 @@ jobs:
           restore-keys: |
             dynarmic-v1-${{ runner.os }}-
 
+      - name: Cache native C/C++ bridges (Linux .so + Windows x86_64 .dll)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .tools/audio-bridge/build-linux
+            .tools/audio-bridge/build-win64
+            .tools/render-bridge/build-linux
+            .tools/render-bridge/build-win64
+            .tools/vulkan-optics/build-linux
+            .tools/vulkan-optics/build-win64
+            .tools/isp-simd/build-linux
+            .tools/isp-simd/build-win64
+            .tools/codec-bridge/build-linux
+            .tools/codec-bridge/build-win64
+            .tools/gamepad-bridge/build-linux
+            .tools/gamepad-bridge/build-win64
+          key: native-bridges-v1-${{ runner.os }}-${{ hashFiles('tools/native/audio-bridge/**', 'tools/native/render-bridge/**', 'tools/native/vulkan-optics/**', 'tools/native/isp-simd/**', 'tools/native/codec-bridge/**', 'tools/native/gamepad-bridge/**') }}
+          restore-keys: |
+            native-bridges-v1-${{ runner.os }}-
+
       - name: Cache LGPL FFmpeg 8.1.3 source & Linux/Win64 decoders
         uses: actions/cache@v4
         with:
@@ -126,12 +146,97 @@ jobs:
       - name: Build native C/C++ bridges (Linux .so + Windows x86_64 .dll)
         run: |
           set -euo pipefail
-          bash tools/native/audio-bridge/build_audio.sh all
-          bash tools/native/render-bridge/build_render.sh all
-          bash tools/native/vulkan-optics/build_vulkan_optics.sh all
-          bash tools/native/isp-simd/build_isp_simd.sh all
-          bash tools/native/codec-bridge/build_codec.sh all
-          bash tools/native/gamepad-bridge/build_gamepad.sh all
+          ensure_bridge() {
+            local name="$1"
+            local script="$2"
+            local linux_out="$3"
+            local win64_out="$4"
+            shift 4
+            local sha
+            sha="$(sha256sum "$@" | sha256sum | awk '{print $1}')"
+            local linux_dir win64_dir
+            linux_dir="$(dirname "$linux_out")"
+            win64_dir="$(dirname "$win64_out")"
+            if [ -s "$linux_out" ] && [ -f "$linux_dir/bridge.sha256" ] && [ "$(cat "$linux_dir/bridge.sha256")" = "$sha" ]; then
+              echo "Reusing cached Linux $name ($linux_out, SHA matched)."
+            else
+              bash "$script" linux
+              printf '%s\n' "$sha" > "$linux_dir/bridge.sha256"
+            fi
+            if [ -s "$win64_out" ] && [ -f "$win64_dir/bridge.sha256" ] && [ "$(cat "$win64_dir/bridge.sha256")" = "$sha" ]; then
+              echo "Reusing cached Win64 $name ($win64_out, SHA matched)."
+            else
+              bash "$script" win64
+              printf '%s\n' "$sha" > "$win64_dir/bridge.sha256"
+            fi
+          }
+
+          ensure_bridge "audio-bridge" "tools/native/audio-bridge/build_audio.sh" \
+            ".tools/audio-bridge/build-linux/libfuji_audio.so" \
+            ".tools/audio-bridge/build-win64/fuji_audio.dll" \
+            tools/native/audio-bridge/fuji_audio.h \
+            tools/native/audio-bridge/fuji_audio_linux.c \
+            tools/native/audio-bridge/fuji_audio_win32.c \
+            tools/native/audio-bridge/build_audio.sh \
+            tools/native/audio-bridge/test_audio_bridge.c
+
+          ensure_bridge "render-bridge" "tools/native/render-bridge/build_render.sh" \
+            ".tools/render-bridge/build-linux/libfuji_render.so" \
+            ".tools/render-bridge/build-win64/fuji_render.dll" \
+            tools/native/render-bridge/fuji_render.h \
+            tools/native/render-bridge/fuji_render.c \
+            tools/native/render-bridge/build_render.sh \
+            tools/native/render-bridge/test_render_bridge.c
+
+          ensure_bridge "vulkan-optics" "tools/native/vulkan-optics/build_vulkan_optics.sh" \
+            ".tools/vulkan-optics/build-linux/libfuji_vulkan_optics.so" \
+            ".tools/vulkan-optics/build-win64/fuji_vulkan_optics.dll" \
+            tools/native/vulkan-optics/fuji_vk_abi.h \
+            tools/native/vulkan-optics/fuji_vulkan_optics.h \
+            tools/native/vulkan-optics/fuji_vulkan_shaders_spirv.h \
+            tools/native/vulkan-optics/fuji_vulkan_uniresz_spirv.h \
+            tools/native/vulkan-optics/fuji_vulkan_optics.cpp \
+            tools/native/vulkan-optics/build_vulkan_optics.sh \
+            tools/native/vulkan-optics/test_vulkan_optics.cpp \
+            tools/native/vulkan-optics/fuji_vulkan_stats.h \
+            tools/native/vulkan-optics/fuji_vulkan_stats.cpp \
+            tools/native/vulkan-optics/fuji_vulkan_stats_spirv.h \
+            tools/native/vulkan-optics/test_vulkan_stats.cpp \
+            tools/native/vulkan-optics/fuji_vulkan_pipeline_cache.h \
+            tools/native/vulkan-optics/fuji_vulkan_pipeline_cache.cpp \
+            tools/native/vulkan-optics/fuji_vulkan_scene3d.h \
+            tools/native/vulkan-optics/fuji_vulkan_scene3d.cpp \
+            tools/native/vulkan-optics/fuji_vulkan_scene3d_spirv.h \
+            tools/native/vulkan-optics/test_vulkan_scene3d.cpp \
+            tools/native/vulkan-optics/fuji_vulkan_custom_spv.h \
+            tools/native/vulkan-optics/fuji_vulkan_custom_spv.cpp \
+            tools/native/vulkan-optics/test_vulkan_custom_spv.cpp
+
+          ensure_bridge "isp-simd" "tools/native/isp-simd/build_isp_simd.sh" \
+            ".tools/isp-simd/build-linux/libfuji_isp_simd.so" \
+            ".tools/isp-simd/build-win64/fuji_isp_simd.dll" \
+            tools/native/isp-simd/fuji_isp_simd.h \
+            tools/native/isp-simd/fuji_isp_simd.c \
+            tools/native/isp-simd/build_isp_simd.sh \
+            tools/native/isp-simd/test_isp_simd.c
+
+          ensure_bridge "codec-bridge" "tools/native/codec-bridge/build_codec.sh" \
+            ".tools/codec-bridge/build-linux/libfuji_codec.so" \
+            ".tools/codec-bridge/build-win64/fuji_codec.dll" \
+            tools/native/codec-bridge/fuji_codec.h \
+            tools/native/codec-bridge/fuji_codec.c \
+            tools/native/codec-bridge/build_codec.sh \
+            tools/native/codec-bridge/test_codec_bridge.c
+
+          ensure_bridge "gamepad-bridge" "tools/native/gamepad-bridge/build_gamepad.sh" \
+            ".tools/gamepad-bridge/build-linux/libfuji_gamepad.so" \
+            ".tools/gamepad-bridge/build-win64/fuji_gamepad.dll" \
+            tools/native/gamepad-bridge/fuji_gamepad.h \
+            tools/native/gamepad-bridge/fuji_gamepad_linux.c \
+            tools/native/gamepad-bridge/fuji_gamepad_win32.c \
+            tools/native/gamepad-bridge/build_gamepad.sh \
+            tools/native/gamepad-bridge/test_gamepad_bridge.c \
+            tools/native/gamepad-bridge/test_gamepad_mapping.c
 
       - name: Build LGPL-2.1 FFmpeg 8.1.3 playback decoders (Linux + Windows x86_64)
         run: |

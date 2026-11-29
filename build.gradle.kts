@@ -980,6 +980,25 @@ val buildWindowsNativeLauncher = tasks.register("buildWindowsNativeLauncher") {
     inputs.file(srcFile)
     outputs.file(winLauncherOutFile)
     doLast {
+        val outExe = winLauncherOutFile.get().asFile
+        outExe.parentFile.mkdirs()
+        val srcSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(srcFile.asFile.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        val cacheDir = listOfNotNull(
+            System.getenv("FUJI_WIN64_LAUNCHER_CACHE")?.takeIf { it.isNotBlank() }?.let(::File),
+            File("/opt/fuji-cache/win64-launcher"),
+        ).firstOrNull { dir ->
+            val cachedExe = dir.resolve("fuji-emulator-gfx100s.exe")
+            val cachedSha = dir.resolve("launcher.sha256")
+            cachedExe.isFile && cachedExe.length() > 0L &&
+                cachedSha.isFile && cachedSha.readText(Charsets.UTF_8).trim() == srcSha
+        }
+        if (cacheDir != null) {
+            cacheDir.resolve("fuji-emulator-gfx100s.exe").copyTo(outExe, overwrite = true)
+            println("[buildWindowsNativeLauncher] Reused pre-warmed ${outExe.path} (${outExe.length()} bytes)")
+            return@doLast
+        }
         val isWin = System.getProperty("os.name").lowercase().contains("win")
         val compiler = listOfNotNull(
             System.getenv("FUJI_MINGW64_GCC")?.takeIf { it.isNotBlank() },
@@ -989,11 +1008,9 @@ val buildWindowsNativeLauncher = tasks.register("buildWindowsNativeLauncher") {
                 ProcessBuilder(candidate, "--version").redirectErrorStream(true).start().waitFor() == 0
             }.getOrDefault(false)
         }
-        val outExe = winLauncherOutFile.get().asFile
         if (compiler == null) {
             error("Mandatory MinGW-w64 compiler not found on PATH (checked FUJI_MINGW64_GCC and ${if (isWin) "gcc" else "x86_64-w64-mingw32-gcc"}). Install mingw-w64 to compile fuji-emulator-gfx100s.exe.")
         }
-        outExe.parentFile.mkdirs()
         runCheckedProcess(
             listOf(
                 compiler,
