@@ -69,6 +69,7 @@ GFX 的迷人之处也正在这里：<br>
 - **无修改运行 GFX100S v2.13 原厂固件**：在 4 核 SMP ARMv7-A + NEON/VFPv4 **Dynarmic JIT**（`cpuEngine: dynarmic`）上直接启动富士官方 GFX100S v2.13 固件（`0` 固件二进制补丁）；完整建模 64 MiB QSPI NOR Flash（`MT25QU512ABB` 扇区擦除与页编程语义）、Sub-MCU 纽扣电池 NVRAM、1.02 亿像素静态拍摄（内置零外部依赖的多线程 C 语言 JPEG 编码器、`LSRAW` 无损/压缩 RAW、4 亿像素位移多重拍摄及机内 RAW 冲印），以及 1080p H.264/HEVC `.MOV` 录制与回放。
 - **六面实体相机工作台与 Theme System v2**：可交互的机背、机顶、正面、左右侧面接口盖板与双 SD 卡/电池仓门；机顶肩屏 Sub-LCD；无边框置顶**悬浮 EVF 取景器**；可旋转**模式拨盘（`P/S/A/M/C1..C6`）**、**`S/C/M` 对焦拨杆**与**两段式 `S1`/`S2` 快门**；内置 4 套机身主题（**GFX100S**、**Hasselblad X2D II 100C**、**Hasselblad 907X & CFV 100C**、**紧凑旁轴 Compact Rangefinder**）、5 套 UI 界面主题，以及即时切换的 6 国语言界面（`en`、`zh_CN`、`ja_JP`、`de_DE`、`fr_FR`、`es_ES`）。
 - **模块化镜头、通用光学滤镜栈与 Vulkan 1.1 光学引擎**：内置 12 支可热插拔的原生 GF 与转接经典镜头（`lenses/*.jar`，支持双向 `LENSCOM` 光圈/对焦/OIS 同步、对焦呼吸效应、轴向色差 LoCA 与猫眼口径蚀）、12 槽位通用遮光斗光学滤镜栈（ND、GND、黑柔 Black Mist、星芒 Starburst、物理 UV、异形/自定义散景光瞳遮罩及自定义 `.spv` 着色器）、五轴防抖与竖拍姿态传感器、5 个内置 3D 景深测试场景（`qr-ball`、`star-bokeh`、`mona-lisa`、带同步音频的 `milk-frog`、`depth-studio`），以及摄像头、视频流、屏幕/游戏画面采集和全双工主机音频（`WASAPI` / `PipeWire` / `PulseAudio` 回采）。
+- **实时模拟速率面板与 3 级性能剖析器**：右侧栏专属 **Emulation Speed** 面板实时显示当前速度 `actualSpeed` 与理论最高速度 `maxAchievableSpeed` 性能余量（支持 `0.25×`–`2.0×` / `Uncapped` 实时调速）、`<0.05%` 常驻低开销 **Tier 0** 八阶段管线耗时与 ISP 后端状态（`Vulkan GPU` / `CPU SIMD` / `Kotlin`）、按需 **Tier 1** MMIO 与分片诊断、可选 **Tier 2** JVM 调用树与交互式火焰图，并支持零外部依赖的单文件 **HTML Web 剖析报告**（`/api/profiler/report.html` 与一键导出）。
 
 ---
 

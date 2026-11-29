@@ -641,6 +641,13 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         private fun now(): Long = context.clock.ticks().also { require(it >= 0) }
         private fun after(at: Long, delay: Long) = Math.addExact(at, delay)
         fun startClock() { if (clockControl and 1 != 0 && clockControl and 2 == 0) clockDeadline = after(now(), commandTicks) }
+        private var cachedStageProbe: PipelineStageProbe? = null
+        private fun resolveStageProbe(): PipelineStageProbe {
+            cachedStageProbe?.let { return it }
+            return context.ports.find(PipelineStageProbe.PORT_ID, PipelineStageProbe::class.java)
+                ?.also { cachedStageProbe = it }
+                ?: PipelineStageProbe.NOOP
+        }
         private fun media() = storage ?: error("SD storage not started")
         private fun memory() = context.ports.find("cpu.memory", DmaMemory::class.java) ?: error("SDMA requires physical cpu.memory")
         private fun effectiveAddress(low: Long = dmaAddress) = (addressHighBit shl 32) or low
@@ -954,7 +961,13 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                     val p = pending ?: continue
                     try {
                         if (uhsPhy && p.phase == 1 && p.dma && !p.ready && p.cursor == 0 && p.plan.mediaOffset != null) {
-                            events += advanceBulkSdma(p, at, tick)
+                            val probe = resolveStageProbe()
+                            val tok = probe.enterStage(PipelineStage.IO_AUDIO)
+                            try {
+                                events += advanceBulkSdma(p, at, tick)
+                            } finally {
+                                probe.exitStage(PipelineStage.IO_AUDIO, tok)
+                            }
                         } else {
                             advance(p, at)
                         }

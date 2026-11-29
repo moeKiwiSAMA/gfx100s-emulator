@@ -6,6 +6,8 @@ import com.github.nyabanban.fuji.emulator.api.DisplayPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.LcdcLayerOutputState
 import com.github.nyabanban.fuji.emulator.api.PanelBacklightPort
+import com.github.nyabanban.fuji.emulator.api.PipelineStage
+import com.github.nyabanban.fuji.emulator.api.PipelineStageProbe
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandles
@@ -334,6 +336,14 @@ internal class LcdcFirstScanout(
 
     fun bind() { display() }
 
+    private var cachedStageProbe: PipelineStageProbe? = null
+    private fun resolveStageProbe(): PipelineStageProbe {
+        cachedStageProbe?.let { return it }
+        return context.ports.find(PipelineStageProbe.PORT_ID, PipelineStageProbe::class.java)
+            ?.also { cachedStageProbe = it }
+            ?: PipelineStageProbe.NOOP
+    }
+
     fun write(offset: Long, value: Long, words: LongArray, writeCounts: LongArray) {
         if (!continuous && cursor.publishedFrames == frameLimit) return
         if (profile == PIC_YUV_OSD0) {
@@ -367,6 +377,19 @@ internal class LcdcFirstScanout(
             }
             if (offset != 0x600L || (value and 1L) == 0L) return
             if (writeCounts[0x008 / 4] == 0L) return
+            val probe = resolveStageProbe()
+            val tok = probe.enterStage(PipelineStage.RENDER)
+            try {
+                writePicYuvOsd0Commit(words, writeCounts)
+            } finally {
+                probe.exitStage(PipelineStage.RENDER, tok)
+            }
+            return
+        }
+        writeLegacyScanout(offset, value, words, writeCounts)
+    }
+
+    private fun writePicYuvOsd0Commit(words: LongArray, writeCounts: LongArray) {
             val reg008 = words[0x008 / 4]
             val osdCtrl = words[0x030 / 4]
             val osdAddr = ((words[0x040 / 4] and 3L) shl 32) or (words[0x044 / 4] and 0xffffffffL)
@@ -453,8 +476,9 @@ internal class LcdcFirstScanout(
                 opaqueOsdBackdrop = osdCtrl == OSD0_OOBE_OPAQUE_CONTROL,
                 backdropArgb = decodeBgColor(osdCtrl),
             )
-            return
-        }
+    }
+
+    private fun writeLegacyScanout(offset: Long, value: Long, words: LongArray, writeCounts: LongArray) {
         if (offset == 0x40L) {
             cursor = cursor.copy(upper = value and 3, pendingSlot = false)
             return

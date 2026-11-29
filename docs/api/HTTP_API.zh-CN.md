@@ -60,7 +60,7 @@ httpPort: 8787
 
 ---
 
-## 2. 全量接口完整参考（共 39 个端点）
+## 2. 全量接口完整参考（共 48 个端点）
 
 ### 2.1 核心状态与地址字典（Core & Catalog，4 个）
 
@@ -79,13 +79,18 @@ httpPort: 8787
 
 ---
 
-### 2.2 异步性能剖析器（Profiler，3 个）
+### 2.2 异步性能剖析器与模拟速率控制（Profiler & Speed，8 个）
 
 | 方法与路径 | 查询参数 / 请求体 | 响应说明 |
 | --- | --- | --- |
-| `POST /api/profiler/start` | 可选查询参数 `?intervalMs=5`（`>= 1`）或 JSON `{"intervalMs": 5}`（请求体优先于查询参数）。 | `200` `{"running": true, "intervalMs": 5}`。 |
-| `POST /api/profiler/stop` | 可选 `?format=json\|text\|txt`（或请求头 `Accept: text/plain`）。 | `200` 停止采样并返回 JSON 统计对象或 `text/plain` 热点栈文本报告。 |
+| `POST /api/profiler/start` | 可选查询参数 `?intervalMs=5&sampleStacks=true\|false`（`intervalMs >= 1`）或 JSON `{"intervalMs": 5, "sampleStacks": false}`（请求体优先）。设 `sampleStacks=false` 仅运行 Tier 1 MMIO/分片统计，零 JVM safepoint 停顿。 | `200` `{"active": true, "sampleIntervalMs": 5, "sampleStacks": true\|false, ...}`。 |
+| `POST /api/profiler/stop` | 可选 `?format=json\|text\|txt`（或请求头 `Accept: text/plain`）。 | `200` 停止采样并返回包含 Tier 0 `stageMetrics`、Tier 1 `sliceDiagnostics`/`topMmioPages` 与 Tier 2 `callTree` 的 JSON 或纯文本报告。 |
 | `GET /api/profiler/report` | 可选 `?format=json\|text\|txt`（或请求头 `Accept: text/plain`）。 | `200` 不中断采样的前提下读取当前最新剖析报告。 |
+| `GET /api/profiler/report.html` | *（无）* | `200` `text/html; charset=utf-8` —— 零外部 CDN 单文件 Paper Timings / Spark 风格交互式 Web 性能报告（KPI 卡片、速率曲线画布、Tier 0 阶段条、Tier 1 可排序 MMIO/分片热榜、Tier 2 可折叠调用树与点击缩放火焰图）。 |
+| `POST /api/profiler/export-html` | 空请求体或 `{}`。 | `200` `{"ok": true, "path": "...", "fileName": "fuji-profiler-<ts>.html", "bytes": N}`，导出至 `<home>/logs/`。 |
+| `POST /api/profiler/reset` | 空请求体或 `{}`。 | `200` 清空剖析样本、调用树与滚动速率历史窗口。 |
+| `GET /api/speed` | *（无）* | `200` 返回实时速率遥测（`actualSpeed`、`maxAchievableSpeed`、`headroomPercent`、`targetSpeed`、`uncapped`、`realtimeStatus`、Tier 0 `stages`、`ispBackend` 与滚动 `history`）。 |
+| `POST /api/speed` | 非空子集：`{"targetSpeed": 0.1..10.0, "uncapped": bool, "reset": true}`。 | `200` 实时调节 `RealTimePacer` 倍速或切换无上限模式并返回最新速率遥测。 |
 
 ---
 
@@ -120,7 +125,7 @@ httpPort: 8787
 
 ---
 
-### 2.5 音频、无线、遥测、语言/主题与 NOR Flash（13 个）
+### 2.5 音频、无线、电源与电池、遥测、语言/主题与 NOR Flash（17 个）
 
 | 分类 | 方法与路径 | 请求参数 / JSON 字段 | 响应与行为 |
 | --- | --- | --- | --- |
@@ -129,6 +134,10 @@ httpPort: 8787
 | **音频** | `POST /api/audio` | 非空子集：`enabled`、`volume`（`0.0..1.0`）、`muted`、`outputDeviceId`、`bufferMs`（`>= 4`）、`backendPreference`（`auto`/`native`/`javax`/`silent`）、`headphonePlugged`、`inputMode`（`SILENCE`/`TEST_TONE`/`HOST_MIC`）、`inputDeviceId`、`inputGainDb`、`inputMuted`、`inputMonitor`、`testToneHz`、`extMicPlugged`。 | `200` 实时更新音频输出、麦克风测试音与 3.5mm 插孔插入状态。 |
 | **无线** | `GET /api/wireless` | *（无）* | `200` BCM43438 无线状态（`deviceName`、`blePeerConnected`、`wifiPeerConnected`、`ptpIpBridgeEnabled`）。 |
 | **无线** | `POST /api/wireless` | 非空子集：`deviceName`、`blePeerConnected`、`wifiPeerConnected`、`ptpIpBridgeEnabled`（仅 `relaxed` 模式允许开启 PTP-IP 桥接）。 | `200` 更新后的无线连接状态。 |
+| **电源与电池** | `GET /api/battery` | *（无）* | `200` 实时 NP-W235 电池状态（`present`、`chargePercent`、`voltageMillivolts`、`usbPower`、`usbCharging`）。 |
+| **电源与电池** | `POST /api/battery` | 非空子集：`present`、`chargePercent`、`voltageMillivolts`、`usbPower`、`usbCharging`。 | `200` 更新后的电池状态。 |
+| **电源与电池** | `GET /api/power` | *（无）* | `200` 电源拨杆、休眠/APO 与会话启动状态。 |
+| **电源与电池** | `POST /api/power` | 电源开关 / 唤醒 / 冷重启控制 JSON。 | `200` 更新后的电源状态。 |
 | **遥测** | `POST /api/telemetry/upload-log` | 可选查询参数 `?notes=...` 或 JSON `{"notes": "..."}`。 | 已启用遥测时返回 `200`（`uploaded: true`），禁用或离线时返回 `503`。 |
 | **界面语言** | `GET /api/lang` | *（无）* | `200` `{"language": "en", "supported": ["en","zh_CN","ja_JP","de_DE","fr_FR","es_ES"]}`。 |
 | **界面语言** | `POST /api/lang` | **严格单键** `language`（或 `lang`）：`en`、`zh_CN`、`ja_JP`、`de_DE`、`fr_FR`、`es_ES`。 | `200` 实时热切换桌面 UI 语言并自动持久化至用户配置。 |

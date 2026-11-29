@@ -44,6 +44,7 @@ class ControlServer(
     private val batteryAction: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
     private val speedStatus: (() -> Map<String, Any?>)? = null,
     private val speedUpdate: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
+    private val profilerLogsDir: java.nio.file.Path? = null,
 ) : AutoCloseable {
     @Volatile
     private var fallbackLanguage: String = "en"
@@ -106,16 +107,28 @@ class ControlServer(
                 val query = parseQueryParams(request.requestURI.rawQuery)
                 val rawBody = readBody(request)
                 var intervalMs = AsyncPerfProfiler.DEFAULT_SAMPLE_INTERVAL_MS
+                var sampleStacks = true
                 query["intervalMs"]?.let { intervalMs = it.toLongOrNull() ?: throw IllegalArgumentException("invalid intervalMs") }
-                if (rawBody.isNotEmpty()) {
+                query["sampleStacks"]?.let {
+                    sampleStacks = when (it.lowercase()) {
+                        "true", "1" -> true
+                        "false", "0" -> false
+                        else -> throw IllegalArgumentException("invalid sampleStacks")
+                    }
+                }
+                if (rawBody.isNotEmpty() && String(rawBody, Charsets.UTF_8).trim().isNotEmpty()) {
                     requireJson(request)
                     val body = Formats.map(Formats.json.readValue(rawBody, Map::class.java))
                     body["intervalMs"]?.let { raw ->
                         require(raw is Number && raw.toDouble() == raw.toLong().toDouble()) { "intervalMs must be integer" }
                         intervalMs = raw.toLong()
                     }
+                    body["sampleStacks"]?.let { raw ->
+                        require(raw is Boolean) { "sampleStacks must be boolean" }
+                        sampleStacks = raw
+                    }
                 }
-                respond(request, 200, activeProfiler.start(intervalMs))
+                respond(request, 200, activeProfiler.start(intervalMs, sampleStacks))
             }
             path == "/api/profiler/stop" && request.requestMethod == "POST" -> {
                 val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
@@ -129,6 +142,33 @@ class ControlServer(
                 val query = parseQueryParams(request.requestURI.rawQuery)
                 if (wantsText(request, query)) respondText(request, 200, activeProfiler.formatTextReport())
                 else respond(request, 200, activeProfiler.reportMap())
+            }
+            path == "/api/profiler/report.html" && request.requestMethod == "GET" -> {
+                val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
+                val html = activeProfiler.renderHtmlReport()
+                respondRaw(request, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+            }
+            path == "/api/profiler/export-html" && request.requestMethod == "POST" -> {
+                val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
+                val rawBody = readBody(request)
+                if (rawBody.isNotEmpty() && String(rawBody, Charsets.UTF_8).trim().isNotEmpty()) {
+                    requireJson(request)
+                    val body = readJsonObject(rawBody)
+                    require(body.isEmpty()) { "profiler export-html body must be empty or {}" }
+                }
+                val saved = activeProfiler.exportHtmlReport(profilerLogsDir)
+                    ?: return respond(request, 500, mapOf("error" to "failed to export HTML report"))
+                val bytes = runCatching { java.nio.file.Files.size(saved) }.getOrDefault(0L)
+                respond(
+                    request,
+                    200,
+                    linkedMapOf(
+                        "ok" to true,
+                        "path" to saved.toAbsolutePath().normalize().toString(),
+                        "fileName" to saved.fileName.toString(),
+                        "bytes" to bytes,
+                    ),
+                )
             }
             path == "/api/profiler/reset" && request.requestMethod == "POST" -> {
                 val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))

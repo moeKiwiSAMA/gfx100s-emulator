@@ -784,9 +784,9 @@ class EmulatorApp : Application() {
                     if (err != null) Platform.runLater { error(err) }
                 }
             },
-            onProfilerStart = { intervalMs ->
+            onProfilerStart = { intervalMs, sampleStacks ->
                 CompletableFuture.runAsync({
-                    runtime.profiler.start(intervalMs)
+                    runtime.profiler.start(intervalMs, sampleStacks)
                     val snap = runtime.speedAndProfilerSnapshot()
                     Platform.runLater {
                         emulationSpeedPanel.observeSnapshot(snap)
@@ -818,6 +818,50 @@ class EmulatorApp : Application() {
                         emulationSpeedPanel.observeSnapshot(snap)
                         lastProblem = null
                         status.text = I18n.t("speed.status.profiler_reset")
+                    }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+            onOpenWebReport = {
+                CompletableFuture.runAsync({
+                    val httpPort = (runtime.config["httpPort"] as? Number)?.toInt()
+                    val targetUri = if (runtime.server != null && httpPort != null && httpPort > 0) {
+                        java.net.URI("http://127.0.0.1:$httpPort/api/profiler/report.html")
+                    } else {
+                        runtime.profiler.exportHtmlReport(runtime.home.resolve("logs"))?.toUri()
+                    }
+                    if (targetUri != null) {
+                        val opened = runCatching {
+                            if (java.awt.Desktop.isDesktopSupported() &&
+                                java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)
+                            ) {
+                                java.awt.Desktop.getDesktop().browse(targetUri)
+                                true
+                            } else {
+                                false
+                            }
+                        }.getOrDefault(false)
+                        Platform.runLater {
+                            lastProblem = null
+                            status.text = I18n.t(
+                                if (opened) "speed.status.web_opened" else "speed.status.html_exported",
+                                targetUri.toString(),
+                            )
+                        }
+                    }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+            onExportHtmlReport = {
+                CompletableFuture.runAsync({
+                    val saved = runtime.profiler.exportHtmlReport(runtime.home.resolve("logs"))
+                    Platform.runLater {
+                        lastProblem = null
+                        if (saved != null) {
+                            status.text = I18n.t("speed.status.html_exported", saved.fileName.toString())
+                        }
                     }
                 }, uiBackgroundExecutor).whenComplete { _, err ->
                     if (err != null) Platform.runLater { error(err) }

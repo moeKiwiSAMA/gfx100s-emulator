@@ -60,7 +60,7 @@ httpPort: 8787
 
 ---
 
-## 2. 全エンドポイント一覧（全39エンドポイント）
+## 2. 全エンドポイント一覧（全48エンドポイント）
 
 ### 2.1 コア状態＆アドレスカタログ（Core & Catalog：4）
 
@@ -78,13 +78,18 @@ httpPort: 8787
 
 ---
 
-### 2.2 非同期パフォーマンスプロファイラー（Profiler：3）
+### 2.2 非同期パフォーマンスプロファイラー＆速度制御（Profiler & Speed：8）
 
 | メソッド＆パス | クエリ / リクエストボディ | レスポンス |
 | --- | --- | --- |
-| `POST /api/profiler/start` | 任意クエリ `?intervalMs=5`（`>= 1`）または JSON `{"intervalMs": 5}`（ボディ優先）。 | `200` `{"running": true, "intervalMs": 5}`。 |
-| `POST /api/profiler/stop` | 任意 `?format=json\|text\|txt`（または `Accept: text/plain`）。 | `200` プロファイリングを停止し、JSON またはプレーンテキストのホットスポットレポートを返却。 |
+| `POST /api/profiler/start` | 任意クエリ `?intervalMs=5&sampleStacks=true\|false`（`intervalMs >= 1`）または JSON `{"intervalMs": 5, "sampleStacks": false}`（ボディ優先）。`sampleStacks=false` では JVM セーフポイント停止なしで Tier 1 MMIO・スライス診断のみを実行。 | `200` `{"active": true, "sampleIntervalMs": 5, "sampleStacks": true\|false, ...}`。 |
+| `POST /api/profiler/stop` | 任意 `?format=json\|text\|txt`（または `Accept: text/plain`）。 | `200` プロファイリングを停止し、Tier 0 `stageMetrics`・Tier 1 `sliceDiagnostics`/`topMmioPages`・Tier 2 `callTree` を含む JSON またはテキストを返却。 |
 | `GET /api/profiler/report` | 任意 `?format=json\|text\|txt`（または `Accept: text/plain`）。 | `200` 計測を継続したまま最新レポートを取得。 |
+| `GET /api/profiler/report.html` | *（なし）* | `200` `text/html; charset=utf-8` — 外部 CDN ゼロの単一ファイル Paper Timings / Spark 風インタラクティブ Web レポート（KPI カード、速度グラフ Canvas、Tier 0 ステージバー、Tier 1 ソート可能 MMIO/スライス表、Tier 2 展開コールツリー＆クリックズーム対応フレームグラフ）。 |
+| `POST /api/profiler/export-html` | 空ボディまたは `{}`。 | `200` `{"ok": true, "path": "...", "fileName": "fuji-profiler-<ts>.html", "bytes": N}` を `<home>/logs/` に保存。 |
+| `POST /api/profiler/reset` | 空ボディまたは `{}`。 | `200` サンプル・コールツリー・速度履歴ウィンドウをリセット。 |
+| `GET /api/speed` | *（なし）* | `200` ライブ速度テレメトリ（`actualSpeed`、`maxAchievableSpeed`、`headroomPercent`、`targetSpeed`、`uncapped`、`realtimeStatus`、Tier 0 `stages`、`ispBackend`、履歴 `history`）。 |
+| `POST /api/speed` | 非空サブセット：`{"targetSpeed": 0.1..10.0, "uncapped": bool, "reset": true}`。 | `200` `RealTimePacer` の目標速度または無制限モードを即時更新して最新テレメトリを返却。 |
 
 ---
 
@@ -119,7 +124,7 @@ httpPort: 8787
 
 ---
 
-### 2.5 オーディオ・無線・テレメトリ・UI言語／テーマ・NOR Flash（13）
+### 2.5 オーディオ・無線・電源＆バッテリー・テレメトリ・UI言語／テーマ・NOR Flash（17）
 
 | カテゴリ | メソッド＆パス | リクエスト / パラメータ | レスポンス＆動作 |
 | --- | --- | --- | --- |
@@ -128,6 +133,10 @@ httpPort: 8787
 | **Audio** | `POST /api/audio` | 非空サブセット：`enabled`、`volume`（`0.0..1.0`）、`muted`、`outputDeviceId`、`bufferMs`（`>= 4`）、`backendPreference`（`auto`/`native`/`javax`/`silent`）、`headphonePlugged`、`inputMode`（`SILENCE`/`TEST_TONE`/`HOST_MIC`）、`inputDeviceId`、`inputGainDb`、`inputMuted`、`inputMonitor`、`testToneHz`、`extMicPlugged`。 | `200` オーディオミキサー・テストトーン・3.5mmプラグ挿入状態をライブ更新。 |
 | **Wireless** | `GET /api/wireless` | *（なし）* | `200` BCM43438 Wi-Fi/BLE 状態（`deviceName`、`blePeerConnected`、`wifiPeerConnected`、`ptpIpBridgeEnabled`）。 |
 | **Wireless** | `POST /api/wireless` | 非空サブセット：`deviceName`、`blePeerConnected`、`wifiPeerConnected`、`ptpIpBridgeEnabled`（`relaxed` モード）。 | `200` 仮想モバイルピア接続や PTP-IP ブリッジを更新。 |
+| **Power & Battery** | `GET /api/battery` | *（なし）* | `200` NP-W235 バッテリー状態（`present`、`chargePercent`、`voltageMillivolts`、`usbPower`、`usbCharging`）。 |
+| **Power & Battery** | `POST /api/battery` | 非空サブセット：`present`、`chargePercent`、`voltageMillivolts`、`usbPower`、`usbCharging`。 | `200` バッテリー状態を更新。 |
+| **Power & Battery** | `GET /api/power` | *（なし）* | `200` 電源スイッチ・スリープ/APO・起動状態を取得。 |
+| **Power & Battery** | `POST /api/power` | 電源スイッチ／復帰／コールドリセット制御 JSON。 | `200` 電源状態を更新。 |
 | **Telemetry** | `POST /api/telemetry/upload-log` | 任意 `?notes=...` または JSON `{"notes": "..."}`。 | テレメトリ有効時は `200`（`uploaded: true`）、無効／未接続時は `503`。 |
 | **UI 言語** | `GET /api/lang` | *（なし）* | `200` `{"language": "en", "supported": ["en","zh_CN","ja_JP","de_DE","fr_FR","es_ES"]}`。 |
 | **UI 言語** | `POST /api/lang` | **単一キー** `language`（別名 `lang`）：`en`、`zh_CN`、`ja_JP`、`de_DE`、`fr_FR`、`es_ES`。 | `200` 再起動なしでデスクトップUI言語を即時切り替え＆保存。 |

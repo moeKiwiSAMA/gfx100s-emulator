@@ -296,6 +296,7 @@ class EmulatorRuntime @JvmOverloads constructor(
                 if (startupProgress) {
                     log.info("[2/3] Loading hardware components...")
                 }
+                host.ports.register("runtime", com.github.nyabanban.fuji.emulator.api.PipelineStageProbe.PORT_ID, com.github.nyabanban.fuji.emulator.api.PipelineStageProbe::class.java, telemetry)
                 val loadStartNanos = System.nanoTime()
                 host.load()
                 if (startupProgress) {
@@ -618,6 +619,7 @@ class EmulatorRuntime @JvmOverloads constructor(
             dump = { dump().fileName.toString() },
             addressQuery = { query -> owner.submit { if(query["unknown"]=="true") session.discoveryState() else catalog.query(query) }.join() },
             profiler = profiler,
+            profilerLogsDir = home.resolve("logs"),
             touch = { x, y, pressed ->
                 owner.submit {
                     val rearTouch = host.components().singleOrNull { it.descriptor.id == "rear-touch-ic" && (it.config["enabled"] as? Boolean == true) }

@@ -3,6 +3,8 @@ package com.github.nyabanban.fuji.emulator.components.isp
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.InterruptSink
+import com.github.nyabanban.fuji.emulator.api.PipelineStage
+import com.github.nyabanban.fuji.emulator.api.PipelineStageProbe
 import com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
@@ -40,6 +42,7 @@ internal class MaliV61VpuEngine(
     private val sinkProvider: () -> InterruptSink?,
     private val dmaMemoryProvider: () -> DmaMemory? = { null },
     private val onVideoFramePeriodChanged: ((Long?) -> Unit)? = null,
+    private val stageProbeProvider: () -> PipelineStageProbe = { PipelineStageProbe.NOOP },
 ) {
     companion object {
         const val CLOCK_HZ = 54_000_000L
@@ -614,6 +617,16 @@ internal class MaliV61VpuEngine(
         if ((mmuCtrl and 3L) == 0L) return
         val l1Base = (mmuCtrl and 0x3FFF_FFFCL) shl 10
         if (l1Base == 0L) return
+        val probe = stageProbeProvider()
+        val stageTok = probe.enterStage(PipelineStage.VPU)
+        try {
+            processLsidDoorbellWork(lsid, mem, l1Base)
+        } finally {
+            probe.exitStage(PipelineStage.VPU, stageTok)
+        }
+    }
+
+    private fun processLsidDoorbellWork(lsid: Int, mem: DmaMemory, l1Base: Long) {
         invalidateMveTlb()
 
         val msgInPa = translateMveVa(mem, l1Base, MVE_VA_MSG_IN) ?: return

@@ -60,7 +60,7 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 
 ---
 
-## 2. Complete Endpoint Reference (39 Endpoints)
+## 2. Complete Endpoint Reference (48 Endpoints)
 
 ### 2.1 Core & Catalog (4)
 
@@ -79,13 +79,18 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 
 ---
 
-### 2.2 Asynchronous Performance Profiler (3)
+### 2.2 Asynchronous Performance Profiler & Speed Control (8)
 
 | Method & Path | Parameters / Request Body | Response |
 | --- | --- | --- |
-| `POST /api/profiler/start` | Optional query `?intervalMs=5` (`>= 1`) or JSON `{"intervalMs": 5}` (body overrides query). | `200` `{"running": true, "intervalMs": 5}`. |
-| `POST /api/profiler/stop` | Optional query `?format=json\|text\|txt` (or header `Accept: text/plain`). | `200` JSON summary or `text/plain` hot-spot report. |
+| `POST /api/profiler/start` | Optional query `?intervalMs=5&sampleStacks=true\|false` (`intervalMs >= 1`) or JSON `{"intervalMs": 5, "sampleStacks": false}` (body overrides query). `sampleStacks=false` runs Tier 1 MMIO/slice diagnostics with zero JVM safepoint pauses. | `200` `{"active": true, "sampleIntervalMs": 5, "sampleStacks": true\|false, ...}`. |
+| `POST /api/profiler/stop` | Optional query `?format=json\|text\|txt` (or header `Accept: text/plain`). | `200` JSON summary (with Tier 0 `stageMetrics`, Tier 1 `sliceDiagnostics` / `topMmioPages`, and Tier 2 `callTree`) or `text/plain` report. |
 | `GET /api/profiler/report` | Optional query `?format=json\|text\|txt` (or header `Accept: text/plain`). | `200` latest/live report without stopping an active sampling run. |
+| `GET /api/profiler/report.html` | *(none)* | `200` `text/html; charset=utf-8` — self-contained zero-CDN Paper Timings / Spark-style interactive Web Profiler Report (KPI cards, speed timeline Canvas, Tier 0 stage bars, Tier 1 sortable MMIO & slice-exit tables, Tier 2 expandable Call Tree & click-to-zoom Flame Graph). |
+| `POST /api/profiler/export-html` | Empty body or `{}`. | `200` `{"ok": true, "path": "...", "fileName": "fuji-profiler-<ts>.html", "bytes": N}` saved into `<home>/logs/`. |
+| `POST /api/profiler/reset` | Empty body or `{}`. | `200` resets profiler samples, call tree, and rolling speed history window. |
+| `GET /api/speed` | *(none)* | `200` live speed telemetry (`actualSpeed`, `maxAchievableSpeed`, `headroomPercent`, `targetSpeed`, `uncapped`, `realtimeStatus`, Tier 0 `stages`, `ispBackend`, rolling `history`). |
+| `POST /api/speed` | Non-empty subset of `{"targetSpeed": 0.1..10.0, "uncapped": bool, "reset": true}`. | `200` updated speed telemetry after reconfiguring `RealTimePacer`. |
 
 ---
 
@@ -120,7 +125,7 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 
 ---
 
-### 2.5 Audio, Wireless, Telemetry, UI/Theme & NOR Flash (13)
+### 2.5 Audio, Wireless, Power & Battery, Telemetry, UI/Theme & NOR Flash (17)
 
 | Category | Method & Path | Request / Parameters | Response & Behavior |
 | --- | --- | --- | --- |
@@ -129,6 +134,10 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 | **Audio** | `POST /api/audio` | Non-empty subset of: `enabled`, `volume` (`0.0..1.0`), `muted`, `outputDeviceId`, `bufferMs` (`>= 4`), `backendPreference` (`auto`, `native`, `javax`, `silent`), `headphonePlugged`, `inputMode` (`SILENCE`, `TEST_TONE`, `HOST_MIC`), `inputDeviceId`, `inputGainDb`, `inputMuted`, `inputMonitor`, `testToneHz`, `extMicPlugged`. | `200` updated audio status. |
 | **Wireless** | `GET /api/wireless` | *(none)* | `200` BCM43438 Wi-Fi/BLE state (`deviceName`, `blePeerConnected`, `wifiPeerConnected`, `ptpIpBridgeEnabled`). |
 | **Wireless** | `POST /api/wireless` | Non-empty subset of `deviceName`, `blePeerConnected`, `wifiPeerConnected`, `ptpIpBridgeEnabled` (`relaxed` mode). | `200` updated BCM43438 state. |
+| **Power & Battery** | `GET /api/battery` | *(none)* | `200` live NP-W235 battery state (`present`, `chargePercent`, `voltageMillivolts`, `usbPower`, `usbCharging`). |
+| **Power & Battery** | `POST /api/battery` | Non-empty subset of `present`, `chargePercent`, `voltageMillivolts`, `usbPower`, `usbCharging`. | `200` updated battery state. |
+| **Power & Battery** | `GET /api/power` | *(none)* | `200` power switch, sleep/APO, and session boot/halt state. |
+| **Power & Battery** | `POST /api/power` | Power switch / wake / cold-reset control JSON. | `200` updated power state. |
 | **Telemetry** | `POST /api/telemetry/upload-log` | Optional query `?notes=...` or JSON `{"notes": "..."}`. | `200` `{"uploaded": true, "sessionId": "..."}` when telemetry is configured; `503` when disabled/offline. |
 | **UI Locale** | `GET /api/lang` | *(none)* | `200` `{"language": "en", "supported": ["en","zh_CN","ja_JP","de_DE","fr_FR","es_ES"]}`. |
 | **UI Locale** | `POST /api/lang` | **Exact key** `language` (or `lang`): `"en"`, `"zh_CN"`, `"ja_JP"`, `"de_DE"`, `"fr_FR"`, or `"es_ES"`. | `200` live UI locale switch + profile persistence. |

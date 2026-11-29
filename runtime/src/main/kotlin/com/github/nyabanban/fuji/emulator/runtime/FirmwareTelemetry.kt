@@ -1,5 +1,8 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.PipelineStage
+import com.github.nyabanban.fuji.emulator.api.PipelineStageProbe
+
 /**
  * Coarse firmware lifecycle milestones observed passively without modifying guest behavior.
  */
@@ -44,7 +47,9 @@ enum class FirmwareStage(val bit: Int, val label: String) {
  * `@Volatile` fields or fixed-size primitive arrays with zero heap allocations and zero
  * lock contention.
  */
-class FirmwareTelemetry {
+class FirmwareTelemetry(
+    private val clockNanos: () -> Long = System::nanoTime,
+) : PipelineStageProbe {
     companion object {
         const val PHASE_IDLE: Int = 0
         const val PHASE_CPU_NATIVE: Int = 1
@@ -56,6 +61,10 @@ class FirmwareTelemetry {
         const val MMIO_PAGE_TABLE_SIZE: Int = 256
         private const val MMIO_PAGE_TABLE_MASK: Int = MMIO_PAGE_TABLE_SIZE - 1
 
+        /** Fixed capacity for zero-allocation Tier 1 slice-deadline-cap device histogram. */
+        const val SLICE_CAP_TABLE_SIZE: Int = 32
+        private const val MAX_STAGE_NEST_DEPTH: Int = 16
+
         fun phaseName(phase: Int): String = when (phase) {
             PHASE_IDLE -> "IDLE"
             PHASE_CPU_NATIVE -> "CPU_NATIVE"
@@ -63,6 +72,22 @@ class FirmwareTelemetry {
             PHASE_WFI_JUMP -> "WFI_JUMP"
             PHASE_HOST_OTHER -> "HOST_OTHER"
             else -> "UNKNOWN"
+        }
+
+        fun stopReasonName(reason: Int): String = when (reason) {
+            0 -> "QUANTUM"
+            1 -> "MMIO_HALT"
+            2 -> "WFI"
+            3 -> "WFE"
+            4 -> "SEV"
+            5 -> "SVC"
+            6 -> "UNDEF"
+            7 -> "PREFETCH_ABORT"
+            8 -> "DATA_ABORT"
+            9 -> "HALT"
+            10 -> "IRQ_PREEMPT"
+            11 -> "ALL_WAIT"
+            else -> "STOP_$reason"
         }
     }
 
@@ -73,6 +98,26 @@ class FirmwareTelemetry {
         val writes: LongArray,
         val nanos: LongArray,
         val overflowHits: Long,
+    )
+
+    /** Immutable snapshot of Tier 0 exclusive stage counters taken passively without locks. */
+    class StageTelemetrySnapshot(
+        val totalNanos: LongArray,
+        val callCounts: LongArray,
+        val maxNanos: LongArray,
+        val ispBackendTag: Int,
+    )
+
+    /** Immutable snapshot of Tier 1 slice-exit reasons & capping device counters. */
+    class SliceDiagnosticsSnapshot(
+        val stopReasons: LongArray,
+        val capDeviceKeys: Array<String?>,
+        val capDeviceCounts: LongArray,
+        val capOverflowHits: Long,
+        val budgetTotal: Long,
+        val nativeBatchCount: Long,
+        val singleStepCount: Long,
+        val deadlineShortenedCount: Long,
     )
 
     @Volatile var stageMask: Int = 0
@@ -113,11 +158,122 @@ class FirmwareTelemetry {
     @Volatile var mmioWriteCalls: Long = 0L
     @Volatile var mmioPageOverflowHits: Long = 0L
 
+    // Tier 0: always-on low-frequency frame/job-boundary exclusive stage telemetry.
+    // Single-writer (owner thread) primitive arrays + tiny primitive nesting stack: zero locks,
+    // zero heap allocations, zero double counting across nested stages.
+    private val stageTotalNanos = LongArray(PipelineStage.COUNT)
+    private val stageCallCount = LongArray(PipelineStage.COUNT)
+    private val stageMaxNanos = LongArray(PipelineStage.COUNT)
+    private val stageStackIds = IntArray(MAX_STAGE_NEST_DEPTH)
+    private val stageStackResumeNs = LongArray(MAX_STAGE_NEST_DEPTH)
+    private var stageStackDepth: Int = 0
+    @Volatile var ispBackendTag: Int = PipelineStage.BACKEND_NONE
+        private set
+
+    override fun enterStage(stageId: Int): Long {
+        if (stageId !in 0 until PipelineStage.COUNT) return 0L
+        val now = clockNanos()
+        val d = stageStackDepth
+        if (d > 0 && d <= MAX_STAGE_NEST_DEPTH) {
+            val parentIdx = d - 1
+            val parentId = stageStackIds[parentIdx]
+            val parentDelta = now - stageStackResumeNs[parentIdx]
+            if (parentDelta > 0L) {
+                stageTotalNanos[parentId] += parentDelta
+            }
+        }
+        if (d < MAX_STAGE_NEST_DEPTH) {
+            stageStackIds[d] = stageId
+            stageStackResumeNs[d] = now
+        }
+        stageStackDepth = d + 1
+        return now
+    }
+
+    override fun exitStage(stageId: Int, startToken: Long) {
+        if (stageId !in 0 until PipelineStage.COUNT) return
+        val d = stageStackDepth
+        if (d <= 0) return
+        val now = clockNanos()
+        val nextDepth = d - 1
+        stageStackDepth = nextDepth
+        if (nextDepth < MAX_STAGE_NEST_DEPTH) {
+            val poppedId = stageStackIds[nextDepth]
+            val selfDelta = now - stageStackResumeNs[nextDepth]
+            if (selfDelta > 0L) {
+                stageTotalNanos[poppedId] += selfDelta
+            }
+            stageCallCount[poppedId] += 1L
+            val callElapsed = now - startToken
+            if (callElapsed > stageMaxNanos[poppedId]) {
+                stageMaxNanos[poppedId] = callElapsed
+            }
+        }
+        if (nextDepth > 0 && nextDepth <= MAX_STAGE_NEST_DEPTH) {
+            stageStackResumeNs[nextDepth - 1] = now
+        }
+    }
+
+    override fun setIspBackend(backendTag: Int) {
+        if (ispBackendTag != backendTag) {
+            ispBackendTag = backendTag
+        }
+    }
+
+    /** Captures a passive lock-free copy of Tier 0 stage counters for rolling window / report deltas. */
+    fun snapshotStages(): StageTelemetrySnapshot = StageTelemetrySnapshot(
+        totalNanos = stageTotalNanos.copyOf(),
+        callCounts = stageCallCount.copyOf(),
+        maxNanos = stageMaxNanos.copyOf(),
+        ispBackendTag = ispBackendTag,
+    )
+
+    /** Resets Tier 0 peak single-call maxes (monotonic totals remain untouched for active delta windows). */
+    fun resetStageMaxes() {
+        stageMaxNanos.fill(0L)
+    }
+
     // Fixed-size slice stop-reason histogram (indexed by Dynarmic STOP_* 0..15, owner-thread writer only).
     val sliceStopReasons: LongArray = LongArray(16)
-    // Diagnostic top deadline-capping device labels (owner-thread writer only, active only under perfProfilingEnabled).
+    // Fixed-size zero-allocation Tier 1 slice-deadline-cap device histogram (owner-thread writer only).
+    private val sliceCapKeys = arrayOfNulls<String>(SLICE_CAP_TABLE_SIZE)
+    private val sliceCapCounts = LongArray(SLICE_CAP_TABLE_SIZE)
+    @Volatile var sliceCapOverflowHits: Long = 0L
+        private set
+    // Legacy maps retained for benchmark diagnostic tests (active only under perfProfilingEnabled).
     val sliceDeadlineCapDevices: HashMap<String, Long> = HashMap()
     val sliceHaltMmioPages: HashMap<Long, Long> = HashMap()
+
+    /**
+     * Records a Tier 1 slice-deadline-cap device hit with zero heap allocations on steady state
+     * (linear scan over up to 32 unique device labels). Caller guards with [perfProfilingEnabled].
+     */
+    fun recordSliceDeadlineCap(deviceLabel: String) {
+        for (i in 0 until SLICE_CAP_TABLE_SIZE) {
+            val existing = sliceCapKeys[i]
+            if (existing === deviceLabel || existing == deviceLabel) {
+                sliceCapCounts[i] += 1L
+                return
+            }
+            if (existing == null) {
+                sliceCapKeys[i] = deviceLabel
+                sliceCapCounts[i] = 1L
+                return
+            }
+        }
+        sliceCapOverflowHits += 1L
+    }
+
+    fun snapshotSliceDiagnostics(): SliceDiagnosticsSnapshot = SliceDiagnosticsSnapshot(
+        stopReasons = sliceStopReasons.copyOf(),
+        capDeviceKeys = sliceCapKeys.copyOf(),
+        capDeviceCounts = sliceCapCounts.copyOf(),
+        capOverflowHits = sliceCapOverflowHits,
+        budgetTotal = sliceBudgetTotal,
+        nativeBatchCount = sliceNativeBatchCount,
+        singleStepCount = sliceSingleStepCount,
+        deadlineShortenedCount = sliceDeadlineShortenedCount,
+    )
 
     fun resetSliceDiagnostics() {
         sliceBudgetTotal = 0L
@@ -125,6 +281,9 @@ class FirmwareTelemetry {
         sliceSingleStepCount = 0L
         sliceDeadlineShortenedCount = 0L
         sliceStopReasons.fill(0L)
+        sliceCapKeys.fill(null)
+        sliceCapCounts.fill(0L)
+        sliceCapOverflowHits = 0L
         sliceDeadlineCapDevices.clear()
         sliceHaltMmioPages.clear()
     }

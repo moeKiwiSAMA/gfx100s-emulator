@@ -83,5 +83,52 @@ class EmulationSpeedPanelTest {
         assertEquals("Emulation Speed", I18n.t("app.tab.speed"))
         assertEquals("Max Achievable Speed", I18n.t("speed.kpi.max.title"))
         assertTrue(I18n.t("speed.trend.legend").contains("Max Achievable Ceiling"))
+        assertTrue(I18n.t("speed.profiler.open_web").contains("Web"))
+        assertTrue(I18n.t("speed.profiler.export_html").contains("HTML"))
+    }
+
+    @Test
+    fun viewStateParsesTier0StageTooltipsIspBackendAndTier1SliceDiagnostics() {
+        val snapshot = mapOf(
+            "speed" to mapOf(
+                "actualSpeed" to 0.727,
+                "maxAchievableSpeed" to 0.727,
+                "targetSpeed" to 1.0,
+                "uncapped" to true,
+                "ispBackend" to "CPU_SIMD",
+                "pipelineBreakdown" to mapOf(
+                    "source" to "tier0_probes",
+                    "ispBackend" to "CPU_SIMD",
+                    "cpuPct" to 58.5,
+                    "ispPct" to 10.2,
+                    "vpuPct" to 6.0,
+                    "scalerPct" to 3.5,
+                    "renderPct" to 4.0,
+                    "ioAudioPct" to 1.8,
+                    "mmioPct" to 16.0,
+                    "pacerSleepPct" to 0.0,
+                    "stages" to listOf(
+                        mapOf("id" to "ISP_CMOS", "pct" to 10.2, "msPerSec" to 102.0, "callsPerSec" to 60.0, "avgMicros" to 1700.0, "maxMicros" to 2400.0),
+                    ),
+                ),
+            ),
+            "profiler" to mapOf(
+                "active" to true,
+                "sampleStacks" to false,
+                "ispBackend" to "CPU_SIMD",
+                "sliceDiagnostics" to mapOf(
+                    "avgBudget" to 15976.0,
+                    "exitReasons" to listOf(mapOf("reason" to "QUANTUM", "count" to 44856L, "pct" to 70.5)),
+                    "topCapDevices" to listOf(mapOf("device" to "components.spi.SpiFactory", "count" to 19661L, "pct" to 62.0)),
+                ),
+            ),
+        )
+        val state = EmulationSpeedViewState.fromSnapshot(snapshot)
+        assertEquals("CPU_SIMD", state.ispBackend)
+        assertFalse(state.sampleStacks)
+        assertEquals(1.8, state.ioAudioPct, 1e-6)
+        assertTrue(state.stageTooltips["ISP_CMOS"].orEmpty().contains("102.0 ms/s"))
+        assertTrue(state.hotspotLines.any { it.contains("[SLICE]") && it.contains("QUANTUM=70.5%") })
+        assertTrue(state.hotspotLines.any { it.contains("[CAP <8k]") && it.contains("SpiFactory") })
     }
 }

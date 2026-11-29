@@ -327,7 +327,7 @@
         "operationId" : "startProfiler",
         "tags" : [ "Profiler" ],
         "summary" : "Start asynchronous performance profiler",
-        "description" : "Starts sampling CPU/PC hot spots and subsystem timings. `intervalMs` may be provided as a query parameter or JSON body field (body overrides query).",
+        "description" : "Starts Tier 1 hardware MMIO/slice-cap profiling and optional Tier 2 host JVM stack sampling. `intervalMs` and `sampleStacks` may be provided as query parameters or JSON body fields (body overrides query). Setting `sampleStacks=false` avoids JVM safepoint pauses while keeping Tier 0 + Tier 1 active.",
         "parameters" : [ {
           "name" : "intervalMs",
           "in" : "query",
@@ -335,9 +335,18 @@
           "description" : "Sampling interval in milliseconds (defaults to profiler default).",
           "schema" : {
             "type" : "integer",
-            "minimum" : 1
+            "minimum" : 5
           },
-          "example" : "5"
+          "example" : "20"
+        }, {
+          "name" : "sampleStacks",
+          "in" : "query",
+          "required" : false,
+          "description" : "Enable Tier 2 host JVM stack/call-tree sampling (default true; set false for zero safepoint jitter).",
+          "schema" : {
+            "type" : "boolean"
+          },
+          "example" : "false"
         } ],
         "requestBody" : {
           "required" : false,
@@ -349,13 +358,19 @@
                   "intervalMs" : {
                     "type" : "integer",
                     "description" : "Optional sampling interval in milliseconds.",
-                    "minimum" : 1,
-                    "example" : 5
+                    "minimum" : 5,
+                    "example" : 20
+                  },
+                  "sampleStacks" : {
+                    "type" : "boolean",
+                    "description" : "Optional Tier 2 JVM stack sampling toggle (default true).",
+                    "example" : false
                   }
                 }
               },
               "example" : {
-                "intervalMs" : 5
+                "intervalMs" : 20,
+                "sampleStacks" : false
               }
             }
           }
@@ -369,14 +384,15 @@
                   "type" : "object"
                 },
                 "example" : {
-                  "running" : true,
-                  "intervalMs" : 5
+                  "active" : true,
+                  "sampleIntervalMs" : 20,
+                  "sampleStacks" : false
                 }
               }
             }
           },
           "400" : {
-            "description" : "Invalid `intervalMs` or non-JSON body.",
+            "description" : "Invalid `intervalMs`, `sampleStacks`, or non-JSON body.",
             "content" : {
               "application/json" : {
                 "schema" : {
@@ -482,6 +498,102 @@
                   "running" : true,
                   "samples" : 610,
                   "elapsedMs" : 3050
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Profiler not attached to this session.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "profiler unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiler/report.html" : {
+      "get" : {
+        "operationId" : "getProfilerHtmlReport",
+        "tags" : [ "Profiler" ],
+        "summary" : "Serve self-contained interactive HTML profiler report",
+        "description" : "Returns a standalone single-file HTML/CSS/JS interactive performance report (zero external CDN dependencies) containing live speed timeline, Tier 0 stage metrics, Tier 1 MMIO/slice-cap diagnostics, and Tier 2 Flame Graph + Expandable Call Tree.",
+        "responses" : {
+          "200" : {
+            "description" : "Self-contained `text/html; charset=utf-8` interactive profiler report.",
+            "content" : {
+              "text/html" : {
+                "schema" : {
+                  "type" : "string"
+                },
+                "example" : "<!DOCTYPE html>..."
+              }
+            }
+          },
+          "404" : {
+            "description" : "Profiler not attached to this session.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "profiler unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/profiler/export-html" : {
+      "post" : {
+        "operationId" : "exportProfilerHtmlReport",
+        "tags" : [ "Profiler" ],
+        "summary" : "Export interactive HTML profiler report to disk",
+        "description" : "Writes a standalone `fuji-profiler-<utc-timestamp>.html` report to the emulator logs directory and returns the saved file path and size.",
+        "requestBody" : {
+          "required" : false,
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "type" : "object"
+              },
+              "example" : { }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "description" : "Interactive HTML report exported.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "ok" : true,
+                  "fileName" : "fuji-profiler-20261129-120000.html",
+                  "bytes" : 18420
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Non-empty JSON body or wrong Content-Type.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "profiler export-html body must be empty or {}"
                 }
               }
             }

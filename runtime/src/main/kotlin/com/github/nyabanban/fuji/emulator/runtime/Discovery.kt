@@ -217,6 +217,8 @@ interface DiscoveryContext {
     fun lr(): Long
     fun virtualAddress(): Long = -1L
     fun hasImageRequest82(selector: Int): Boolean = false
+    fun stageProbe(): com.github.nyabanban.fuji.emulator.api.PipelineStageProbe =
+        com.github.nyabanban.fuji.emulator.api.PipelineStageProbe.NOOP
     fun imageCommandBytes(address: Long, length: Int): ByteArray? = null
     fun imageIrq106Active(): Boolean = false
     fun imageIrq106LineActive(): Boolean = imageIrq106Active()
@@ -1311,27 +1313,45 @@ class DiscoveryBus(
     fun beforeInstruction(tick: Long) {
         scalerF000?.let { s ->
             if (tick >= s.nextDeadlinePrimitive()) {
-                s.beforeInstruction(
-                    tick, context.dmaMemory(), skipUnmappedDma = relaxedContinuous,
-                    scaler = context.facePreviewScaler(), assertIrq133 = assertScalerF000Irq,
-                )
+                val probe = context.stageProbe()
+                val tok = probe.enterStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.SCALER)
+                try {
+                    s.beforeInstruction(
+                        tick, context.dmaMemory(), skipUnmappedDma = relaxedContinuous,
+                        scaler = context.facePreviewScaler(), assertIrq133 = assertScalerF000Irq,
+                    )
+                } finally {
+                    probe.exitStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.SCALER, tok)
+                }
             }
         }
         face7c000?.let { f ->
             if (tick >= f.nextDeadlinePrimitive()) {
-                f.beforeInstruction(tick, context.dmaMemory(), skipUnmappedDma = relaxedContinuous, assertIrq130 = assertFace7c000Irq)
+                val probe = context.stageProbe()
+                val tok = probe.enterStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.SCALER)
+                try {
+                    f.beforeInstruction(tick, context.dmaMemory(), skipUnmappedDma = relaxedContinuous, assertIrq130 = assertFace7c000Irq)
+                } finally {
+                    probe.exitStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.SCALER, tok)
+                }
             }
         }
         scalerE000?.let { s ->
             if (tick >= s.nextDeadlinePrimitive()) {
-                s.beforeInstruction(
-                    tick = tick,
-                    dmaMemory = context.dmaMemory(),
-                    sensor = context.sensorPort(),
-                    lens = context.lensParameters(),
-                    exposurePort = context.exposurePort(),
-                    assertIrq132 = assertScalerE000Irq,
-                )
+                val probe = context.stageProbe()
+                val tok = probe.enterStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.SCALER)
+                try {
+                    s.beforeInstruction(
+                        tick = tick,
+                        dmaMemory = context.dmaMemory(),
+                        sensor = context.sensorPort(),
+                        lens = context.lensParameters(),
+                        exposurePort = context.exposurePort(),
+                        assertIrq132 = assertScalerE000Irq,
+                    )
+                } finally {
+                    probe.exitStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.SCALER, tok)
+                }
             }
         }
         val dspDue = playDspPendingDueTick

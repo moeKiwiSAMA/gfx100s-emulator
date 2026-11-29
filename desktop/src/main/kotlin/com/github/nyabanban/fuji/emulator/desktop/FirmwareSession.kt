@@ -824,6 +824,7 @@ class FirmwareSession(
             private var cachedIrqSinkResolved = false
             private var cachedSensor: com.github.nyabanban.fuji.emulator.api.SensorPort? = null
             private var cachedSensorResolved = false
+            override fun stageProbe(): com.github.nyabanban.fuji.emulator.api.PipelineStageProbe = telemetry
             private var cachedFaceScaler: com.github.nyabanban.fuji.emulator.api.FacePreviewScalerPort? = null
             private var cachedFaceScalerResolved = false
             private var cachedDmaMem: DmaMemory? = null
@@ -2026,7 +2027,8 @@ class FirmwareSession(
         val resFaultStatus: Long
         val resTranslatedFetches: Long
         val resFastMmioHits: Long
-        val sliceStartNanos = if (profiling) {
+        val sliceStartNanos = telemetry.enterStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.CPU_JIT)
+        if (profiling) {
             sliceMmioNanos = 0L
             telemetry.currentPc = pc
             telemetry.currentCore = core
@@ -2035,10 +2037,10 @@ class FirmwareSession(
             if (useNativeBatch) telemetry.sliceNativeBatchCount += 1L else telemetry.sliceSingleStepCount += 1L
             if (insnsBeforeDeadline < 8192L && effectiveDeadline != Long.MAX_VALUE) {
                 val devLabel = router.nextScheduledDeviceLabelExcluding(if (useInlineTimer) dynShadow.timerDevice else null)
+                telemetry.recordSliceDeadlineCap(devLabel)
                 telemetry.sliceDeadlineCapDevices[devLabel] = (telemetry.sliceDeadlineCapDevices[devLabel] ?: 0L) + 1L
             }
-            System.nanoTime()
-        } else 0L
+        }
         if (useNativeBatch) {
             fastClusterBatchActive = true
             fastInlineTimerActive = useInlineTimer
@@ -2047,6 +2049,7 @@ class FirmwareSession(
             } finally {
                 fastClusterBatchActive = false
                 fastInlineTimerActive = false
+                telemetry.exitStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.CPU_JIT, sliceStartNanos)
                 if (profiling) {
                     val totalNanos = (System.nanoTime() - sliceStartNanos).coerceAtLeast(0L)
                     telemetry.cpuNativeNanos += (totalNanos - sliceMmioNanos).coerceAtLeast(0L)
@@ -2069,6 +2072,7 @@ class FirmwareSession(
             val res = try {
                 dyn.runFast(core, runBudget, virtualTick, irqPending)
             } finally {
+                telemetry.exitStage(com.github.nyabanban.fuji.emulator.api.PipelineStage.CPU_JIT, sliceStartNanos)
                 if (profiling) {
                     val totalNanos = (System.nanoTime() - sliceStartNanos).coerceAtLeast(0L)
                     telemetry.cpuNativeNanos += (totalNanos - sliceMmioNanos).coerceAtLeast(0L)

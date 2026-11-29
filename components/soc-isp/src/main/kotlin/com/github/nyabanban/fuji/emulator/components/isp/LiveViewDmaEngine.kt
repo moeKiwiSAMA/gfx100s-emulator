@@ -7,6 +7,8 @@ import com.github.nyabanban.fuji.emulator.api.IspStillReadout
 import com.github.nyabanban.fuji.emulator.api.LensParameters
 import com.github.nyabanban.fuji.emulator.api.LiveViewIspFusionRequest
 import com.github.nyabanban.fuji.emulator.api.LiveViewIspStatsRequest
+import com.github.nyabanban.fuji.emulator.api.PipelineStage
+import com.github.nyabanban.fuji.emulator.api.PipelineStageProbe
 import com.github.nyabanban.fuji.emulator.api.SensorPort
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
@@ -385,6 +387,7 @@ internal class LiveViewDmaEngine {
         private set
     internal var gpuFusedIspFrames: Long = 0L
         private set
+    private var activeStageProbe: PipelineStageProbe = PipelineStageProbe.NOOP
 
     fun pumpLiveViewDma(
         tick: Long,
@@ -404,6 +407,7 @@ internal class LiveViewDmaEngine {
         colorPipeline: IspColorPipeline? = null,
         yyuv422: Boolean = false,
         cropZoom: CropZoom = CropZoom.FULL_FRAME,
+        stageProbe: PipelineStageProbe = PipelineStageProbe.NOOP,
     ): Boolean {
         if (sensor == null || memory == null) return false
         val plane0Addr = ((yHighAddr and 0x3L) shl 32) or (addr and 0xFFFF_FFFFL)
@@ -414,10 +418,16 @@ internal class LiveViewDmaEngine {
         val height = (((sizeWord ushr 16) and 0xffffL) + 1L).toInt()
         if (width !in 2..2048 || width % 2 != 0 || height !in 1..2048) return false
 
-        return if (plane1Addr != 0L) {
-            pumpSemiPlanarYuv(tick, plane0Addr, plane1Addr, strideLong, width, height, ctrl, sensor, memory, lens, peaking, exposure, statsConfig, colorPipeline, cropZoom)
-        } else {
-            pumpPackedUyvy(tick, plane0Addr, strideLong, width, height, sensor, memory, lens, peaking, exposure, statsConfig, colorPipeline, yyuv422, cropZoom)
+        activeStageProbe = stageProbe
+        val tok = stageProbe.enterStage(PipelineStage.ISP_CMOS)
+        return try {
+            if (plane1Addr != 0L) {
+                pumpSemiPlanarYuv(tick, plane0Addr, plane1Addr, strideLong, width, height, ctrl, sensor, memory, lens, peaking, exposure, statsConfig, colorPipeline, cropZoom)
+            } else {
+                pumpPackedUyvy(tick, plane0Addr, strideLong, width, height, sensor, memory, lens, peaking, exposure, statsConfig, colorPipeline, yyuv422, cropZoom)
+            }
+        } finally {
+            stageProbe.exitStage(PipelineStage.ISP_CMOS, tok)
         }
     }
 
@@ -1183,6 +1193,7 @@ internal class LiveViewDmaEngine {
                 outStatsWords = if (statsReq != null) fusedStatsScratch else null,
             )
             if (sensor.tryExposeFusedIspYuv(fusedReq, frameBytes, null) && (statsReq == null || fusedReq.statsProduced)) {
+                activeStageProbe.setIspBackend(PipelineStage.BACKEND_VULKAN_GPU)
                 gpuFusedIspFrames++
                 cacheMisses++
                 rawGeneration++
@@ -1257,6 +1268,7 @@ internal class LiveViewDmaEngine {
                 ) == NATIVE_ISP_DONE_COMPLETE
             ) {
                 memory.notifyDirectWrite(addr, byteCountLong)
+                activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
                 directRamFramesWritten++
                 return true
             }
@@ -1285,10 +1297,13 @@ internal class LiveViewDmaEngine {
             yyuv422 = yyuv422,
         )
         if (nativeStatus == NATIVE_ISP_NONE) {
+            activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_KOTLIN)
             demosaicBayerToUyvy(activeRaw, srcW, srcH, is16Bit, frameBytes, width, height, stride, exposure, statsConfig?.engine, colorPipeline, cropRect)
             if (peaking.enabled) {
                 MfAssistPeakingFilter.applyPackedUyvy(frameBytes, width, height, stride, peaking)
             }
+        } else {
+            activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
         }
         if (yyuv422 && nativeStatus != NATIVE_ISP_DONE_COMPLETE) {
             // DAT s5:0x025a7658 / 0x025a7770..94: LV Ch0 (0xFFF72000) packed Face/Eye-AF ring
@@ -1857,6 +1872,7 @@ internal class LiveViewDmaEngine {
                 outStatsWords = if (statsReq != null) fusedStatsScratch else null,
             )
             if (sensor.tryExposeFusedIspYuv(fusedReq, yBytes, uvBytes) && (statsReq == null || fusedReq.statsProduced)) {
+                activeStageProbe.setIspBackend(PipelineStage.BACKEND_VULKAN_GPU)
                 gpuFusedIspFrames++
                 cacheMisses++
                 rawGeneration++
@@ -1932,6 +1948,7 @@ internal class LiveViewDmaEngine {
             ) {
                 memory.notifyDirectWrite(yAddr, yByteCountLong)
                 memory.notifyDirectWrite(uvAddr, uvByteCountLong)
+                activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
                 directRamFramesWritten++
                 return true
             }
@@ -1942,25 +1959,26 @@ internal class LiveViewDmaEngine {
         val uvBytes = slot.uvBytes?.takeIf { it.size >= uvByteCount }
             ?: ByteArray(uvByteCount).also { slot.uvBytes = it }
 
-        if (tryNativeIspPipeline(
-                raw = activeRaw,
-                srcW = srcW,
-                srcH = srcH,
-                is16Bit = is16Bit,
-                yOrUyvyDst = yBytes,
-                uvDst = uvBytes,
-                dstW = width,
-                dstH = height,
-                stride = stride,
-                isSemiPlanar = true,
-                isNv12 = isNv12,
-                exposure = exposure,
-                statsEngine = statsConfig?.engine,
-                colorPipeline = colorPipeline,
-                peaking = peaking,
-                cropRect = cropRect,
-            ) == NATIVE_ISP_NONE
-        ) {
+        val semiNativeStatus = tryNativeIspPipeline(
+            raw = activeRaw,
+            srcW = srcW,
+            srcH = srcH,
+            is16Bit = is16Bit,
+            yOrUyvyDst = yBytes,
+            uvDst = uvBytes,
+            dstW = width,
+            dstH = height,
+            stride = stride,
+            isSemiPlanar = true,
+            isNv12 = isNv12,
+            exposure = exposure,
+            statsEngine = statsConfig?.engine,
+            colorPipeline = colorPipeline,
+            peaking = peaking,
+            cropRect = cropRect,
+        )
+        if (semiNativeStatus == NATIVE_ISP_NONE) {
+            activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_KOTLIN)
             demosaicBayerToSemiPlanarYuv(
                 raw = activeRaw,
                 srcW = srcW,
@@ -1980,6 +1998,8 @@ internal class LiveViewDmaEngine {
             if (peaking.enabled) {
                 MfAssistPeakingFilter.applySemiPlanar(yBytes, uvBytes, width, height, stride, isNv12, peaking)
             }
+        } else {
+            activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
         }
         slot.rawGeneration = rawGeneration
         slot.gainSignature = gainSig

@@ -92,9 +92,9 @@ gradlew.bat --no-daemon :cpu-unicorn:buildArmFastNative             # Windows
   - 终端日志统一采用 `[HH:mm:ss INFO]: ...`（基于纯 MIT 异步非阻塞 `CONSOLE` 通道与 `FujiLogFormatter`）：默认分层为 **终端 `CONSOLE`=`INFO`**（仅输出关键生命周期/阶段里程碑/汇总，保持终端清爽）+ **文件 `logs/latest.log`=`DEBUG`**（完整保留 `[USER/ACTION]`、`[WATCHDOG/HEARTBEAT]` 与 `[RELAXED/SUMMARY/DETAILS]` 逐项明细，便于排障）；支持启动参数 `--debug` / `--log-level=<TRACE|DEBUG|INFO|WARN|ERROR|OFF>` 与运行期 `/log [status|level <LEVEL>|file <LEVEL>]` 实时调级。在交互 TTY 自动启用 ANSI 分级着色与彩色 `fuji> ` 提示符（Windows 自动通过 JDK 25 FFM `kernel32.dll` 开启 ConHost VT100），而在 `logs/latest.log` 与非 TTY 管道/CI 中严格输出纯文本（零 ANSI 转义码）；支持环境变量 `NO_COLOR`、`FORCE_COLOR` 与 JVM 属性 `-Dfuji.console.color=auto|on|off`。
   - GUI 模式与 `--headless` / `--nogui` / `nogui` 模式下默认启动守护 stdin 控制台（EOF 时静默退出，不阻塞 CI/测试；可用 `--no-console` 或 `-Dfuji.console.disabled=true` 禁用）。
   - 内置命名空间指令注册表（支持省略或带 `/` 前缀、`<组件>:<指令>` 命名空间分发、别名、拼写错误建议、`Usage:` 提示与分页 `help [page|<cmd>|<component>]`）：
-    - 核心指令（`fuji`）：`help`、`tps`（`status`）、`log [status|level <LEVEL>|file <LEVEL>]`（别名 `loglevel`、`logger`）、`color [auto|on|off|status]`（别名 `ansi`、`colours`）、`audio`（别名 `sound`，控制输出/输入/环回/设备/静音/增益/测试音/插孔）、`profiler <start|stop|info|report|health>`（别名 `prof`、`timings`）、`health`（`gc`）、`components`（`plugins`）、`boot`、`pause`、`resume`、`stop`。
+    - 核心指令（`fuji`）：`help`、`tps`（`status`）、`speed [status|<ratio>|uncapped|reset]`（实时查询/调节 `RealTimePacer` 目标倍速与查看 `actualSpeed`/`maxAchievableSpeed`）、`log [status|level <LEVEL>|file <LEVEL>]`（别名 `loglevel`、`logger`）、`color [auto|on|off|status]`（别名 `ansi`、`colours`）、`audio`（别名 `sound`，控制输出/输入/环回/设备/静音/增益/测试音/插孔）、`profiler <start [--interval <ms>] [--no-stacks|--stacks]|stop|info|report|web|export-html [--save <path.html>]|reset|health>`（别名 `prof`、`timings`）、`health`（`gc`）、`components`（`plugins`）、`boot`、`pause`、`resume`、`stop`。
     - 动态注册的硬件组件指令：`buttons`（`button`/`press`、`power`、`mode`）、`i2c-bus`（`touch`、`evf`）、`display`（`screenshot`、`display`）、`battery`（`battery`）、`mount`（`mount`）、`lens`（`lens [status|templates|template <id>|focus <m|inf>|af|aperture <f>|focal <mm>|optics <on|off>]`）、`cmos`（`cmos`、`source [status|set <kind> <ref> [loop]]`）、`sdcard-reader`（`sd`）、`flash-image`（`flash`）。
-  - 也支持 CLI 开关 `--profile`（可选 `--profile-interval-ms 20`）开机自动采样，或经本地 HTTP 接口 `POST /api/profiler/start`、`POST /api/profiler/stop`、`GET /api/profiler/report?format=text` 获取同源性能报告（默认关闭，零热路径侵入）。
+  - **3 级性能剖析与交互式 Web 报告**：桌面端右侧栏 **`Emulation Speed`** 页签（已取代旧 Diagnostics 页签）常驻展示 `actualSpeed` 与 `maxAchievableSpeed`（按 `actualSpeed / (1 - idleFrac)` 反推理论极速）及 **Tier 0** 8 阶段独占耗时（悬停显示 `ms/s | Hz | avg/max µs` 与 ISP `Vulkan GPU`/`CPU SIMD`/`Kotlin` 后端标签）；开启深度剖析后自动采集 **Tier 1** 4 KiB MMIO 页延迟与分片退出/截断热榜，可选勾选 **`JVM Stack Sampling (Tier 2)`**（GUI 默认关闭以避免 JVM safepoint 抖动）采集有界调用树与交互式火焰图，并可一键 **`Open Web Report`**（`http://127.0.0.1:<port>/api/profiler/report.html`）或 **`Export HTML`**（导出零外部 CDN 单文件 `logs/fuji-profiler-<ts>.html`）。也支持 CLI 开关 `--profile`（可选 `--profile-interval-ms 20`）开机自动采样，或经本地 HTTP 接口 `POST /api/profiler/start`（支持 `sampleStacks=true|false`）、`POST /api/profiler/stop`、`GET /api/profiler/report?format=text`、`GET /api/profiler/report.html`、`POST /api/profiler/export-html` 与 `GET/POST /api/speed` 控制。
 
 ## 自包含 `jlink` + `jpackage` + AOT 缓存一键 Release 打包与 GitLab CI
 
@@ -179,7 +179,9 @@ sh jvm.sh launch --home "PATH_TO_RUNTIME"
 | `/api/v1/catalog` | `GET` | 只读查询编译字典（支持 `address`、`width`、`direction`、`id`、`property`、`space`、`selector`、`wordBits`、`coverage=true`、`unknown=true`） |
 | `/api/audio` | `GET` / `POST` | 查询全双工音频实时状态（含 VU 电平、TX/RX 环形缓冲与插孔状态），或通过 14 键 JSON 子集热切输出/输入/环回/设备/延迟/后端/增益/静音/测试音/3.5mm 插孔 |
 | `/api/audio/devices` | `GET` | 枚举宿主机可用音频输出、麦克风与系统环回（Loopback）设备清单 |
-| `/api/profiler/start` / `stop` / `report` | `POST` / `GET` | 启停异步采样分析器并获取 `json`/`text` 性能报告（`?format=text`） |
+| `/api/profiler/start` / `stop` / `reset` / `report` | `POST` / `GET` | 启停/重置 3 级异步性能剖析器（`start` 支持 `intervalMs` 与 `sampleStacks=true\|false`）并获取 `json`/`text` 报告（`?format=text`） |
+| `/api/profiler/report.html` / `export-html` | `GET` / `POST` | 在线浏览或导出零外部 CDN 单文件交互式 HTML 性能报告（`fuji-profiler-<ts>.html`，含速率时间轴、Tier 0 阶段表、Tier 1 MMIO/分片热榜与 Tier 2 交互火焰图/调用树） |
+| `/api/speed` | `GET` / `POST` | 查询或实时调节模拟速率（`actualSpeed`、`maxAchievableSpeed`、`headroomPercent`、Tier 0 `stages` 与 `targetSpeed`/`uncapped`/`reset`） |
 | `/api/telemetry/upload-log` | `POST` | 按需将本次运行日志与诊断摘要上传至 `fuji-telemetry-hub`（默认不自动上传） |
 
 ### 字典编译与 CLI 静态查询

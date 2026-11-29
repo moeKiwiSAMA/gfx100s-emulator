@@ -6,12 +6,12 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `component-api` | 父加载器共享的组件、端口、设置、帧、DMA、`StatefulComponent`、`TickAwareMmioDevice` 及硬件保真端口（`LcdcPowerGatePort`、`UartClockGatePort`、`HotPlugCardControlPort`、`LensControlPort`、`ElectronicLensPort`、`PeripheralBusAbortException`；`COMPONENT_ABI=1`） |
-| `runtime` | `OwnerLoop` 调度、组件发现与 Guice DI、`MmioRouter`（4096 页表直达 + 纯读免脏标记 + `nextInterestedTick()`）、`RealTimePacer`（`RTR ≈ 1.00×`）、配置/HTTP 控制服务、未知访问日志、`EmulatorSnapshot` v1 与 dump |
-| `cpu-unicorn` | JVM 25 FFM（`Linker.Option.critical(false)`，零 JNI）、**强制主线 Dynarmic ARMv7-A + VFPv4 + NEON Fastmem JIT 引擎**（`Dynarmic`/`DynarmicCluster`，62 项 C ABI 导出、C++ 原生 `soc-timer` 与 512 槽 O(1) RO-MMIO 影子缓存、64-bit `LDRD`/`STRD` 原生拆分）、Unicorn 2.1.4 ABI 与 Fast-Step v2（差分测试参考与 `strict` 对照引擎）、`ArmCluster` 四核调度、`ArmMmuPageTables`（L1/L2 `XN`/`AP`）、`NativeMmu` 与 `WordExclusive` |
+| `component-api` | 父加载器共享的组件、端口、设置、帧、DMA、`StatefulComponent`、`TickAwareMmioDevice`、零锁管线剖析端口 `PipelineStageProbe`（`PipelineStage` 常量与 `runtime.stage-probe`）及硬件保真端口（`LcdcPowerGatePort`、`UartClockGatePort`、`HotPlugCardControlPort`、`LensControlPort`、`ElectronicLensPort`、`PeripheralBusAbortException`；`COMPONENT_ABI=1`） |
+| `runtime` | `OwnerLoop` 调度、组件发现与 Guice DI、`MmioRouter`（4096 页表直达 + 纯读免脏标记 + `nextInterestedTick()`）、`RealTimePacer`（`RTR ≈ 1.00×` 与 `targetSpeed`/`uncapped` 动态变速）、`FirmwareTelemetry` + `AsyncPerfProfiler` + `ProfilerHtmlReport`（3 级管线探针与零外部依赖单文件 HTML 交互火焰图报告）、配置/HTTP 控制服务（48 端点 OpenAPI 3.1）、未知访问日志、`EmulatorSnapshot` v1 与 dump |
+| `cpu-dynarmic` | JVM 25 FFM（`Linker.Option.critical(false)`，零 JNI）、**强制主线 4 核多线程 Dynarmic ARMv7-A + VFPv4 + NEON Fastmem JIT 引擎**（`Dynarmic`/`DynarmicCluster`，C++ 原生 `soc-timer` 与 512+ 槽 O(1) RO-MMIO 镜像、64-bit `LDRD`/`STRD` 原生拆分与 40-bit Supersection）、`ArmCluster` 四核调度、`ArmMmuPageTables`（L1/L2 `XN`/`AP`）、`NativeMmu` 与 `WordExclusive` |
 | `firmware` | `GXUP0004.DAT` 解析与解码缓存、固件身份校验、自定义固件（`allowCustomFirmware`/`customRawImage`）、实例装配与实机 dump 离线核验 |
 | `address-catalog` | YAML 权威字典编译、校验、地址空间分类、静态/动态只读查询与 Markdown 参考生成 |
-| `desktop` | CLI、交互控制台（`ConsoleCommandRegistry` 含 `lens`/`source`/`profiler` 等指令）、JavaFX 六面实体机壳与三屏界面（含 `AsyncDisplayBridge`、独立`镜头光学`页签与浮窗 `LensProfileWindow`、右侧栏 `输入源 · INPUT SOURCE` `SourceSelectorPane`、EVF 独立窗口、虚拟触控、WM8962 音频播放、标定 `SingleStepButtonHold` 与遥测客户端）、4 层 E2E 测试套件、性能基准与采证入口 |
+| `desktop` | CLI、交互控制台（`ConsoleCommandRegistry` 含 `speed`/`lens`/`source`/`profiler` 等指令）、JavaFX 六面实体机壳与三屏界面（含 `AsyncDisplayBridge`、右侧栏 `EmulationSpeedPanel` 模拟速率与 3 级性能剖析页签［已取代旧 Diagnostics 页签］、独立`镜头光学`页签与浮窗 `LensProfileWindow`、右侧栏 `输入源 · INPUT SOURCE` `SourceSelectorPane`、无边框置顶 EVF 独立窗口、虚拟触控、WM8962 音频播放、标定 `SingleStepButtonHold` 与遥测客户端）、4 层 E2E 测试套件、性能基准与采证入口 |
 | `components:*` | 40 个可独立发布与加载的硬件 JAR（185 个目录窗口，运行期从 `compoments/` 目录发现） |
 
 ### 独立组件原则
@@ -153,6 +153,7 @@ flowchart LR
 
 ## 日志、并发采证与测试边界
 
+- **3 级零锁管线剖析（`PipelineStageProbe` + `AsyncPerfProfiler` + `ProfilerHtmlReport`）**：`component-api` 暴露零依赖原始接口 `PipelineStageProbe`（宿主在 `host.load()` 前注册 `FirmwareTelemetry` 实例至 `runtime.stage-probe` 端口），组件在 30–250 Hz 帧/作业边界以 `enterStage`/`exitStage` 上报独占耗时（内部 16 层原始嵌套栈防止二次计费，零锁零堆分配）。**Tier 0** 常驻低开销（`<0.05%`）覆盖 `CPU_JIT`、`ISP_CMOS`（含 `VULKAN_GPU`/`CPU_SIMD`/`CPU_KOTLIN` 后端标签）、`SCALER`、`VPU`、`RENDER`、`IO_AUDIO`、`PACER_IDLE` 与衍生 `MMIO_SCHED`；**Tier 1** 仅在深度剖析开启时采样 4 KiB MMIO 页延迟与 32 槽固定容量分片退出/截断热榜（关闭时 `0%`）；**Tier 2** 独立可控开关 `sampleStacks`（GUI 默认关闭以避免 JVM safepoint 抖动，API/CLI 默认开启保持向后兼容），以 4,096 节点有界前缀树构建调用树与交互式火焰图，由 `ProfilerHtmlReport` 渲染零外部 CDN 单文件 HTML 报告。
 - **热路径零分配日志与双通道遥测**：未知访问与定时/中断轨迹写入有界 primitive buffer，压缩/序列化/导出在热路径外完成；`logs/latest.log`、`FirmwareWatchdog`、`[RELAXED/*]` 与异步 `fuji-telemetry` 上报均不阻塞 owner 线程；`POST /api/v1/dump` 在 owner 安全点采集，不推进时钟或修改 guest。
 - **测试隔离与独立实验并发**：JUnit 并发由 Gradle 独立 worker JVM 承担（单 JVM 内串行）；独立原厂采证实验由 `EvidenceBatchRunner` 以固定工作池（`--jobs` 默认 2、上限 8）调度，各自拥有独立 `HOME`、输出目录、短 TMP 与可写媒体，严禁在同一 checkout 并发运行两个构建。运行与测试命令见 [运行手册](running.md#测试原厂采证与研究)。
 - **外设 Profile 边界**：可选硬件 profile（如 SD 32 位写/UHS-I-II、按键/快门中断桥接、时钟/电源门控、JPEG/ISP/Scaler 实验模型）均通过 `ComponentHost` 与 `CatalogRuntime` 在 owner 线程完成窄契约预检后绑定，未绑定时仍按默认/未实现权限解析，已归属拒绝绝不回退。

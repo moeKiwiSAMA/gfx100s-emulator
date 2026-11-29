@@ -142,6 +142,9 @@ interface ConsoleBackend {
     fun configureSpeed(targetSpeed: Double? = null, uncapped: Boolean? = null, reset: Boolean = false): Map<String, Any?> =
         error("Live emulation speed control is unavailable")
 
+    /** Returns the active loopback HTTP control port if bound, or `null` when unavailable. */
+    fun httpControlPort(): Int? = null
+
     data class CapturedFrame(
         val width: Int,
         val height: Int,
@@ -164,6 +167,7 @@ class RuntimeConsoleBackend(
     override val home: Path get() = runtime.home
     override val telemetry: FirmwareTelemetry get() = runtime.telemetry
     override val profiler: AsyncPerfProfiler get() = runtime.profiler
+    override fun httpControlPort(): Int? = runtime.server?.address?.port?.takeIf { it > 0 }
     private val audioAdapter = HostAudioRuntimeAdapter(runtime)
 
     override fun isPaused(): Boolean = paused.get()
@@ -563,8 +567,8 @@ class EmulatorConsole(
                 name = "profiler",
                 owner = ConsoleCommandRegistry.CORE_OWNER,
                 aliases = listOf("prof", "timings"),
-                description = "Control the asynchronous sampling performance profiler and view reports",
-                usage = "/profiler <start [--interval <ms>] | stop [--save <path.json>] | reset | info | report [--save <path.json>] | health>",
+                description = "Control the asynchronous sampling performance profiler and view or export interactive reports",
+                usage = "/profiler <start [--interval <ms>] [--no-stacks|--stacks] | stop [--save <path.json>] | reset | info | report [--save <path.json>] | web | export-html [--save <path.html>] | health>",
                 executor = ::execProfiler,
             ),
         )
@@ -1193,12 +1197,13 @@ class EmulatorConsole(
         val rest = ctx.args.drop(1)
         return when (sub) {
             "start" -> {
-                val intervalMs = parseIntervalOption(rest)
+                val parsed = parseProfilerStartOptions(rest)
                     ?: return CommandResult.UsageError(
-                        "Invalid --interval value. Expected integer in ${AsyncPerfProfiler.MIN_SAMPLE_INTERVAL_MS}..${AsyncPerfProfiler.MAX_SAMPLE_INTERVAL_MS}.",
+                        "Invalid profiler start options. Expected: [--interval <${AsyncPerfProfiler.MIN_SAMPLE_INTERVAL_MS}..${AsyncPerfProfiler.MAX_SAMPLE_INTERVAL_MS}>] [--no-stacks | --stacks]",
                     )
-                val started = backend.profiler.start(intervalMs)
-                ctx.info("[Profiler] Started (interval=${started["sampleIntervalMs"]}ms). Run \"profiler stop\" to view the report.")
+                val (intervalMs, sampleStacks) = parsed
+                val started = backend.profiler.start(intervalMs, sampleStacks)
+                ctx.info("[Profiler] Started (interval=${started["sampleIntervalMs"]}ms) [stacks=${if (sampleStacks) "ON" else "OFF"}]. Run \"profiler stop\" or \"profiler web\" to inspect.")
                 CommandResult.Ok
             }
             "reset" -> {
@@ -1258,6 +1263,38 @@ class EmulatorConsole(
                 saveProfilerJsonIfRequested(ctx, savePath, report)
                 CommandResult.Ok
             }
+            "web" -> {
+                if (rest.isNotEmpty()) {
+                    return CommandResult.UsageError("Unexpected arguments for profiler web.")
+                }
+                val httpPort = backend.httpControlPort()
+                if (httpPort != null && httpPort > 0) {
+                    val url = "http://127.0.0.1:$httpPort/api/profiler/report.html"
+                    ctx.info("[Profiler] Interactive Web Report: $url")
+                } else {
+                    val saved = backend.profiler.exportHtmlReport(backend.home.resolve("logs"))
+                        ?: return CommandResult.Error("Failed to export HTML profiler report.")
+                    ctx.info("[Profiler] Exported interactive HTML report: ${saved.toAbsolutePath().normalize()}")
+                }
+                CommandResult.Ok
+            }
+            "export-html" -> {
+                val savePath = parseSaveOption(rest)
+                if (savePath == INVALID_OPTION_SENTINEL) {
+                    return CommandResult.UsageError("Invalid option for profiler export-html. Expected: --save <path.html>")
+                }
+                val saved = if (savePath != null) {
+                    runCatching {
+                        savePath.toAbsolutePath().parent?.let { Files.createDirectories(it) }
+                        Files.writeString(savePath, backend.profiler.renderHtmlReport(), StandardCharsets.UTF_8)
+                        savePath
+                    }.getOrNull()
+                } else {
+                    backend.profiler.exportHtmlReport(backend.home.resolve("logs"))
+                } ?: return CommandResult.Error("Failed to export HTML profiler report.")
+                ctx.info("[Profiler] Exported interactive HTML report: ${saved.toAbsolutePath().normalize()}")
+                CommandResult.Ok
+            }
             "health" -> execHealth(
                 ConsoleCommandContext(ctx.label, rest, ctx.registry, ctx.info, ctx.warn),
             )
@@ -1265,9 +1302,10 @@ class EmulatorConsole(
         }
     }
 
-    private fun parseIntervalOption(args: List<String>): Long? {
+    private fun parseProfilerStartOptions(args: List<String>): Pair<Long, Boolean>? {
         var i = 0
         var interval = AsyncPerfProfiler.DEFAULT_SAMPLE_INTERVAL_MS
+        var sampleStacks = true
         while (i < args.size) {
             val tok = args[i]
             when {
@@ -1281,6 +1319,14 @@ class EmulatorConsole(
                     interval = parsed
                     i++
                 }
+                tok == "--no-stacks" -> {
+                    sampleStacks = false
+                    i++
+                }
+                tok == "--stacks" -> {
+                    sampleStacks = true
+                    i++
+                }
                 else -> {
                     val parsed = tok.toLongOrNull() ?: return null
                     interval = parsed
@@ -1288,7 +1334,9 @@ class EmulatorConsole(
                 }
             }
         }
-        return interval.takeIf { it in AsyncPerfProfiler.MIN_SAMPLE_INTERVAL_MS..AsyncPerfProfiler.MAX_SAMPLE_INTERVAL_MS }
+        val validInterval = interval.takeIf { it in AsyncPerfProfiler.MIN_SAMPLE_INTERVAL_MS..AsyncPerfProfiler.MAX_SAMPLE_INTERVAL_MS }
+            ?: return null
+        return validInterval to sampleStacks
     }
 
     private fun parseSaveOption(args: List<String>): Path? {

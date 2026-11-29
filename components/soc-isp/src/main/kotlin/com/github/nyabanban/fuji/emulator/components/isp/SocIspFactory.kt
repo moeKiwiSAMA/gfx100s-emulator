@@ -364,12 +364,21 @@ class SocIspFactory : ComponentFactory {
         private var lastFrameSyncTick = Long.MIN_VALUE
         private var firstReceiverSyncTick = Long.MAX_VALUE
         private var irq106ArmedAt: Long? = null
+        private var cachedStageProbe: com.github.nyabanban.fuji.emulator.api.PipelineStageProbe? = null
+        private fun resolveStageProbe(): com.github.nyabanban.fuji.emulator.api.PipelineStageProbe {
+            cachedStageProbe?.let { return it }
+            return context.ports.find(
+                com.github.nyabanban.fuji.emulator.api.PipelineStageProbe.PORT_ID,
+                com.github.nyabanban.fuji.emulator.api.PipelineStageProbe::class.java,
+            )?.also { cachedStageProbe = it } ?: com.github.nyabanban.fuji.emulator.api.PipelineStageProbe.NOOP
+        }
         private val maliV61 = if (movieCaptureV3) {
             MaliV61VpuEngine(
                 clockProvider = { context.clock.ticks() },
                 sinkProvider = { interruptSink },
                 dmaMemoryProvider = { dmaMemory ?: context.ports.find("cpu.memory", DmaMemory::class.java)?.also { dmaMemory = it } },
                 onVideoFramePeriodChanged = ::rescheduleFrameDeadline,
+                stageProbeProvider = ::resolveStageProbe,
             )
         } else {
             null
@@ -1618,6 +1627,7 @@ class SocIspFactory : ComponentFactory {
                     colorPipeline,
                     yyuv422 = isYyuv422,
                     cropZoom = cropZoom,
+                    stageProbe = resolveStageProbe(),
                 )
             } finally {
                 readout?.close()

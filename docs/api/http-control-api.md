@@ -1,6 +1,6 @@
 # FUJIFILM GFX100S Emulator HTTP Control API
 
-> **Auto-generated** from `ControlApiSpec.kt` (`OpenAPI 3.1.0`, `46` endpoints). Do not hand-edit; regenerate with `./gradlew :generateHttpApiDocs`.
+> **Auto-generated** from `ControlApiSpec.kt` (`OpenAPI 3.1.0`, `48` endpoints). Do not hand-edit; regenerate with `./gradlew :generateHttpApiDocs`.
 
 ## Overview
 
@@ -30,6 +30,8 @@
 | Profiler | `POST` | `/api/profiler/start` | Start asynchronous performance profiler |
 | Profiler | `POST` | `/api/profiler/stop` | Stop profiler and fetch report |
 | Profiler | `GET` | `/api/profiler/report` | Read latest profiler report |
+| Profiler | `GET` | `/api/profiler/report.html` | Serve self-contained interactive HTML profiler report |
+| Profiler | `POST` | `/api/profiler/export-html` | Export interactive HTML profiler report to disk |
 | Profiler | `POST` | `/api/profiler/reset` | Clear accumulated profiler samples and reset baseline |
 | Profiler | `GET` | `/api/speed` | Get live emulation speed, max achievable ceiling, and pipeline breakdown |
 | Profiler | `POST` | `/api/speed` | Update live emulation speed multiplier or uncapped mode |
@@ -73,7 +75,7 @@
 ## Categories
 
 - [Core & Catalog](#core-catalog) (4) — Live emulator state snapshots, component patching, memory dumps, and hardware address dictionary queries.
-- [Profiler](#profiler) (6) — Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text reports.
+- [Profiler](#profiler) (8) — Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text reports.
 - [Touch & Controls](#touch-controls) (11) — Rear LCD touch taps/swipes, EVF eye sensor, ADC buttons/dials, focus mode, shooting mode, and VIEW MODE.
 - [Optics & Filters](#optics-filters) (6) — Mounted lens control, multi-slot optical filter rack (UV, ND, Bokeh Mask, Star, Mist, GND), and ND shorthand.
 - [Audio](#audio) (3) — Host audio output/input mixer, device enumeration, headphone/mic jack simulation, and loopback monitoring.
@@ -264,25 +266,28 @@ Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text report
 
 ### `POST /api/profiler/start`
 
-**Start asynchronous performance profiler** — Starts sampling CPU/PC hot spots and subsystem timings. `intervalMs` may be provided as a query parameter or JSON body field (body overrides query).
+**Start asynchronous performance profiler** — Starts Tier 1 hardware MMIO/slice-cap profiling and optional Tier 2 host JVM stack sampling. `intervalMs` and `sampleStacks` may be provided as query parameters or JSON body fields (body overrides query). Setting `sampleStacks=false` avoids JVM safepoint pauses while keeping Tier 0 + Tier 1 active.
 
 **Parameters**
 
 | Name | In | Type | Required | Description |
 | --- | --- | --- | --- | --- |
-| `intervalMs` | `query` | `integer` | no | Sampling interval in milliseconds (defaults to profiler default). (range: `1..`) |
+| `intervalMs` | `query` | `integer` | no | Sampling interval in milliseconds (defaults to profiler default). (range: `5..`) |
+| `sampleStacks` | `query` | `boolean` | no | Enable Tier 2 host JVM stack/call-tree sampling (default true; set false for zero safepoint jitter). |
 
 **Request Body (`application/json`)**
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `intervalMs` | `integer` | no | Optional sampling interval in milliseconds. (range: `1..`) |
+| `intervalMs` | `integer` | no | Optional sampling interval in milliseconds. (range: `5..`) |
+| `sampleStacks` | `boolean` | no | Optional Tier 2 JVM stack sampling toggle (default true). |
 
 **Request Example**
 
 ```json
 {
-  "intervalMs" : 5
+  "intervalMs" : 20,
+  "sampleStacks" : false
 }
 ```
 
@@ -291,15 +296,16 @@ Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text report
 | Status | Content-Type | Description |
 | --- | --- | --- |
 | `200` | `application/json` | Profiler started. |
-| `400` | `application/json` | Invalid `intervalMs` or non-JSON body. |
+| `400` | `application/json` | Invalid `intervalMs`, `sampleStacks`, or non-JSON body. |
 | `404` | `application/json` | Profiler not attached to this session. |
 
 **Success Response Example (`200`)**
 
 ```json
 {
-  "running" : true,
-  "intervalMs" : 5
+  "active" : true,
+  "sampleIntervalMs" : 20,
+  "sampleStacks" : false
 }
 ```
 
@@ -308,7 +314,7 @@ Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text report
 ```bash
 curl -s -X POST "http://127.0.0.1:18080/api/profiler/start" \
   -H "Content-Type: application/json" \
-  -d '{"intervalMs":5}'
+  -d '{"intervalMs":20,"sampleStacks":false}'
 ```
 
 ### `POST /api/profiler/stop`
@@ -375,6 +381,59 @@ curl -s -X POST "http://127.0.0.1:18080/api/profiler/stop"
 
 ```bash
 curl -s "http://127.0.0.1:18080/api/profiler/report?format=json"
+```
+
+### `GET /api/profiler/report.html`
+
+**Serve self-contained interactive HTML profiler report** — Returns a standalone single-file HTML/CSS/JS interactive performance report (zero external CDN dependencies) containing live speed timeline, Tier 0 stage metrics, Tier 1 MMIO/slice-cap diagnostics, and Tier 2 Flame Graph + Expandable Call Tree.
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `text/html` | Self-contained `text/html; charset=utf-8` interactive profiler report. |
+| `404` | `application/json` | Profiler not attached to this session. |
+
+**curl Example**
+
+```bash
+curl -s "http://127.0.0.1:18080/api/profiler/report.html"
+```
+
+### `POST /api/profiler/export-html`
+
+**Export interactive HTML profiler report to disk** — Writes a standalone `fuji-profiler-<utc-timestamp>.html` report to the emulator logs directory and returns the saved file path and size.
+
+**Request Example**
+
+```json
+{ }
+```
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Interactive HTML report exported. |
+| `400` | `application/json` | Non-empty JSON body or wrong Content-Type. |
+| `404` | `application/json` | Profiler not attached to this session. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "ok" : true,
+  "fileName" : "fuji-profiler-20261129-120000.html",
+  "bytes" : 18420
+}
+```
+
+**curl Example**
+
+```bash
+curl -s -X POST "http://127.0.0.1:18080/api/profiler/export-html" \
+  -H "Content-Type: application/json" \
+  -d '{}'
 ```
 
 ### `POST /api/profiler/reset`

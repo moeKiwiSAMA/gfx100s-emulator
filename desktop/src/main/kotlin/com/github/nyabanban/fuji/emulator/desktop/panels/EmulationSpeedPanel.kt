@@ -50,14 +50,18 @@ data class EmulationSpeedViewState(
     val sessionRunning: Boolean,
     val profilerActive: Boolean,
     val sampleIntervalMs: Long,
+    val sampleStacks: Boolean = true,
     val totalSamples: Long,
+    val ispBackend: String = "NONE",
     val cpuPct: Double,
     val ispPct: Double,
     val vpuPct: Double,
     val scalerPct: Double,
     val renderPct: Double,
+    val ioAudioPct: Double = 0.0,
     val mmioPct: Double,
     val pacerSleepPct: Double,
+    val stageTooltips: Map<String, String> = emptyMap(),
     val history: List<TrendPoint>,
     val hotspotLines: List<String>,
 ) {
@@ -109,8 +113,28 @@ data class EmulationSpeedViewState(
             }
             val topFrames = (profiler["topHostSelfFrames"] as? List<Map<String, Any?>>).orEmpty()
             val topMmio = (profiler["topMmioPages"] as? List<Map<String, Any?>>).orEmpty()
-            val hotspots = ArrayList<String>(12)
-            for (row in topFrames.take(6)) {
+            val sliceDiag = (profiler["sliceDiagnostics"] as? Map<String, Any?>).orEmpty()
+            val topCaps = (sliceDiag["topCapDevices"] as? List<Map<String, Any?>>).orEmpty()
+            val exitReasons = (sliceDiag["exitReasons"] as? List<Map<String, Any?>>).orEmpty()
+            val hotspots = ArrayList<String>(16)
+            if (exitReasons.isNotEmpty()) {
+                val exitSummary = exitReasons.take(4).joinToString("  ") { row ->
+                    val r = row["reason"]?.toString().orEmpty()
+                    val p = (row["pct"] as? Number)?.toDouble() ?: 0.0
+                    String.format(Locale.ROOT, "%s=%.1f%%", r, p)
+                }
+                val avgB = (sliceDiag["avgBudget"] as? Number)?.toDouble() ?: 0.0
+                hotspots += String.format(Locale.ROOT, "[SLICE] avgBudget=%.0f  %s", avgB, exitSummary)
+            }
+            for (row in topCaps.take(3)) {
+                val pct = (row["pct"] as? Number)?.toDouble() ?: 0.0
+                val dev = row["device"]?.toString().orEmpty()
+                val cnt = (row["count"] as? Number)?.toLong() ?: 0L
+                if (dev.isNotEmpty()) {
+                    hotspots += String.format(Locale.ROOT, "%5.1f%%  [CAP <8k] %s (%d)", pct, dev, cnt)
+                }
+            }
+            for (row in topFrames.take(5)) {
                 val pct = (row["pct"] as? Number)?.toDouble() ?: 0.0
                 val frame = row["frame"]?.toString().orEmpty()
                 if (frame.isNotEmpty()) {
@@ -126,6 +150,26 @@ data class EmulationSpeedViewState(
                     hotspots += String.format(Locale.ROOT, "%5.1f%%  [MMIO %s] %s (%d)", pct, hex, dev, hits)
                 }
             }
+            val rawStages = (breakdown["stages"] as? List<Map<String, Any?>>).orEmpty()
+            val stageTooltips = LinkedHashMap<String, String>(rawStages.size)
+            for (row in rawStages) {
+                val id = row["id"]?.toString().orEmpty()
+                if (id.isNotEmpty()) {
+                    val msPerSec = (row["msPerSec"] as? Number)?.toDouble() ?: 0.0
+                    val hz = (row["callsPerSec"] as? Number)?.toDouble() ?: 0.0
+                    val avgUs = (row["avgMicros"] as? Number)?.toDouble() ?: 0.0
+                    val maxUs = (row["maxMicros"] as? Number)?.toDouble() ?: 0.0
+                    stageTooltips[id] = String.format(
+                        Locale.ROOT,
+                        "%s: %.1f ms/s | %.1f Hz | avg %.1f us | max %.1f us",
+                        id, msPerSec, hz, avgUs, maxUs,
+                    )
+                }
+            }
+            val ispBackend = (profiler["ispBackend"] as? String)
+                ?: (breakdown["ispBackend"] as? String)
+                ?: (speed["ispBackend"] as? String)
+                ?: "NONE"
             return EmulationSpeedViewState(
                 actualSpeed = (speed["actualSpeed"] as? Number)?.toDouble() ?: 0.0,
                 maxAchievableSpeed = (speed["maxAchievableSpeed"] as? Number)?.toDouble() ?: 0.0,
@@ -143,14 +187,20 @@ data class EmulationSpeedViewState(
                 profilerActive = (profiler["active"] as? Boolean) ?: (speed["profilerActive"] == true),
                 sampleIntervalMs = (profiler["sampleIntervalMs"] as? Number)?.toLong()
                     ?: AsyncPerfProfiler.DEFAULT_SAMPLE_INTERVAL_MS,
+                sampleStacks = (profiler["sampleStacks"] as? Boolean)
+                    ?: (speed["sampleStacks"] as? Boolean)
+                    ?: true,
                 totalSamples = (profiler["totalSamples"] as? Number)?.toLong() ?: 0L,
+                ispBackend = ispBackend,
                 cpuPct = (breakdown["cpuPct"] as? Number)?.toDouble() ?: 0.0,
                 ispPct = (breakdown["ispPct"] as? Number)?.toDouble() ?: 0.0,
                 vpuPct = (breakdown["vpuPct"] as? Number)?.toDouble() ?: 0.0,
                 scalerPct = (breakdown["scalerPct"] as? Number)?.toDouble() ?: 0.0,
                 renderPct = (breakdown["renderPct"] as? Number)?.toDouble() ?: 0.0,
+                ioAudioPct = (breakdown["ioAudioPct"] as? Number)?.toDouble() ?: 0.0,
                 mmioPct = (breakdown["mmioPct"] as? Number)?.toDouble() ?: 0.0,
                 pacerSleepPct = (breakdown["pacerSleepPct"] as? Number)?.toDouble() ?: 0.0,
+                stageTooltips = stageTooltips,
                 history = history,
                 hotspotLines = hotspots,
             )
@@ -164,9 +214,11 @@ data class EmulationSpeedViewState(
  */
 class EmulationSpeedPanel(
     private val onApplySpeed: (targetSpeed: Double?, uncapped: Boolean?, reset: Boolean) -> Unit,
-    private val onProfilerStart: (intervalMs: Long) -> Unit,
+    private val onProfilerStart: (intervalMs: Long, sampleStacks: Boolean) -> Unit,
     private val onProfilerStop: () -> Unit,
     private val onProfilerReset: () -> Unit,
+    private val onOpenWebReport: () -> Unit = {},
+    private val onExportHtmlReport: () -> Unit = {},
 ) {
     private var syncingUi = false
     private var latestState: EmulationSpeedViewState? = null
@@ -316,9 +368,19 @@ class EmulationSpeedPanel(
         isVisible = false
     }
 
+    private val ispBackendBadge = Label().apply {
+        id = "speed-isp-backend-badge"
+        styleClass += "studio-brand-badge"
+    }
     private val profilerStateBadge = Label().apply {
         id = "speed-profiler-state-badge"
         styleClass += "studio-brand-badge"
+    }
+    private val sampleStacksCheck = CheckBox().apply {
+        id = "speed-profiler-stacks-toggle"
+        isSelected = false // Tier 2 JVM stack sampling OFF by default to avoid safepoint jitter
+        textProperty().bind(I18n.bind("speed.profiler.stacks_toggle"))
+        tooltip = Tooltip().apply { textProperty().bind(I18n.bind("speed.profiler.stacks_toggle.tooltip")) }
     }
     private val profilerStartStopBtn = Button().apply {
         id = "speed-profiler-start-stop-btn"
@@ -328,7 +390,7 @@ class EmulationSpeedPanel(
                 onProfilerStop()
             } else {
                 val interval = intervalCombo.value ?: AsyncPerfProfiler.DEFAULT_SAMPLE_INTERVAL_MS
-                onProfilerStart(interval)
+                onProfilerStart(interval, sampleStacksCheck.isSelected)
             }
         }
     }
@@ -337,6 +399,18 @@ class EmulationSpeedPanel(
         styleClass += "studio-chip-btn"
         textProperty().bind(I18n.bind("speed.profiler.reset"))
         setOnAction { onProfilerReset() }
+    }
+    private val openWebReportBtn = Button().apply {
+        id = "speed-profiler-web-btn"
+        styleClass += "studio-chip-btn"
+        textProperty().bind(I18n.bind("speed.profiler.open_web"))
+        setOnAction { onOpenWebReport() }
+    }
+    private val exportHtmlReportBtn = Button().apply {
+        id = "speed-profiler-export-html-btn"
+        styleClass += "studio-chip-btn"
+        textProperty().bind(I18n.bind("speed.profiler.export_html"))
+        setOnAction { onExportHtmlReport() }
     }
     private val intervalCombo = ComboBox<Long>().apply {
         id = "speed-profiler-interval-combo"
@@ -350,6 +424,7 @@ class EmulationSpeedPanel(
     }
 
     private data class StageRowWidgets(
+        val stageId: String,
         val keyI18n: String,
         val nameLabel: Label,
         val bar: ProgressBar,
@@ -357,14 +432,15 @@ class EmulationSpeedPanel(
     )
 
     private val stageRows: List<StageRowWidgets> = listOf(
-        "speed.profiler.stage.cpu" to "speed-bar-cpu",
-        "speed.profiler.stage.isp" to "speed-bar-isp",
-        "speed.profiler.stage.vpu" to "speed-bar-vpu",
-        "speed.profiler.stage.scaler" to "speed-bar-scaler",
-        "speed.profiler.stage.render" to "speed-bar-render",
-        "speed.profiler.stage.mmio" to "speed-bar-mmio",
-        "speed.profiler.stage.idle" to "speed-bar-idle",
-    ).map { (i18nKey, barStyle) ->
+        Triple("CPU_JIT", "speed.profiler.stage.cpu", "speed-bar-cpu"),
+        Triple("ISP_CMOS", "speed.profiler.stage.isp", "speed-bar-isp"),
+        Triple("VPU", "speed.profiler.stage.vpu", "speed-bar-vpu"),
+        Triple("SCALER", "speed.profiler.stage.scaler", "speed-bar-scaler"),
+        Triple("RENDER", "speed.profiler.stage.render", "speed-bar-render"),
+        Triple("IO_AUDIO", "speed.profiler.stage.io_audio", "speed-bar-scaler"),
+        Triple("MMIO_SCHED", "speed.profiler.stage.mmio", "speed-bar-mmio"),
+        Triple("PACER_IDLE", "speed.profiler.stage.idle", "speed-bar-idle"),
+    ).map { (stageId, i18nKey, barStyle) ->
         val nameLbl = Label().apply {
             styleClass += "studio-setting-label"
             textProperty().bind(I18n.bind(i18nKey))
@@ -381,7 +457,7 @@ class EmulationSpeedPanel(
             minWidth = 46.0
             alignment = Pos.CENTER_RIGHT
         }
-        StageRowWidgets(i18nKey, nameLbl, bar, pctLbl)
+        StageRowWidgets(stageId, i18nKey, nameLbl, bar, pctLbl)
     }
 
     private val hotspotsArea = TextArea().apply {
@@ -486,12 +562,13 @@ class EmulationSpeedPanel(
 
         // Card 3: Refactored Pipeline & Hotspot Profiler
         val profilerHeader = HBox(
-            8.0,
+            6.0,
             Label().apply {
                 styleClass += "studio-section-title"
                 textProperty().bind(I18n.bind("speed.profiler.section"))
             },
             Region().apply { HBox.setHgrow(this, Priority.ALWAYS) },
+            ispBackendBadge,
             profilerStateBadge,
         ).apply { alignment = Pos.CENTER_LEFT }
 
@@ -506,6 +583,14 @@ class EmulationSpeedPanel(
             Region().apply { HBox.setHgrow(this, Priority.ALWAYS) },
             intervalLabel,
             intervalCombo,
+        ).apply { alignment = Pos.CENTER_LEFT }
+
+        val reportActionsRow = HBox(
+            6.0,
+            sampleStacksCheck,
+            Region().apply { HBox.setHgrow(this, Priority.ALWAYS) },
+            openWebReportBtn,
+            exportHtmlReportBtn,
         ).apply { alignment = Pos.CENTER_LEFT }
 
         val stageGrid = GridPane().apply {
@@ -532,6 +617,7 @@ class EmulationSpeedPanel(
             8.0,
             profilerHeader,
             profilerControlsRow,
+            reportActionsRow,
             stageGrid,
             hotspotsTitle,
             hotspotsArea,
@@ -574,6 +660,7 @@ class EmulationSpeedPanel(
                 intervalCombo.value = state.sampleIntervalMs
             }
             intervalCombo.isDisable = state.profilerActive
+            sampleStacksCheck.isDisable = state.profilerActive
 
             val shares = doubleArrayOf(
                 state.cpuPct,
@@ -581,13 +668,20 @@ class EmulationSpeedPanel(
                 state.vpuPct,
                 state.scalerPct,
                 state.renderPct,
+                state.ioAudioPct,
                 state.mmioPct,
                 state.pacerSleepPct,
             )
             for (i in stageRows.indices) {
+                val row = stageRows[i]
                 val pct = shares[i].coerceIn(0.0, 100.0)
-                stageRows[i].bar.progress = pct / 100.0
-                stageRows[i].pctLabel.text = EmulationSpeedViewState.formatSharePct(pct)
+                row.bar.progress = pct / 100.0
+                row.pctLabel.text = EmulationSpeedViewState.formatSharePct(pct)
+                val tipText = state.stageTooltips[row.stageId]
+                if (tipText != null) {
+                    val existing = row.bar.tooltip
+                    if (existing == null) row.bar.tooltip = Tooltip(tipText) else existing.text = tipText
+                }
             }
         } finally {
             syncingUi = false
@@ -607,6 +701,7 @@ class EmulationSpeedPanel(
             maxSubLabel.text = "0%"
             telemetrySummaryLabel.text = I18n.t("speed.telemetry.summary", "0.0", "0.0M", "0")
             profilerStartStopBtn.text = I18n.t("speed.profiler.start")
+            ispBackendBadge.text = I18n.t("speed.profiler.backend_badge", "NONE")
             profilerStateBadge.text = I18n.t("speed.profiler.state_idle", "0")
             hotspotsArea.text = I18n.t("speed.profiler.hotspots.empty")
             return
@@ -671,6 +766,7 @@ class EmulationSpeedPanel(
         telemetrySummaryLabel.text = I18n.t("speed.telemetry.summary", mipsStr, ticksM, s.resyncCount.toString())
 
         profilerStartStopBtn.text = I18n.t(if (s.profilerActive) "speed.profiler.stop" else "speed.profiler.start")
+        ispBackendBadge.text = I18n.t("speed.profiler.backend_badge", s.ispBackend)
         val sampleCountStr = s.totalSamples.toString()
         profilerStateBadge.text = if (s.profilerActive) {
             I18n.t("speed.profiler.state_running", sampleCountStr)

@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.PipelineStage
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import java.nio.charset.StandardCharsets
@@ -51,6 +52,7 @@ class AsyncPerfProfiler(
         const val MAX_SAMPLE_INTERVAL_MS: Long = 1000L
         const val DEFAULT_TOP_N: Int = 15
         const val MAX_SPEED_HISTORY_POINTS: Int = 64
+        const val MAX_CALL_TREE_NODES: Int = 4096
         private const val SPEED_BUCKET_INTERVAL_NANOS: Long = 100_000_000L // 100 ms sub-buckets
         private const val SPEED_TARGET_WINDOW_NANOS: Long = 1_000_000_000L // 1.0 s rolling window
         private const val MAX_PHYSICAL_CEILING_MULTIPLIER: Double = 100.0
@@ -82,6 +84,8 @@ class AsyncPerfProfiler(
         val mmioReadCalls: Long,
         val mmioWriteCalls: Long,
         val pageTable: FirmwareTelemetry.MmioPageTableSnapshot,
+        val stages: FirmwareTelemetry.StageTelemetrySnapshot,
+        val sliceDiag: FirmwareTelemetry.SliceDiagnosticsSnapshot,
     )
 
     private data class SpeedCheckpoint(
@@ -91,6 +95,7 @@ class AsyncPerfProfiler(
         val sleptNanos: Long,
         val resyncCount: Long,
         val publishedFrames: Long,
+        val stages: FirmwareTelemetry.StageTelemetrySnapshot,
     )
 
     private data class SpeedHistoryEntry(
@@ -100,6 +105,12 @@ class AsyncPerfProfiler(
         val targetSpeed: Double,
         val uncapped: Boolean,
     )
+
+    private class CallTreeNode(val name: String) {
+        var totalSamples: Long = 0L
+        var selfSamples: Long = 0L
+        val children: LinkedHashMap<String, CallTreeNode> = LinkedHashMap()
+    }
 
     private enum class HostSubsystem {
         CPU,
@@ -117,6 +128,7 @@ class AsyncPerfProfiler(
     private val closed = AtomicBoolean(false)
     @Volatile private var worker: Thread? = null
     @Volatile private var activeSampleIntervalMs: Long = defaultSampleIntervalMs
+    @Volatile private var activeSampleStacks: Boolean = true
 
     private var baseline: CounterSnapshot? = null
     private var frozenEnd: CounterSnapshot? = null
@@ -128,6 +140,9 @@ class AsyncPerfProfiler(
     private val hostSelfFrames = HashMap<String, Long>()
     private val hostInclusiveFrames = HashMap<String, Long>()
     private val guestPcSamples = HashMap<Long, Long>()
+    private var callTreeRoot = CallTreeNode("root")
+    private var callTreeNodeCount: Int = 1
+    private var callTreeTruncated: Boolean = false
 
     private val speedCheckpoints = ArrayDeque<SpeedCheckpoint>(20)
     private val speedHistory = ArrayDeque<SpeedHistoryEntry>(MAX_SPEED_HISTORY_POINTS + 2)
@@ -140,6 +155,8 @@ class AsyncPerfProfiler(
     }
 
     fun isRunning(): Boolean = running.get()
+
+    fun isStackSamplingEnabled(): Boolean = activeSampleStacks
 
     /** Resets the rolling emulation-speed window and trend history to [nowNanos]. */
     fun resetSpeedWindow(nowNanos: Long = clockNanos()) {
@@ -161,6 +178,7 @@ class AsyncPerfProfiler(
     @Synchronized
     fun reset(): Map<String, Any?> {
         val now = clockNanos()
+        telemetry.resetStageMaxes()
         synchronized(profilerLock) {
             totalSamples = 0L
             activeOwnerSamples = 0L
@@ -170,6 +188,9 @@ class AsyncPerfProfiler(
             hostSelfFrames.clear()
             hostInclusiveFrames.clear()
             guestPcSamples.clear()
+            callTreeRoot = CallTreeNode("root")
+            callTreeNodeCount = 1
+            callTreeTruncated = false
             frozenEnd = null
             baseline = if (running.get()) captureCounters(now) else null
         }
@@ -250,7 +271,7 @@ class AsyncPerfProfiler(
                         "uncapped" to h.uncapped,
                     )
                 }
-                val breakdown = computePipelineBreakdown(metrics.pacerIdleRatio)
+                val breakdown = computePipelineBreakdown(ref, current, metrics.pacerIdleRatio, isUncapped)
                 return buildSpeedStatsMap(
                     metrics = metrics,
                     targetSpeed = targetSpeed,
@@ -265,7 +286,7 @@ class AsyncPerfProfiler(
             historySnapshot = emptyList()
         }
         val metrics = computeWindowMetrics(ref, current, effectiveTps, targetSpeed, isUncapped)
-        val breakdown = computePipelineBreakdown(metrics.pacerIdleRatio)
+        val breakdown = computePipelineBreakdown(ref, current, metrics.pacerIdleRatio, isUncapped)
         return buildSpeedStatsMap(
             metrics = metrics,
             targetSpeed = targetSpeed,
@@ -387,6 +408,8 @@ class AsyncPerfProfiler(
         "paused" to telemetry.paused,
         "sessionRunning" to telemetry.running,
         "profilerActive" to running.get(),
+        "sampleStacks" to activeSampleStacks,
+        "ispBackend" to PipelineStage.backendName(telemetry.ispBackendTag),
         "pipelineBreakdown" to breakdown,
         "history" to history,
     )
@@ -398,11 +421,79 @@ class AsyncPerfProfiler(
         sleptNanos = pacer?.totalSleptNanos ?: 0L,
         resyncCount = pacer?.resyncCount ?: 0L,
         publishedFrames = telemetry.publishedFrames,
+        stages = telemetry.snapshotStages(),
     )
 
-    private fun computePipelineBreakdown(pacerIdleRatio: Double): Map<String, Any> {
+    private fun computePipelineBreakdown(
+        ref: SpeedCheckpoint,
+        current: SpeedCheckpoint,
+        pacerIdleRatio: Double,
+        isUncapped: Boolean,
+    ): Map<String, Any> {
         val sleepPct = (pacerIdleRatio * 100.0).coerceIn(0.0, 100.0)
         val activePct = (100.0 - sleepPct).coerceIn(0.0, 100.0)
+        val ispBackend = PipelineStage.backendName(current.stages.ispBackendTag)
+        val deltaWallNanos = (current.wallNanos - ref.wallNanos).coerceAtLeast(0L)
+        val deltaSleptNanos = if (isUncapped) 0L else (current.sleptNanos - ref.sleptNanos).coerceIn(0L, deltaWallNanos)
+
+        // Tier 0: always-on exclusive frame/job-boundary probe deltas (zero locks, zero double counting).
+        val stageNs = LongArray(PipelineStage.COUNT)
+        val stageCalls = LongArray(PipelineStage.COUNT)
+        val stageMaxNs = LongArray(PipelineStage.COUNT)
+        var measuredStageNs = 0L
+        for (i in 0..PipelineStage.IO_AUDIO) {
+            val dNs = (current.stages.totalNanos[i] - ref.stages.totalNanos[i]).coerceAtLeast(0L)
+            val dCalls = (current.stages.callCounts[i] - ref.stages.callCounts[i]).coerceAtLeast(0L)
+            stageNs[i] = dNs
+            stageCalls[i] = dCalls
+            stageMaxNs[i] = current.stages.maxNanos[i].coerceAtLeast(0L)
+            measuredStageNs += dNs
+        }
+        stageNs[PipelineStage.PACER_IDLE] = deltaSleptNanos
+        if (deltaWallNanos > 0L && measuredStageNs > 0L) {
+            // Normalize only if cross-thread clock jitter caused measuredStageNs + deltaSleptNanos > deltaWallNanos.
+            val busyWall = (deltaWallNanos - deltaSleptNanos).coerceAtLeast(0L)
+            val mmioSchedNs = (busyWall - measuredStageNs).coerceAtLeast(0L)
+            stageNs[PipelineStage.MMIO_SCHED] = mmioSchedNs
+            val denom = maxOf(deltaWallNanos, measuredStageNs + deltaSleptNanos).toDouble()
+            val wallSec = deltaWallNanos / 1_000_000_000.0
+
+            val stageRows = ArrayList<Map<String, Any>>(PipelineStage.COUNT)
+            for (i in 0 until PipelineStage.COUNT) {
+                val ns = stageNs[i]
+                val calls = stageCalls[i]
+                val pctVal = (ns.toDouble() / denom) * 100.0
+                val msPerSec = if (wallSec > 1e-6) (ns / 1_000_000.0) / wallSec else 0.0
+                val callsPerSec = if (wallSec > 1e-6) calls / wallSec else 0.0
+                val avgUs = if (calls > 0L) (ns.toDouble() / calls.toDouble()) / 1000.0 else 0.0
+                val maxUs = stageMaxNs[i] / 1000.0
+                stageRows.add(
+                    linkedMapOf(
+                        "id" to PipelineStage.keyOf(i),
+                        "pct" to round1(pctVal),
+                        "msPerSec" to round1(msPerSec),
+                        "calls" to calls,
+                        "callsPerSec" to round1(callsPerSec),
+                        "avgMicros" to round1(avgUs),
+                        "maxMicros" to round1(maxUs),
+                    ),
+                )
+            }
+            fun stagePct(id: Int): Double = round1((stageNs[id].toDouble() / denom) * 100.0)
+            return linkedMapOf(
+                "source" to "tier0_probes",
+                "ispBackend" to ispBackend,
+                "cpuPct" to stagePct(PipelineStage.CPU_JIT),
+                "ispPct" to stagePct(PipelineStage.ISP_CMOS),
+                "vpuPct" to stagePct(PipelineStage.VPU),
+                "scalerPct" to stagePct(PipelineStage.SCALER),
+                "renderPct" to stagePct(PipelineStage.RENDER),
+                "ioAudioPct" to stagePct(PipelineStage.IO_AUDIO),
+                "mmioPct" to stagePct(PipelineStage.MMIO_SCHED),
+                "pacerSleepPct" to stagePct(PipelineStage.PACER_IDLE),
+                "stages" to stageRows,
+            )
+        }
 
         val selfEntries: List<Map.Entry<String, Long>>
         val baseSnap: CounterSnapshot?
@@ -497,15 +588,31 @@ class AsyncPerfProfiler(
             cpuW = activePct
         }
 
+        val fallbackShares = doubleArrayOf(cpuW, ispW, scalerW, vpuW, renderW, 0.0, sleepPct, mmioW)
+        val fallbackRows = (0 until PipelineStage.COUNT).map { id ->
+            val p = round1(fallbackShares[id])
+            linkedMapOf<String, Any>(
+                "id" to PipelineStage.keyOf(id),
+                "pct" to p,
+                "msPerSec" to round1(p * 10.0),
+                "calls" to 0L,
+                "callsPerSec" to 0.0,
+                "avgMicros" to 0.0,
+                "maxMicros" to 0.0,
+            )
+        }
         return linkedMapOf(
             "source" to sourceMode,
+            "ispBackend" to ispBackend,
             "cpuPct" to round1(cpuW),
             "ispPct" to round1(ispW),
             "vpuPct" to round1(vpuW),
             "scalerPct" to round1(scalerW),
             "renderPct" to round1(renderW),
+            "ioAudioPct" to 0.0,
             "mmioPct" to round1(mmioW),
             "pacerSleepPct" to round1(sleepPct),
+            "stages" to fallbackRows,
         )
     }
 
@@ -541,10 +648,18 @@ class AsyncPerfProfiler(
 
     /**
      * Starts (or restarts) asynchronous profiling without touching or locking the owner thread.
-     * Returns an initial status payload suitable for HTTP responses.
+     *
+     * - Tier 1 (MMIO 4 KiB page histogram & slice-exit/capping diagnostics) is enabled via
+     *   `telemetry.perfProfilingEnabled = true`.
+     * - Tier 2 (`sampleStacks = true`) additionally captures host JVM stack traces & prefix Call Tree;
+     *   setting `sampleStacks = false` avoids JVM safepoint pauses completely while still sampling
+     *   lock-free volatile PC/phase/core telemetry and Tier 1 hardware diagnostics.
      */
     @Synchronized
-    fun start(intervalMs: Long = defaultSampleIntervalMs): Map<String, Any?> {
+    fun start(
+        intervalMs: Long = defaultSampleIntervalMs,
+        sampleStacks: Boolean = true,
+    ): Map<String, Any?> {
         require(intervalMs in MIN_SAMPLE_INTERVAL_MS..MAX_SAMPLE_INTERVAL_MS) {
             "sampleIntervalMs must be in $MIN_SAMPLE_INTERVAL_MS..$MAX_SAMPLE_INTERVAL_MS"
         }
@@ -552,6 +667,7 @@ class AsyncPerfProfiler(
         stopWorkerOnly()
         synchronized(profilerLock) {
             activeSampleIntervalMs = intervalMs
+            activeSampleStacks = sampleStacks
             totalSamples = 0L
             activeOwnerSamples = 0L
             phaseSamples.fill(0L)
@@ -560,6 +676,9 @@ class AsyncPerfProfiler(
             hostSelfFrames.clear()
             hostInclusiveFrames.clear()
             guestPcSamples.clear()
+            callTreeRoot = CallTreeNode("root")
+            callTreeNodeCount = 1
+            callTreeTruncated = false
             frozenEnd = null
             baseline = captureCounters(clockNanos())
         }
@@ -583,6 +702,7 @@ class AsyncPerfProfiler(
         return linkedMapOf(
             "active" to true,
             "sampleIntervalMs" to activeSampleIntervalMs,
+            "sampleStacks" to activeSampleStacks,
             "ticksPerRealSecond" to ticksPerRealSecond,
         )
     }
@@ -609,7 +729,8 @@ class AsyncPerfProfiler(
      * Never acquires the owner lock or mutates guest execution.
      */
     fun sampleOnce(nowNanos: Long = clockNanos()) {
-        val thread = ownerThreadProvider()
+        val captureStacks = activeSampleStacks
+        val thread = if (captureStacks) ownerThreadProvider() else null
         val trace = thread?.stackTrace
         val pc = telemetry.currentPc
         val core = telemetry.currentCore
@@ -649,9 +770,49 @@ class AsyncPerfProfiler(
                             hostInclusiveFrames[frame] = (hostInclusiveFrames[frame] ?: 0L) + 1L
                         }
                     }
+                    recordCallTreeSample(relevant)
                 }
             }
         }
+    }
+
+    private fun recordCallTreeSample(leafToRootFrames: List<String>) {
+        var node = callTreeRoot
+        node.totalSamples += 1L
+        for (i in leafToRootFrames.lastIndex downTo 0) {
+            val frame = leafToRootFrames[i]
+            val existing = node.children[frame]
+            if (existing != null) {
+                node = existing
+                node.totalSamples += 1L
+            } else if (callTreeNodeCount < MAX_CALL_TREE_NODES) {
+                val created = CallTreeNode(frame)
+                created.totalSamples = 1L
+                node.children[frame] = created
+                callTreeNodeCount += 1
+                node = created
+            } else {
+                callTreeTruncated = true
+                break
+            }
+        }
+        node.selfSamples += 1L
+    }
+
+    private fun serializeCallTreeNode(node: CallTreeNode): Map<String, Any?> {
+        val children = if (node.children.isEmpty()) {
+            emptyList()
+        } else {
+            node.children.values
+                .sortedByDescending { it.totalSamples }
+                .map { serializeCallTreeNode(it) }
+        }
+        return linkedMapOf(
+            "name" to node.name,
+            "totalSamples" to node.totalSamples,
+            "selfSamples" to node.selfSamples,
+            "children" to children,
+        )
     }
 
     /** Produces the structured JSON-serializable profiling report (safe while running or stopped). */
@@ -669,9 +830,14 @@ class AsyncPerfProfiler(
         val inclusiveSnapshot: List<Map.Entry<String, Long>>
         val pcSnapshot: List<Map.Entry<Long, Long>>
         val intervalMs: Long
+        val stacksEnabled: Boolean
+        val callTreeSnapshot: Map<String, Any?>
+        val treeNodes: Int
+        val treeTruncated: Boolean
 
         synchronized(profilerLock) {
             intervalMs = activeSampleIntervalMs
+            stacksEnabled = activeSampleStacks
             val base = baseline
             if (base == null) {
                 val empty = captureCounters(now)
@@ -689,6 +855,9 @@ class AsyncPerfProfiler(
             selfSnapshot = hostSelfFrames.entries.sortedByDescending { it.value }.take(topN)
             inclusiveSnapshot = hostInclusiveFrames.entries.sortedByDescending { it.value }.take(topN)
             pcSnapshot = guestPcSamples.entries.sortedByDescending { it.value }.take(topN)
+            callTreeSnapshot = serializeCallTreeNode(callTreeRoot)
+            treeNodes = callTreeNodeCount
+            treeTruncated = callTreeTruncated
         }
 
         val wallNanos = (endSnap.wallNanos - startSnap.wallNanos).coerceAtLeast(0L)
@@ -773,12 +942,16 @@ class AsyncPerfProfiler(
         val liveSpeed = speedStats(now)
         @Suppress("UNCHECKED_CAST")
         val pipelineBreakdown = liveSpeed["pipelineBreakdown"] as Map<String, Any>
+        val sliceDiagnostics = computeSliceDiagnosticsDelta(startSnap.sliceDiag, endSnap.sliceDiag)
+        val ispBackend = PipelineStage.backendName(endSnap.stages.ispBackendTag)
 
         return linkedMapOf(
-            "schema" to 1,
+            "schema" to 2,
             "active" to isActive,
             "smpHostThreads" to telemetry.smpHostThreadsEnabled,
             "sampleIntervalMs" to intervalMs,
+            "sampleStacks" to stacksEnabled,
+            "ispBackend" to ispBackend,
             "totalSamples" to samples,
             "activeOwnerSamples" to activeSamples,
             "wallSeconds" to round4(wallSeconds),
@@ -807,6 +980,7 @@ class AsyncPerfProfiler(
                 "wfiSkippedTicks" to wfiSkippedTicks,
                 "wfiRatioPct" to round2(wfiRatioPct),
             ),
+            "sliceDiagnostics" to sliceDiagnostics,
             "mmioMetrics" to linkedMapOf(
                 "totalCalls" to mmioCalls,
                 "reads" to mmioReads,
@@ -828,6 +1002,9 @@ class AsyncPerfProfiler(
             "topHostInclusiveFrames" to topInclusiveList,
             "topMmioPages" to topMmioPages,
             "topGuestPcs" to topPcList,
+            "callTree" to callTreeSnapshot,
+            "callTreeNodes" to treeNodes,
+            "callTreeTruncated" to treeTruncated,
         )
     }
 
@@ -1028,6 +1205,93 @@ class AsyncPerfProfiler(
         }.getOrNull()
     }
 
+    /**
+     * Renders a self-contained single-file HTML/CSS/JS interactive performance report
+     * with Tier 0 stage bars, Tier 1 MMIO & slice-cap tables,
+     * and Tier 2 interactive Flame Graph + Expandable Call Tree.
+     */
+    fun renderHtmlReport(): String = ProfilerHtmlReport.render(reportMap())
+
+    /**
+     * Writes a standalone `fuji-profiler-<utc-timestamp>.html` report into [logsDir] (defaults to `./logs`)
+     * and returns the saved file path.
+     */
+    fun exportHtmlReport(logsDir: Path? = null): Path? {
+        val dir = logsDir ?: Path.of("logs")
+        val html = renderHtmlReport()
+        return runCatching {
+            Files.createDirectories(dir)
+            val stamp = FILE_TS_FORMAT.format(Instant.now())
+            val out = dir.resolve("fuji-profiler-$stamp.html")
+            Files.writeString(out, html, StandardCharsets.UTF_8)
+            out
+        }.getOrNull()
+    }
+
+    private fun computeSliceDiagnosticsDelta(
+        start: FirmwareTelemetry.SliceDiagnosticsSnapshot,
+        end: FirmwareTelemetry.SliceDiagnosticsSnapshot,
+    ): Map<String, Any?> {
+        var totalExits = 0L
+        val reasonCounts = ArrayList<Pair<String, Long>>()
+        for (i in end.stopReasons.indices) {
+            val d = (end.stopReasons[i] - start.stopReasons[i]).coerceAtLeast(0L)
+            if (d > 0L) {
+                totalExits += d
+                reasonCounts.add(FirmwareTelemetry.stopReasonName(i) to d)
+            }
+        }
+        reasonCounts.sortByDescending { it.second }
+        val exitList = reasonCounts.map { (name, count) ->
+            linkedMapOf(
+                "reason" to name,
+                "count" to count,
+                "pct" to round2(pct(count, totalExits)),
+            )
+        }
+
+        val baseCaps = HashMap<String, Long>()
+        for (i in start.capDeviceKeys.indices) {
+            val k = start.capDeviceKeys[i] ?: continue
+            baseCaps[k] = start.capDeviceCounts[i]
+        }
+        var totalCaps = 0L
+        val capPairs = ArrayList<Pair<String, Long>>()
+        for (i in end.capDeviceKeys.indices) {
+            val k = end.capDeviceKeys[i] ?: continue
+            val d = (end.capDeviceCounts[i] - (baseCaps[k] ?: 0L)).coerceAtLeast(0L)
+            if (d > 0L) {
+                totalCaps += d
+                capPairs.add(k to d)
+            }
+        }
+        capPairs.sortByDescending { it.second }
+        val capList = capPairs.take(topN).map { (dev, count) ->
+            linkedMapOf(
+                "device" to dev,
+                "count" to count,
+                "pct" to round2(pct(count, totalCaps)),
+            )
+        }
+
+        val batchDelta = (end.nativeBatchCount - start.nativeBatchCount).coerceAtLeast(0L)
+        val singleDelta = (end.singleStepCount - start.singleStepCount).coerceAtLeast(0L)
+        val budgetDelta = (end.budgetTotal - start.budgetTotal).coerceAtLeast(0L)
+        val totalSlices = batchDelta + singleDelta
+        val avgBudget = if (totalSlices > 0L) budgetDelta.toDouble() / totalSlices.toDouble() else 0.0
+        val shortenedDelta = (end.deadlineShortenedCount - start.deadlineShortenedCount).coerceAtLeast(0L)
+        val overflowDelta = (end.capOverflowHits - start.capOverflowHits).coerceAtLeast(0L)
+        return linkedMapOf(
+            "avgBudget" to round1(avgBudget),
+            "nativeBatchCount" to batchDelta,
+            "singleStepCount" to singleDelta,
+            "deadlineShortenedCount" to shortenedDelta,
+            "capOverflowHits" to overflowDelta,
+            "exitReasons" to exitList,
+            "topCapDevices" to capList,
+        )
+    }
+
     private fun captureCounters(nowNanos: Long): CounterSnapshot = CounterSnapshot(
         wallNanos = nowNanos,
         attempts = telemetry.attempts,
@@ -1044,6 +1308,8 @@ class AsyncPerfProfiler(
         mmioReadCalls = telemetry.mmioReadCalls,
         mmioWriteCalls = telemetry.mmioWriteCalls,
         pageTable = telemetry.snapshotMmioPages(),
+        stages = telemetry.snapshotStages(),
+        sliceDiag = telemetry.snapshotSliceDiagnostics(),
     )
 
     private fun computeMmioPageDeltas(
