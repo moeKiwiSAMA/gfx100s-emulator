@@ -284,7 +284,7 @@ object ControlApiSpec {
             path = "/api/profiler/stop",
             tag = "Profiler",
             summary = "Stop profiler and fetch report",
-            description = "Stops active profiling and returns the collected report as JSON, or as `text/plain` when `?format=text|txt` or `Accept: text/plain` is sent.",
+            description = "Stops active profiling and returns the collected report as JSON (including Tier 0 `pipelineBreakdown`, Tier 1 `sliceDiagnostics` / `topMmioPages` / `jitCacheMetrics`, and Tier 2 `callTree`), or as `text/plain` when `?format=text|txt` or `Accept: text/plain` is sent.",
             params = listOf(
                 ApiParam(
                     name = "format",
@@ -310,7 +310,7 @@ object ControlApiSpec {
             path = "/api/profiler/report",
             tag = "Profiler",
             summary = "Read latest or time-windowed profiler report",
-            description = "Returns the current, last completed, or time-window-sliced profiler report (`window=all`, `windowSec=<1..300>`, `sinceMs=<epochMs>`, or `fromMs=<epochMs>&toMs=<epochMs>`) without stopping an active session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.",
+            description = "Returns the current, last completed, or time-window-sliced profiler report (`window=all`, `windowSec=<1..300>`, `sinceMs=<epochMs>`, or `fromMs=<epochMs>&toMs=<epochMs>`) including Tier 0 `pipelineBreakdown`, Tier 1 `sliceDiagnostics` / `topMmioPages` / `jitCacheMetrics` (Dynarmic JIT `ClearCache`, `InvalidateCacheRange`, and Fastmem `mprotect` deltas), and Tier 2 `callTree` without stopping an active session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.",
             params = listOf(
                 ApiParam(
                     name = "format",

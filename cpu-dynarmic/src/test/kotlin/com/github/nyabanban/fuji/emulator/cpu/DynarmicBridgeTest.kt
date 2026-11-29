@@ -1326,4 +1326,46 @@ class DynarmicBridgeTest {
             assertEquals(0x1122_3344_5566_7788L, d.getDreg(0, 8), "Callee-saved d8 must be preserved")
         }
     }
+
+    @Test
+    fun jitCacheAndFastmemInvalidationStatsTrackClearsRangesAndCrossThreadReads() {
+        val dynLib = findDynarmicLib()
+        assumeTrue(dynLib != null, "Skipping live JIT stats test: libfuji_dynarmic missing")
+
+        Dynarmic(checkNotNull(dynLib), 4, 0xFFFF_0000L).use { d ->
+            assumeTrue(d.supportsJitStats(), "Loaded libfuji_dynarmic predates fuji_dyn_get_jit_stats")
+            d.map(CODE_BASE, 0x10000, Dynarmic.PERM_ALL)
+            val s0 = checkNotNull(d.readJitStats())
+            d.flushBlocks()
+            val s1 = checkNotNull(d.readJitStats())
+            assertEquals(4L, s1.jitClearHostApi - s0.jitClearHostApi, "clearCache across 4 cores must record 4 hostApi clears")
+            assertEquals(4L, s1.jitClearTotal - s0.jitClearTotal)
+            assertEquals(1L, s1.fastmemInvalidateAllTotal - s0.fastmemInvalidateAllTotal)
+
+            // Execute a tiny block to mark CODE_BASE as a translated code page, then invalidateRange
+            d.writeMemory(CODE_BASE, wordsToBytes(movImm(0, 7), WFI_INSN))
+            d.setCpsr(0, INITIAL_CPSR)
+            d.setReg(0, 15, CODE_BASE)
+            assertEquals(Dynarmic.STOP_WFI, d.runFast(0, 1000L, 0L, false).stopReason)
+            val s2 = checkNotNull(d.readJitStats())
+            d.invalidateRange(CODE_BASE, 8L)
+            val s3 = checkNotNull(d.readJitStats())
+            assertEquals(4L, s3.jitInvalidateRangeTotal - s2.jitInvalidateRangeTotal)
+
+            // Verify cross-thread readJitStats() (e.g. profiler daemon / HTTP thread) succeeds without WrongThreadException!
+            var offThreadStats: Dynarmic.JitStats? = null
+            var offThreadErr: Throwable? = null
+            val t = Thread {
+                try {
+                    offThreadStats = d.readJitStats()
+                } catch (e: Throwable) {
+                    offThreadErr = e
+                }
+            }
+            t.start()
+            t.join(5_000L)
+            assertEquals(null, offThreadErr, "readJitStats() must be thread-safe across non-owner threads")
+            assertEquals(s3.jitClearTotal, checkNotNull(offThreadStats).jitClearTotal)
+        }
+    }
 }

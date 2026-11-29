@@ -426,6 +426,8 @@ class DynarmicCluster(
         )
     }
 
+    fun readJitStats(): Dynarmic.JitStats? = dyn.readJitStats()
+
     fun saveSnapshot(): ArmClusterSnapshot {
         syncEventsFromNative()
         val cores = (0..3).map { core ->

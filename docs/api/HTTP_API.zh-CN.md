@@ -84,8 +84,8 @@ httpPort: 8787
 | 方法与路径 | 查询参数 / 请求体 | 响应说明 |
 | --- | --- | --- |
 | `POST /api/profiler/start` | 可选查询参数 `?intervalMs=5&sampleStacks=true\|false`（`intervalMs >= 1`）或 JSON `{"intervalMs": 5, "sampleStacks": false}`（请求体优先）。设 `sampleStacks=false` 仅运行 Tier 1 MMIO/分片统计，零 JVM safepoint 停顿。 | `200` `{"active": true, "sampleIntervalMs": 5, "sampleStacks": true\|false, ...}`。 |
-| `POST /api/profiler/stop` | 可选 `?format=json\|text\|txt`（或请求头 `Accept: text/plain`）。 | `200` 停止采样并返回包含 Tier 0 `stageMetrics`、Tier 1 `sliceDiagnostics`/`topMmioPages` 与 Tier 2 `callTree` 的 JSON 或纯文本报告。 |
-| `GET /api/profiler/report` | 可选 `?format=json\|text\|txt` 及时间窗参数（`?window=all\|5s\|15s\|30s\|60s\|3m`、`?windowSec=1..300`、`?sinceMs=<epochMs>` 或 `?fromMs=<epochMs>&toMs=<epochMs>`）。 | `200` 不中断采样的前提下读取最新或按时间窗切片的剖析报告。 |
+| `POST /api/profiler/stop` | 可选 `?format=json\|text\|txt`（或请求头 `Accept: text/plain`）。 | `200` 停止采样并返回包含 Tier 0 `pipelineBreakdown`、Tier 1 `sliceDiagnostics`/`topMmioPages`/`jitCacheMetrics` 与 Tier 2 `callTree` 的 JSON 或纯文本报告。 |
+| `GET /api/profiler/report` | 可选 `?format=json\|text\|txt` 及时间窗参数（`?window=all\|5s\|15s\|30s\|60s\|3m`、`?windowSec=1..300`、`?sinceMs=<epochMs>` 或 `?fromMs=<epochMs>&toMs=<epochMs>`）。 | `200` 不中断采样的前提下读取最新或按时间窗切片的剖析报告（含 Tier 1 `jitCacheMetrics`：Dynarmic `ClearCache`、`InvalidateCacheRange` 与 Fastmem `mprotect` 增量）。 |
 | `GET /api/profiler/report.html` | 可选时间窗查询参数（`?window=...`、`?windowSec=1..300`、`?sinceMs=...`、`?fromMs=...&toMs=...`）。 | `200` `text/html; charset=utf-8` —— 零外部 CDN 单文件交互式 Web 性能报告（内嵌 D3 Flame Graph 与 Chart.js，支持实时自动刷新、`5s..3m`/`从此刻至今`/`[起点..终点]` 时间窗切换、Tier 0/1 图表与正反双向火焰图）。 |
 | `POST /api/profiler/export-html` | 空请求体、`{}` 或可选时间窗 JSON/查询参数（`window`、`windowSec`、`sinceMs`、`fromMs`/`toMs`）。 | `200` `{"ok": true, "path": "...", "fileName": "fuji-profiler-<ts>.html", "bytes": N}`，导出至 `<home>/logs/`。 |
 | `POST /api/profiler/reset` | 空请求体或 `{}`。 | `200` 清空剖析样本、调用树与滚动速率历史窗口。 |

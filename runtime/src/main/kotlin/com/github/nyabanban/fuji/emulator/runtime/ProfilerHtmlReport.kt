@@ -96,9 +96,16 @@ select.sel:disabled,button.btn:disabled,input.num-in:disabled,label.chk.disabled
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;margin:14px 0 16px}
 .kpi{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
 .kpi.ceiling{border-color:#6b460a;background:linear-gradient(180deg,#231a0d 0%,var(--panel) 100%)}
+.kpi.danger{border-color:#6f1d1d;background:linear-gradient(180deg,#2b1212 0%,var(--panel) 100%)}
 .kpi .lbl{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
 .kpi .val{font-size:24px;font-weight:700;margin:3px 0 2px;font-variant-numeric:tabular-nums}
 .kpi.ceiling .val{color:var(--amber)}
+.kpi.danger .val{color:var(--red)}
+.card.warn-border{border-color:#6b460a}
+.card.danger-border{border-color:#6f1d1d}
+.jit-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:10px}
+.jit-kpis .kpi{padding:9px 11px}
+.jit-kpis .kpi .val{font-size:18px}
 .kpi .hint{color:var(--muted);font-size:11.5px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
 .stage-layout{display:grid;grid-template-columns:minmax(260px,36%) 1fr;gap:16px;align-items:center}
@@ -281,6 +288,28 @@ button.btn.warn{border-color:#6b460a;background:#2b1e08;color:var(--amber)}
       </table>
     </section>
   </div>
+
+  <section class="card" id="jitCacheCard">
+    <div class="card-h">
+      <h2>Tier 1 — JIT Cache &amp; Fastmem Invalidations</h2>
+      <div class="badges">
+        <span class="badge" id="jitHealthBadge">Idle</span>
+        <span class="muted" id="jitMeta" style="font-size:12px"></span>
+      </div>
+    </div>
+    <div class="jit-kpis" id="jitKpis"></div>
+    <table id="jitReasonTable">
+      <thead>
+        <tr>
+          <th>ClearCache Reason</th>
+          <th class="bar-cell">Share</th>
+          <th class="num">Clears</th>
+          <th class="num">%</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
 
   <section class="card">
     <div class="card-h">
@@ -926,6 +955,7 @@ button.btn.warn{border-color:#6b460a;background:#2b1e08;color:var(--amber)}
     const SL = R.sliceMetrics || {};
     const MM = R.mmioMetrics || {};
     const SD = R.sliceDiagnostics || {};
+    const JC = R.jitCacheMetrics || {};
     const W = R.window || {};
 
     const fullBuckets = Array.isArray(W.timelineBuckets) ? W.timelineBuckets : [];
@@ -1005,6 +1035,59 @@ button.btn.warn{border-color:#6b460a;background:#2b1e08;color:var(--amber)}
       '<tr><td class="mono">'+esc(c.device)+'</td><td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+Math.min(100,Number(c.pct||0))+'%;background:var(--amber)"></div></div></td>'+
       '<td class="num">'+Number(c.count||0).toLocaleString()+'</td><td class="num">'+fmt(c.pct,1)+'%</td></tr>'
     ).join('') : '<tr><td colspan="4" class="empty">No slice-capping device hotspots (&lt;8192 insns).</td></tr>';
+
+    const jitSupported = !!JC.supported;
+    const jitClears = Number(JC.clearTotal||0);
+    const jitRange = Number(JC.invalidateRangeTotal||0);
+    const fmInvalAll = Number(JC.fastmemInvalidateAllTotal||0);
+    const fmMprot = Number(JC.fastmemMprotectCalls||0);
+    const fmMs = Number(JC.fastmemInvalidateMs||0);
+    const ptDirty = Number(JC.ptWriteCodeDirtyTotal||0);
+    const jitCard = document.getElementById('jitCacheCard');
+    const jitBadge = document.getElementById('jitHealthBadge');
+    const jitStorm = jitClears >= 4 || fmMs >= 10.0;
+    const jitWarn = !jitStorm && (jitClears > 0 || fmInvalAll > 0 || ptDirty > 0);
+    jitCard.classList.toggle('danger-border', jitStorm);
+    jitCard.classList.toggle('warn-border', jitWarn);
+    if(!jitSupported && jitClears === 0 && jitRange === 0 && fmMprot === 0){
+      jitBadge.className = 'badge';
+      jitBadge.textContent = 'Native Counter Unavailable';
+    } else if(jitStorm){
+      jitBadge.className = 'badge red';
+      jitBadge.textContent = 'CLEAR STORM (' + jitClears.toLocaleString() + ' clears)';
+    } else if(jitWarn){
+      jitBadge.className = 'badge amber';
+      jitBadge.textContent = 'Active Invalidations (' + jitClears.toLocaleString() + ')';
+    } else {
+      jitBadge.className = 'badge green';
+      jitBadge.textContent = '0 Full Clears (Hot JIT)';
+    }
+    document.getElementById('jitMeta').textContent =
+      'Window: ' + (W.label || 'All Session') + ' • Fastmem resync ' + fmt(fmMs, 2) + ' ms';
+    const jitKpiList = [
+      {lbl:'Full ClearCache', val:jitClears.toLocaleString(), hint:'4×64 MiB JIT wipes', cls:jitStorm?'danger':(jitClears>0?'ceiling':'')},
+      {lbl:'Range Invalidations', val:jitRange.toLocaleString(), hint:'Local InvalidateCacheRange'},
+      {lbl:'Fastmem Invalidate All', val:fmInvalAll.toLocaleString(), hint:'Resync wall ' + fmt(fmMs, 2) + ' ms', cls:fmMs>=10?'danger':(fmInvalAll>0?'ceiling':'')},
+      {lbl:'Fastmem mprotect()', val:fmMprot.toLocaleString(), hint:'OS page-prot updates', cls:fmMprot>=500?'danger':(fmMprot>=50?'ceiling':'')},
+      {lbl:'PT Writes -> Code Dirty', val:ptDirty.toLocaleString(), hint:'L1/L2 overlapping code', cls:ptDirty>0?'ceiling':''}
+    ];
+    document.getElementById('jitKpis').innerHTML = jitKpiList.map(k =>
+      '<div class="kpi '+(k.cls||'')+'"><div class="lbl">'+esc(k.lbl)+'</div><div class="val">'+esc(k.val)+'</div><div class="hint">'+esc(k.hint)+'</div></div>'
+    ).join('');
+    const cbr = JC.clearByReason || {};
+    const jitReasons = [
+      {id:'iciallu', label:'ICIALLU / SMC (code write)', count:Number(cbr.iciallu||0), col:'var(--amber)'},
+      {id:'ptDirty', label:'PT Dirty (L1/L2 code remap)', count:Number(cbr.ptDirty||0), col:'var(--red)'},
+      {id:'sctlrTlb', label:'SCTLR.M / TTBR / ASID / TLB', count:Number(cbr.sctlrTlb||0), col:'var(--violet)'},
+      {id:'hostApi', label:'Host API (clear / unmap / reset)', count:Number(cbr.hostApi||0), col:'var(--sky)'},
+      {id:'xcoreApply', label:'Cross-Core Broadcast Apply', count:Number(cbr.xcoreApply||0), col:'var(--pink)'}
+    ].filter(r => r.count > 0);
+    const jrBody = document.querySelector('#jitReasonTable tbody');
+    jrBody.innerHTML = jitReasons.length ? jitReasons.map(r => {
+      const p = jitClears > 0 ? (r.count * 100 / jitClears) : 0;
+      return '<tr><td class="mono">'+esc(r.label)+'</td><td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+Math.min(100,p).toFixed(1)+'%;background:'+r.col+'"></div></div></td>'+
+        '<td class="num">'+r.count.toLocaleString()+'</td><td class="num">'+fmt(p,1)+'%</td></tr>';
+    }).join('') : '<tr><td colspan="4" class="empty">Zero full ClearCache() events in selected window.</td></tr>';
 
     if(isHttpLive){
       document.getElementById('btnProfStart').disabled = !!R.active;

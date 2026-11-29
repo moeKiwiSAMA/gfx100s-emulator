@@ -2843,6 +2843,89 @@ static void test_shared_4k_l2_table_pt_write_retains_jit_and_invalidates_code_pa
     std::printf("  [PASS] 26. Shared 4 KiB L2 table exact 1 KiB tracking (retains JIT on data/MMIO PTE, invalidates on code PTE)\n");
 }
 
+static void test_jit_cache_and_fastmem_invalidation_stats(FujiDynEngine* eng) {
+    FujiDynJitStats s0{};
+    CHECK(fuji_dyn_get_jit_stats(nullptr, &s0) == -1, "null engine must return -1");
+    CHECK(fuji_dyn_get_jit_stats(eng, nullptr) == -1, "null out must return -1");
+    CHECK(fuji_dyn_get_jit_stats(eng, &s0) == 0, "initial fuji_dyn_get_jit_stats");
+    CHECK(s0.jit_clear_total == s0.jit_clear_iciallu + s0.jit_clear_pt_dirty +
+              s0.jit_clear_sctlr_tlb + s0.jit_clear_host_api + s0.jit_clear_xcore_apply,
+          "jit_clear_total must equal sum of reason breakdown");
+
+    /* 1) Host API clear_cache increments host_api + clear_total (1 per core = 4) and fastmem_invalidate_all. */
+    fuji_dyn_clear_cache(eng);
+    FujiDynJitStats s1{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s1) == 0, "after host clear_cache");
+    CHECK(s1.jit_clear_host_api - s0.jit_clear_host_api == 4u, "clear_cache must add 4 host_api clears (4 cores)");
+    CHECK(s1.jit_clear_total - s0.jit_clear_total == 4u, "clear_cache must add 4 total clears");
+    CHECK(s1.fastmem_invalidate_all_total - s0.fastmem_invalidate_all_total == 1u,
+          "clear_cache must increment fastmem_invalidate_all_total");
+
+    /* 2) Run a small ARM32 block so code page 0x00062000 is marked, then call fuji_dyn_invalidate_range. */
+    const uint32_t CODE_PA = 0x00062000u;
+    const uint32_t prog[] = {
+        0xE3A00007u, /* mov r0, #7 */
+        0xE320F003u, /* wfi */
+    };
+    fuji_dyn_reset_core(eng, 0);
+    fuji_dyn_set_cpsr(eng, 0, 0x000001D3u);
+    CHECK(fuji_dyn_mem_write(eng, CODE_PA, prog, sizeof(prog)) == 0, "write stats prog");
+    fuji_dyn_set_reg(eng, 0, 15, CODE_PA);
+    FujiDynRunResult rr{};
+    CHECK(fuji_dyn_run_fast(eng, 0, 1000ull, 0, 0, &rr) == 0, "run stats prog");
+    CHECK(fuji_dyn_get_reg(eng, 0, 0) == 7u, "stats prog r0 == 7");
+
+    FujiDynJitStats s2{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s2) == 0, "before invalidate_range");
+    /* Re-running cached block without writes must NOT increment any invalidation counter. */
+    fuji_dyn_set_reg(eng, 0, 15, CODE_PA);
+    CHECK(fuji_dyn_run_fast(eng, 0, 1000ull, 0, 0, &rr) == 0, "re-run stats prog");
+    FujiDynJitStats s2b{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s2b) == 0, "after cached re-run");
+    CHECK(s2b.jit_clear_total == s2.jit_clear_total &&
+              s2b.jit_invalidate_range_total == s2.jit_invalidate_range_total &&
+              s2b.fastmem_invalidate_all_total == s2.fastmem_invalidate_all_total,
+          "steady-state JIT execution must not increment invalidation counters");
+
+    fuji_dyn_invalidate_range(eng, CODE_PA, sizeof(prog));
+    FujiDynJitStats s3{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s3) == 0, "after invalidate_range");
+    CHECK(s3.jit_invalidate_range_total - s2b.jit_invalidate_range_total == 4u,
+          "fuji_dyn_invalidate_range must add 4 local range invalidations");
+    CHECK(s3.fastmem_invalidate_all_total - s2b.fastmem_invalidate_all_total == 1u,
+          "fuji_dyn_invalidate_range on code page must increment fastmem_invalidate_all_total");
+
+    /* 3) Guest self-modifying code write + ICIALLU increments jit_clear_iciallu (not pt_dirty). */
+    const uint32_t SMC_PA = 0x00063000u;
+    const uint32_t smc_prog[] = {
+        0xE5812000u, /* str r2, [r1]           ; overwrite code word @ CODE_PA */
+        0xEE070F15u, /* mcr p15, 0, r0, c7, c5, 0 (ICIALLU) */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, SMC_PA, smc_prog, sizeof(smc_prog)) == 0, "write smc_prog");
+    /* Re-mark CODE_PA as a translated code page first. */
+    fuji_dyn_set_reg(eng, 0, 15, CODE_PA);
+    CHECK(fuji_dyn_run_fast(eng, 0, 1000ull, 0, 0, &rr) == 0, "re-mark CODE_PA");
+    FujiDynJitStats s4{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s4) == 0, "before smc iciallu");
+    fuji_dyn_set_reg(eng, 0, 1, CODE_PA);
+    fuji_dyn_set_reg(eng, 0, 2, 0xE3A00009u); /* mov r0, #9 */
+    fuji_dyn_set_reg(eng, 0, 15, SMC_PA);
+    CHECK(fuji_dyn_run_fast(eng, 0, 1000ull, 0, 0, &rr) == 0, "run smc iciallu");
+    FujiDynJitStats s5{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s5) == 0, "after smc iciallu");
+    CHECK(s5.jit_clear_iciallu > s4.jit_clear_iciallu, "SMC + ICIALLU must increment jit_clear_iciallu");
+    CHECK(s5.jit_clear_total == s5.jit_clear_iciallu + s5.jit_clear_pt_dirty +
+              s5.jit_clear_sctlr_tlb + s5.jit_clear_host_api + s5.jit_clear_xcore_apply,
+          "jit_clear_total invariant after SMC + ICIALLU");
+    CHECK(s5.fastmem_mprotect_calls > 0u, "fastmem_mprotect_calls must be tracked");
+    CHECK(s5.pt_write_code_dirty_total > 0u, "prior L2 code-remap test must have incremented pt_write_code_dirty_total");
+
+    fuji_dyn_reset_core(eng, 0);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 27. JIT cache & Fastmem invalidation telemetry (fuji_dyn_get_jit_stats exact reason breakdown)\n");
+}
+
 int main() {
     CHECK(fuji_dyn_abi_version() == FUJI_DYN_ABI_VERSION, "ABI version mismatch");
     FujiDynEngine* eng = fuji_dyn_create(4, 0xFFFF0000u);
@@ -2883,9 +2966,10 @@ int main() {
     test_vfp_fpexc_lazy_undef_and_cache_invalidation(eng);
     test_auto_irq_and_gicd_fastpath(eng, &mmio);
     test_shared_4k_l2_table_pt_write_retains_jit_and_invalidates_code_page(eng);
+    test_jit_cache_and_fastmem_invalidation_stats(eng);
     bench_mips(eng);
 
     fuji_dyn_destroy(eng);
-    std::printf("[DYNARMIC-BRIDGE] ALL 27/27 SELF-TESTS PASSED!\n");
+    std::printf("[DYNARMIC-BRIDGE] ALL 28/28 SELF-TESTS PASSED!\n");
     return 0;
 }

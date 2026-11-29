@@ -319,7 +319,7 @@ curl -s -X POST "http://127.0.0.1:18080/api/profiler/start" \
 
 ### `POST /api/profiler/stop`
 
-**Stop profiler and fetch report** — Stops active profiling and returns the collected report as JSON, or as `text/plain` when `?format=text|txt` or `Accept: text/plain` is sent.
+**Stop profiler and fetch report** — Stops active profiling and returns the collected report as JSON (including Tier 0 `pipelineBreakdown`, Tier 1 `sliceDiagnostics` / `topMmioPages` / `jitCacheMetrics`, and Tier 2 `callTree`), or as `text/plain` when `?format=text|txt` or `Accept: text/plain` is sent.
 
 **Parameters**
 
@@ -352,7 +352,7 @@ curl -s -X POST "http://127.0.0.1:18080/api/profiler/stop"
 
 ### `GET /api/profiler/report`
 
-**Read latest or time-windowed profiler report** — Returns the current, last completed, or time-window-sliced profiler report (`window=all`, `windowSec=<1..300>`, `sinceMs=<epochMs>`, or `fromMs=<epochMs>&toMs=<epochMs>`) without stopping an active session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.
+**Read latest or time-windowed profiler report** — Returns the current, last completed, or time-window-sliced profiler report (`window=all`, `windowSec=<1..300>`, `sinceMs=<epochMs>`, or `fromMs=<epochMs>&toMs=<epochMs>`) including Tier 0 `pipelineBreakdown`, Tier 1 `sliceDiagnostics` / `topMmioPages` / `jitCacheMetrics` (Dynarmic JIT `ClearCache`, `InvalidateCacheRange`, and Fastmem `mprotect` deltas), and Tier 2 `callTree` without stopping an active session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.
 
 **Parameters**
 

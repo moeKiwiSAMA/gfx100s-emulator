@@ -250,6 +250,7 @@ class EmulatorRuntime @JvmOverloads constructor(
         defaultSampleIntervalMs = profilerIntervalMs.coerceIn(AsyncPerfProfiler.MIN_SAMPLE_INTERVAL_MS, AsyncPerfProfiler.MAX_SAMPLE_INTERVAL_MS),
         pageNameResolver = { pageBase -> session.resolveMmioPageLabel(pageBase) },
         pacerProvider = { realTimePacer },
+        jitStatsProvider = { session.snapshotJitCacheStats() },
     )
     val watchdog = FirmwareWatchdog(
         telemetry,

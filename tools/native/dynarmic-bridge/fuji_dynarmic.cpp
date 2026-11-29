@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -344,7 +345,35 @@ struct FastmemCoreView {
     }
 };
 
+/* Rare-path invalidation telemetry (relaxed atomics, incremented only on JIT-cache wipe / range
+ * invalidate / Fastmem resync paths: ZERO cost on the hot JIT execution path). */
+std::atomic<uint64_t> g_fastmem_mprotect_calls{0};
+
+struct JitStatsCounters {
+    std::atomic<uint64_t> clear_total{0}, clear_iciallu{0}, clear_pt_dirty{0}, clear_sctlr_tlb{0},
+        clear_host_api{0}, clear_xcore_apply{0}, invalidate_range_total{0}, fastmem_invalidate_all_total{0},
+        fastmem_invalidate_nanos{0}, pt_write_code_dirty_total{0};
+    /* 0 = code write / unknown, 1 = page-table write overlapping translated code, 2 = SCTLR/TTBR/CONTEXTIDR */
+    std::atomic<uint32_t> last_dirty_cause{0};
+
+    std::atomic<uint64_t>& take_icache_reason_counter() {
+        switch (last_dirty_cause.exchange(0u, std::memory_order_relaxed)) {
+        case 1u: return clear_pt_dirty;
+        case 2u: return clear_sctlr_tlb;
+        default: return clear_iciallu;
+        }
+    }
+};
+
+#define FUJI_JIT_CLEAR_CTR(eng, ctr) \
+    ((eng)->fastmem.jit_stats.clear_total.fetch_add(1u, std::memory_order_relaxed), \
+     (ctr).fetch_add(1u, std::memory_order_relaxed))
+#define FUJI_JIT_CLEAR(eng, field) FUJI_JIT_CLEAR_CTR(eng, (eng)->fastmem.jit_stats.field)
+#define FUJI_JIT_RANGE(eng) \
+    ((eng)->fastmem.jit_stats.invalidate_range_total.fetch_add(1u, std::memory_order_relaxed))
+
 struct FujiFastmemArena {
+    JitStatsCounters jit_stats;
     uint32_t num_views = 0u;
     bool dual_view = false;
     uint32_t bus_gen = 0u;
@@ -502,6 +531,7 @@ struct FujiFastmemArena {
     }
 
     inline void invalidate_all(bool reset_ro = false) {
+        jit_stats.fastmem_invalidate_all_total.fetch_add(1u, std::memory_order_relaxed);
         for (uint32_t i = 0u; i < num_views; ++i) {
             std::atomic_ref<uint32_t>(views[i].sig.valid).store(0u, std::memory_order_release);
             if (reset_ro) views[i].needs_ro_reset = true;
@@ -560,12 +590,14 @@ struct FujiFastmemArena {
         int p = PROT_NONE;
         if (prot == FM_RO) p = PROT_READ;
         else if (prot == FM_RW) p = PROT_READ | PROT_WRITE;
+        g_fastmem_mprotect_calls.fetch_add(1u, std::memory_order_relaxed);
         (void)mprotect(ptr, len, p);
 #elif defined(_WIN32)
         DWORD p = PAGE_NOACCESS;
         if (prot == FM_RO) p = PAGE_READONLY;
         else if (prot == FM_RW) p = PAGE_READWRITE;
         DWORD old_p = 0;
+        g_fastmem_mprotect_calls.fetch_add(1u, std::memory_order_relaxed);
         (void)VirtualProtect(ptr, len, p, &old_p);
 #else
         (void)ptr; (void)len; (void)prot;
@@ -882,6 +914,16 @@ struct FujiFastmemArena {
             v.sig.bus_gen == bus_gen) [[likely]] {
             return;
         }
+
+        struct SyncTimer {
+            std::atomic<uint64_t>& acc;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            ~SyncTimer() {
+                acc.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0).count()),
+                              std::memory_order_relaxed);
+            }
+        } sync_timer{jit_stats.fastmem_invalidate_nanos};
 
         std::array<uint8_t, 4096> desired{};
         desired.fill(FM_NONE);
@@ -2082,6 +2124,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             c->mmu.flush();
             c->invalidate_fastmem_local();
             if (c->has_non_global_pages) {
+                c->engine->fastmem.jit_stats.last_dirty_cause.store(2u, std::memory_order_relaxed);
                 c->engine->code_pages_dirty.store(true, std::memory_order_release);
                 c->request_jit_clear();
             }
@@ -2097,7 +2140,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 if (c->has_non_global_pages) {
                     c->mmu.flush_asid(old_asid);
                     c->invalidate_fastmem_local();
-                    c->engine->code_pages_dirty.store(true, std::memory_order_release);
+                    c->engine->fastmem.jit_stats.last_dirty_cause.store(2u, std::memory_order_relaxed);
+                c->engine->code_pages_dirty.store(true, std::memory_order_release);
                     c->request_jit_clear();
                 }
             }
@@ -2113,9 +2157,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 c->mmu.flush();
                 c->has_non_global_pages = false;
                 c->mmu_ctrl_changed = true;
+                c->engine->fastmem.jit_stats.last_dirty_cause.store(2u, std::memory_order_relaxed);
                 c->engine->code_pages_dirty.store(true, std::memory_order_release);
                 if (((prev ^ val) & 1u) != 0u && c->jit) {
-                    c->jit->ClearCache();
+                    (FUJI_JIT_CLEAR(c->engine, clear_sctlr_tlb), c->jit->ClearCache());
                     c->mmu.clear_watched_code_pages();
                     if (c->engine->num_cores == 1u) {
                         c->engine->clear_code_pages();
@@ -2487,7 +2532,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             pending_jit_clear = false;
             pending_jit_inval_sz = 0;
             if (jit) {
-                jit->ClearCache();
+                (FUJI_JIT_CLEAR(engine, clear_sctlr_tlb), jit->ClearCache());
                 jit->ClearHalt(Dynarmic::HaltReason::CacheInvalidation);
             }
         } else if (pending_jit_inval_sz != 0u) {
@@ -2495,7 +2540,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             const uint32_t sz = pending_jit_inval_sz;
             pending_jit_inval_sz = 0;
             if (jit) {
-                jit->InvalidateCacheRange(va, sz);
+                (FUJI_JIT_RANGE(engine), jit->InvalidateCacheRange(va, sz));
                 jit->ClearHalt(Dynarmic::HaltReason::CacheInvalidation);
             }
         }
@@ -2531,7 +2576,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             has_non_global_pages = false;
         }
         if ((ops & XCORE_ICACHE_CLEAR) != 0u) {
-            if (jit) jit->ClearCache();
+            if (jit) (FUJI_JIT_CLEAR(engine, clear_xcore_apply), jit->ClearCache());
             mmu.clear_watched_code_pages();
         }
         if ((ops & XCORE_CODE_WATCH_SYNC) != 0u) {
@@ -2726,6 +2771,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             if (!engine->code_pages_dirty.load(std::memory_order_acquire)) {
                 return;
             }
+            std::atomic<uint64_t>& _icache_clr = engine->fastmem.jit_stats.take_icache_reason_counter();
             if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
                 if (all_cores) {
                     {
@@ -2734,11 +2780,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                         engine->clear_code_pages();
                         engine->fastmem.invalidate_all(true);
                     }
-                    if (jit) jit->ClearCache();
+                    if (jit) (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), jit->ClearCache());
                     mmu.clear_watched_code_pages();
                     engine->broadcast_xcore_op_mt(core_id, XCORE_ICACHE_CLEAR | XCORE_FASTMEM_RESYNC);
                 } else if (jit) {
-                    jit->ClearCache();
+                    (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), jit->ClearCache());
                     mmu.clear_watched_code_pages();
                 }
                 return;
@@ -2746,14 +2792,14 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             if (all_cores) {
                 for (auto& c : engine->cores) {
                     if (c) {
-                        if (c->jit) c->jit->ClearCache();
+                        if (c->jit) (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), c->jit->ClearCache());
                         c->mmu.clear_watched_code_pages();
                     }
                 }
                 engine->clear_code_pages();
                 engine->fastmem.invalidate_all(true);
             } else if (jit) {
-                jit->ClearCache();
+                (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), jit->ClearCache());
                 mmu.clear_watched_code_pages();
                 if (engine->num_cores == 1u) {
                     engine->clear_code_pages();
@@ -2763,7 +2809,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         };
         hooks.on_icache_invalidate_range = [this](uint32_t mva, uint32_t size) {
             if (jit && size > 0u) {
-                jit->InvalidateCacheRange(mva, size);
+                (FUJI_JIT_RANGE(engine), jit->InvalidateCacheRange(mva, size));
             }
         };
         hooks.on_mmu_control_changed = [this]() {
@@ -3531,6 +3577,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                             core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
                     }
                     if (touches_code) {
+                        engine->fastmem.jit_stats.pt_write_code_dirty_total.fetch_add(1u, std::memory_order_relaxed);
+                        engine->fastmem.jit_stats.last_dirty_cause.store(1u, std::memory_order_relaxed);
                         engine->code_pages_dirty.store(true, std::memory_order_release);
                     }
                 }
@@ -3626,6 +3674,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                         core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
                 }
                 if (touches_code) {
+                    engine->fastmem.jit_stats.pt_write_code_dirty_total.fetch_add(1u, std::memory_order_relaxed);
+                    engine->fastmem.jit_stats.last_dirty_cause.store(1u, std::memory_order_relaxed);
                     engine->code_pages_dirty.store(true, std::memory_order_release);
                 }
             }
@@ -4279,10 +4329,10 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
                               Dynarmic::HaltReason::MemoryAbort);
             c->bypass_tp_once = true;
             c->bypass_tp_pc = cur_pc;
-            c->jit->InvalidateCacheRange(cur_pc, 4u);
+            (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(cur_pc, 4u));
             c->jit->Step();
             c->bypass_tp_once = false;
-            c->jit->InvalidateCacheRange(cur_pc, 4u);
+            (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(cur_pc, 4u));
             if (c->stop_latched && c->stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
                 (engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_DABT) != 0u) {
                 c->deliver_dabt_internal(c->fault_addr, c->fault_status);
@@ -4506,7 +4556,7 @@ void FujiDynEngine::broadcast_xcore_op_mt(uint32_t sender_core, uint32_t op_mask
     for (uint32_t i = 0u; i < num_cores; ++i) {
         if (i == sender_core || !cores[i]) continue;
         if ((op_mask & CoreState::XCORE_ICACHE_CLEAR) != 0u && cores[i]->jit) {
-            cores[i]->jit->ClearCache();
+            (FUJI_JIT_CLEAR(this, clear_xcore_apply), cores[i]->jit->ClearCache());
         }
         cores[i]->pending_xcore_ops.fetch_or(op_mask, std::memory_order_seq_cst);
         if ((epoch_mask & (1u << i)) != 0u && cores[i]->jit) {
@@ -4738,7 +4788,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_unmap_ram(FujiDynEngine* engine, uint32_t phys_
         for (auto& c : engine->cores) {
             if (c) {
                 c->mmu.flush();
-                c->jit->ClearCache();
+                (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
             }
         }
         engine->fastmem.invalidate_all(true);
@@ -4790,7 +4840,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_unmap_ram64(FujiDynEngine* engine, uint64_t phy
         for (auto& c : engine->cores) {
             if (c) {
                 c->mmu.flush();
-                c->jit->ClearCache();
+                (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
             }
         }
     }
@@ -4933,7 +4983,7 @@ FUJI_DYN_EXPORT void fuji_dyn_invalidate_range(FujiDynEngine* engine, uint32_t p
         }
         const uint32_t caller = engine->active_core.load(std::memory_order_acquire);
         if (auto* cc = get_core(engine, caller)) {
-            if (cc->jit) cc->jit->ClearCache();
+            if (cc->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), cc->jit->ClearCache());
             cc->pending_xcore_ops.fetch_or(CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC,
                                            std::memory_order_acq_rel);
         }
@@ -4944,8 +4994,26 @@ FUJI_DYN_EXPORT void fuji_dyn_invalidate_range(FujiDynEngine* engine, uint32_t p
     engine->fastmem.invalidate_all(true);
     for (auto& c : engine->cores) {
         if (!c || !c->jit) continue;
-        c->jit->InvalidateCacheRange(phys_base, size);
+        (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(phys_base, size));
     }
+}
+
+FUJI_DYN_EXPORT int32_t fuji_dyn_get_jit_stats(FujiDynEngine* engine, FujiDynJitStats* out) {
+    if (!engine || !out) return -1;
+    const JitStatsCounters& s = engine->fastmem.jit_stats;
+    std::memset(out, 0, sizeof(*out));
+    out->jit_clear_total = s.clear_total.load(std::memory_order_relaxed);
+    out->jit_clear_iciallu = s.clear_iciallu.load(std::memory_order_relaxed);
+    out->jit_clear_pt_dirty = s.clear_pt_dirty.load(std::memory_order_relaxed);
+    out->jit_clear_sctlr_tlb = s.clear_sctlr_tlb.load(std::memory_order_relaxed);
+    out->jit_clear_host_api = s.clear_host_api.load(std::memory_order_relaxed);
+    out->jit_clear_xcore_apply = s.clear_xcore_apply.load(std::memory_order_relaxed);
+    out->jit_invalidate_range_total = s.invalidate_range_total.load(std::memory_order_relaxed);
+    out->fastmem_invalidate_all_total = s.fastmem_invalidate_all_total.load(std::memory_order_relaxed);
+    out->fastmem_mprotect_calls = g_fastmem_mprotect_calls.load(std::memory_order_relaxed);
+    out->fastmem_invalidate_nanos = s.fastmem_invalidate_nanos.load(std::memory_order_relaxed);
+    out->pt_write_code_dirty_total = s.pt_write_code_dirty_total.load(std::memory_order_relaxed);
+    return 0;
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_clear_cache(FujiDynEngine* engine) {
@@ -4958,7 +5026,7 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_cache(FujiDynEngine* engine) {
         }
         const uint32_t caller = engine->active_core.load(std::memory_order_acquire);
         if (auto* cc = get_core(engine, caller)) {
-            if (cc->jit) cc->jit->ClearCache();
+            if (cc->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), cc->jit->ClearCache());
             cc->pending_xcore_ops.fetch_or(CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC,
                                            std::memory_order_acq_rel);
         }
@@ -4969,7 +5037,7 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_cache(FujiDynEngine* engine) {
     engine->fastmem.invalidate_all(true);
     for (auto& c : engine->cores) {
         if (c) {
-            if (c->jit) c->jit->ClearCache();
+            if (c->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
             c->mmu.clear_watched_code_pages();
         }
     }
@@ -5109,10 +5177,10 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
                               Dynarmic::HaltReason::MemoryAbort);
             c->bypass_tp_once = true;
             c->bypass_tp_pc = cur_pc;
-            c->jit->InvalidateCacheRange(cur_pc, 4u);
+            (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(cur_pc, 4u));
             c->jit->Step();
             c->bypass_tp_once = false;
-            c->jit->InvalidateCacheRange(cur_pc, 4u);
+            (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(cur_pc, 4u));
             if (c->stop_latched && c->stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
                 (engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_DABT) != 0u) {
                 c->deliver_dabt_internal(c->fault_addr, c->fault_status);
@@ -5284,7 +5352,7 @@ FUJI_DYN_EXPORT void fuji_dyn_set_tracepoints(FujiDynEngine* engine, const uint3
     }
     engine->has_tracepoints = !engine->tracepoints.empty();
     for (auto& c : engine->cores) {
-        if (c && c->jit) c->jit->ClearCache();
+        if (c && c->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
     }
 }
 
@@ -5421,9 +5489,9 @@ FUJI_DYN_EXPORT void fuji_dyn_set_cp15(FujiDynEngine* engine, uint32_t core, uin
     };
     hooks.on_icache_invalidate = [engine, c](bool all_cores) {
         if (all_cores) {
-            for (auto& cc : engine->cores) if (cc && cc->jit) cc->jit->ClearCache();
+            for (auto& cc : engine->cores) if (cc && cc->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), cc->jit->ClearCache());
         } else if (c->jit) {
-            c->jit->ClearCache();
+            (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
         }
     };
     hooks.get_virtual_tick = [engine]() -> uint64_t { return engine->current_vtick.load(std::memory_order_acquire); };

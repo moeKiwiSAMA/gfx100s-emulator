@@ -149,7 +149,7 @@ class FirmwareSession(
         return catalogRuntime.selectDiagnosticInputTail(checkNotNull(discoveryBus), id, expectedSampleIndex, samples)
     }
     fun discoveryState(): Map<String,Any?> { host.owner.requireOwner(); return discoveryBus?.let(catalogRuntime::observation) ?: mapOf("executionMode" to catalogRuntime.mode,"accesses" to emptyList<Any>()) }
-    private var dynarmic: Dynarmic? = null
+    @Volatile private var dynarmic: Dynarmic? = null
     private var pooledDynarmic: Dynarmic? = null
     private var imageDmaMemory: ImageDmaMemory? = null
     private var dynCluster: DynarmicCluster? = null
@@ -2767,6 +2767,25 @@ class FirmwareSession(
     }
 
     fun memory(address: Long, size: Int): ByteArray { host.owner.requireOwner(); return checkNotNull(activeBackend).readMemory(address, size) }
+    /** Thread-safe on-demand snapshot of native Dynarmic JIT-cache & Fastmem invalidation counters. */
+    fun snapshotJitCacheStats(): com.github.nyabanban.fuji.emulator.runtime.AsyncPerfProfiler.JitCacheStats? {
+        val d = dynarmic ?: return null
+        val s = d.readJitStats() ?: return null
+        return com.github.nyabanban.fuji.emulator.runtime.AsyncPerfProfiler.JitCacheStats(
+            clearTotal = s.jitClearTotal,
+            clearIciallu = s.jitClearIciallu,
+            clearPtDirty = s.jitClearPtDirty,
+            clearSctlrTlb = s.jitClearSctlrTlb,
+            clearHostApi = s.jitClearHostApi,
+            clearXcoreApply = s.jitClearXcoreApply,
+            invalidateRangeTotal = s.jitInvalidateRangeTotal,
+            fastmemInvalidateAllTotal = s.fastmemInvalidateAllTotal,
+            fastmemMprotectCalls = s.fastmemMprotectCalls,
+            fastmemInvalidateNanos = s.fastmemInvalidateNanos,
+            ptWriteCodeDirtyTotal = s.ptWriteCodeDirtyTotal,
+        )
+    }
+
     override fun close() = closeInternal(preservePooledDynarmic = false)
 
     /**

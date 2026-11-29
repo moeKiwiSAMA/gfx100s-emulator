@@ -166,6 +166,23 @@ typedef struct FujiDynClusterResult {
     uint32_t wfi_woken_mask;                     /* offset 0x74: cores woken from WFI inline inside C++ */
 } FujiDynClusterResult;
 
+/* ---- JIT Cache & Fastmem Invalidation Telemetry (ABI v1 backward-compatible extension) ---- */
+/* Cumulative counters (relaxed atomics, incremented ONLY on rare invalidation paths: zero hot-path cost). */
+typedef struct FujiDynJitStats {
+    uint64_t jit_clear_total;              /* total Dynarmic ClearCache() calls (sum of the reasons below) */
+    uint64_t jit_clear_iciallu;            /* ICIALLU/ICIALLUIS after code write / unknown dirty cause */
+    uint64_t jit_clear_pt_dirty;           /* ICIALLU after a page-table write overlapping translated code */
+    uint64_t jit_clear_sctlr_tlb;          /* SCTLR.M/TTBR0/CONTEXTIDR/ASID/TLB-driven clears */
+    uint64_t jit_clear_host_api;           /* host API: clear_cache / invalidate_range / unmap / reset */
+    uint64_t jit_clear_xcore_apply;        /* cross-core ICIALLU broadcast applied on peer cores */
+    uint64_t jit_invalidate_range_total;   /* local InvalidateCacheRange() calls */
+    uint64_t fastmem_invalidate_all_total; /* Fastmem invalidate_all() calls */
+    uint64_t fastmem_mprotect_calls;       /* process-wide mprotect()/VirtualProtect() calls on Fastmem views */
+    uint64_t fastmem_invalidate_nanos;     /* wall nanoseconds spent in Fastmem resync (sync_for_core rebuilds) */
+    uint64_t pt_write_code_dirty_total;    /* page-table writes that set code_pages_dirty */
+    uint64_t reserved;
+} FujiDynJitStats;
+
 typedef struct FujiDynTimerChannel {
     uint64_t stored;       /* offset 0x00 */
     uint64_t reload;       /* offset 0x08 */
@@ -246,6 +263,7 @@ static_assert(sizeof(FujiDynMmioStats) == 32, "FujiDynMmioStats must be 32 bytes
 static_assert(sizeof(FujiDynLiveState) == 48, "FujiDynLiveState must be 48 bytes");
 static_assert(sizeof(FujiDynClusterRequest) == 40, "FujiDynClusterRequest must be 40 bytes");
 static_assert(sizeof(FujiDynClusterResult) == 120, "FujiDynClusterResult must be 120 bytes");
+static_assert(sizeof(FujiDynJitStats) == 96, "FujiDynJitStats must be 96 bytes");
 static_assert(sizeof(FujiDynGicCoreShadow) == 224, "FujiDynGicCoreShadow must be 224 bytes");
 static_assert(sizeof(FujiDynGicShadow) == 2464, "FujiDynGicShadow must be 2464 bytes");
 static_assert(sizeof(FujiDynMmioMirrorHeader) == 16, "FujiDynMmioMirrorHeader must be 16 bytes");
@@ -258,6 +276,7 @@ _Static_assert(sizeof(FujiDynMmioStats) == 32, "FujiDynMmioStats must be 32 byte
 _Static_assert(sizeof(FujiDynLiveState) == 48, "FujiDynLiveState must be 48 bytes");
 _Static_assert(sizeof(FujiDynClusterRequest) == 40, "FujiDynClusterRequest must be 40 bytes");
 _Static_assert(sizeof(FujiDynClusterResult) == 120, "FujiDynClusterResult must be 120 bytes");
+_Static_assert(sizeof(FujiDynJitStats) == 96, "FujiDynJitStats must be 96 bytes");
 _Static_assert(sizeof(FujiDynGicCoreShadow) == 224, "FujiDynGicCoreShadow must be 224 bytes");
 _Static_assert(sizeof(FujiDynGicShadow) == 2464, "FujiDynGicShadow must be 2464 bytes");
 _Static_assert(sizeof(FujiDynMmioMirrorHeader) == 16, "FujiDynMmioMirrorHeader must be 16 bytes");
@@ -382,6 +401,11 @@ FUJI_DYN_EXPORT void     fuji_dyn_clear_mmio_mirrors(FujiDynEngine* engine);
  * next_other_deadline falls inside the current epoch's virtual-tick bound (returns 1 if halted,
  * 0 if deferred cleanly to the next in-C++ cluster loop iteration with zero JVM exit). */
 FUJI_DYN_EXPORT int32_t  fuji_dyn_notify_other_deadline(FujiDynEngine* engine, uint64_t next_other_deadline);
+
+/* Snapshot of cumulative JIT-cache / Fastmem invalidation counters (returns 0, or -1 on null args). */
+FUJI_DYN_EXPORT int32_t  fuji_dyn_get_jit_stats(FujiDynEngine* engine, FujiDynJitStats* out);
+
+
 
 #ifdef __cplusplus
 }

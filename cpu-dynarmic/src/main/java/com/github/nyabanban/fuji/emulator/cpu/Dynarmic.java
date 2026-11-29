@@ -90,6 +90,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private static final long TIMER_CHANNEL_STRIDE = 32L;
     public static final long TIMER_IRQ_SHADOW_SIZE = 128L;
     private static final long MMIO_STATS_SIZE = 32L;
+    private static final long JIT_STATS_SIZE = 96L;
     private static final long LIVE_STATE_SIZE = 48L;
     private static final long LIVE_OFF_VTICK = 0x00L;
     private static final long LIVE_OFF_PC = 0x08L;
@@ -139,6 +140,47 @@ public final class Dynarmic implements ArmCpuBackend {
         public long upcallWrites;
     }
 
+    /** Immutable snapshot of cumulative native Dynarmic JIT-cache &amp; Fastmem invalidation counters. */
+    public static final class JitStats {
+        public final long jitClearTotal;
+        public final long jitClearIciallu;
+        public final long jitClearPtDirty;
+        public final long jitClearSctlrTlb;
+        public final long jitClearHostApi;
+        public final long jitClearXcoreApply;
+        public final long jitInvalidateRangeTotal;
+        public final long fastmemInvalidateAllTotal;
+        public final long fastmemMprotectCalls;
+        public final long fastmemInvalidateNanos;
+        public final long ptWriteCodeDirtyTotal;
+
+        public JitStats(
+            long jitClearTotal,
+            long jitClearIciallu,
+            long jitClearPtDirty,
+            long jitClearSctlrTlb,
+            long jitClearHostApi,
+            long jitClearXcoreApply,
+            long jitInvalidateRangeTotal,
+            long fastmemInvalidateAllTotal,
+            long fastmemMprotectCalls,
+            long fastmemInvalidateNanos,
+            long ptWriteCodeDirtyTotal
+        ) {
+            this.jitClearTotal = jitClearTotal;
+            this.jitClearIciallu = jitClearIciallu;
+            this.jitClearPtDirty = jitClearPtDirty;
+            this.jitClearSctlrTlb = jitClearSctlrTlb;
+            this.jitClearHostApi = jitClearHostApi;
+            this.jitClearXcoreApply = jitClearXcoreApply;
+            this.jitInvalidateRangeTotal = jitInvalidateRangeTotal;
+            this.fastmemInvalidateAllTotal = fastmemInvalidateAllTotal;
+            this.fastmemMprotectCalls = fastmemMprotectCalls;
+            this.fastmemInvalidateNanos = fastmemInvalidateNanos;
+            this.ptWriteCodeDirtyTotal = ptWriteCodeDirtyTotal;
+        }
+    }
+
     /** Zero-allocation result of {@link #runClusterFast}. */
     public static final class ClusterResult {
         public long totalExecuted;
@@ -177,6 +219,8 @@ public final class Dynarmic implements ArmCpuBackend {
     }
 
     private final Arena arena = Arena.ofConfined();
+    private final Arena jitStatsArena = Arena.ofShared();
+    private final Object jitStatsLock = new Object();
     private Arena ramArena = Arena.ofConfined();
     private final Linker linker = Linker.nativeLinker();
     private final SymbolLookup symbols;
@@ -189,6 +233,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final MemorySegment timerShadowBuf = arena.allocate(TIMER_SHADOW_SIZE, 8);
     private final MemorySegment timerIrqShadowBuf = arena.allocate(TIMER_IRQ_SHADOW_SIZE, 8);
     private final MemorySegment mmioStatsBuf = arena.allocate(MMIO_STATS_SIZE, 8);
+    private final MemorySegment jitStatsBuf = jitStatsArena.allocate(JIT_STATS_SIZE, 8);
     private final MemorySegment liveStateBuf = arena.allocate(LIVE_STATE_SIZE, 8);
     private final MemorySegment roBatchAddrBuf = arena.allocate(RO_BATCH_MAX * 4L, 4);
     private final MemorySegment roBatchValBuf = arena.allocate(RO_BATCH_MAX * 4L, 4);
@@ -229,6 +274,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final MethodHandle setSmpHostThreadsFn, getSmpHostThreadsFn;
     private final MethodHandle registerMmioMirrorFn, unregisterMmioMirrorFn, clearMmioMirrorsFn;
     private final MethodHandle notifyOtherDeadlineFn;
+    private final MethodHandle getJitStatsFn;
     private final MethodHandle getMmioStatsFn, resetMmioStatsFn;
     private final MethodHandle mapRam64Fn, unmapRam64Fn, memRead64Fn, memWrite64Fn, translate64Fn;
     private final boolean nativeMmioFastpathsSupported;
@@ -242,6 +288,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final boolean smpHostThreadsSupported;
     private final boolean mmioMirrorsSupported;
     private final boolean notifyOtherDeadlineSupported;
+    private final boolean jitStatsSupported;
     private final boolean highPhysRamSupported;
     private final long fastmemBase;
     private final boolean fastmemDualView;
@@ -262,7 +309,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private Throwable callbackFailure;
     private int activeCore = 0;
     private boolean running;
-    private boolean closed;
+    private volatile boolean closed;
 
     private static final ConcurrentHashMap<Path, SymbolLookup> LOADED_LIBRARIES = new ConcurrentHashMap<>();
 
@@ -383,6 +430,7 @@ public final class Dynarmic implements ArmCpuBackend {
             unregisterMmioMirrorFn = bindLeafOptional("fuji_dyn_unregister_mmio_mirror", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
             clearMmioMirrorsFn = bindLeafOptional("fuji_dyn_clear_mmio_mirrors", FunctionDescriptor.ofVoid(ADDRESS));
             notifyOtherDeadlineFn = bindLeafOptional("fuji_dyn_notify_other_deadline", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
+            getJitStatsFn = bindLeafOptional("fuji_dyn_get_jit_stats", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
             getMmioStatsFn = bindLeafOptional("fuji_dyn_get_mmio_stats", FunctionDescriptor.ofVoid(ADDRESS, ADDRESS));
             resetMmioStatsFn = bindLeafOptional("fuji_dyn_reset_mmio_stats", FunctionDescriptor.ofVoid(ADDRESS));
             mapRam64Fn = bindOptional("fuji_dyn_map_ram64", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_INT));
@@ -403,6 +451,7 @@ public final class Dynarmic implements ArmCpuBackend {
             smpHostThreadsSupported = setSmpHostThreadsFn != null && getSmpHostThreadsFn != null;
             mmioMirrorsSupported = registerMmioMirrorFn != null && unregisterMmioMirrorFn != null && clearMmioMirrorsFn != null;
             notifyOtherDeadlineSupported = notifyOtherDeadlineFn != null;
+            jitStatsSupported = getJitStatsFn != null;
             highPhysRamSupported = mapRam64Fn != null && unmapRam64Fn != null
                 && memRead64Fn != null && memWrite64Fn != null && translate64Fn != null;
             // V1 fuji_dyn_run_cluster_fast re-applied stale batch-entry irq_pending_mask across quanta;
@@ -2000,6 +2049,47 @@ public final class Dynarmic implements ArmCpuBackend {
         }
     }
 
+    public boolean supportsJitStats() {
+        return jitStatsSupported;
+    }
+
+    /**
+     * Thread-safe snapshot of cumulative native JIT-cache &amp; Fastmem invalidation counters.
+     * Callable from profiler/HTTP/UI threads with zero overhead on the hot JIT execution path.
+     * Returns {@code null} if unsupported by the loaded native library or if the engine is closed.
+     */
+    public JitStats readJitStats() {
+        if (!jitStatsSupported || closed) {
+            return null;
+        }
+        synchronized (jitStatsLock) {
+            if (closed) {
+                return null;
+            }
+            try {
+                int rc = (int) getJitStatsFn.invokeExact(engine, jitStatsBuf);
+                if (rc != 0) {
+                    return null;
+                }
+                return new JitStats(
+                    jitStatsBuf.get(LITTLE_LONG, 0L),
+                    jitStatsBuf.get(LITTLE_LONG, 8L),
+                    jitStatsBuf.get(LITTLE_LONG, 16L),
+                    jitStatsBuf.get(LITTLE_LONG, 24L),
+                    jitStatsBuf.get(LITTLE_LONG, 32L),
+                    jitStatsBuf.get(LITTLE_LONG, 40L),
+                    jitStatsBuf.get(LITTLE_LONG, 48L),
+                    jitStatsBuf.get(LITTLE_LONG, 56L),
+                    jitStatsBuf.get(LITTLE_LONG, 64L),
+                    jitStatsBuf.get(LITTLE_LONG, 72L),
+                    jitStatsBuf.get(LITTLE_LONG, 80L)
+                );
+            } catch (Throwable e) {
+                throw failure(e);
+            }
+        }
+    }
+
     public boolean supportsGicShadow() {
         return gicShadowSupported;
     }
@@ -2349,11 +2439,15 @@ public final class Dynarmic implements ArmCpuBackend {
     public void close() {
         if (closed) return;
         try {
-            destroy.invokeExact(engine);
+            synchronized (jitStatsLock) {
+                if (closed) return;
+                closed = true;
+                destroy.invokeExact(engine);
+                jitStatsArena.close();
+            }
         } catch (Throwable e) {
             throw failure(e);
         } finally {
-            closed = true;
             ramArena.close();
             arena.close();
         }

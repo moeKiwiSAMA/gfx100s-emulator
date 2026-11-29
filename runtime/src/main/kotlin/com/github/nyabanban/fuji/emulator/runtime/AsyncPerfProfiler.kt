@@ -38,7 +38,54 @@ class AsyncPerfProfiler(
     private val logger: Logger = LoggerFactory.getLogger(AsyncPerfProfiler::class.java),
     private val infoSink: ((String) -> Unit)? = null,
     private val pacerProvider: () -> RealTimePacer? = { null },
+    private val jitStatsProvider: () -> JitCacheStats? = { null },
 ) : AutoCloseable {
+    /** Cumulative native Dynarmic JIT-cache & Fastmem invalidation counters snapshot (pulled on demand). */
+    data class JitCacheStats(
+        val clearTotal: Long = 0L,
+        val clearIciallu: Long = 0L,
+        val clearPtDirty: Long = 0L,
+        val clearSctlrTlb: Long = 0L,
+        val clearHostApi: Long = 0L,
+        val clearXcoreApply: Long = 0L,
+        val invalidateRangeTotal: Long = 0L,
+        val fastmemInvalidateAllTotal: Long = 0L,
+        val fastmemMprotectCalls: Long = 0L,
+        val fastmemInvalidateNanos: Long = 0L,
+        val ptWriteCodeDirtyTotal: Long = 0L,
+    ) {
+        operator fun minus(base: JitCacheStats): JitCacheStats = JitCacheStats(
+            clearTotal = (clearTotal - base.clearTotal).coerceAtLeast(0L),
+            clearIciallu = (clearIciallu - base.clearIciallu).coerceAtLeast(0L),
+            clearPtDirty = (clearPtDirty - base.clearPtDirty).coerceAtLeast(0L),
+            clearSctlrTlb = (clearSctlrTlb - base.clearSctlrTlb).coerceAtLeast(0L),
+            clearHostApi = (clearHostApi - base.clearHostApi).coerceAtLeast(0L),
+            clearXcoreApply = (clearXcoreApply - base.clearXcoreApply).coerceAtLeast(0L),
+            invalidateRangeTotal = (invalidateRangeTotal - base.invalidateRangeTotal).coerceAtLeast(0L),
+            fastmemInvalidateAllTotal = (fastmemInvalidateAllTotal - base.fastmemInvalidateAllTotal).coerceAtLeast(0L),
+            fastmemMprotectCalls = (fastmemMprotectCalls - base.fastmemMprotectCalls).coerceAtLeast(0L),
+            fastmemInvalidateNanos = (fastmemInvalidateNanos - base.fastmemInvalidateNanos).coerceAtLeast(0L),
+            ptWriteCodeDirtyTotal = (ptWriteCodeDirtyTotal - base.ptWriteCodeDirtyTotal).coerceAtLeast(0L),
+        )
+
+        operator fun plus(other: JitCacheStats): JitCacheStats = JitCacheStats(
+            clearTotal = clearTotal + other.clearTotal,
+            clearIciallu = clearIciallu + other.clearIciallu,
+            clearPtDirty = clearPtDirty + other.clearPtDirty,
+            clearSctlrTlb = clearSctlrTlb + other.clearSctlrTlb,
+            clearHostApi = clearHostApi + other.clearHostApi,
+            clearXcoreApply = clearXcoreApply + other.clearXcoreApply,
+            invalidateRangeTotal = invalidateRangeTotal + other.invalidateRangeTotal,
+            fastmemInvalidateAllTotal = fastmemInvalidateAllTotal + other.fastmemInvalidateAllTotal,
+            fastmemMprotectCalls = fastmemMprotectCalls + other.fastmemMprotectCalls,
+            fastmemInvalidateNanos = fastmemInvalidateNanos + other.fastmemInvalidateNanos,
+            ptWriteCodeDirtyTotal = ptWriteCodeDirtyTotal + other.ptWriteCodeDirtyTotal,
+        )
+
+        companion object {
+            val ZERO = JitCacheStats()
+        }
+    }
     enum class RealtimeStatus {
         REALTIME_LOCKED,
         THROTTLED_BELOW_TARGET,
@@ -79,7 +126,7 @@ class AsyncPerfProfiler(
         }
 
         companion object {
-            val ALL: WindowSpec = All
+            val ALL: WindowSpec get() = All
 
             fun fromParams(
                 window: String? = null,
@@ -159,6 +206,7 @@ class AsyncPerfProfiler(
         val pageTable: FirmwareTelemetry.MmioPageTableSnapshot,
         val stages: FirmwareTelemetry.StageTelemetrySnapshot,
         val sliceDiag: FirmwareTelemetry.SliceDiagnosticsSnapshot,
+        val jitStats: JitCacheStats?,
     )
 
     private data class SpeedCheckpoint(
@@ -228,6 +276,8 @@ class AsyncPerfProfiler(
         val sliceBudgetTotal: Long,
         val sliceDeadlineShortened: Long,
         val sliceCapOverflow: Long,
+        val jitStatsSupported: Boolean,
+        val jitStatsDelta: JitCacheStats,
         val totalSamples: Long,
         val activeOwnerSamples: Long,
         val phaseSamples: LongArray,
@@ -408,6 +458,12 @@ class AsyncPerfProfiler(
             sliceBudgetTotal = (end.sliceDiag.budgetTotal - start.sliceDiag.budgetTotal).coerceAtLeast(0L),
             sliceDeadlineShortened = (end.sliceDiag.deadlineShortenedCount - start.sliceDiag.deadlineShortenedCount).coerceAtLeast(0L),
             sliceCapOverflow = (end.sliceDiag.capOverflowHits - start.sliceDiag.capOverflowHits).coerceAtLeast(0L),
+            jitStatsSupported = end.jitStats != null,
+            jitStatsDelta = if (end.jitStats != null) {
+                end.jitStats - (start.jitStats ?: JitCacheStats.ZERO)
+            } else {
+                JitCacheStats.ZERO
+            },
             totalSamples = openBucketTotalSamples,
             activeOwnerSamples = openBucketActiveSamples,
             phaseSamples = openBucketPhaseSamples.copyOf(),
@@ -1341,6 +1397,12 @@ class AsyncPerfProfiler(
         @Suppress("UNCHECKED_CAST")
         val pipelineBreakdown = cumulativeBreakdown ?: (liveSpeed["pipelineBreakdown"] as Map<String, Any>)
         val sliceDiagnostics = computeSliceDiagnosticsDelta(startSnap.sliceDiag, endSnap.sliceDiag)
+        val jitStatsSupported = endSnap.jitStats != null
+        val jitStatsDelta = if (endSnap.jitStats != null) {
+            endSnap.jitStats - (startSnap.jitStats ?: JitCacheStats.ZERO)
+        } else {
+            JitCacheStats.ZERO
+        }
 
         return assembleReportMap(
             isActive = isActive,
@@ -1375,6 +1437,8 @@ class AsyncPerfProfiler(
             wfiSkippedTicks = wfiSkippedTicks,
             wfiRatioPct = wfiRatioPct,
             sliceDiagnostics = sliceDiagnostics,
+            jitStatsSupported = jitStatsSupported,
+            jitStatsDelta = jitStatsDelta,
             mmioCalls = mmioCalls,
             mmioReads = mmioReads,
             mmioWrites = mmioWrites,
@@ -1497,6 +1561,8 @@ class AsyncPerfProfiler(
         var budgetTotal = 0L
         var shortenedTotal = 0L
         var capOverflowTotal = 0L
+        var jitStatsSupported = false
+        var jitStatsDelta = JitCacheStats.ZERO
 
         var samples = 0L
         var activeSamples = 0L
@@ -1556,6 +1622,8 @@ class AsyncPerfProfiler(
             budgetTotal += b.sliceBudgetTotal
             shortenedTotal += b.sliceDeadlineShortened
             capOverflowTotal += b.sliceCapOverflow
+            if (b.jitStatsSupported) jitStatsSupported = true
+            jitStatsDelta += b.jitStatsDelta
 
             samples += b.totalSamples
             activeSamples += b.activeOwnerSamples
@@ -1692,6 +1760,8 @@ class AsyncPerfProfiler(
             wfiSkippedTicks = wfiSkippedTicks,
             wfiRatioPct = wfiRatioPct,
             sliceDiagnostics = sliceDiagnostics,
+            jitStatsSupported = jitStatsSupported,
+            jitStatsDelta = jitStatsDelta,
             mmioCalls = mmioCalls,
             mmioReads = mmioReads,
             mmioWrites = mmioWrites,
@@ -1804,6 +1874,8 @@ class AsyncPerfProfiler(
         wfiSkippedTicks: Long,
         wfiRatioPct: Double,
         sliceDiagnostics: Map<String, Any?>,
+        jitStatsSupported: Boolean = false,
+        jitStatsDelta: JitCacheStats = JitCacheStats.ZERO,
         mmioCalls: Long,
         mmioReads: Long,
         mmioWrites: Long,
@@ -1894,6 +1966,22 @@ class AsyncPerfProfiler(
                 "wfiRatioPct" to round2(wfiRatioPct),
             ),
             "sliceDiagnostics" to sliceDiagnostics,
+            "jitCacheMetrics" to linkedMapOf(
+                "supported" to jitStatsSupported,
+                "clearTotal" to jitStatsDelta.clearTotal,
+                "clearByReason" to linkedMapOf(
+                    "iciallu" to jitStatsDelta.clearIciallu,
+                    "ptDirty" to jitStatsDelta.clearPtDirty,
+                    "sctlrTlb" to jitStatsDelta.clearSctlrTlb,
+                    "hostApi" to jitStatsDelta.clearHostApi,
+                    "xcoreApply" to jitStatsDelta.clearXcoreApply,
+                ),
+                "invalidateRangeTotal" to jitStatsDelta.invalidateRangeTotal,
+                "fastmemInvalidateAllTotal" to jitStatsDelta.fastmemInvalidateAllTotal,
+                "fastmemMprotectCalls" to jitStatsDelta.fastmemMprotectCalls,
+                "fastmemInvalidateMs" to round3(jitStatsDelta.fastmemInvalidateNanos / 1_000_000.0),
+                "ptWriteCodeDirtyTotal" to jitStatsDelta.ptWriteCodeDirtyTotal,
+            ),
             "mmioMetrics" to linkedMapOf(
                 "totalCalls" to mmioCalls,
                 "reads" to mmioReads,
@@ -1927,6 +2015,7 @@ class AsyncPerfProfiler(
         val data = reportMap(windowSpec)
         val slice = data["sliceMetrics"] as Map<String, Any?>
         val mmio = data["mmioMetrics"] as Map<String, Any?>
+        val jit = data["jitCacheMetrics"] as? Map<String, Any?>
         val speed = data["speedStats"] as Map<String, Any?>
         val pipeline = data["pipelineBreakdown"] as Map<String, Any?>
         val selfFrames = data["topHostSelfFrames"] as List<Map<String, Any?>>
@@ -2030,6 +2119,26 @@ class AsyncPerfProfiler(
                 (mmio["callsPer10MAttempts"] as Number).toDouble(),
             ),
         )
+        if (jit != null && (jit["supported"] == true || (jit["clearTotal"] as? Number)?.toLong() ?: 0L > 0L)) {
+            val byReason = jit["clearByReason"] as? Map<String, Any?> ?: emptyMap()
+            sb.appendLine(
+                String.format(
+                    Locale.ROOT,
+                    "JIT Cache: clears=%,d (iciallu=%,d, ptDirty=%,d, sctlrTlb=%,d, hostApi=%,d, xcore=%,d) | rangeInval=%,d | Fastmem: invalAll=%,d, mprotect=%,d, resync=%.3fms | ptCodeDirty=%,d",
+                    (jit["clearTotal"] as Number).toLong(),
+                    (byReason["iciallu"] as? Number)?.toLong() ?: 0L,
+                    (byReason["ptDirty"] as? Number)?.toLong() ?: 0L,
+                    (byReason["sctlrTlb"] as? Number)?.toLong() ?: 0L,
+                    (byReason["hostApi"] as? Number)?.toLong() ?: 0L,
+                    (byReason["xcoreApply"] as? Number)?.toLong() ?: 0L,
+                    (jit["invalidateRangeTotal"] as Number).toLong(),
+                    (jit["fastmemInvalidateAllTotal"] as Number).toLong(),
+                    (jit["fastmemMprotectCalls"] as Number).toLong(),
+                    (jit["fastmemInvalidateMs"] as Number).toDouble(),
+                    (jit["ptWriteCodeDirtyTotal"] as Number).toLong(),
+                ),
+            )
+        }
         val phaseLine = phases.entries.joinToString(" | ") { (k, v) ->
             String.format(Locale.ROOT, "%s=%d (%.1f%%)", k, (v["samples"] as Number).toLong(), (v["pct"] as Number).toDouble())
         }
@@ -2233,6 +2342,7 @@ class AsyncPerfProfiler(
             pageTable = telemetry.snapshotMmioPages(),
             stages = telemetry.snapshotStages(),
             sliceDiag = telemetry.snapshotSliceDiagnostics(),
+            jitStats = jitStatsProvider(),
         )
     }
 

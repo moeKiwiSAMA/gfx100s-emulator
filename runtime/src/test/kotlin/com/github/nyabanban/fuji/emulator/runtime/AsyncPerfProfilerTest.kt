@@ -448,4 +448,90 @@ class AsyncPerfProfilerTest {
         }
         pacer.close()
     }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun jitCacheAndFastmemInvalidationMetricsTrackFullSessionAndTimeWindowSlices() {
+        val telemetry = FirmwareTelemetry()
+        var now = 20_000_000_000L
+        var nativeStats = AsyncPerfProfiler.JitCacheStats(
+            clearTotal = 10L,
+            clearIciallu = 2L,
+            clearPtDirty = 1L,
+            clearSctlrTlb = 1L,
+            clearHostApi = 6L,
+            clearXcoreApply = 0L,
+            invalidateRangeTotal = 5L,
+            fastmemInvalidateAllTotal = 3L,
+            fastmemMprotectCalls = 100L,
+            fastmemInvalidateNanos = 2_000_000L,
+            ptWriteCodeDirtyTotal = 1L,
+        )
+        val profiler = AsyncPerfProfiler(
+            telemetry = telemetry,
+            clockNanos = { now },
+            jitStatsProvider = { nativeStats },
+        )
+
+        // Baseline captured at t=0; pre-existing counts must be subtracted out!
+        telemetry.perfProfilingEnabled = true
+        profiler.sampleOnce(now)
+
+        // Window bucket 1 (t = 0..1s): 2 ptDirty clears + 500 mprotect + 12.5 ms resync
+        now += TimeUnit.SECONDS.toNanos(1L)
+        telemetry.virtualTick += 54_000_000L
+        nativeStats = nativeStats.copy(
+            clearTotal = nativeStats.clearTotal + 2L,
+            clearPtDirty = nativeStats.clearPtDirty + 2L,
+            fastmemInvalidateAllTotal = nativeStats.fastmemInvalidateAllTotal + 2L,
+            fastmemMprotectCalls = nativeStats.fastmemMprotectCalls + 500L,
+            fastmemInvalidateNanos = nativeStats.fastmemInvalidateNanos + 12_500_000L,
+            ptWriteCodeDirtyTotal = nativeStats.ptWriteCodeDirtyTotal + 2L,
+        )
+        profiler.sampleOnce(now)
+
+        // Window bucket 2 (t = 1..2s): 0 full clears, only 3 local range invalidations!
+        now += TimeUnit.SECONDS.toNanos(1L)
+        telemetry.virtualTick += 54_000_000L
+        nativeStats = nativeStats.copy(
+            invalidateRangeTotal = nativeStats.invalidateRangeTotal + 3L,
+            fastmemMprotectCalls = nativeStats.fastmemMprotectCalls + 4L,
+            fastmemInvalidateNanos = nativeStats.fastmemInvalidateNanos + 250_000L,
+        )
+        profiler.sampleOnce(now)
+
+        // Full session report must include BOTH buckets (2 clears, 3 rangeInval, 504 mprotect, 12.75 ms)
+        val allReport = profiler.reportMap(AsyncPerfProfiler.WindowSpec.All)
+        val allJit = allReport["jitCacheMetrics"] as Map<String, Any?>
+        assertEquals(true, allJit["supported"])
+        assertEquals(2L, allJit["clearTotal"])
+        assertEquals(3L, allJit["invalidateRangeTotal"])
+        assertEquals(2L, allJit["fastmemInvalidateAllTotal"])
+        assertEquals(504L, allJit["fastmemMprotectCalls"])
+        assertEquals(12.75, (allJit["fastmemInvalidateMs"] as Number).toDouble(), 1e-3)
+        assertEquals(2L, allJit["ptWriteCodeDirtyTotal"])
+        val allByReason = allJit["clearByReason"] as Map<String, Any?>
+        assertEquals(2L, allByReason["ptDirty"])
+        assertEquals(0L, allByReason["iciallu"])
+
+        // Trailing 1-second window must isolate ONLY bucket 2 (0 clears, 3 rangeInval, 4 mprotect, 0.25 ms)!
+        val last1s = profiler.reportMap(AsyncPerfProfiler.WindowSpec.LastSeconds(1))
+        val last1sJit = last1s["jitCacheMetrics"] as Map<String, Any?>
+        assertEquals(true, last1sJit["supported"])
+        assertEquals(0L, last1sJit["clearTotal"])
+        assertEquals(3L, last1sJit["invalidateRangeTotal"])
+        assertEquals(0L, last1sJit["fastmemInvalidateAllTotal"])
+        assertEquals(4L, last1sJit["fastmemMprotectCalls"])
+        assertEquals(0.25, (last1sJit["fastmemInvalidateMs"] as Number).toDouble(), 1e-3)
+        assertEquals(0L, last1sJit["ptWriteCodeDirtyTotal"])
+
+        // Text and HTML reports must render the JIT Cache & Fastmem telemetry cleanly
+        val txt = profiler.formatTextReport()
+        assertTrue(txt.contains("JIT Cache: clears=2"), txt)
+        assertTrue(txt.contains("mprotect=504"), txt)
+        val html = profiler.renderHtmlReport()
+        assertTrue(html.contains("jitCacheCard"), "HTML report must include Tier 1 JIT Cache card")
+        assertTrue(html.contains("jitCacheMetrics"), "HTML report JSON must embed jitCacheMetrics")
+        profiler.close()
+    }
 }
