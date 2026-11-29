@@ -55,8 +55,8 @@ internal class MaliV61VpuEngine(
         const val WINDOW_SIZE = 0x300L
         const val IRQ_LINE = 138
         const val COMPLETION_DELAY_TICKS = 64L
-        private const val ASYNC_ENCODE_POLL_TICKS = 1_024L
-        private const val ASYNC_ENCODE_MAX_VIRTUAL_TICKS = 4_096L // ~75 us @ 54 MHz: overlaps async H.264 without guest spin-wait
+        private const val ASYNC_ENCODE_POLL_TICKS = 8_192L
+        private const val ASYNC_ENCODE_MAX_VIRTUAL_TICKS = 270_000L // 5.0 ms @ 54 MHz (< 1/3 frame @ 59.94p): full async H.264 overlap with 0 Owner park
         private val LITTLE_INT: ValueLayout.OfInt = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
         private val LITTLE_SHORT: ValueLayout.OfShort = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
         private val ASYNC_VPU_EXECUTOR = Executors.newSingleThreadExecutor { r ->
@@ -199,6 +199,7 @@ internal class MaliV61VpuEngine(
         var awaitingOutputFlush = false
         var decodeReadyTick = 0L
         var decodeWaitStartTick = 0L
+        var decodeWaitStartNanos = 0L
         var endOfStreamTag: Long? = null
         var decoder: MaliV61PlaybackDecoder? = null
         val decodeTags = ArrayDeque<Long>()
@@ -211,6 +212,7 @@ internal class MaliV61VpuEngine(
             awaitingOutputFlush = false
             decodeReadyTick = 0L
             decodeWaitStartTick = 0L
+            decodeWaitStartNanos = 0L
             endOfStreamTag = null
             decodeTags.clear()
             decodeSurfaces.clear()
@@ -1114,18 +1116,26 @@ internal class MaliV61VpuEngine(
             val validGeometry = width in 2..4096 && height in 2..2160 && (width or height) and 1 == 0
             val decoder = requireNotNull(session.decoder)
             // After EOS the child has all its input, including for a single-picture movie poster.
-            // Service its output in short owner turns while the guest continues to execute and can reset the slot.
+            // Poll non-blocking so the Owner thread never parks on FFmpeg pipe latency; reschedule via MVE ticks.
             val draining = session.endOfStreamTag != null
             val decoded = when {
                 !validGeometry -> null
-                draining -> decoder.takeNativeFrame(width, height, waitMillis = 4L)
+                draining -> decoder.takeNativeFrame(width, height, waitMillis = 0L)
                 else -> decoder.takeAnnouncedFrame(width, height)
             }
             if (decoded == null && validGeometry && decoder.lastError == null) {
-                // Reordered pictures can need more input. Let the guest keep feeding its bitstream ring.
+                // Reordered pictures or async host FFmpeg decode can need more time. Let the guest keep running.
                 val now = clockProvider()
-                if (session.decodeWaitStartTick == 0L) session.decodeWaitStartTick = now
-                if (now - session.decodeWaitStartTick < 2L * CLOCK_HZ) {
+                val wallNow = System.nanoTime()
+                if (session.decodeWaitStartTick == 0L) {
+                    session.decodeWaitStartTick = now
+                    session.decodeWaitStartNanos = wallNow
+                }
+                val virtualExceeded = now - session.decodeWaitStartTick >= 2L * CLOCK_HZ
+                val wallExceeded = wallNow - session.decodeWaitStartNanos >= 2_000_000_000L
+                if (!virtualExceeded || (draining && !wallExceeded)) {
+                    // Only yield briefly if a synthetic test jumped virtual time faster than real wall clock.
+                    if (virtualExceeded && draining) Thread.sleep(1L)
                     val retryTicks = if (draining) DRAIN_POLL_TICKS else PLAYBACK_POLL_TICKS
                     pendingTicks[lsid] = now + retryTicks
                     break
@@ -1133,6 +1143,7 @@ internal class MaliV61VpuEngine(
                 if (draining) decoder.abortDrain()
             }
             session.decodeWaitStartTick = 0L
+            session.decodeWaitStartNanos = 0L
             session.decodeSurfaces.removeFirst()
             val tag = session.decodeTags.removeFirst()
             if (decoded == null || !writeDecodedSurface(mem, l1Base, surface, width, height, decoded)) {
@@ -1486,6 +1497,24 @@ internal class MaliV61VpuEngine(
             0x121 -> {
                 val rowBytes = width * 4
                 if (stride < rowBytes) return false
+                val tileRows = height / 2
+                if (tileRows > 0 && NativeIspSimdBridge.isMvePackDecodedY0l2Available && mem is DirectGuestRamPort) {
+                    val spanBytes = (tileRows - 1L) * stride.toLong() + rowBytes.toLong()
+                    val pageCount = resolveMveNativePages(mem, l1Base, base, spanBytes, write = true)
+                    if (pageCount > 0 && NativeIspSimdBridge.mvePackDecodedY0l2(
+                            yuv = yuv,
+                            bitDepth = frame.bitDepth,
+                            width = width,
+                            height = height,
+                            dstPagePtrs = nativePagePtrs,
+                            dstPageCount = pageCount,
+                            dstVaBaseOff = (base and 0xFFFL).toInt(),
+                            dstStride = stride,
+                        )
+                    ) {
+                        return true
+                    }
+                }
                 val row = ByteArray(rowBytes)
                 val words = ByteBuffer.wrap(row).order(ByteOrder.LITTLE_ENDIAN)
                 for (y in 0 until height step 2) {
@@ -1542,7 +1571,13 @@ internal class MaliV61VpuEngine(
         return stride >= rowBytes && base + (rows - 1L) * stride + rowBytes <= 0x1_0000_0000L
     }
 
-    private fun resolveMveNativePages(mem: DmaMemory, l1Base: Long, baseVa: Long, spanBytes: Long): Int {
+    private fun resolveMveNativePages(
+        mem: DmaMemory,
+        l1Base: Long,
+        baseVa: Long,
+        spanBytes: Long,
+        write: Boolean = false,
+    ): Int {
         val direct = mem as? DirectGuestRamPort ?: return 0
         if (spanBytes <= 0L || baseVa < 0L || baseVa + spanBytes > 0x1_0000_0000L) return 0
         val startPage = baseVa and 0xFFFF_F000L
@@ -1564,7 +1599,7 @@ internal class MaliV61VpuEngine(
 
             fun flushRun(): Boolean {
                 if (runLen <= 0) return true
-                val seg = direct.sliceDirect(runStartPa, runLen.toLong() shl 12, write = false) ?: return false
+                val seg = direct.sliceDirect(runStartPa, runLen.toLong() shl 12, write = write) ?: return false
                 if (!seg.isNative) return false
                 val baseAddr = seg.address()
                 for (k in 0 until runLen) {
@@ -1608,7 +1643,7 @@ internal class MaliV61VpuEngine(
 
         var va = startPage
         for (i in 0 until count) {
-            val seg = lookupMvePageSegment(mem, l1Base, va, write = false)
+            val seg = lookupMvePageSegment(mem, l1Base, va, write = write)
             if (seg == null || !seg.isNative) return 0
             ptrs[i] = seg.address()
             va += 4096L
@@ -1791,7 +1826,30 @@ internal class MaliV61VpuEngine(
                             continue
                         }
                         pendingTicks[lsid] = null
+                        val deferredDoorbell = lsidWords[lsid][LSID_OFF_IRQHOST / 4] != 0L
                         awaitAsyncEncode()
+                        if (deferredDoorbell) {
+                            lsidWords[lsid][LSID_OFF_IRQHOST / 4] = 0L
+                            val mem = dmaMemoryProvider()
+                            val mmuCtrl = lsidWords[lsid][LSID_OFF_MMU_CTRL / 4]
+                            val l1Base = if ((mmuCtrl and 3L) != 0L) (mmuCtrl and 0x3FFF_FFFCL) shl 10 else 0L
+                            if (mem is DirectGuestRamPort && l1Base != 0L && sessions[lsid].running && sessions[lsid].decoder == null) {
+                                val rings = drainLsidControlAndQueues(lsid, mem, l1Base)
+                                if (rings != null && !tryStartAsyncNativeH264(lsid, mem, l1Base, rings)) {
+                                    if (sessions[lsid].running && sessions[lsid].pendingFrames.isNotEmpty() && sessions[lsid].pendingBitstreams.isNotEmpty()) {
+                                        val probe = stageProbeProvider()
+                                        val stageTok = probe.enterStage(PipelineStage.VPU)
+                                        try {
+                                            encodePendingFrames(lsid, mem, l1Base, rings)
+                                        } finally {
+                                            probe.exitStage(PipelineStage.VPU, stageTok)
+                                        }
+                                    }
+                                }
+                            } else if (mem != null) {
+                                processLsidDoorbell(lsid, mem)
+                            }
+                        }
                         lsidWords[lsid][LSID_OFF_IRQVE / 4] = 1L
                         completionCount++
                         fired = true
@@ -1896,7 +1954,26 @@ internal class MaliV61VpuEngine(
                         }
                         LSID_OFF_IRQHOST -> {
                             if ((value and 1L) != 0L) {
-                                awaitAsyncEncode()
+                                val activeJob = asyncEncodeJob
+                                if (activeJob != null && asyncEncodeLsid == lsid) {
+                                    if (!activeJob.isDone) {
+                                        // Defer draining this doorbell until the in-flight async encode finishes so
+                                        // back-to-back buffer/control doorbells never stall the Owner thread in park().
+                                        lsidWords[lsid][reg / 4] = 1L
+                                        doorbellCount++
+                                        if (pendingTicks[lsid] == null) {
+                                            pendingTicks[lsid] = clockProvider() + ASYNC_ENCODE_POLL_TICKS
+                                        }
+                                        return
+                                    }
+                                    pendingTicks[lsid] = null
+                                    awaitAsyncEncode()
+                                    lsidWords[lsid][LSID_OFF_IRQVE / 4] = 1L
+                                    completionCount++
+                                    updateIrq()
+                                } else {
+                                    awaitAsyncEncode()
+                                }
                                 lsidWords[lsid][reg / 4] = 1L
                                 doorbellCount++
                                 val session = sessions[lsid]

@@ -44,6 +44,7 @@ object NativeIspSimdBridge {
     @Volatile private var demosaicMtHandle: MethodHandle? = null
     @Volatile private var mveSampleY0l2Handle: MethodHandle? = null
     @Volatile private var mveEncodeH264Y0l2Handle: MethodHandle? = null
+    @Volatile private var mvePackDecodedY0l2Handle: MethodHandle? = null
     @Volatile private var copyStrided2dHandle: MethodHandle? = null
     @Volatile private var simdLevelHandle: MethodHandle? = null
     @Volatile private var defaultThreadsHandle: MethodHandle? = null
@@ -201,6 +202,23 @@ object NativeIspSimdBridge {
                         critical,
                     )
                 }
+                val hMvePackDecodedY0l2 = lib.find("fuji_mve_pack_decoded_y0l2").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,  // yuv
+                            ValueLayout.JAVA_INT, // bit_depth
+                            ValueLayout.JAVA_INT, // width
+                            ValueLayout.JAVA_INT, // height
+                            ValueLayout.ADDRESS,  // dst_page_ptrs
+                            ValueLayout.JAVA_INT, // dst_page_count
+                            ValueLayout.JAVA_INT, // dst_va_base_off
+                            ValueLayout.JAVA_INT, // dst_stride
+                        ),
+                        critical,
+                    )
+                }
                 val resolvedLevel = (hLevel.invokeExact() as Int)
                 val resolvedThreads = (hThreads.invokeExact() as Int)
                 val namePtr = hBackend.invokeExact() as MemorySegment
@@ -221,6 +239,7 @@ object NativeIspSimdBridge {
                 backendNameHandle = hBackend
                 mveSampleY0l2Handle = hMveSampleY0l2
                 mveEncodeH264Y0l2Handle = hMveEncodeH264Y0l2
+                mvePackDecodedY0l2Handle = hMvePackDecodedY0l2
                 copyStrided2dHandle = hCopyStrided2d
                 demosaicMtHandle = hDemosaic
                 return !forceDisabled
@@ -440,6 +459,41 @@ object NativeIspSimdBridge {
             ) as Int
         } catch (_: Throwable) {
             -1
+        }
+    }
+
+    val isMvePackDecodedY0l2Available: Boolean
+        get() = !forceDisabled && mvePackDecodedY0l2Handle != null
+
+    /**
+     * Packs decoded planar YUV420 (8-bit or 10-bit LE) directly into 10-bit packed 2x2 Y0L2 tiles
+     * across translated 4 KiB MVE guest RAM pages in a single critical FFM call.
+     */
+    fun mvePackDecodedY0l2(
+        yuv: ByteArray,
+        bitDepth: Int,
+        width: Int,
+        height: Int,
+        dstPagePtrs: LongArray,
+        dstPageCount: Int,
+        dstVaBaseOff: Int,
+        dstStride: Int,
+    ): Boolean {
+        val h = mvePackDecodedY0l2Handle
+        if (forceDisabled || h == null) return false
+        return try {
+            (h.invokeExact(
+                MemorySegment.ofArray(yuv),
+                bitDepth,
+                width,
+                height,
+                MemorySegment.ofArray(dstPagePtrs),
+                dstPageCount,
+                dstVaBaseOff,
+                dstStride,
+            ) as Int) == 0
+        } catch (_: Throwable) {
+            false
         }
     }
 

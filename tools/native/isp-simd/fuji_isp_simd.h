@@ -361,6 +361,23 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
     int32_t height
 );
 
+/*
+ * Mali-V61 MVE decoded planar YUV420 (8-bit or 10-bit little-endian) -> 10-bit packed 2x2 Y0L2
+ * writer directly into translated 4 KiB guest RAM page pointers.
+ * 100% bit-exact match to MaliV61VpuEngine.writeDecodedSurface (format 0x121).
+ * Returns 0 on success, < 0 on invalid arguments or NULL page pointer.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_pack_decoded_y0l2(
+    const uint8_t* yuv,
+    int32_t bit_depth,
+    int32_t width,
+    int32_t height,
+    const uint64_t* dst_page_ptrs,
+    int32_t dst_page_count,
+    int32_t dst_va_base_off,
+    int32_t dst_stride
+);
+
 #ifdef __cplusplus
 }
 #endif

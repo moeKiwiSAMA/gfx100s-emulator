@@ -587,6 +587,84 @@ static int test_movie_pipeline_kernels(void) {
         printf("PASS: Phase 5 fuji_isp_copy_strided_2d (row copy + padding preservation)\n");
     }
 
+    /* Phase 6 fuji_mve_pack_decoded_y0l2 (8-bit + 10-bit, non-zero va_base_off, cross-page wrap & padding) */
+    {
+        const int32_t pw = 1920, ph = 1080;
+        const int32_t p_stride = pw * 4 + 128; /* strided with 128B row padding */
+        const int32_t va_off = 3968; /* forces cross-page boundary inside every row */
+        const int32_t tile_rows = ph / 2;
+        const size_t span = (size_t)(tile_rows - 1) * (size_t)p_stride + (size_t)(pw * 4);
+        const int32_t p_pages = (int32_t)(((size_t)va_off + span + 4095u) / 4096u);
+        uint8_t* arena = (uint8_t*)malloc((size_t)p_pages * 4096u);
+        uint8_t* ref_arena = (uint8_t*)malloc((size_t)p_pages * 4096u);
+        uint64_t* pptrs = (uint64_t*)malloc((size_t)p_pages * sizeof(uint64_t));
+        uint8_t* yuv8 = (uint8_t*)malloc((size_t)pw * (size_t)ph * 3u / 2u);
+        uint8_t* yuv10 = (uint8_t*)malloc((size_t)pw * (size_t)ph * 3u);
+        if (!arena || !ref_arena || !pptrs || !yuv8 || !yuv10) return 1;
+        /* Shuffle page order to guarantee scatter across non-contiguous physical pages works */
+        for (int32_t i = 0; i < p_pages; ++i) {
+            int32_t phys = p_pages - 1 - i;
+            pptrs[i] = (uint64_t)(uintptr_t)(arena + (size_t)phys * 4096u);
+        }
+        for (size_t i = 0; i < (size_t)pw * (size_t)ph * 3u / 2u; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            yuv8[i] = (uint8_t)(rng >> 24);
+            uint16_t s10 = (uint16_t)((rng >> 14) & 0x3FFu);
+            yuv10[i * 2u] = (uint8_t)(s10 & 0xFFu);
+            yuv10[i * 2u + 1u] = (uint8_t)((s10 >> 8) & 0x03u);
+        }
+        for (int bd_idx = 0; bd_idx < 2; ++bd_idx) {
+            const int32_t bd = (bd_idx == 0) ? 8 : 10;
+            const uint8_t* yuv_in = (bd == 8) ? yuv8 : yuv10;
+            memset(arena, 0x5A, (size_t)p_pages * 4096u);
+            memset(ref_arena, 0x5A, (size_t)p_pages * 4096u);
+            rc = fuji_mve_pack_decoded_y0l2(yuv_in, bd, pw, ph, pptrs, p_pages, va_off, p_stride);
+            if (rc != 0) {
+                fprintf(stderr, "FAIL: fuji_mve_pack_decoded_y0l2 bd=%d rc=%d\n", bd, rc);
+                return 1;
+            }
+            const size_t cb_base = (size_t)pw * (size_t)ph;
+            const size_t cr_base = cb_base + cb_base / 4u;
+            for (int32_t y = 0; y < ph; y += 2) {
+                for (int32_t x = 0; x < pw; x += 2) {
+                    size_t top = (size_t)y * (size_t)pw + (size_t)x;
+                    size_t bot = top + (size_t)pw;
+                    size_t ch = (size_t)(y / 2) * (size_t)(pw / 2) + (size_t)(x / 2);
+                    uint32_t s_yt0 = (bd == 8) ? ((uint32_t)yuv_in[top] << 2) : ((uint32_t)yuv_in[top * 2u] | (((uint32_t)yuv_in[top * 2u + 1u] & 3u) << 8));
+                    uint32_t s_yt1 = (bd == 8) ? ((uint32_t)yuv_in[top + 1u] << 2) : ((uint32_t)yuv_in[(top + 1u) * 2u] | (((uint32_t)yuv_in[(top + 1u) * 2u + 1u] & 3u) << 8));
+                    uint32_t s_yb0 = (bd == 8) ? ((uint32_t)yuv_in[bot] << 2) : ((uint32_t)yuv_in[bot * 2u] | (((uint32_t)yuv_in[bot * 2u + 1u] & 3u) << 8));
+                    uint32_t s_yb1 = (bd == 8) ? ((uint32_t)yuv_in[bot + 1u] << 2) : ((uint32_t)yuv_in[(bot + 1u) * 2u] | (((uint32_t)yuv_in[(bot + 1u) * 2u + 1u] & 3u) << 8));
+                    uint32_t s_cb  = (bd == 8) ? ((uint32_t)yuv_in[cb_base + ch] << 2) : ((uint32_t)yuv_in[(cb_base + ch) * 2u] | (((uint32_t)yuv_in[(cb_base + ch) * 2u + 1u] & 3u) << 8));
+                    uint32_t s_cr  = (bd == 8) ? ((uint32_t)yuv_in[cr_base + ch] << 2) : ((uint32_t)yuv_in[(cr_base + ch) * 2u] | (((uint32_t)yuv_in[(cr_base + ch) * 2u + 1u] & 3u) << 8));
+                    uint32_t w0 = s_yt0 | (s_cb << 10) | (s_yt1 << 20);
+                    uint32_t w1 = s_yb0 | (s_cr << 10) | (s_yb1 << 20);
+                    uint8_t tile[8];
+                    memcpy(tile, &w0, 4);
+                    memcpy(tile + 4, &w1, 4);
+                    size_t rel = (size_t)va_off + (size_t)(y / 2) * (size_t)p_stride + (size_t)(x / 2) * 8u;
+                    for (size_t b = 0; b < 8u; ++b) {
+                        size_t cur = rel + b;
+                        int32_t vp = (int32_t)(cur >> 12);
+                        int32_t po = (int32_t)(cur & 0xFFFu);
+                        int32_t phys = p_pages - 1 - vp;
+                        ref_arena[(size_t)phys * 4096u + (size_t)po] = tile[b];
+                    }
+                }
+            }
+            if (memcmp(arena, ref_arena, (size_t)p_pages * 4096u) != 0) {
+                fprintf(stderr, "FAIL: fuji_mve_pack_decoded_y0l2 bit-exact mismatch bd=%d\n", bd);
+                return 1;
+            }
+        }
+        double t0 = now_ms();
+        for (int it = 0; it < 30; ++it) {
+            fuji_mve_pack_decoded_y0l2(yuv8, 8, pw, ph, pptrs, p_pages, va_off, p_stride);
+        }
+        double ms8 = (now_ms() - t0) / 30.0;
+        printf("PASS: Phase 6 fuji_mve_pack_decoded_y0l2 (1080p 8-bit+10-bit reversed-pages + padding exact | 8-bit=%.3f ms/frame)\n", ms8);
+        free(arena); free(ref_arena); free(pptrs); free(yuv8); free(yuv10);
+    }
+
     free(unpacked); free(scaled_y0l2); free(bdst);
     free(src); free(dst); free(ref); free(fsrc); free(fdst); free(page_ptrs);
     free(mb_y); free(mb_cb); free(mb_cr); free(detail);

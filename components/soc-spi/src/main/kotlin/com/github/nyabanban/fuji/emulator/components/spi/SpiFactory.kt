@@ -311,9 +311,10 @@ class SpiFactory : ComponentFactory {
             private const val LENSCOM_AUX_GPIO_PORT = 10
             private const val LENSCOM_AUX_GPIO_PIN = 13
             private const val BISCOM_IDLE_POLL_INTERVAL = 50_000L
-            private const val BISCOM_ACTIVE_POLL_INTERVAL = 2_000L
+            private const val BISCOM_ACTIVE_POLL_INTERVAL = 4_096L
             private const val BISCOM_RELEASE_POLL_INTERVAL = 1_000L
             private const val BISCOM_FAST_POLL_COUNT = 6
+            private const val MIN_CONTINUOUS_SHIFT_WAKE_INTERVAL = 8_192L
             private fun nextFastPollInterval(remainingFastPolls: Int): Long = when {
                 remainingFastPolls >= 5 -> BISCOM_ACTIVE_POLL_INTERVAL
                 remainingFastPolls == 4 -> BISCOM_ACTIVE_POLL_INTERVAL * 2L
@@ -326,6 +327,7 @@ class SpiFactory : ComponentFactory {
             val resetState = ParsedSnapshot(0, 0, 0, 0, emptyList(), emptyList(), null, 0, emptyList())
         }
         private var pending: Shift?=null
+        private var pendingArmedAt = 0L
         private var biscomNextPollTick: Long? = null
         private var biscomIrqLine = 0
         private var biscomFastPolls = 0
@@ -343,7 +345,17 @@ class SpiFactory : ComponentFactory {
         private fun isLenscom() = clockIndex == 0 && peerPort == "mount.spi" && requestLimit > 0
         override fun nextDeadline():Long?=pending?.at
         override fun nextInterestedTick():Long {
-            val p = pending?.at ?: Long.MAX_VALUE
+            val rawP = pending?.at ?: Long.MAX_VALUE
+            // Shift completion never asserts an IRQ, and MMIO read()/write() drain due shifts lazily.
+            // When DMA mode is active (requestEnable == 3L on SPI0/SPI2), DmaFactory relies on exact
+            // shift completion wakeups to pump 4-byte bursts at full bus rate; for non-DMA polling
+            // controllers (SPI1/SPI4/SPI5 or requestEnable == 0L), floor wakeups to 8,192 ticks so
+            // short SPI byte transfers do not repeatedly cap Dynarmic execution batches.
+            val p = if (continuous && requestEnable == 0L && rawP != Long.MAX_VALUE) {
+                maxOf(rawP, pendingArmedAt + MIN_CONTINUOUS_SHIFT_WAKE_INTERVAL)
+            } else {
+                rawP
+            }
             val b = if (isBiscom()) (biscomNextPollTick ?: 0L) else Long.MAX_VALUE
             val l = if (isLenscom()) (lenscomNextPollTick ?: 0L) else Long.MAX_VALUE
             return minOf(p, b, l)
@@ -431,7 +443,7 @@ class SpiFactory : ComponentFactory {
         private fun deadline(now: Long): Long { require(now>=0); return Math.addExact(now,((control and 15)+1)*divider*(((control ushr 8) and 255)+1)) }
         private fun start(now: Long) {
             if(pending==null && enable and 2!=0L && tx.isNotEmpty()) {
-                val at=deadline(now);pending=Shift(at,tx.removeFirst(),((control and 15)+1).toInt())
+                val at=deadline(now);pendingArmedAt=now;pending=Shift(at,tx.removeFirst(),((control and 15)+1).toInt())
             }
         }
         private fun drainDueShifts(tick: Long) {
@@ -792,6 +804,7 @@ class SpiFactory : ComponentFactory {
             rx.clear()
             rx.addAll(parsed.rxWords)
             pending = parsed.pendingShift
+            pendingArmedAt = parsed.pendingShift?.at ?: 0L
             eventCount = parsed.eventCount
             events.restore(parsed.eventEntries)
             panel?.resetCursor()

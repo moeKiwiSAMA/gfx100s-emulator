@@ -5183,3 +5183,165 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
     }
     return 0;
 }
+
+#if FUJI_X86_64
+FUJI_AVX2_TARGET
+static void pack_decoded_y0l2_row_8bit_avx2(
+    const uint8_t* y_top,
+    const uint8_t* y_bot,
+    const uint8_t* cb_row,
+    const uint8_t* cr_row,
+    int32_t half_w,
+    uint8_t* out_row
+) {
+    const __m128i mask16 = _mm_set1_epi32(0xFFFF);
+    int32_t p = 0;
+    for (; p + 4 <= half_w; p += 4) {
+        __m128i yt8  = _mm_loadl_epi64((const __m128i*)(y_top + (size_t)p * 2u));
+        __m128i yb8  = _mm_loadl_epi64((const __m128i*)(y_bot + (size_t)p * 2u));
+        __m128i cb4  = _mm_cvtsi32_si128((int)load_u32_le(cb_row + p));
+        __m128i cr4  = _mm_cvtsi32_si128((int)load_u32_le(cr_row + p));
+
+        __m128i yt16 = _mm_cvtepu8_epi16(yt8);
+        __m128i yb16 = _mm_cvtepu8_epi16(yb8);
+        __m128i y0t  = _mm_and_si128(yt16, mask16);
+        __m128i y1t  = _mm_srli_epi32(yt16, 16);
+        __m128i y0b  = _mm_and_si128(yb16, mask16);
+        __m128i y1b  = _mm_srli_epi32(yb16, 16);
+        __m128i cb32 = _mm_cvtepu8_epi32(cb4);
+        __m128i cr32 = _mm_cvtepu8_epi32(cr4);
+
+        __m128i w0 = _mm_or_si128(
+            _mm_slli_epi32(y0t, 2),
+            _mm_or_si128(_mm_slli_epi32(cb32, 12), _mm_slli_epi32(y1t, 22))
+        );
+        __m128i w1 = _mm_or_si128(
+            _mm_slli_epi32(y0b, 2),
+            _mm_or_si128(_mm_slli_epi32(cr32, 12), _mm_slli_epi32(y1b, 22))
+        );
+
+        _mm_storeu_si128((__m128i*)(out_row + (size_t)p * 8u),       _mm_unpacklo_epi32(w0, w1));
+        _mm_storeu_si128((__m128i*)(out_row + (size_t)p * 8u + 16u), _mm_unpackhi_epi32(w0, w1));
+    }
+    for (; p < half_w; ++p) {
+        const size_t x = (size_t)p * 2u;
+        uint32_t w0 = ((uint32_t)y_top[x] << 2) | ((uint32_t)cb_row[p] << 12) | ((uint32_t)y_top[x + 1u] << 22);
+        uint32_t w1 = ((uint32_t)y_bot[x] << 2) | ((uint32_t)cr_row[p] << 12) | ((uint32_t)y_bot[x + 1u] << 22);
+        store_u32_le(out_row + (size_t)p * 8u, w0);
+        store_u32_le(out_row + (size_t)p * 8u + 4u, w1);
+    }
+}
+#endif
+
+static inline uint32_t read_planar_sample10(const uint8_t* yuv, size_t idx) {
+    const size_t off = idx * 2u;
+    return (uint32_t)yuv[off] | (((uint32_t)yuv[off + 1u] & 3u) << 8);
+}
+
+static inline void scatter_mve_row_to_pages(
+    const uint64_t* dst_page_ptrs,
+    int64_t row_rel_va,
+    const uint8_t* row_buf,
+    int32_t row_bytes
+) {
+    int32_t remaining = row_bytes;
+    int32_t src_off = 0;
+    int64_t rel = row_rel_va;
+    while (remaining > 0) {
+        int32_t page_idx = (int32_t)(rel >> 12);
+        int32_t page_off = (int32_t)(rel & 0xFFFLL);
+        int32_t chunk = 4096 - page_off;
+        if (chunk > remaining) chunk = remaining;
+        uint8_t* page_ptr = (uint8_t*)(uintptr_t)dst_page_ptrs[page_idx];
+        memcpy(page_ptr + page_off, row_buf + src_off, (size_t)chunk);
+        src_off += chunk;
+        rel += (int64_t)chunk;
+        remaining -= chunk;
+    }
+}
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_pack_decoded_y0l2(
+    const uint8_t* yuv,
+    int32_t bit_depth,
+    int32_t width,
+    int32_t height,
+    const uint64_t* dst_page_ptrs,
+    int32_t dst_page_count,
+    int32_t dst_va_base_off,
+    int32_t dst_stride
+) {
+    if (!yuv || !dst_page_ptrs || width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0) return -1;
+    if (bit_depth != 8 && bit_depth != 10) return -2;
+    const int32_t row_bytes = width * 4;
+    if (dst_stride < row_bytes || dst_page_count <= 0 || dst_va_base_off < 0 || dst_va_base_off >= 4096) return -3;
+
+    const int32_t tile_rows = height >> 1;
+    const int64_t span = (int64_t)(tile_rows - 1) * (int64_t)dst_stride + (int64_t)row_bytes;
+    const int64_t req_pages = ((int64_t)dst_va_base_off + span + 4095LL) >> 12;
+    if (req_pages <= 0 || req_pages > (int64_t)dst_page_count) return -4;
+
+    for (int32_t i = 0; i < (int32_t)req_pages; ++i) {
+        if (dst_page_ptrs[i] == 0u) return -5;
+    }
+
+    uint8_t stack_row[16384];
+    uint8_t* row_buf = (row_bytes <= (int32_t)sizeof(stack_row))
+        ? stack_row
+        : (uint8_t*)malloc((size_t)row_bytes);
+    if (!row_buf) return -6;
+
+    const size_t chroma_base = (size_t)width * (size_t)height;
+    const size_t cr_base = chroma_base + (chroma_base >> 2);
+    const int32_t half_w = width >> 1;
+    const int use_avx2 = (get_simd_level() >= FUJI_ISP_SIMD_AVX2);
+
+    if (bit_depth == 8) {
+        for (int32_t ty = 0; ty < tile_rows; ++ty) {
+            const uint8_t* y_top = yuv + (size_t)(ty * 2) * (size_t)width;
+            const uint8_t* y_bot = y_top + (size_t)width;
+            const uint8_t* cb_row = yuv + chroma_base + (size_t)ty * (size_t)half_w;
+            const uint8_t* cr_row = yuv + cr_base + (size_t)ty * (size_t)half_w;
+#if FUJI_X86_64
+            if (use_avx2) {
+                pack_decoded_y0l2_row_8bit_avx2(y_top, y_bot, cb_row, cr_row, half_w, row_buf);
+            } else
+#endif
+            {
+                (void)use_avx2;
+                for (int32_t p = 0; p < half_w; ++p) {
+                    const size_t x = (size_t)p * 2u;
+                    uint32_t w0 = ((uint32_t)y_top[x] << 2) | ((uint32_t)cb_row[p] << 12) | ((uint32_t)y_top[x + 1u] << 22);
+                    uint32_t w1 = ((uint32_t)y_bot[x] << 2) | ((uint32_t)cr_row[p] << 12) | ((uint32_t)y_bot[x + 1u] << 22);
+                    store_u32_le(row_buf + (size_t)p * 8u, w0);
+                    store_u32_le(row_buf + (size_t)p * 8u + 4u, w1);
+                }
+            }
+            const int64_t row_rel_va = (int64_t)dst_va_base_off + (int64_t)ty * (int64_t)dst_stride;
+            scatter_mve_row_to_pages(dst_page_ptrs, row_rel_va, row_buf, row_bytes);
+        }
+    } else {
+        for (int32_t ty = 0; ty < tile_rows; ++ty) {
+            const size_t top_base = (size_t)(ty * 2) * (size_t)width;
+            const size_t bot_base = top_base + (size_t)width;
+            const size_t ch_row_base = (size_t)ty * (size_t)half_w;
+            for (int32_t p = 0; p < half_w; ++p) {
+                const size_t top = top_base + (size_t)p * 2u;
+                const size_t bot = bot_base + (size_t)p * 2u;
+                const size_t ch  = ch_row_base + (size_t)p;
+                uint32_t w0 = read_planar_sample10(yuv, top)
+                    | (read_planar_sample10(yuv, chroma_base + ch) << 10)
+                    | (read_planar_sample10(yuv, top + 1u) << 20);
+                uint32_t w1 = read_planar_sample10(yuv, bot)
+                    | (read_planar_sample10(yuv, cr_base + ch) << 10)
+                    | (read_planar_sample10(yuv, bot + 1u) << 20);
+                store_u32_le(row_buf + (size_t)p * 8u, w0);
+                store_u32_le(row_buf + (size_t)p * 8u + 4u, w1);
+            }
+            const int64_t row_rel_va = (int64_t)dst_va_base_off + (int64_t)ty * (int64_t)dst_stride;
+            scatter_mve_row_to_pages(dst_page_ptrs, row_rel_va, row_buf, row_bytes);
+        }
+    }
+
+    if (row_buf != stack_row) free(row_buf);
+    return 0;
+}

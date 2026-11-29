@@ -1,6 +1,5 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
-import com.github.nyabanban.fuji.emulator.api.ArgbFrameBuffer
 import com.github.nyabanban.fuji.emulator.api.ComponentContext
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DisplayPort
@@ -15,8 +14,6 @@ import java.lang.invoke.MethodHandles
 import java.lang.invoke.VarHandle
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
 import kotlin.math.roundToInt
 
 internal class LcdcFirstScanout(
@@ -61,9 +58,6 @@ internal class LcdcFirstScanout(
         const val OSD0_FWUP_WHITE_BGCOLOR = 0x200803fcL
         private val geometryOffsets = intArrayOf(0x50, 0x54, 0x58, 0x5c)
         private val INT_LE_HANDLE: VarHandle = MethodHandles.byteArrayViewVarHandle(IntArray::class.java, ByteOrder.LITTLE_ENDIAN)
-        private val ASYNC_COMPOSITE_EXECUTOR = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "fuji-lcdc-composite").apply { isDaemon = true }
-        }
 
         internal fun classifyOsd0Mode(reg030: Long): String = when (reg030) {
             0L -> "off"
@@ -273,36 +267,8 @@ internal class LcdcFirstScanout(
     private val picturePostProcessor = LcdcPicturePostProcessor()
     private var directArgbPreSink: ((width: Int, height: Int, writer: (MemorySegment) -> Unit) -> Boolean)? = null
     private var mirrorDirectSinkToDisplayPort: Boolean = true
-    @Volatile
-    private var asyncCompositeJob: Future<*>? = null
-    private var asyncPixels = IntArray(0)
-    private var asyncOsdBuf = ByteArray(0)
-    private var asyncPic0Buf = ByteArray(0)
-    private var asyncPic1Buf = ByteArray(0)
-    private var asyncSourceRows = IntArray(0)
-    private var asyncSourceCols = IntArray(0)
-    private val asyncCfg = IntArray(20)
-    private val asyncColorMatrix = IntArray(9)
-    private var hookedFrameBuffer: ArgbFrameBuffer? = null
-
-    internal fun awaitPendingComposite() {
-        val job = asyncCompositeJob ?: return
-        try {
-            job.get()
-        } catch (_: Throwable) {
-            // Worker errors fall back gracefully on next frame.
-        }
-        if (asyncCompositeJob === job) {
-            asyncCompositeJob = null
-        }
-    }
 
     internal fun close() {
-        awaitPendingComposite()
-        hookedFrameBuffer?.let { fb ->
-            fb.beforeCopyHook = null
-            hookedFrameBuffer = null
-        }
     }
 
     internal fun attachEvfPeer(peer: LcdcFirstScanout?) {
@@ -324,7 +290,6 @@ internal class LcdcFirstScanout(
 
     internal fun blankToBlack(reason: String) {
         if (!outputActive && blankReason == reason) return
-        awaitPendingComposite()
         val port = display()
         pixels.fill(BLANK_BLACK_ARGB)
         port.presentArgb(pixels, targetWidth, targetHeight)
@@ -404,7 +369,6 @@ internal class LcdcFirstScanout(
                 writeCounts[0x004 / 4] > 0L && (words[0x004 / 4] and 1L) != 0L &&
                 cursor.publishedFrames > 0
             ) {
-                awaitPendingComposite()
                 val main = display()
                 pixels.fill(BLANK_BLACK_ARGB)
                 main.presentArgb(pixels, targetWidth, targetHeight)
@@ -460,7 +424,6 @@ internal class LcdcFirstScanout(
                     val isStockPreInit = !strictActiveOutputGate && cursor.publishedFrames == 0 && osdCtrl == OSD0_CHROMA_KEY_CONTROL
                     val isStockMutedBlank = !strictActiveOutputGate && cursor.publishedFrames > 0 && osdCtrl == OSD0_CHROMA_KEY_CONTROL
                     if (!isStockPreInit) {
-                        awaitPendingComposite()
                         val main = display()
                         pixels.fill(if (isStockMutedBlank) BLANK_BLACK_ARGB else BLANK_GRAY_ARGB)
                         main.presentArgb(pixels, targetWidth, targetHeight)
@@ -474,7 +437,6 @@ internal class LcdcFirstScanout(
                 } else {
                     blankReason = "planes-disabled"
                     if (cursor.publishedFrames > 0) {
-                        awaitPendingComposite()
                         val main = display()
                         pixels.fill(BLANK_BLACK_ARGB)
                         main.presentArgb(pixels, targetWidth, targetHeight)
@@ -496,7 +458,6 @@ internal class LcdcFirstScanout(
             val osdEnabled = osd0Bit && (!enforceGate || activeOutputGate) && osdCtrl != 0L && !osdBlanked && osdAddr != 0L
             if (!osdEnabled && !anyPicEnabled) {
                 if (continuous && cursor.publishedFrames > 0) {
-                    awaitPendingComposite()
                     val main = display()
                     pixels.fill(BLANK_BLACK_ARGB)
                     main.presentArgb(pixels, targetWidth, targetHeight)
@@ -961,150 +922,59 @@ internal class LcdcFirstScanout(
             }
         }
         if (!presentedViaDirectSink || mirrorDirectSinkToDisplayPort) {
-            if (continuous && !hasWindows && anyDirectPlane && main is ArgbFrameBuffer && NativeRenderBridge.isAvailable) {
-                awaitPendingComposite()
-                if (hookedFrameBuffer !== main) {
-                    hookedFrameBuffer?.beforeCopyHook = null
-                    main.beforeCopyHook = ::awaitPendingComposite
-                    hookedFrameBuffer = main
-                }
-                val osdSegAsync: MemorySegment = when {
-                    osdDirectSeg != null -> {
-                        val len = osdByteCount.toInt()
-                        if (asyncOsdBuf.size < len) asyncOsdBuf = ByteArray(len)
-                        MemorySegment.copy(osdDirectSeg, ValueLayout.JAVA_BYTE, 0L, asyncOsdBuf, 0, len)
-                        MemorySegment.ofArray(asyncOsdBuf)
-                    }
-                    osdPayload != null -> {
-                        val len = osdPayload.remaining()
-                        if (asyncOsdBuf.size < len) asyncOsdBuf = ByteArray(len)
-                        System.arraycopy(osdPayload.array(), osdPayload.arrayOffset(), asyncOsdBuf, 0, len)
-                        MemorySegment.ofArray(asyncOsdBuf)
-                    }
-                    else -> MemorySegment.NULL
-                }
-                val pic0SegAsync: MemorySegment = when {
-                    pic0DirectSeg != null -> {
-                        val len = pic0ByteCount.toInt()
-                        if (asyncPic0Buf.size < len) asyncPic0Buf = ByteArray(len)
-                        MemorySegment.copy(pic0DirectSeg, ValueLayout.JAVA_BYTE, 0L, asyncPic0Buf, 0, len)
-                        MemorySegment.ofArray(asyncPic0Buf)
-                    }
-                    pic0Bytes != null -> {
-                        val len = pic0ByteCount.toInt()
-                        if (asyncPic0Buf.size < len) asyncPic0Buf = ByteArray(len)
-                        System.arraycopy(pic0Bytes, 0, asyncPic0Buf, 0, len)
-                        MemorySegment.ofArray(asyncPic0Buf)
-                    }
-                    else -> MemorySegment.NULL
-                }
-                val pic1SegAsync: MemorySegment = when {
-                    pic1DirectSeg != null -> {
-                        val len = pic1ByteCount.toInt()
-                        if (asyncPic1Buf.size < len) asyncPic1Buf = ByteArray(len)
-                        MemorySegment.copy(pic1DirectSeg, ValueLayout.JAVA_BYTE, 0L, asyncPic1Buf, 0, len)
-                        MemorySegment.ofArray(asyncPic1Buf)
-                    }
-                    pic1Bytes != null -> {
-                        val len = (pic1Height - 1) * pic1StrideBytes + pic1Width * 2
-                        if (asyncPic1Buf.size < len) asyncPic1Buf = ByteArray(len)
-                        System.arraycopy(pic1Bytes, 0, asyncPic1Buf, 0, len)
-                        MemorySegment.ofArray(asyncPic1Buf)
-                    }
-                    else -> MemorySegment.NULL
-                }
+            var compositedDirect = false
+            if (anyDirectPlane) {
+                val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                val osdBaseOff = if (osdDirectSeg != null) 0 else (osdPayload?.arrayOffset() ?: 0)
                 val cfg = populateCompositeCfg(
-                    0, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
+                    osdBaseOff, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
                     pic0X, pic0Y, pic0Width, pic0Height, pic0StrideBytes,
                     pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
                     pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
                 )
-                cfg.copyInto(asyncCfg)
-                if (activeMatrix != null) activeMatrix.copyInto(asyncColorMatrix)
-                if (asyncSourceRows.size != sourceRows.size) asyncSourceRows = IntArray(sourceRows.size)
-                if (asyncSourceCols.size != sourceCols.size) asyncSourceCols = IntArray(sourceCols.size)
-                sourceRows.copyInto(asyncSourceRows)
-                sourceCols.copyInto(asyncSourceCols)
-                val pixelCount = targetWidth * targetHeight
-                if (asyncPixels.size != pixelCount) asyncPixels = IntArray(pixelCount)
-                val tw = targetWidth
-                val th = targetHeight
-                val outBuf = asyncPixels
-                val rows = asyncSourceRows
-                val cols = asyncSourceCols
-                val mat = if (activeMatrix != null) asyncColorMatrix else null
-                val cfgCopy = asyncCfg
-                asyncCompositeJob = ASYNC_COMPOSITE_EXECUTOR.submit {
-                    if (NativeRenderBridge.compositePlanesWithMatrixDirect(
-                            osdSegment = osdSegAsync,
-                            pic0Segment = pic0SegAsync,
-                            pic1Segment = pic1SegAsync,
-                            sourceRows = rows,
-                            sourceCols = cols,
-                            colorMatrixQ10 = mat,
-                            cfg = cfgCopy,
-                            output = outBuf,
-                        )
-                    ) {
-                        main.presentArgb(outBuf, tw, th)
-                    }
-                }
-            } else {
-                awaitPendingComposite()
-                var compositedDirect = false
-                if (anyDirectPlane) {
-                    val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                    val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                    val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                    val osdBaseOff = if (osdDirectSeg != null) 0 else (osdPayload?.arrayOffset() ?: 0)
-                    val cfg = populateCompositeCfg(
-                        osdBaseOff, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
-                        pic0X, pic0Y, pic0Width, pic0Height, pic0StrideBytes,
-                        pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
-                        pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
-                    )
-                    compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
-                        osdSegment = osdSeg,
-                        pic0Segment = pic0Seg,
-                        pic1Segment = pic1Seg,
-                        sourceRows = sourceRows,
-                        sourceCols = sourceCols,
-                        colorMatrixQ10 = activeMatrix,
-                        cfg = cfg,
-                        output = pixels,
-                    )
-                }
-                if (!compositedDirect) {
-                    materializeDirectPlanesForScalarFallback()
-                    compositePlanesAndMatrix(
-                        osdPayload = osdPayload,
-                        osdStrideBytes = effectiveOsdStrideBytes,
-                        canvasWidth = canvasWidth,
-                        canvasHeight = canvasHeight,
-                        pic0Bytes = pic0Bytes,
-                        pic0X = pic0X,
-                        pic0Y = pic0Y,
-                        pic0Width = pic0Width,
-                        pic0Height = pic0Height,
-                        pic0StrideBytes = pic0StrideBytes,
-                        pic1Bytes = pic1Bytes,
-                        pic1X = pic1X,
-                        pic1Y = pic1Y,
-                        pic1Width = pic1Width,
-                        pic1Height = pic1Height,
-                        pic1StrideBytes = pic1StrideBytes,
-                        pic1Alpha = pic1Alpha,
-                        opaqueOsdBackdrop = opaqueOsdBackdrop,
-                        backdropArgb = backdropArgb,
-                        colorMatrixQ10 = activeMatrix,
-                        matrixMode = matrixMode,
-                        output = pixels,
-                        allowNative = true,
-                    )
-                }
-                if (hasWindows) paintWindows(java.nio.IntBuffer.wrap(pixels))
-                main.presentArgb(pixels, targetWidth, targetHeight)
+                compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
+                    osdSegment = osdSeg,
+                    pic0Segment = pic0Seg,
+                    pic1Segment = pic1Seg,
+                    sourceRows = sourceRows,
+                    sourceCols = sourceCols,
+                    colorMatrixQ10 = activeMatrix,
+                    cfg = cfg,
+                    output = pixels,
+                )
             }
+            if (!compositedDirect) {
+                materializeDirectPlanesForScalarFallback()
+                compositePlanesAndMatrix(
+                    osdPayload = osdPayload,
+                    osdStrideBytes = effectiveOsdStrideBytes,
+                    canvasWidth = canvasWidth,
+                    canvasHeight = canvasHeight,
+                    pic0Bytes = pic0Bytes,
+                    pic0X = pic0X,
+                    pic0Y = pic0Y,
+                    pic0Width = pic0Width,
+                    pic0Height = pic0Height,
+                    pic0StrideBytes = pic0StrideBytes,
+                    pic1Bytes = pic1Bytes,
+                    pic1X = pic1X,
+                    pic1Y = pic1Y,
+                    pic1Width = pic1Width,
+                    pic1Height = pic1Height,
+                    pic1StrideBytes = pic1StrideBytes,
+                    pic1Alpha = pic1Alpha,
+                    opaqueOsdBackdrop = opaqueOsdBackdrop,
+                    backdropArgb = backdropArgb,
+                    colorMatrixQ10 = activeMatrix,
+                    matrixMode = matrixMode,
+                    output = pixels,
+                    allowNative = true,
+                )
+            }
+            if (hasWindows) paintWindows(java.nio.IntBuffer.wrap(pixels))
+            main.presentArgb(pixels, targetWidth, targetHeight)
         }
         outputActive = true
         blankReason = null
@@ -1807,7 +1677,6 @@ internal class LcdcFirstScanout(
     }
 
     private fun publish(address: Long) {
-        awaitPendingComposite()
         require(validAddress(address)) { "LCD payload outside aligned physical RAM address space" }
         val main = display()
         val memory = requireNotNull(context.ports.find("cpu.memory", DmaMemory::class.java)) { "LCD scanout requires cpu.memory" }
@@ -1871,7 +1740,6 @@ internal class LcdcFirstScanout(
     }
 
     fun snapshot(): Map<String, Any?> {
-        awaitPendingComposite()
         return buildMap<String, Any?> {
             put("upper", cursor.upper)
             put("publishedAddress", cursor.publishedAddress)
@@ -1904,7 +1772,6 @@ internal class LcdcFirstScanout(
     }
 
     fun restore(saved: Cursor) {
-        awaitPendingComposite()
         cursor = saved
         outputActive = saved.publishedFrames > 0
         blankReason = null

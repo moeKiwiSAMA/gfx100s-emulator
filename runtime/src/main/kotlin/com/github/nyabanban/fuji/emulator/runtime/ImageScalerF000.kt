@@ -7,8 +7,6 @@ import com.github.nyabanban.fuji.emulator.api.FacePreviewScalerPort
 import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
 import java.util.Arrays
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
 
 /**
  * Explicit behavioral discovery support for the 0xFFF7F000 live-view video scaler/resizer bank
@@ -41,80 +39,6 @@ internal class ImageScalerF000 private constructor(
     private var destinationScratch = ByteBuffer.allocate(0)
     private var sourceColumn = IntArray(0)
     private var horizontalWeight = DoubleArray(0)
-    private var asyncFaceJob: Future<Boolean>? = null
-    private var asyncFaceDstAddr: Long = 0L
-    private var asyncFaceDstSpan: Long = 0L
-    private var asyncFaceMem: DirectGuestRamPort? = null
-
-    private fun awaitAsyncFaceJob(): Boolean {
-        val job = asyncFaceJob ?: return false
-        val mem = asyncFaceMem
-        val dstAddr = asyncFaceDstAddr
-        val dstSpan = asyncFaceDstSpan
-        asyncFaceJob = null
-        asyncFaceMem = null
-        asyncFaceDstAddr = 0L
-        asyncFaceDstSpan = 0L
-        val ok = try {
-            job.get()
-        } catch (_: Throwable) {
-            false
-        }
-        if (ok) {
-            mem?.notifyDirectWrite(dstAddr, dstSpan)
-        }
-        return ok
-    }
-
-    private fun tryStartAsyncFaceScale(dmaMemory: DmaMemory?) {
-        awaitAsyncFaceJob()
-        if (!NativeRuntimeSimdBridge.isScaleFacePreviewAvailable) return
-        val directMem = dmaMemory as? DirectGuestRamPort ?: return
-        val srcAddr = sourceAddress
-        val dstAddr = destinationAddress
-        val srcStrideBytes = (registerValues[F0C8_SLOT] and 0x3ffffL).toInt()
-        val dstStrideBytes = (registerValues[F0D4_SLOT] and 0x3ffffL).toInt()
-        if (srcAddr == 0L || dstAddr == 0L || srcStrideBytes == 0 || dstStrideBytes == 0) return
-        if ((registerValues[F008_SLOT] and 0x11L) != 0L) return
-        val srcW = ((registerValues[F00C_SLOT] and 0x3fffL) + 1L).toInt()
-        val srcH = (((registerValues[F00C_SLOT] ushr 16) and 0x3fffL) + 1L).toInt()
-        val cropX = (registerValues[F010_SLOT] and 0x3fffL).toInt()
-        val cropY = ((registerValues[F010_SLOT] ushr 16) and 0x3fffL).toInt()
-        val hDecim = ((registerValues[F01C_SLOT] ushr 16) and 3L).toInt()
-        val vDecim = ((registerValues[F020_SLOT] ushr 16) and 3L).toInt()
-        val cropWDecim = ((registerValues[F014_SLOT] and 0x3fffL) + 1L).toInt()
-        val cropHDecim = (((registerValues[F014_SLOT] ushr 16) and 0x3fffL) + 1L).toInt()
-        val useF014Crop = f014Written || registerValues[F014_SLOT] != 0L
-        val cropW = if (useF014Crop) minOf(srcW - cropX, cropWDecim shl hDecim) else (srcW - cropX)
-        val cropH = if (useF014Crop) minOf(srcH - cropY, cropHDecim shl vDecim) else (srcH - cropY)
-        val dstW = ((registerValues[F018_SLOT] and 0x3fffL) + 1L).toInt()
-        val dstH = (((registerValues[F018_SLOT] ushr 16) and 0x3fffL) + 1L).toInt()
-        if (srcW != 1024 || srcH != 576 || cropX != 0 || cropY != 0 || cropW != 1024 || cropH != 576 ||
-            dstW != 640 || dstH != 360 || hDecim != 0 || vDecim != 0 || dstStrideBytes != 1280 ||
-            srcStrideBytes < 2048
-        ) {
-            return
-        }
-        val lastRowBytes = minOf(srcStrideBytes.toLong(), 2048L)
-        val srcSpan = 575L * srcStrideBytes + lastRowBytes
-        val dstSpan = 359L * 1280L + 1280L
-        if (srcAddr > AXI_LIMIT - srcSpan || dstAddr > AXI_LIMIT - dstSpan) return
-        if (!(srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr)) return
-        val directSrc = try {
-            dmaMemory.check(srcAddr, srcSpan, false)
-            dmaMemory.check(dstAddr, dstSpan, true)
-            directMem.sliceDirect(srcAddr, srcSpan, write = false)
-        } catch (_: RuntimeException) {
-            return
-        } ?: return
-        val directDst = directMem.sliceDirect(dstAddr, dstSpan, write = true) ?: return
-        asyncFaceMem = directMem
-        asyncFaceDstAddr = dstAddr
-        asyncFaceDstSpan = dstSpan
-        asyncFaceJob = ASYNC_FACE_EXECUTOR.submit<Boolean> {
-            NativeRuntimeSimdBridge.scaleFacePreviewDirect(directSrc, srcStrideBytes, directDst, yyuv422Out = true)
-        }
-    }
 
     private val sourceAddress: Long
         get() = ((registerValues[F0C0_SLOT] and 3L) shl 32) or (registerValues[C4_SLOT] and 0xffff_ffffL)
@@ -130,7 +54,7 @@ internal class ImageScalerF000 private constructor(
         value: Long,
         tick: Long = 0L,
         onAckIrq133: (() -> Unit)? = null,
-        dmaMemory: DmaMemory? = null,
+        @Suppress("UNUSED_PARAMETER") dmaMemory: DmaMemory? = null,
     ): Triple<Long, Long, Long>? {
         val rel = address - BASE
         if (rel < 0L || rel >= SIZE.toLong() || (rel and 3L) != 0L) return null
@@ -145,7 +69,6 @@ internal class ImageScalerF000 private constructor(
             if (profile == IRQ133_PROFILE) {
                 when {
                     address == 0xfff7f000L && value == 0L -> {
-                        awaitAsyncFaceJob()
                         pendingCompletionTick = null
                         if (irqAsserted) {
                             irqAsserted = false
@@ -166,7 +89,6 @@ internal class ImageScalerF000 private constructor(
                         registerValues[slot] = value
                         if ((value and 1L) != 0L && (sourceAddress != 0L || destinationAddress != 0L)) {
                             pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
-                            tryStartAsyncFaceScale(dmaMemory)
                         }
                     }
                     address == 0xfff7f014L -> {
@@ -213,9 +135,7 @@ internal class ImageScalerF000 private constructor(
         val due = pendingCompletionTick ?: return
         if (tick < due) return
         pendingCompletionTick = null
-        if (!awaitAsyncFaceJob()) {
-            performPixelDma(dmaMemory, skipUnmappedDma, scaler)
-        }
+        performPixelDma(dmaMemory, skipUnmappedDma, scaler)
         irqAsserted = true
         registerValues[F004_SLOT] = registerValues[F004_SLOT] and 1L.inv()
         assertIrq133()
@@ -577,7 +497,6 @@ internal class ImageScalerF000 private constructor(
     }
 
     fun snapshot(): Map<String, Any?> {
-        awaitAsyncFaceJob()
         val savedRegisters = linkedMapOf<String, Long>()
         for (i in REGISTER_ADDRESSES.indices) {
             if (registerValues[i] != 0L) {
@@ -602,9 +521,6 @@ internal class ImageScalerF000 private constructor(
     companion object {
         private const val AXI_LIMIT = 1L shl 34
         private val LOGGER = LoggerFactory.getLogger(ImageScalerF000::class.java)
-        private val ASYNC_FACE_EXECUTOR = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "fuji-scaler-f000").apply { isDaemon = true }
-        }
         const val KEY = "imageScalerF000"
         const val PROFILE = "fff7f000-reset-idle-v1"
         const val IRQ133_PROFILE = "fff7f000-irq133-completion-v1"

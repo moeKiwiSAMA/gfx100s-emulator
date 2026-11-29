@@ -239,4 +239,85 @@ class SocIspDirectRamFastpathTest {
             }
         }
     }
+
+    @Test
+    fun mvePackDecodedY0l2MatchesScalarBitExactFor8BitAnd10Bit() {
+        if (!NativeIspSimdBridge.isMvePackDecodedY0l2Available) return
+        val width = 320
+        val height = 180
+        val stride = width * 4 + 96
+        val tileRows = height / 2
+        val vaBaseOff = 3968 // forces cross-page boundary inside every row
+        val span = (tileRows - 1L) * stride.toLong() + (width * 4).toLong()
+        val pageCount = ((vaBaseOff.toLong() + span + 4095L) ushr 12).toInt()
+        val arenaBytes = pageCount.toLong() * 4096L
+
+        val chromaBase = width * height
+        val crBase = chromaBase + chromaBase / 4
+        val samples = chromaBase + chromaBase / 2
+        val yuv8 = ByteArray(samples) { i -> ((i * 73 + 19) and 0xFF).toByte() }
+        val yuv10 = ByteArray(samples * 2)
+        for (i in 0 until samples) {
+            val s10 = (i * 137 + 41) and 0x3FF
+            yuv10[i * 2] = (s10 and 0xFF).toByte()
+            yuv10[i * 2 + 1] = ((s10 ushr 8) and 0x03).toByte()
+        }
+
+        Arena.ofConfined().use { arena ->
+            val nativeBuf = arena.allocate(arenaBytes, 4096L)
+            val pagePtrs = LongArray(pageCount) { vp ->
+                val physPage = pageCount - 1 - vp // reverse physical page mapping
+                nativeBuf.address() + physPage.toLong() * 4096L
+            }
+            for (bitDepth in intArrayOf(8, 10)) {
+                val yuv = if (bitDepth == 8) yuv8 else yuv10
+                val expected = ByteArray(arenaBytes.toInt()) { 0x5A.toByte() }
+                nativeBuf.fill(0x5A.toByte())
+
+                assertTrue(
+                    NativeIspSimdBridge.mvePackDecodedY0l2(
+                        yuv = yuv,
+                        bitDepth = bitDepth,
+                        width = width,
+                        height = height,
+                        dstPagePtrs = pagePtrs,
+                        dstPageCount = pageCount,
+                        dstVaBaseOff = vaBaseOff,
+                        dstStride = stride,
+                    ),
+                    "Native mvePackDecodedY0l2 failed for bitDepth=$bitDepth",
+                )
+
+                fun sample10(idx: Int): Int = if (bitDepth == 8) {
+                    (yuv[idx].toInt() and 0xFF) shl 2
+                } else {
+                    (yuv[idx * 2].toInt() and 0xFF) or ((yuv[idx * 2 + 1].toInt() and 3) shl 8)
+                }
+                val tileBytes = ByteArray(8)
+                val tileBb = ByteBuffer.wrap(tileBytes).order(ByteOrder.LITTLE_ENDIAN)
+                for (y in 0 until height step 2) {
+                    for (x in 0 until width step 2) {
+                        val top = y * width + x
+                        val bot = top + width
+                        val ch = (y / 2) * (width / 2) + (x / 2)
+                        val w0 = sample10(top) or (sample10(chromaBase + ch) shl 10) or (sample10(top + 1) shl 20)
+                        val w1 = sample10(bot) or (sample10(crBase + ch) shl 10) or (sample10(bot + 1) shl 20)
+                        tileBb.clear()
+                        tileBb.putInt(w0).putInt(w1)
+                        val rel = vaBaseOff + (y / 2) * stride + (x / 2) * 8
+                        for (b in 0 until 8) {
+                            val cur = rel + b
+                            val vp = cur ushr 12
+                            val po = cur and 0xFFF
+                            val phys = pageCount - 1 - vp
+                            expected[phys * 4096 + po] = tileBytes[b]
+                        }
+                    }
+                }
+                val actual = ByteArray(arenaBytes.toInt())
+                MemorySegment.copy(nativeBuf, ValueLayout.JAVA_BYTE, 0L, actual, 0, actual.size)
+                assertContentEquals(expected, actual, "mvePackDecodedY0l2 mismatch for bitDepth=$bitDepth")
+            }
+        }
+    }
 }

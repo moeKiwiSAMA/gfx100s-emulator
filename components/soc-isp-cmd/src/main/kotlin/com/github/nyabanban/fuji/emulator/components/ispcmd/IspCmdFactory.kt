@@ -154,13 +154,28 @@ class IspCmdFactory : ComponentFactory {
         private val C000_WRITABLE = BooleanArray(C000_SIZE).apply {
             for (run in C000_WORD_RUNS) if (run.write) for (off in run.first..run.last step 4) this[off] = true
         }
-        // Offset 0 has stop-acknowledgement side effects on read; mirror up to 64 side-effect-free readable slots.
-        private val C000_MIRROR_OFFSETS: IntArray = (4 until C000_SIZE step 4)
+        // Offset 0 has stop-acknowledgement side effects on read; split the 80 side-effect-free
+        // readable slots across two 64-slot native mirror windows (low: 0x004..0x190, high: 0x194..0x200)
+        // so 100% of side-effect-free readable offsets on 0xFFF6C000 bypass JVM MMIO exits.
+        private val C000_ALL_MIRROR_OFFSETS: IntArray = (4 until C000_SIZE step 4)
             .filter { C000_READABLE[it] }
+            .toIntArray()
+        private val C000_MIRROR_LOW_OFFSETS: IntArray = C000_ALL_MIRROR_OFFSETS
             .take(MmioMirrorWindowSpec.MAX_SLOTS)
             .toIntArray()
-        private val C000_MIRROR_SLOT_LUT: IntArray = IntArray(C000_SIZE ushr 2) { -1 }.also { lut ->
-            for (i in C000_MIRROR_OFFSETS.indices) lut[C000_MIRROR_OFFSETS[i] ushr 2] = i
+        private val C000_MIRROR_HIGH_BASE: Int = if (C000_ALL_MIRROR_OFFSETS.size > MmioMirrorWindowSpec.MAX_SLOTS) {
+            C000_ALL_MIRROR_OFFSETS[MmioMirrorWindowSpec.MAX_SLOTS]
+        } else {
+            C000_SIZE
+        }
+        private val C000_MIRROR_HIGH_OFFSETS: IntArray = C000_ALL_MIRROR_OFFSETS
+            .drop(MmioMirrorWindowSpec.MAX_SLOTS)
+            .toIntArray()
+        private val C000_MIRROR_LOW_SLOT_LUT: IntArray = IntArray(C000_SIZE ushr 2) { -1 }.also { lut ->
+            for (i in C000_MIRROR_LOW_OFFSETS.indices) lut[C000_MIRROR_LOW_OFFSETS[i] ushr 2] = i
+        }
+        private val C000_MIRROR_HIGH_SLOT_LUT: IntArray = IntArray(C000_SIZE ushr 2) { -1 }.also { lut ->
+            for (i in C000_MIRROR_HIGH_OFFSETS.indices) lut[C000_MIRROR_HIGH_OFFSETS[i] ushr 2] = i
         }
 
         private fun readWord(bytes: ByteArray, offset: Int): Long =
@@ -205,7 +220,8 @@ class IspCmdFactory : ComponentFactory {
         context: ComponentContext,
         config: Map<String, Any>,
     ) : ScalarComponent("soc-isp-cmd", context, config), StatefulComponent, NativeMmioMirrorPort {
-        private var c000Mirror: MmioMirrorHandle? = null
+        private var c000MirrorLow: MmioMirrorHandle? = null
+        private var c000MirrorHigh: MmioMirrorHandle? = null
         private var c20cMirror: MmioMirrorHandle? = null
         private val configBankMirrors = arrayOfNulls<MmioMirrorHandle>(6)
 
@@ -218,18 +234,29 @@ class IspCmdFactory : ComponentFactory {
         }
 
         private fun syncC000MirrorSlot(off: Int) {
-            val h = c000Mirror ?: return
             val w = off ushr 2
-            if (w in C000_MIRROR_SLOT_LUT.indices) {
-                val slot = C000_MIRROR_SLOT_LUT[w]
-                if (slot >= 0) h.writeSlot(slot, c000ReadableWord(off).toInt())
+            if (w !in C000_MIRROR_LOW_SLOT_LUT.indices) return
+            val lowSlot = C000_MIRROR_LOW_SLOT_LUT[w]
+            if (lowSlot >= 0) {
+                c000MirrorLow?.writeSlot(lowSlot, c000ReadableWord(off).toInt())
+                return
+            }
+            val highSlot = C000_MIRROR_HIGH_SLOT_LUT[w]
+            if (highSlot >= 0) {
+                c000MirrorHigh?.writeSlot(highSlot, c000ReadableWord(off).toInt())
             }
         }
 
         private fun syncAllMirrors() {
-            c000Mirror?.let { h ->
-                for (i in C000_MIRROR_OFFSETS.indices) {
-                    h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_OFFSETS[i]).toInt())
+            c000MirrorLow?.let { h ->
+                for (i in C000_MIRROR_LOW_OFFSETS.indices) {
+                    h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_LOW_OFFSETS[i]).toInt())
+                }
+                h.setValidMask(h.allSlotsMask)
+            }
+            c000MirrorHigh?.let { h ->
+                for (i in C000_MIRROR_HIGH_OFFSETS.indices) {
+                    h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_HIGH_OFFSETS[i]).toInt())
                 }
                 h.setValidMask(h.allSlotsMask)
             }
@@ -248,7 +275,26 @@ class IspCmdFactory : ComponentFactory {
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
             if (!active) return emptyList()
             return buildList {
-                add(MmioMirrorWindowSpec(PORT_C000, C000_SIZE.toLong(), C000_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }))
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = PORT_C000,
+                        windowSize = C000_MIRROR_HIGH_BASE.toLong(),
+                        slots = C000_MIRROR_LOW_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) },
+                        addressOffset = 0L,
+                    ),
+                )
+                if (C000_MIRROR_HIGH_OFFSETS.isNotEmpty()) {
+                    add(
+                        MmioMirrorWindowSpec(
+                            portName = PORT_C000,
+                            windowSize = (C000_SIZE - C000_MIRROR_HIGH_BASE).toLong(),
+                            slots = C000_MIRROR_HIGH_OFFSETS.map {
+                                MmioMirrorSlotSpec((it - C000_MIRROR_HIGH_BASE).toLong(), 4)
+                            },
+                            addressOffset = C000_MIRROR_HIGH_BASE.toLong(),
+                        ),
+                    )
+                }
                 add(MmioMirrorWindowSpec(PORT_C20C, C20C_SIZE.toLong(), (0 until 5).map { MmioMirrorSlotSpec(it * 4L, 4) }))
                 for (bank in 0 until 6) {
                     val wordCount = (CONFIG_BANK_SIZES[bank] / 4L).toInt()
@@ -268,7 +314,11 @@ class IspCmdFactory : ComponentFactory {
         override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
             when (portName) {
                 PORT_C000 -> {
-                    c000Mirror = handle
+                    if (handle.spec.addressOffset == 0L) {
+                        c000MirrorLow = handle
+                    } else if (handle.spec.addressOffset == C000_MIRROR_HIGH_BASE.toLong()) {
+                        c000MirrorHigh = handle
+                    }
                     syncAllMirrors()
                 }
                 PORT_C20C -> {
@@ -286,8 +336,10 @@ class IspCmdFactory : ComponentFactory {
         }
 
         override fun detachMmioMirrors() {
-            c000Mirror?.invalidateAll()
-            c000Mirror = null
+            c000MirrorLow?.invalidateAll()
+            c000MirrorLow = null
+            c000MirrorHigh?.invalidateAll()
+            c000MirrorHigh = null
             c20cMirror?.invalidateAll()
             c20cMirror = null
             for (b in 0 until 6) {
