@@ -44,6 +44,7 @@ object NativeIspSimdBridge {
     @Volatile private var demosaicMtHandle: MethodHandle? = null
     @Volatile private var mveSampleY0l2Handle: MethodHandle? = null
     @Volatile private var mveEncodeH264Y0l2Handle: MethodHandle? = null
+    @Volatile private var copyStrided2dHandle: MethodHandle? = null
     @Volatile private var simdLevelHandle: MethodHandle? = null
     @Volatile private var defaultThreadsHandle: MethodHandle? = null
     @Volatile private var backendNameHandle: MethodHandle? = null
@@ -186,6 +187,20 @@ object NativeIspSimdBridge {
                         critical,
                     )
                 }
+                val hCopyStrided2d = lib.find("fuji_isp_copy_strided_2d").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,  // src
+                            ValueLayout.ADDRESS,  // dst
+                            ValueLayout.JAVA_INT, // row_bytes
+                            ValueLayout.JAVA_INT, // stride
+                            ValueLayout.JAVA_INT, // height
+                        ),
+                        critical,
+                    )
+                }
                 val resolvedLevel = (hLevel.invokeExact() as Int)
                 val resolvedThreads = (hThreads.invokeExact() as Int)
                 val namePtr = hBackend.invokeExact() as MemorySegment
@@ -206,6 +221,7 @@ object NativeIspSimdBridge {
                 backendNameHandle = hBackend
                 mveSampleY0l2Handle = hMveSampleY0l2
                 mveEncodeH264Y0l2Handle = hMveEncodeH264Y0l2
+                copyStrided2dHandle = hCopyStrided2d
                 demosaicMtHandle = hDemosaic
                 return !forceDisabled
             } catch (t: Throwable) {
@@ -424,6 +440,28 @@ object NativeIspSimdBridge {
             ) as Int
         } catch (_: Throwable) {
             -1
+        }
+    }
+
+    /**
+     * Copies [height] rows of [rowBytes] at [stride] byte pitch from heap [src] into direct native
+     * [dst] in a single critical FFM call while preserving dst padding bytes `[rowBytes .. stride)`.
+     */
+    fun copyStrided2dDirect(
+        src: ByteArray,
+        dst: MemorySegment,
+        rowBytes: Int,
+        stride: Int,
+        height: Int,
+    ): Boolean {
+        val h = copyStrided2dHandle
+        if (forceDisabled || h == null || !dst.isNative || height <= 0 || rowBytes <= 0 || stride < rowBytes) return false
+        val totalSpan = (height - 1).toLong() * stride.toLong() + rowBytes.toLong()
+        if (src.size.toLong() < totalSpan || dst.byteSize() < totalSpan) return false
+        return try {
+            (h.invokeExact(MemorySegment.ofArray(src), dst, rowBytes, stride, height) as Int) == 0
+        } catch (_: Throwable) {
+            false
         }
     }
 }

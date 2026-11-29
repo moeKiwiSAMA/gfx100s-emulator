@@ -556,6 +556,37 @@ static int test_movie_pipeline_kernels(void) {
     }
     printf("PASS: Phase 4 playback/RESZ kernels (Y0L2 unpack 1:1+scaled + YYUV422 bilinear/decim/nearest)\n");
 
+    /* Phase 5 strided 2D copy preserving dst padding bytes */
+    {
+        uint8_t csrc[4 * 24];
+        uint8_t cdst[4 * 24];
+        memset(csrc, 0xAA, sizeof(csrc));
+        memset(cdst, 0x55, sizeof(cdst));
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 16; ++c) csrc[r * 24 + c] = (uint8_t)(r * 16 + c);
+        }
+        rc = fuji_isp_copy_strided_2d(csrc, cdst, 16, 24, 4);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL: fuji_isp_copy_strided_2d rc=%d\n", rc);
+            return 1;
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                if (cdst[r * 24 + c] != (uint8_t)(r * 16 + c)) {
+                    fprintf(stderr, "FAIL: copy_strided_2d data mismatch at (%d,%d)\n", r, c);
+                    return 1;
+                }
+            }
+            for (int c = 16; c < 24; ++c) {
+                if (cdst[r * 24 + c] != 0x55) {
+                    fprintf(stderr, "FAIL: copy_strided_2d clobbered padding at (%d,%d)=0x%02x\n", r, c, cdst[r * 24 + c]);
+                    return 1;
+                }
+            }
+        }
+        printf("PASS: Phase 5 fuji_isp_copy_strided_2d (row copy + padding preservation)\n");
+    }
+
     free(unpacked); free(scaled_y0l2); free(bdst);
     free(src); free(dst); free(ref); free(fsrc); free(fdst); free(page_ptrs);
     free(mb_y); free(mb_cb); free(mb_cr); free(detail);

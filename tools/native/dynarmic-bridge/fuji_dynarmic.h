@@ -377,6 +377,12 @@ FUJI_DYN_EXPORT int32_t  fuji_dyn_register_mmio_mirror(FujiDynEngine* engine, ui
 FUJI_DYN_EXPORT int32_t  fuji_dyn_unregister_mmio_mirror(FujiDynEngine* engine, uint32_t phys_base);
 FUJI_DYN_EXPORT void     fuji_dyn_clear_mmio_mirrors(FujiDynEngine* engine);
 
+/* ---- Non-Timer Peripheral Deadline Coordination (ABI v1 backward-compatible extension) ---- */
+/* Updates timer_irq_shadow->next_other_deadline and halts the in-flight cluster epoch ONLY if
+ * next_other_deadline falls inside the current epoch's virtual-tick bound (returns 1 if halted,
+ * 0 if deferred cleanly to the next in-C++ cluster loop iteration with zero JVM exit). */
+FUJI_DYN_EXPORT int32_t  fuji_dyn_notify_other_deadline(FujiDynEngine* engine, uint64_t next_other_deadline);
+
 #ifdef __cplusplus
 }
 #endif

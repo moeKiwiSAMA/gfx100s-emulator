@@ -1572,14 +1572,24 @@ class FirmwareSession(
                         dynShadow.onMmioWrite(dyn, physicalAddress, size)
                         if (dyn.isRunning) {
                             val coreIdx = currentCoreIndex()
+                            var alreadyHaltedByDeadline = false
                             val deadlineShortened = if (fastInlineTimerActive) {
                                 tickedShortenedDeadline || if (router.isScheduleDirty()) {
                                     val otherSched = router.nextScheduledTickExcluding(dynShadow.timerDevice)
                                     val earlierOther = dynShadow.updateNextOtherDeadline(otherSched)
-                                    val otherShort = otherSched != Long.MAX_VALUE && (
-                                        otherSched <= virtualTick ||
-                                            (earlierOther && otherSched < fastRunEndTick)
-                                        )
+                                    val otherShort = if (otherSched == Long.MAX_VALUE) {
+                                        false
+                                    } else if (fastClusterBatchActive && dyn.supportsNotifyOtherDeadline()) {
+                                        if (otherSched <= virtualTick || (earlierOther && otherSched < fastRunEndTick)) {
+                                            val halted = dyn.notifyOtherDeadline(otherSched)
+                                            alreadyHaltedByDeadline = halted
+                                            halted
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        otherSched <= virtualTick || (earlierOther && otherSched < fastRunEndTick)
+                                    }
                                     val immediateTimer = if (!otherShort && dynShadow.isTimerAddress(physicalAddress)) {
                                         val t = dynShadow.timerDevice?.nextInterestedTick() ?: Long.MAX_VALUE
                                         t <= virtualTick
@@ -1625,7 +1635,9 @@ class FirmwareSession(
                                     telemetry.sliceDeadlineShortenedCount += 1L
                                     telemetry.recordSliceHaltMmioPage(physicalAddress)
                                 }
-                                dyn.haltRun()
+                                if (!alreadyHaltedByDeadline || irqUnmasked || otherCoreWoken || powerHoldDeasserted) {
+                                    dyn.haltRun()
+                                }
                             }
                         }
                     } catch (error: Throwable) {

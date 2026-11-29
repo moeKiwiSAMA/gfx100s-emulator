@@ -228,6 +228,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final MethodHandle setVtickDividerFn;
     private final MethodHandle setSmpHostThreadsFn, getSmpHostThreadsFn;
     private final MethodHandle registerMmioMirrorFn, unregisterMmioMirrorFn, clearMmioMirrorsFn;
+    private final MethodHandle notifyOtherDeadlineFn;
     private final MethodHandle getMmioStatsFn, resetMmioStatsFn;
     private final MethodHandle mapRam64Fn, unmapRam64Fn, memRead64Fn, memWrite64Fn, translate64Fn;
     private final boolean nativeMmioFastpathsSupported;
@@ -240,6 +241,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final boolean vtickDividerSupported;
     private final boolean smpHostThreadsSupported;
     private final boolean mmioMirrorsSupported;
+    private final boolean notifyOtherDeadlineSupported;
     private final boolean highPhysRamSupported;
     private final long fastmemBase;
     private final boolean fastmemDualView;
@@ -380,6 +382,7 @@ public final class Dynarmic implements ArmCpuBackend {
             registerMmioMirrorFn = bindLeafOptional("fuji_dyn_register_mmio_mirror", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS));
             unregisterMmioMirrorFn = bindLeafOptional("fuji_dyn_unregister_mmio_mirror", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
             clearMmioMirrorsFn = bindLeafOptional("fuji_dyn_clear_mmio_mirrors", FunctionDescriptor.ofVoid(ADDRESS));
+            notifyOtherDeadlineFn = bindLeafOptional("fuji_dyn_notify_other_deadline", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
             getMmioStatsFn = bindLeafOptional("fuji_dyn_get_mmio_stats", FunctionDescriptor.ofVoid(ADDRESS, ADDRESS));
             resetMmioStatsFn = bindLeafOptional("fuji_dyn_reset_mmio_stats", FunctionDescriptor.ofVoid(ADDRESS));
             mapRam64Fn = bindOptional("fuji_dyn_map_ram64", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_INT));
@@ -399,6 +402,7 @@ public final class Dynarmic implements ArmCpuBackend {
             vtickDividerSupported = setVtickDividerFn != null;
             smpHostThreadsSupported = setSmpHostThreadsFn != null && getSmpHostThreadsFn != null;
             mmioMirrorsSupported = registerMmioMirrorFn != null && unregisterMmioMirrorFn != null && clearMmioMirrorsFn != null;
+            notifyOtherDeadlineSupported = notifyOtherDeadlineFn != null;
             highPhysRamSupported = mapRam64Fn != null && unmapRam64Fn != null
                 && memRead64Fn != null && memWrite64Fn != null && translate64Fn != null;
             // V1 fuji_dyn_run_cluster_fast re-applied stale batch-entry irq_pending_mask across quanta;
@@ -1719,6 +1723,28 @@ public final class Dynarmic implements ArmCpuBackend {
     public void haltRun() {
         try {
             haltRun.invokeExact(engine);
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    public boolean supportsNotifyOtherDeadline() {
+        return notifyOtherDeadlineSupported;
+    }
+
+    /**
+     * Updates timer_irq_shadow->next_other_deadline and halts the in-flight cluster epoch ONLY if
+     * nextOtherDeadline falls inside the current epoch's virtual-tick bound.
+     *
+     * @return true if the in-flight run was halted; false if deferred cleanly inside C++
+     */
+    public boolean notifyOtherDeadline(long nextOtherDeadline) {
+        if (!notifyOtherDeadlineSupported) {
+            haltRun();
+            return true;
+        }
+        try {
+            return ((int) notifyOtherDeadlineFn.invokeExact(engine, nextOtherDeadline)) != 0;
         } catch (Throwable e) {
             throw failure(e);
         }

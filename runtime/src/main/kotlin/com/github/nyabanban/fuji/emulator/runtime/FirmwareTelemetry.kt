@@ -76,17 +76,18 @@ class FirmwareTelemetry(
 
         fun stopReasonName(reason: Int): String = when (reason) {
             0 -> "QUANTUM"
-            1 -> "MMIO_HALT"
-            2 -> "WFI"
-            3 -> "WFE"
-            4 -> "SEV"
+            1 -> "WFI"
+            2 -> "WFE"
+            3 -> "SEV"
+            4 -> "MMIO_HALT"
             5 -> "SVC"
-            6 -> "UNDEF"
-            7 -> "PREFETCH_ABORT"
-            8 -> "DATA_ABORT"
-            9 -> "HALT"
-            10 -> "IRQ_PREEMPT"
-            11 -> "ALL_WAIT"
+            6 -> "IRQ"
+            7 -> "DATA_ABORT"
+            8 -> "PREFETCH_ABORT"
+            9 -> "UNDEF"
+            10 -> "HALT"
+            11 -> "TRACEPOINT"
+            12 -> "ALL_WAITING"
             else -> "STOP_$reason"
         }
     }

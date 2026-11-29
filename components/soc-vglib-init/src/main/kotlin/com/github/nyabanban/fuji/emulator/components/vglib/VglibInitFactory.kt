@@ -229,6 +229,11 @@ class VglibInitFactory:ComponentFactory {
             }
         }
         override fun start() { irq?.bind(); phase?.bind(); lcdc0Irqs?.bind(); scanout?.bind(); evfScanout?.bind(); fillIrq?.bind() }
+        override fun close() {
+            scanout?.close()
+            evfScanout?.close()
+            super<ScalarComponent>.close()
+        }
         override fun interruptRoutes() = listOfNotNull(
             lcdc0Irqs?.let { InterruptRoute(Lcdc0ContinuousIrqs.SINK, Lcdc0ContinuousIrqs.LINE_0..Lcdc0ContinuousIrqs.LINE_1) },
             phase?.let { InterruptRoute(LcdcIrq117.SINK, LcdcIrq117.LINE..LcdcIrq117.LINE) },

@@ -348,6 +348,19 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422(
     int32_t threads
 );
 
+/*
+ * Strided 2D row copy preserving padding bytes [row_bytes .. stride) in dst.
+ * Replaces height per-row JVM MemorySegment.copy calls in LiveViewDmaEngine.writeStrided2D.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t row_bytes,
+    int32_t stride,
+    int32_t height
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -855,8 +855,9 @@ class DiscoveryBus(
                 after = next
             }
             DiscoveryStrategy.IMAGE_SCALER_F000 -> {
-                val (sample, prior, next) = checkNotNull(scalerF000).access(address, write, value, context.tick(), ackScalerF000Irq133)
-                    ?: refuse(DiscoveryJournal.PROHIBITED)
+                val (sample, prior, next) = checkNotNull(scalerF000).access(
+                    address, write, value, context.tick(), ackScalerF000Irq133, context.dmaMemory(),
+                ) ?: refuse(DiscoveryJournal.PROHIBITED)
                 before = prior
                 result = sample
                 after = next

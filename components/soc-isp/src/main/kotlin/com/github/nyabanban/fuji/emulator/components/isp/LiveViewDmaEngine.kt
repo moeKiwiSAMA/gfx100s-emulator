@@ -872,7 +872,7 @@ internal class LiveViewDmaEngine {
             if (directDst != null) {
                 if (stride == rowBytes) {
                     MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
-                } else {
+                } else if (!NativeIspSimdBridge.copyStrided2dDirect(bytes, directDst, rowBytes, stride, height)) {
                     for (row in 0 until height) {
                         val offset = row * stride
                         MemorySegment.copy(bytes, offset, directDst, ValueLayout.JAVA_BYTE, offset.toLong(), rowBytes)

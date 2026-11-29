@@ -165,6 +165,24 @@ class SocIspFactory : ComponentFactory {
         private const val POLL_READY_WORD = 0x10000L
         private const val IRQ106_VALID_MASK = 0x3ffL
 
+        private val CORE_MIRROR_OFFSETS: IntArray = (
+            (0x000..0x0ec step 4).toList() + listOf(0x124, 0x128, 0x12c, 0x2e8)
+            ).toIntArray()
+        private val BANK_50000_MIRROR_OFFSETS: IntArray =
+            IspCoreOffsets.BANK_50000_READ_OFFSETS.sorted().toIntArray()
+        private val BANK_6E000_MIRROR_OFFSETS: IntArray = IspCoreOffsets.BANK_6E000_OFFSETS
+
+        private fun buildMirrorSlotLut(offsets: IntArray): IntArray {
+            val maxWord = (offsets.maxOrNull() ?: 0) ushr 2
+            return IntArray(maxWord + 1) { -1 }.also { lut ->
+                for (i in offsets.indices) lut[offsets[i] ushr 2] = i
+            }
+        }
+
+        private val CORE_MIRROR_SLOT_LUT: IntArray = buildMirrorSlotLut(CORE_MIRROR_OFFSETS)
+        private val BANK_50000_MIRROR_SLOT_LUT: IntArray = buildMirrorSlotLut(BANK_50000_MIRROR_OFFSETS)
+        private val BANK_6E000_MIRROR_SLOT_LUT: IntArray = buildMirrorSlotLut(BANK_6E000_MIRROR_OFFSETS)
+
         val ALL_MMIO_PORTS: List<String> = listOf(
             PORT_CORE,
             PORT_BANK_50000,
@@ -345,7 +363,118 @@ class SocIspFactory : ComponentFactory {
     class IspController(
         context: ComponentContext,
         config: Map<String, Any>,
-    ) : ScalarComponent(COMPONENT_ID, context, mapOf("autoFrameIrqs" to false, "slvsEcSilicon" to false) + config), StatefulComponent {
+    ) : ScalarComponent(COMPONENT_ID, context, mapOf("autoFrameIrqs" to false, "slvsEcSilicon" to false) + config), StatefulComponent, NativeMmioMirrorPort {
+        private var coreMirror: MmioMirrorHandle? = null
+        private var bank50000Mirror: MmioMirrorHandle? = null
+        private var bank6e000Mirror: MmioMirrorHandle? = null
+
+        private fun coreReadableWord(off: Int): Long {
+            val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.CORE_70000_WORD_LUT, off)
+            if (idx < 0) return 0L
+            return when (off) {
+                0x000 -> coreWords[idx] or 1L
+                0x00c -> irq106Mask
+                0x2e8 -> POLL_READY_WORD
+                else -> coreWords[idx]
+            }
+        }
+
+        private fun syncCoreMirrorSlot(off: Int) {
+            val h = coreMirror ?: return
+            val w = off ushr 2
+            if (w in CORE_MIRROR_SLOT_LUT.indices) {
+                val slot = CORE_MIRROR_SLOT_LUT[w]
+                if (slot >= 0) h.writeSlot(slot, coreReadableWord(off).toInt())
+            }
+        }
+
+        private fun syncBank50000MirrorSlot(off: Int) {
+            val h = bank50000Mirror ?: return
+            val w = off ushr 2
+            if (w in BANK_50000_MIRROR_SLOT_LUT.indices) {
+                val slot = BANK_50000_MIRROR_SLOT_LUT[w]
+                if (slot >= 0) {
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
+                    val v = if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
+                    h.writeSlot(slot, v.toInt())
+                }
+            }
+        }
+
+        private fun syncBank6e000MirrorSlot(off: Int) {
+            val h = bank6e000Mirror ?: return
+            val w = off ushr 2
+            if (w in BANK_6E000_MIRROR_SLOT_LUT.indices) {
+                val slot = BANK_6E000_MIRROR_SLOT_LUT[w]
+                if (slot >= 0) {
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
+                    val v = if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
+                    h.writeSlot(slot, v.toInt())
+                }
+            }
+        }
+
+        private fun syncAllMirrors() {
+            coreMirror?.let { h ->
+                for (i in CORE_MIRROR_OFFSETS.indices) {
+                    h.writeSlotRaw(i, coreReadableWord(CORE_MIRROR_OFFSETS[i]).toInt())
+                }
+                h.setValidMask(h.allSlotsMask)
+            }
+            bank50000Mirror?.let { h ->
+                for (i in BANK_50000_MIRROR_OFFSETS.indices) {
+                    val off = BANK_50000_MIRROR_OFFSETS[i]
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
+                    val v = if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
+                    h.writeSlotRaw(i, v.toInt())
+                }
+                h.setValidMask(h.allSlotsMask)
+            }
+            bank6e000Mirror?.let { h ->
+                for (i in BANK_6E000_MIRROR_OFFSETS.indices) {
+                    val off = BANK_6E000_MIRROR_OFFSETS[i]
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
+                    val v = if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
+                    h.writeSlotRaw(i, v.toInt())
+                }
+                h.setValidMask(h.allSlotsMask)
+            }
+        }
+
+        override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
+            if (!active) return emptyList()
+            return listOf(
+                MmioMirrorWindowSpec(PORT_CORE, CORE_SIZE, CORE_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }),
+                MmioMirrorWindowSpec(PORT_BANK_50000, BANK_50000_SIZE, BANK_50000_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }),
+                MmioMirrorWindowSpec(PORT_BANK_6E000, BANK_6E000_SIZE, BANK_6E000_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }),
+            )
+        }
+
+        override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+            when (portName) {
+                PORT_CORE -> {
+                    coreMirror = handle
+                    syncAllMirrors()
+                }
+                PORT_BANK_50000 -> {
+                    bank50000Mirror = handle
+                    syncAllMirrors()
+                }
+                PORT_BANK_6E000 -> {
+                    bank6e000Mirror = handle
+                    syncAllMirrors()
+                }
+            }
+        }
+
+        override fun detachMmioMirrors() {
+            coreMirror?.invalidateAll()
+            coreMirror = null
+            bank50000Mirror?.invalidateAll()
+            bank50000Mirror = null
+            bank6e000Mirror?.invalidateAll()
+            bank6e000Mirror = null
+        }
         private var started = false
         private var closed = false
         private val profile = config.getValue("profile") as String
@@ -596,6 +725,7 @@ class SocIspFactory : ComponentFactory {
                         }
                         else -> coreWords[idx] = value
                     }
+                    syncCoreMirrorSlot(off)
                 }
             })
 
@@ -619,6 +749,7 @@ class SocIspFactory : ComponentFactory {
                     val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
                     if (idx < 0) error("$PORT_BANK_50000 unmodeled offset 0x${off.toString(16)}")
                     bank50000Words[idx] = value
+                    syncBank50000MirrorSlot(off)
                 }
             })
 
@@ -952,6 +1083,8 @@ class SocIspFactory : ComponentFactory {
                     val idx6c = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x06c)
                     bank6e000Words[idx40] = bank6e000Words[idx40] and 1L.inv()
                     bank6e000Words[idx6c] = bank6e000Words[idx6c] or 1L
+                    syncBank6e000MirrorSlot(0x040)
+                    syncBank6e000MirrorSlot(0x06c)
                     bank6e000Completions++
                     lastBank6e000Tick = tick
                     // DAT section4 0x011e337c..0x011e3410 & 0x011e3e54: GIC IRQ 105 (lid 0x53) is rising-edge triggered.
@@ -1049,6 +1182,7 @@ class SocIspFactory : ComponentFactory {
                         }
                         else -> bank6e000Words[idx] = value
                     }
+                    syncBank6e000MirrorSlot(off)
                 }
             })
 
@@ -1937,7 +2071,10 @@ class SocIspFactory : ComponentFactory {
                             val enabledBits = en004 or en008
                             val baseMask = if (enabledSink.lineEnabled(IRQ_108)) 0x41L else 0x01L
                             val mask = if (enabledBits != 0L) enabledBits else baseMask
-                            coupled.pulseWithDevice(IRQ_106, 2) { irq106Mask = mask }
+                            coupled.pulseWithDevice(IRQ_106, 2) {
+                                irq106Mask = mask
+                                syncCoreMirrorSlot(0x00c)
+                            }
                         }
                     }
                 }
@@ -1977,6 +2114,7 @@ class SocIspFactory : ComponentFactory {
                     coupled.pulseWithDevice(IRQ_106, 2) {
                         if (extendedResultSurface) liveStatsEngine?.publishCompletedFrame(coreWords)
                         irq106Mask = statusMask
+                        syncCoreMirrorSlot(0x00c)
                     }
                 }
                 IRQ_296 -> {
@@ -2066,6 +2204,7 @@ class SocIspFactory : ComponentFactory {
                 pdafEngine?.clearIrqOnClose()
                 companionEngines?.clearIrqsOnClose()
             }
+            detachMmioMirrors()
             closed = true
         }
 
@@ -2465,6 +2604,7 @@ class SocIspFactory : ComponentFactory {
                     pdafEngine?.syncIrqLine()
                     companionEngines?.syncIrqLines()
                 }
+                syncAllMirrors()
             } catch (failure: Throwable) {
                 values = previousValues
                 throw failure

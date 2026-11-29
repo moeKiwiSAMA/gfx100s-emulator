@@ -5162,3 +5162,24 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422(
     if (x_samples && x_samples != stack_x) free(x_samples);
     return 0;
 }
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t row_bytes,
+    int32_t stride,
+    int32_t height
+) {
+    if (!src || !dst || row_bytes <= 0 || stride < row_bytes || height <= 0) return -1;
+    if (stride == row_bytes) {
+        memcpy(dst, src, (size_t)height * (size_t)row_bytes);
+        return 0;
+    }
+    const size_t rb = (size_t)row_bytes;
+    const size_t st = (size_t)stride;
+    for (int32_t row = 0; row < height; ++row) {
+        const size_t off = (size_t)row * st;
+        memcpy(dst + off, src + off, rb);
+    }
+    return 0;
+}

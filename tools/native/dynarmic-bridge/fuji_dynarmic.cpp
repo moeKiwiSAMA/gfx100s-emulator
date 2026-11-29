@@ -1274,6 +1274,7 @@ struct FujiDynEngine {
     std::atomic<bool> mt_epoch_active{false};
     std::atomic<bool> mt_epoch_stop_requested{false};
     std::atomic<uint32_t> mt_halt_core{0xFFFFFFFFu};
+    std::atomic<uint64_t> active_epoch_end_vtick{std::numeric_limits<uint64_t>::max()};
 
     struct MtMmioRequest {
         std::atomic<uint32_t> state{0u}; /* 0=idle, 1=pending, 2=done */
@@ -5181,6 +5182,21 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
     return 0;
 }
 
+FUJI_DYN_EXPORT int32_t fuji_dyn_notify_other_deadline(FujiDynEngine* engine, uint64_t next_other_deadline) {
+    if (!engine) return 0;
+    if (engine->timer_irq_shadow) {
+        engine->timer_irq_shadow->next_other_deadline = next_other_deadline;
+    }
+    if (next_other_deadline == std::numeric_limits<uint64_t>::max()) return 0;
+    const uint64_t cur_vtick = engine->current_vtick.load(std::memory_order_acquire);
+    const uint64_t end_vtick = engine->active_epoch_end_vtick.load(std::memory_order_acquire);
+    if (next_other_deadline <= cur_vtick || next_other_deadline < end_vtick) {
+        fuji_dyn_halt_run(engine);
+        return 1;
+    }
+    return 0;
+}
+
 FUJI_DYN_EXPORT void fuji_dyn_halt_run(FujiDynEngine* engine) {
     if (!engine) return;
     engine->host_halt_requested.store(true, std::memory_order_release);
@@ -5761,8 +5777,13 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
     }
 
     while (remaining_total > 0u && runnable != 0u) {
-        /* Inline soc-timer comparator check before each quantum / epoch */
+        /* Inline soc-timer comparator & non-timer peripheral deadline check before each quantum / epoch */
         if (engine->inline_timer_irq_active()) {
+            const uint64_t other_dl = engine->timer_irq_shadow->next_other_deadline;
+            if (other_dl != std::numeric_limits<uint64_t>::max() && vtick >= other_dl) {
+                out->stop_reason = FUJI_DYN_STOP_QUANTUM;
+                return 0;
+            }
             const int32_t fired = engine->try_fire_inline_timers(vtick);
             if (fired < 0) {
                 out->stop_reason = FUJI_DYN_STOP_QUANTUM;
@@ -5833,6 +5854,19 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
             engine->mt_epoch_total_exec.store(0u, std::memory_order_release);
             engine->mt_epoch_base_vtick = epoch_start_vtick;
             engine->mt_epoch_base_subticks = epoch_start_subticks;
+            {
+                const uint64_t div_mt = engine->vtick_divider;
+                const uint64_t max_mt_insns = std::min<uint64_t>(
+                    safe_total_cap,
+                    epoch_budget * static_cast<uint64_t>(active_count));
+                const uint64_t max_mt_vticks = (div_mt <= 1u)
+                    ? max_mt_insns
+                    : ((static_cast<uint64_t>(epoch_start_subticks) + max_mt_insns + div_mt - 1u) / div_mt);
+                const uint64_t bound = (max_mt_vticks <= std::numeric_limits<uint64_t>::max() - epoch_start_vtick)
+                    ? (epoch_start_vtick + max_mt_vticks)
+                    : std::numeric_limits<uint64_t>::max();
+                engine->active_epoch_end_vtick.store(bound, std::memory_order_release);
+            }
             engine->mt_epoch_mask.store(epoch_mask, std::memory_order_release);
             engine->mt_workers_remaining.store(worker_count, std::memory_order_release);
             engine->mt_epoch_workers_entered.store(0u, std::memory_order_release);
@@ -5903,6 +5937,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 engine->mt_owner_parked.store(0u, std::memory_order_relaxed);
             }
             engine->drain_worker_mmio_requests();
+            engine->active_epoch_end_vtick.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
             engine->mt_epoch_active.store(false, std::memory_order_release);
             engine->mt_epoch_mask.store(0u, std::memory_order_release);
 
@@ -6106,11 +6141,14 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
         /* ============================================================================
          * Single-Threaded / Single-Active-Core Fast Bypass (zero worker/barrier overhead)
          * ============================================================================ */
+        const uint64_t st_chunk_cap = static_cast<uint64_t>(quantum) * 4u;
         uint64_t slice_budget = single_runnable
-            ? remaining_total
+            ? std::min<uint64_t>(remaining_total, st_chunk_cap)
             : std::min<uint64_t>(remaining_total, static_cast<uint64_t>(quantum - used));
         if (engine->inline_timer_irq_active()) {
-            const uint64_t next_dl = engine->earliest_inline_timer_deadline();
+            uint64_t next_dl = engine->earliest_inline_timer_deadline();
+            const uint64_t other_dl = engine->timer_irq_shadow->next_other_deadline;
+            if (other_dl < next_dl) next_dl = other_dl;
             if (next_dl != std::numeric_limits<uint64_t>::max() && next_dl > vtick) {
                 const uint64_t until_timer = next_dl - vtick;
                 const uint64_t div = engine->vtick_divider;
@@ -6123,12 +6161,23 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
             }
         }
         if (slice_budget == 0u) slice_budget = 1u;
+        {
+            const uint64_t div_st = engine->vtick_divider;
+            const uint64_t max_st_vticks = (div_st <= 1u)
+                ? slice_budget
+                : ((static_cast<uint64_t>(engine->vtick_subticks) + slice_budget + div_st - 1u) / div_st);
+            const uint64_t bound = (max_st_vticks <= std::numeric_limits<uint64_t>::max() - vtick)
+                ? (vtick + max_st_vticks)
+                : std::numeric_limits<uint64_t>::max();
+            engine->active_epoch_end_vtick.store(bound, std::memory_order_release);
+        }
 
         FujiDynRunResult rr{};
         const uint32_t core_irq = engine->gic_fastpath.is_active()
             ? (engine->gic_fastpath.core_has_pending(core) ? 1u : 0u)
             : (engine->cores[core] ? engine->cores[core]->load_irq_pending() : 0u);
         int32_t rc = fuji_dyn_run_fast(engine, core, slice_budget, vtick, core_irq, &rr);
+        engine->active_epoch_end_vtick.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
         if (rc != 0) return rc;
 
         out->total_executed += rr.executed_ticks;

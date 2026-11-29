@@ -376,7 +376,7 @@ class NativeMmioMirrorAndWfiIdleTest {
                         assumeTrue(dyn.supportsMmioMirrors(), "Native Dynarmic library lacks fuji_dyn_register_mmio_mirror")
                         val coord = NativeMmioShadowCoordinator()
                         coord.initialize(host, dyn, windows, relaxedMode = true)
-                        assertEquals(5, coord.mmioMirrorWindowCount, "Expected 5 expanded W12 mirror windows")
+                        assertEquals(6, coord.mmioMirrorWindowCount, "Expected 6 expanded W12 mirror windows (incl. split soc-dma.registers low/high)")
                         assertFalse(coord.configRoEnabled, "Legacy configRoEnabled must be superseded by native mirror")
 
                         val upcallReads = AtomicInteger(0)
