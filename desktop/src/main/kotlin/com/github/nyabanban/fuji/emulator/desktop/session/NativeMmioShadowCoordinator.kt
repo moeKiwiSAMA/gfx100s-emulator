@@ -207,6 +207,7 @@ internal class NativeMmioShadowCoordinator {
         dyn: Dynarmic,
         activeWindows: List<DeviceWindow>,
         relaxedMode: Boolean,
+        extraMirrorPorts: List<Pair<Long, NativeMmioMirrorPort>> = emptyList(),
     ) {
         reset()
         // Strictly relaxed-mode only; strict & discovery keep 100% of MMIO accesses on Java for qualification.
@@ -524,9 +525,10 @@ internal class NativeMmioShadowCoordinator {
             }
         }
 
-        // 8. Generic component-declared native MMIO read-mirror banks (relaxed-mode only; zero hardcoded peripheral logic)
+        // 8. Generic component-declared native MMIO read/write mirror banks (relaxed-mode only; zero hardcoded peripheral logic)
         if (dyn.supportsMmioMirrors()) {
             dyn.clearMmioMirrors()
+            val supportsRw = dyn.supportsMmioRwMirrors()
             val windowByPort = HashMap<String, DeviceWindow>(activeWindows.size * 2)
             for (win in activeWindows) {
                 windowByPort.putIfAbsent(win.port, win)
@@ -536,6 +538,31 @@ internal class NativeMmioShadowCoordinator {
             var mirrorSlots = 0
             var adcMirrored = false
             var configMirrored = false
+            fun bindSpec(
+                mirrorPort: NativeMmioMirrorPort,
+                regBase: Long,
+                regSize: Long,
+                spec: com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec,
+            ): Boolean {
+                val targetArena = arena ?: Arena.ofConfined().also { arena = it }
+                val seg = targetArena.allocate(MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
+                val rwSeg = if (supportsRw) targetArena.allocate(MmioMirrorHandle.RW_CONTROL_BYTES, 8L) else null
+                val handle = MmioMirrorHandle(spec, seg, rwSeg)
+                mirrorPort.attachMmioMirror(spec.portName, handle)
+                val ok = if (rwSeg != null) {
+                    dyn.registerMmioRwMirror(regBase, regSize, seg, rwSeg)
+                } else {
+                    dyn.registerMmioMirror(regBase, regSize, seg)
+                }
+                return if (ok) {
+                    mirrorWindows++
+                    mirrorSlots += spec.slots.size
+                    true
+                } else {
+                    handle.invalidateAll()
+                    false
+                }
+            }
             for (loaded in host.components()) {
                 val mirrorPort = loaded.component as? NativeMmioMirrorPort ?: continue
                 val specs = try {
@@ -548,23 +575,33 @@ internal class NativeMmioShadowCoordinator {
                 for (spec in specs) {
                     val win = windowByPort[spec.portName] ?: continue
                     if (spec.addressOffset + spec.windowSize > win.size) continue
-                    val targetArena = arena ?: Arena.ofConfined().also { arena = it }
-                    val seg = targetArena.allocate(MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
-                    val handle = MmioMirrorHandle(spec, seg)
-                    mirrorPort.attachMmioMirror(spec.portName, handle)
                     val regBase = win.address + spec.addressOffset
                     val regSize = if (spec.addressOffset == 0L && spec.windowSize == win.size) win.size else spec.windowSize
-                    if (dyn.registerMmioMirror(regBase, regSize, seg)) {
-                        mirrorWindows++
-                        mirrorSlots += spec.slots.size
+                    if (bindSpec(mirrorPort, regBase, regSize, spec)) {
                         boundAnyForComponent = true
                         if (win.id == "soc-adc") adcMirrored = true
                         if (win.id == "soc-configuration") configMirrored = true
-                    } else {
-                        handle.invalidateAll()
                     }
                 }
                 if (boundAnyForComponent) {
+                    attachedMirrorPorts.add(mirrorPort)
+                }
+            }
+            for ((baseAddr, mirrorPort) in extraMirrorPorts) {
+                val specs = try {
+                    mirrorPort.describeMmioMirrorWindows()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                if (specs.isEmpty()) continue
+                var boundAny = false
+                for (spec in specs) {
+                    val regBase = baseAddr + spec.addressOffset
+                    if (bindSpec(mirrorPort, regBase, spec.windowSize, spec)) {
+                        boundAny = true
+                    }
+                }
+                if (boundAny) {
                     attachedMirrorPorts.add(mirrorPort)
                 }
             }

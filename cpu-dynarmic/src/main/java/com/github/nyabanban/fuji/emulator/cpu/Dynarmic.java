@@ -272,7 +272,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final MethodHandle getFastmemBaseFn, fastmemIsDualViewFn, getRamHostPtrFn;
     private final MethodHandle setVtickDividerFn;
     private final MethodHandle setSmpHostThreadsFn, getSmpHostThreadsFn;
-    private final MethodHandle registerMmioMirrorFn, unregisterMmioMirrorFn, clearMmioMirrorsFn;
+    private final MethodHandle registerMmioMirrorFn, registerMmioRwMirrorFn, unregisterMmioMirrorFn, clearMmioMirrorsFn;
     private final MethodHandle notifyOtherDeadlineFn;
     private final MethodHandle getJitStatsFn;
     private final MethodHandle getMmioStatsFn, resetMmioStatsFn;
@@ -287,6 +287,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final boolean vtickDividerSupported;
     private final boolean smpHostThreadsSupported;
     private final boolean mmioMirrorsSupported;
+    private final boolean mmioRwMirrorsSupported;
     private final boolean notifyOtherDeadlineSupported;
     private final boolean jitStatsSupported;
     private final boolean highPhysRamSupported;
@@ -427,6 +428,7 @@ public final class Dynarmic implements ArmCpuBackend {
             setSmpHostThreadsFn = bindOptional("fuji_dyn_set_smp_host_threads", FunctionDescriptor.ofVoid(ADDRESS, JAVA_INT));
             getSmpHostThreadsFn = bindLeafOptional("fuji_dyn_get_smp_host_threads", FunctionDescriptor.of(JAVA_INT, ADDRESS));
             registerMmioMirrorFn = bindLeafOptional("fuji_dyn_register_mmio_mirror", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS));
+            registerMmioRwMirrorFn = bindLeafOptional("fuji_dyn_register_mmio_rw_mirror", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS));
             unregisterMmioMirrorFn = bindLeafOptional("fuji_dyn_unregister_mmio_mirror", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
             clearMmioMirrorsFn = bindLeafOptional("fuji_dyn_clear_mmio_mirrors", FunctionDescriptor.ofVoid(ADDRESS));
             notifyOtherDeadlineFn = bindLeafOptional("fuji_dyn_notify_other_deadline", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
@@ -450,6 +452,7 @@ public final class Dynarmic implements ArmCpuBackend {
             vtickDividerSupported = setVtickDividerFn != null;
             smpHostThreadsSupported = setSmpHostThreadsFn != null && getSmpHostThreadsFn != null;
             mmioMirrorsSupported = registerMmioMirrorFn != null && unregisterMmioMirrorFn != null && clearMmioMirrorsFn != null;
+            mmioRwMirrorsSupported = mmioMirrorsSupported && registerMmioRwMirrorFn != null;
             notifyOtherDeadlineSupported = notifyOtherDeadlineFn != null;
             jitStatsSupported = getJitStatsFn != null;
             highPhysRamSupported = mapRam64Fn != null && unmapRam64Fn != null
@@ -2001,12 +2004,28 @@ public final class Dynarmic implements ArmCpuBackend {
         return mmioMirrorsSupported;
     }
 
+    public boolean supportsMmioRwMirrors() {
+        return mmioRwMirrorsSupported;
+    }
+
     public boolean registerMmioMirror(long physBase, long windowSize, MemorySegment mirrorBlock) {
         if (!mmioMirrorsSupported || windowSize <= 0L || mirrorBlock == null || mirrorBlock.equals(MemorySegment.NULL)) {
             return false;
         }
         try {
             return ((int) registerMmioMirrorFn.invokeExact(engine, (int) physBase, (int) windowSize, mirrorBlock)) == 0;
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    public boolean registerMmioRwMirror(long physBase, long windowSize, MemorySegment mirrorBlock, MemorySegment rwControl) {
+        if (!mmioRwMirrorsSupported || windowSize <= 0L || mirrorBlock == null || mirrorBlock.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        MemorySegment ctrl = (rwControl != null) ? rwControl : MemorySegment.NULL;
+        try {
+            return ((int) registerMmioRwMirrorFn.invokeExact(engine, (int) physBase, (int) windowSize, mirrorBlock, ctrl)) == 0;
         } catch (Throwable e) {
             throw failure(e);
         }

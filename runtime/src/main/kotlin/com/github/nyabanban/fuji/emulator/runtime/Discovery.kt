@@ -576,6 +576,31 @@ class DiscoveryBus(
             r.readAllowed == null &&
             r.writeAllowed == null
     }.let { idx -> if (idx >= 0 && regionKnownFree[idx] && face7c000 != null) idx else -1 }
+    private val attachedFace7c000Mirrors = LinkedHashMap<String, com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle>()
+    private val face7c000MirrorDelegate = object : com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort {
+        override fun describeMmioMirrorWindows(): List<com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec> =
+            face7c000?.describeMmioMirrorWindows().orEmpty()
+        override fun attachMmioMirror(portName: String, handle: com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle) {
+            attachedFace7c000Mirrors[portName] = handle
+            face7c000?.attachMmioMirror(portName, handle)
+        }
+        override fun detachMmioMirrors() {
+            attachedFace7c000Mirrors.clear()
+            face7c000?.detachMmioMirrors()
+        }
+    }
+    private fun reattachFace7c000Mirrors() {
+        val current = face7c000 ?: return
+        for ((portName, handle) in attachedFace7c000Mirrors) {
+            current.attachMmioMirror(portName, handle)
+        }
+    }
+    fun nativeMmioMirrorPorts(): List<Pair<Long, com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort>> =
+        if (relaxedContinuous && face7c000FastIndex >= 0 && face7c000 != null) {
+            listOf(ImageFace7c000.BASE to face7c000MirrorDelegate)
+        } else {
+            emptyList()
+        }
     private val assertScalerF000Irq: () -> Unit = {
         checkNotNull(context.interruptSink()) { "ImageScalerF000 IRQ 133 requires InterruptSink" }
             .setLine(ImageScalerF000.IRQ_LINE, true)
@@ -2167,10 +2192,16 @@ class DiscoveryBus(
             ) {
                 "Invalid ImageFace7c000 snapshot metadata"
             }
-            commit.add { face7c000 = restoredFace }
+            commit.add {
+                face7c000 = restoredFace
+                reattachFace7c000Mirrors()
+            }
         } else if (face7c000 != null) {
             require(allowPromotedRegions) { "ImageFace7c000 requires explicit promotion" }
-            commit.add { face7c000 = ImageFace7c000(ImageFace7c000.IRQ130_PROFILE) }
+            commit.add {
+                face7c000 = ImageFace7c000(ImageFace7c000.IRQ130_PROFILE)
+                reattachFace7c000Mirrors()
+            }
         }
         val savedBootRomIds = BootRomColdStart.ALL_REGION_IDS.filter { it in savedRegions }.toSet()
         require(

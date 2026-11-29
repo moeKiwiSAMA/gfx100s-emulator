@@ -3088,6 +3088,109 @@ static void test_tlbiallis_no_dirty_pt_zero_mprotect_and_zero_jit_clear(FujiDynE
                 (unsigned long long)(st3.fastmem_mprotect_calls - st2.fastmem_mprotect_calls));
 }
 
+static void test_mmio_rw_mirror_passive_writes_and_timed_busy_reads(FujiDynEngine* eng, TestMmioState* mmio) {
+    /* Phase 7 Track A Self-Test #29:
+     * Verify fuji_dyn_register_mmio_rw_mirror() lock-free passive 32-bit writes, trigger-slot upcalls,
+     * sub-word write upcalls, write_value_max validation fallthrough, and vtick-timed busy-read completion
+     * (both auto-expire without upcall AND upcall-on-expire). */
+    const uint32_t CODE_BASE = 0x00068000u;
+    const uint32_t MMIO_BASE = 0x4000C000u;
+
+    struct alignas(8) RwMirrorBlock {
+        FujiDynMmioMirrorHeader hdr;
+        FujiDynMmioMirrorSlot slots[4];
+    } block{};
+    block.hdr.valid_mask = 0xFu;
+    block.hdr.slot_count = 4u;
+    block.slots[0] = FujiDynMmioMirrorSlot{0x00u, 4u, 0u, 0u}; /* passive RW u32 (with write_value_max=511) */
+    block.slots[1] = FujiDynMmioMirrorSlot{0x04u, 4u, 0x100u, 0u}; /* trigger slot (writable=0) */
+    block.slots[2] = FujiDynMmioMirrorSlot{0x08u, 4u, 2u, 0u}; /* timed-busy auto-expire (upcall_on_expire=0) */
+    block.slots[3] = FujiDynMmioMirrorSlot{0x0Cu, 4u, 2u, 0u}; /* timed-busy upcall-on-expire (upcall_on_expire=1) */
+
+    alignas(8) FujiDynMmioRwControl ctrl{};
+    ctrl.writable_mask = 0x1u; /* ONLY slot 0 is passively writable */
+    ctrl.dirty_mask = 0u;
+    ctrl.timed_mask = 0x4u;    /* slot 2 timed busy until vtick 120 */
+    ctrl.timed_until_vtick = 120u;
+    ctrl.timed_expired_value = 0u;
+    ctrl.timed_upcall_on_expire = 0u;
+    ctrl.write_value_max = 511u;
+
+    fuji_dyn_clear_mmio_mirrors(eng);
+    CHECK(fuji_dyn_register_mmio_rw_mirror(eng, MMIO_BASE, 0x40u, &block, &ctrl) == 0, "register rw mirror");
+
+    /* Part A: passive write 511 (0 upcalls), readback (0 upcalls), write 512 (>max -> upcall!),
+     * sub-word strh to slot 0 (upcall!), trigger write to slot 1 (upcall!), timed auto-expire poll on slot 2 (0 upcalls!). */
+    const uint32_t progA[] = {
+        0xE3A00F7Fu, /* mov  r0, #508 (valid <= 511) */
+        0xE2800003u, /* add  r0, r0, #3 -> r0 = 511 */
+        0xE58A0000u, /* str  r0, [r10, #0]  ; passive RW mirror hit (0 upcalls!) */
+        0xE59A1000u, /* ldr  r1, [r10, #0]  ; immediate readback == 511 (0 upcalls!) */
+        0xE2802001u, /* add  r2, r0, #1 -> r2 = 512 (> write_value_max) */
+        0xE58A2000u, /* str  r2, [r10, #0]  ; exceeds max -> upcall write #1 */
+        0xE1CA00B0u, /* strh r0, [r10, #0]  ; sub-word width mismatch -> upcall write #2 */
+        0xE58A0004u, /* str  r0, [r10, #4]  ; trigger slot (writable=0) -> upcall write #3 */
+        /* Poll slot 2 until value == 0 (auto-expires at vtick 120 with 0 upcalls!) */
+        0xE59A3008u, /* poll: ldr r3, [r10, #8] */
+        0xE3530000u, /* cmp r3, #0 */
+        0x1AFFFFFCu, /* bne poll */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, CODE_BASE, progA, sizeof(progA)) == 0, "write progA t29");
+    fuji_dyn_clear_cache(eng);
+
+    mmio->write_count = 0;
+    mmio->read_count = 0;
+    fuji_dyn_reset_mmio_stats(eng);
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_set_reg(eng, 0u, 10u, MMIO_BASE);
+    fuji_dyn_set_reg(eng, 0u, 15u, CODE_BASE);
+
+    FujiDynRunResult resA{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 2000u, 100u, 0u, &resA) == 0, "run progA t29");
+    CHECK(resA.stop_reason == FUJI_DYN_STOP_WFI, "progA t29 must reach WFI");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 1u) == 511u, "passive write readback must be 511");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 3u) == 0u, "timed auto-expire poll must observe 0");
+    CHECK((ctrl.dirty_mask & 1u) == 1u, "passive write must set dirty_mask bit 0");
+    CHECK(block.slots[0].value == 511u, "backing slot 0 must hold 511");
+    CHECK(mmio->write_count == 3, "expected exactly 3 upcall writes (max overflow + subword + trigger)");
+    CHECK(mmio->read_count == 0, "expected 0 upcall reads during timed auto-expire poll");
+    CHECK(resA.fast_mmio_hits >= 5u, "expected >=5 native mirror hits (write + readback + >=3 busy polls + expired read)");
+
+    /* Part B: timed_upcall_on_expire = 1 on slot 3: returns 2 (busy) while vtick < 220 with 0 upcalls,
+     * then falls through to Java ONCE when vtick >= 220 (test_mmio_read returns 0xCAFEC00C != 2 -> loop exits!). */
+    ctrl.timed_mask = 0x8u; /* slot 3 */
+    ctrl.timed_until_vtick = 220u;
+    ctrl.timed_upcall_on_expire = 1u;
+    const uint32_t progB[] = {
+        0xE59A400Cu, /* poll: ldr r4, [r10, #12] */
+        0xE3540002u, /* cmp r4, #2 */
+        0x0AFFFFFCu, /* beq poll */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, CODE_BASE + 0x100u, progB, sizeof(progB)) == 0, "write progB t29");
+    fuji_dyn_clear_cache(eng);
+    mmio->read_count = 0;
+    mmio->write_count = 0;
+    fuji_dyn_reset_mmio_stats(eng);
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_set_reg(eng, 0u, 10u, MMIO_BASE);
+    fuji_dyn_set_reg(eng, 0u, 15u, CODE_BASE + 0x100u);
+
+    FujiDynRunResult resB{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 2000u, 200u, 0u, &resB) == 0, "run progB t29");
+    CHECK(resB.stop_reason == FUJI_DYN_STOP_WFI, "progB t29 must reach WFI");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 4u) == (0xCAFE0000u | ((MMIO_BASE + 12u) & 0xFFFFu)),
+          "timed upcall-on-expire must observe Java upcall value");
+    CHECK(mmio->read_count == 1, "expected EXACTLY 1 upcall read on timed expiration");
+    CHECK(resB.fast_mmio_hits >= 5u, "expected >=5 busy-poll mirror hits before expiration");
+
+    CHECK(fuji_dyn_unregister_mmio_mirror(eng, MMIO_BASE) == 0, "unregister rw mirror");
+    fuji_dyn_clear_mmio_mirrors(eng);
+    fuji_dyn_reset_core(eng, 0u);
+    std::printf("  [PASS] 29. RW_MMIO passive writes (0 upcalls, dirty_mask, max/subword/trigger fallthrough) + timed-busy reads (auto-expire=0 upcalls, expire-upcall=1)\n");
+}
+
 int main() {
     CHECK(fuji_dyn_abi_version() == FUJI_DYN_ABI_VERSION, "ABI version mismatch");
     FujiDynEngine* eng = fuji_dyn_create(4, 0xFFFF0000u);
@@ -3130,9 +3233,10 @@ int main() {
     test_shared_4k_l2_table_pt_write_retains_jit_and_invalidates_code_page(eng);
     test_jit_cache_and_fastmem_invalidation_stats(eng);
     test_tlbiallis_no_dirty_pt_zero_mprotect_and_zero_jit_clear(eng);
+    test_mmio_rw_mirror_passive_writes_and_timed_busy_reads(eng, &mmio);
     bench_mips(eng);
 
     fuji_dyn_destroy(eng);
-    std::printf("[DYNARMIC-BRIDGE] ALL 29/29 SELF-TESTS PASSED!\n");
+    std::printf("[DYNARMIC-BRIDGE] ALL 30/30 SELF-TESTS PASSED!\n");
     return 0;
 }

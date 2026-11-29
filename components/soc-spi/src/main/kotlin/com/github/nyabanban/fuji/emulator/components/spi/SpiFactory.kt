@@ -248,14 +248,22 @@ class SpiFactory : ComponentFactory {
                 MmioMirrorSlotSpec(0x14L, 4), // causes
                 MmioMirrorSlotSpec(0x24L, 4), // requestEnable
             ),
+            writableMask = if (pending == null) (1L shl 3) else 0L,
         )
         fun attachMirror(handle: MmioMirrorHandle) {
             mirror = handle
+            mirror?.consumeDirtyMask()
             syncMirror()
         }
         fun detachMirror() {
             mirror?.invalidateAll()
             mirror = null
+        }
+        private fun pullDirtyDivider() {
+            val h = mirror ?: return
+            if (h.consumeDirtyMask(1L shl 3) != 0L) {
+                divider = h.readSlot(3).toLong() and 0xFFFF_FFFFL
+            }
         }
         private fun statusWord(): Int =
             (if (tx.isEmpty()) 1 else 0) or
@@ -263,7 +271,28 @@ class SpiFactory : ComponentFactory {
                 (if (rx.isNotEmpty()) 4 else 0) or
                 (if (rx.size == 8) 8 else 0) or
                 (if (pending != null) 16 else 0)
+        private fun updateMirrorTimingAndWritable(h: MmioMirrorHandle) {
+            val p = pending
+            if (p != null) {
+                if (h.hasRwControl) {
+                    h.setWritableMask(0L)
+                    // Serve status (slot 2) and causes (slot 4) lock-free while live_vtick < p.at;
+                    // upcall Java on expiration so drainDueShifts(now) completes the shift lazily.
+                    h.setTimedBusy((1L shl 2) or (1L shl 4), p.at, expiredValue = 0, upcallOnExpire = true)
+                    h.setValidMask(h.allSlotsMask)
+                } else {
+                    h.setValidMask(h.allSlotsMask and ((1L shl 2) or (1L shl 4)).inv())
+                }
+            } else {
+                if (h.hasRwControl) {
+                    h.clearTimedBusy()
+                    h.setWritableMask(1L shl 3)
+                }
+                h.setValidMask(h.allSlotsMask)
+            }
+        }
         private fun syncMirror() {
+            pullDirtyDivider()
             val h = mirror ?: return
             h.writeSlotRaw(0, control.toInt())
             h.writeSlotRaw(1, enable.toInt())
@@ -271,13 +300,13 @@ class SpiFactory : ComponentFactory {
             h.writeSlotRaw(3, divider.toInt())
             h.writeSlotRaw(4, causes.toInt())
             h.writeSlotRaw(5, requestEnable.toInt())
-            h.setValidMask(if (pending != null) (h.allSlotsMask and ((1L shl 2) or (1L shl 4)).inv()) else h.allSlotsMask)
+            updateMirrorTimingAndWritable(h)
         }
         private fun syncMirrorStatus() {
             val h = mirror ?: return
             h.writeSlotRaw(2, statusWord())
             h.writeSlotRaw(4, causes.toInt())
-            h.setValidMask(if (pending != null) (h.allSlotsMask and ((1L shl 2) or (1L shl 4)).inv()) else h.allSlotsMask)
+            updateMirrorTimingAndWritable(h)
         }
         private data class Shift(val at: Long,val tx: Int,val bits: Int)
         data class ParsedSnapshot(
@@ -408,7 +437,10 @@ class SpiFactory : ComponentFactory {
             context.ports.register("soc-spi","soc-spi.spi$clockIndex",MmioDevice::class.java,this)
             if ((clockIndex == 0 || clockIndex == 2) && requestLimit > 0) {
                 val fifo = object : SpiDmaFifo {
-                    private fun selected() = requestEnable == 3L && enable == 10L && control and 15 == 7L && divider in 2..254 && divider % 2 == 0L
+                    private fun selected(): Boolean {
+                        pullDirtyDivider()
+                        return requestEnable == 3L && enable == 10L && control and 15 == 7L && divider in 2..254 && divider % 2 == 0L
+                    }
                     override fun readableBytes(): Int {
                         if (!selected()) return 0
                         drainDueShifts(context.clock.ticks())
@@ -483,6 +515,7 @@ class SpiFactory : ComponentFactory {
             }
         }
         override fun beforeInstruction(tick: Long) {
+            pullDirtyDivider()
             drainDueShifts(tick)
             if (isLenscom()) {
                 val pollTick = lenscomNextPollTick ?: 0L
@@ -637,6 +670,7 @@ class SpiFactory : ComponentFactory {
         }
         override fun read(offset: Long,size: Int): Long {
             check(offset,size)
+            pullDirtyDivider()
             if (pending != null) drainDueShifts(context.clock.ticks())
             return when(offset) {
                 0L->control;4L->enable;8L->{check(rx.isNotEmpty()) { "SPI receive FIFO underflow" };val v=rx.removeFirst().toLong();syncMirrorStatus();v}
@@ -646,6 +680,7 @@ class SpiFactory : ComponentFactory {
         }
         override fun write(offset: Long,size: Int,value: Long) {
             check(offset,size);require(value in 0..0xffffffffL);val now=context.clock.ticks()
+            pullDirtyDivider()
             if (pending != null) drainDueShifts(now)
             when(offset) {
                 0L->{require(pending==null && value and 0xffffL.inv()==0L && value and 0x30==0L) { "unsupported SPI format or active reconfiguration" };control=value;mirror?.writeSlot(0, control.toInt())}
@@ -668,29 +703,35 @@ class SpiFactory : ComponentFactory {
                 }
             }
         }
-        fun state()=mapOf("port" to "soc-spi.spi$clockIndex","index" to clockIndex,"peerPort" to peerPort,
-            "control" to control,"enable" to enable,"divider" to divider,"causes" to causes,"tx" to tx.toList(),"rx" to rx.toList(),
-            "pending" to pending?.let { mapOf("at" to it.at,"tx" to it.tx,"bits" to it.bits) },"events" to events.toList(),"eventCount" to eventCount,"eventLogTruncated" to (eventCount>events.size),
-            "basis" to "Pinned FIFO/loopback, explicit zero reset and bits*divider*factor instruction-tick latency; actual queues/peer words; missing peer retains pending and refuses, no physical clock/protocol claim") +
-            (panel?.let { mapOf(replyKey to it.settings(), "replyConfidence" to "HYPOTHESIS") } ?: emptyMap()) +
-            requestState() + (if (requestLimit > 0) mapOf("requestEnableConfidence" to "HYPOTHESIS") else emptyMap())
-        fun saveSnapshot(): Map<String,Any?> = linkedMapOf(
-            "index" to clockIndex,
-            "peerPort" to peerPort,
-            "control" to control,
-            "enable" to enable,
-            "divider" to divider,
-            "causes" to causes,
-            "tx" to tx.toList(),
-            "rx" to rx.toList(),
-            "pending" to pending?.let { shift -> linkedMapOf("at" to shift.at, "tx" to shift.tx, "bits" to shift.bits) },
-            "eventCount" to eventCount,
-            "events" to events.toList(),
-        ) + (panel?.let { mapOf(replyKey to it.settings()) } ?: emptyMap()) + requestState() +
-            (biscomNextPollTick?.let { mapOf("biscomNextPollTick" to it) } ?: emptyMap()) +
-            (if (biscomIrqLine != 0) mapOf("biscomIrqLine" to biscomIrqLine) else emptyMap()) +
-            (lenscomNextPollTick?.let { mapOf("lenscomNextPollTick" to it) } ?: emptyMap()) +
-            (if (lenscomIrqLine != 0) mapOf("lenscomIrqLine" to lenscomIrqLine) else emptyMap())
+        fun state(): Map<String, Any?> {
+            pullDirtyDivider()
+            return mapOf("port" to "soc-spi.spi$clockIndex","index" to clockIndex,"peerPort" to peerPort,
+                "control" to control,"enable" to enable,"divider" to divider,"causes" to causes,"tx" to tx.toList(),"rx" to rx.toList(),
+                "pending" to pending?.let { mapOf("at" to it.at,"tx" to it.tx,"bits" to it.bits) },"events" to events.toList(),"eventCount" to eventCount,"eventLogTruncated" to (eventCount>events.size),
+                "basis" to "Pinned FIFO/loopback, explicit zero reset and bits*divider*factor instruction-tick latency; actual queues/peer words; missing peer retains pending and refuses, no physical clock/protocol claim") +
+                (panel?.let { mapOf(replyKey to it.settings(), "replyConfidence" to "HYPOTHESIS") } ?: emptyMap()) +
+                requestState() + (if (requestLimit > 0) mapOf("requestEnableConfidence" to "HYPOTHESIS") else emptyMap())
+        }
+        fun saveSnapshot(): Map<String,Any?> {
+            pullDirtyDivider()
+            return linkedMapOf(
+                "index" to clockIndex,
+                "peerPort" to peerPort,
+                "control" to control,
+                "enable" to enable,
+                "divider" to divider,
+                "causes" to causes,
+                "tx" to tx.toList(),
+                "rx" to rx.toList(),
+                "pending" to pending?.let { shift -> linkedMapOf("at" to shift.at, "tx" to shift.tx, "bits" to shift.bits) },
+                "eventCount" to eventCount,
+                "events" to events.toList(),
+            ) + (panel?.let { mapOf(replyKey to it.settings()) } ?: emptyMap()) + requestState() +
+                (biscomNextPollTick?.let { mapOf("biscomNextPollTick" to it) } ?: emptyMap()) +
+                (if (biscomIrqLine != 0) mapOf("biscomIrqLine" to biscomIrqLine) else emptyMap()) +
+                (lenscomNextPollTick?.let { mapOf("lenscomNextPollTick" to it) } ?: emptyMap()) +
+                (if (lenscomIrqLine != 0) mapOf("lenscomIrqLine" to lenscomIrqLine) else emptyMap())
+        }
         fun parseSnapshot(raw: Any?): ParsedSnapshot {
             val controllerMap = raw as? Map<*, *> ?: throw IllegalArgumentException("Invalid SPI controller snapshot")
             val hasRequests = "requestEnable3Limit" in controllerMap
@@ -820,6 +861,7 @@ class SpiFactory : ComponentFactory {
             lenscomReadyArmTick = -1L
             lenscomSawFocusBusy = false
             lenscomLastSpiTick = -1_000_000L
+            mirror?.consumeDirtyMask()
             syncMirror()
         }
     }

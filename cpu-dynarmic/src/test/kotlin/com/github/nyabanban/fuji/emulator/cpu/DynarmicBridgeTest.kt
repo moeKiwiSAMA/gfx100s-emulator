@@ -90,6 +90,7 @@ class DynarmicBridgeTest {
             "fuji_dyn_set_smp_host_threads",
             "fuji_dyn_get_smp_host_threads",
             "fuji_dyn_register_mmio_mirror",
+            "fuji_dyn_register_mmio_rw_mirror",
             "fuji_dyn_unregister_mmio_mirror",
             "fuji_dyn_clear_mmio_mirrors",
         )

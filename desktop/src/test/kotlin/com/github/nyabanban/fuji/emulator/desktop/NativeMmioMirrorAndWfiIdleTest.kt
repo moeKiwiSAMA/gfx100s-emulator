@@ -376,7 +376,7 @@ class NativeMmioMirrorAndWfiIdleTest {
                         assumeTrue(dyn.supportsMmioMirrors(), "Native Dynarmic library lacks fuji_dyn_register_mmio_mirror")
                         val coord = NativeMmioShadowCoordinator()
                         coord.initialize(host, dyn, windows, relaxedMode = true)
-                        assertEquals(6, coord.mmioMirrorWindowCount, "Expected 6 expanded W12 mirror windows (incl. split soc-dma.registers low/high)")
+                        assertEquals(8, coord.mmioMirrorWindowCount, "Expected 8 expanded W12/Phase-7 mirror windows (incl. 4-way split soc-dma.registers ch0..15)")
                         assertFalse(coord.configRoEnabled, "Legacy configRoEnabled must be superseded by native mirror")
 
                         val upcallReads = AtomicInteger(0)
@@ -643,6 +643,110 @@ class NativeMmioMirrorAndWfiIdleTest {
                 }.join()
             } finally {
                 owner.submit { host.close() }.join()
+            }
+        }
+    }
+
+    @Test
+    fun rwMirrorServesPassiveWritesAndVtickTimedBusyReadsWithZeroIntermediateUpcalls() {
+        val repo = Path.of(System.getProperty("componentProjectRoot"))
+        val lib = CpuEngineConfig.findDynarmicLibrary(repo, emptyMap())
+        assumeTrue(lib != null, "Dynarmic native library not built locally")
+
+        val codeBase = 0x0001_0000L
+        val mmioBase = 0x4000_6000L
+        val prog = intArrayOf(
+            // r10 = mmioBase, r0 = 0x1AB (<= 511), r1 = 0x300 (> 511), r2 = 2
+            0xE58A0000.toInt(), // str r0, [r10, #0]   -> passive native write (0 upcalls, sets dirty bit 0)
+            0xE59A3000.toInt(), // ldr r3, [r10, #0]   -> native readback 0x1AB (0 upcalls)
+            0xE58A1000.toInt(), // str r1, [r10, #0]   -> exceeds writeValueMax=511 -> Java upcall write!
+            0xE58A2004.toInt(), // str r2, [r10, #4]   -> trigger slot (writable=0) -> Java upcall write arms timed busy!
+            // Tight busy-poll loop on [r10, #4] until status == 0:
+            0xE59A4004.toInt(), // loop: ldr r4, [r10, #4] (timed busy -> 0 upcalls while vtick < until, 1 upcall on expire!)
+            0xE3540000.toInt(), // cmp r4, #0
+            0x1AFFFFFC.toInt(), // bne loop
+            0xE320F003.toInt(), // wfi
+        )
+        val progBytes = ByteBuffer.allocate(prog.size * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+            for (w in prog) putInt(w)
+        }.array()
+
+        val spec = MmioMirrorWindowSpec(
+            portName = "test.rw-mirror",
+            windowSize = 0x20L,
+            slots = listOf(
+                MmioMirrorSlotSpec(0x00L, 4), // staged passive RW (max 511)
+                MmioMirrorSlotSpec(0x04L, 4), // trigger / timed-busy status
+            ),
+            writableMask = 1L,
+            writeValueMax = 511,
+        )
+
+        Dynarmic(lib!!, 1, 0xFFFF_0000L).use { dyn ->
+            assumeTrue(dyn.supportsMmioRwMirrors(), "Native Dynarmic library lacks fuji_dyn_register_mmio_rw_mirror")
+            dyn.map(0x0000_0000L, 0x0010_0000L, 7)
+            dyn.mmio(mmioBase, 0x1000L)
+            dyn.writeMemory(codeBase, progBytes)
+
+            Arena.ofConfined().use { arena ->
+                val seg = arena.allocate(MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
+                val rwSeg = arena.allocate(MmioMirrorHandle.RW_CONTROL_BYTES, 8L)
+                val handle = MmioMirrorHandle(spec, seg, rwSeg)
+                handle.writeSlotRaw(0, 0)
+                handle.writeSlotRaw(1, 0)
+                handle.setValidMask(handle.allSlotsMask)
+                assertTrue(handle.hasRwControl)
+                assertEquals(1L, handle.currentWritableMask())
+
+                val upcallReads = AtomicInteger(0)
+                val upcallWrites = AtomicInteger(0)
+                var sawOverflowValue = -1L
+                var pulledNativeValue = -1
+                dyn.setMmioHandler(object : Dynarmic.MmioHandler {
+                    override fun read(physicalAddress: Long, size: Int): Long {
+                        upcallReads.incrementAndGet()
+                        if (physicalAddress == mmioBase + 4L) {
+                            // Expired busy status -> clear timed busy and return 0!
+                            handle.writeSlotRaw(1, 0)
+                            handle.clearTimedBusy()
+                            return 0L
+                        }
+                        return 0L
+                    }
+                    override fun write(physicalAddress: Long, size: Int, value: Long) {
+                        upcallWrites.incrementAndGet()
+                        val dirty = handle.consumeDirtyMask()
+                        if ((dirty and 1L) != 0L) {
+                            pulledNativeValue = handle.readSlot(0)
+                        }
+                        if (physicalAddress == mmioBase) {
+                            sawOverflowValue = value
+                        } else if (physicalAddress == mmioBase + 4L) {
+                            handle.writeSlotRaw(1, 2)
+                            handle.setTimedBusy(1L shl 1, untilVtick = 60L, expiredValue = 0, upcallOnExpire = true)
+                        }
+                    }
+                })
+
+                assertTrue(dyn.registerMmioRwMirror(mmioBase, 0x20L, seg, rwSeg))
+                dyn.resetCore(0)
+                dyn.setReg(0, 0, 0x1ABL)
+                dyn.setReg(0, 1, 0x300L)
+                dyn.setReg(0, 2, 2L)
+                dyn.setReg(0, 10, mmioBase)
+                dyn.setReg(0, 15, codeBase)
+
+                val res = dyn.runFast(0, 2000L, 0L, false)
+                assertEquals(Dynarmic.STOP_WFI, res.stopReason)
+                assertEquals(0x1ABL, dyn.getReg(0, 3), "Passive native write must read back lock-free")
+                assertEquals(0x1AB, pulledNativeValue, "Java must observe dirty native write via consumeDirtyMask()")
+                assertEquals(0x300L, sawOverflowValue, "Write > writeValueMax must upcall Java")
+                assertEquals(0L, dyn.getReg(0, 4), "Timed busy poll must observe expired 0")
+                assertEquals(2, upcallWrites.get(), "Expected exactly 2 upcall writes (overflow + trigger); passive write must NOT upcall")
+                assertEquals(1, upcallReads.get(), "Expected exactly 1 upcall read on timed expiration; all busy polls must hit native mirror")
+                assertTrue(res.fastMmioHits >= 10L, "Expected busy-poll reads + passive write/readback to hit native mirror (got ${res.fastMmioHits})")
+                assertEquals(0L, handle.currentDirtyMask())
+                dyn.clearMmioMirrors()
             }
         }
     }

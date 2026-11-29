@@ -29,21 +29,36 @@ data class MmioMirrorSlotSpec(
 }
 
 /**
- * Declarative specification of one peripheral MMIO window eligible for lock-free native read mirroring.
+ * Declarative specification of one peripheral MMIO window eligible for lock-free native read/write mirroring.
  *
  * Strictly opt-in and component-declared: the native bridge contains zero hardcoded peripheral logic.
+ * - [writableMask]: optional 64-bit mask where bit `i = 1` enables lock-free native passive writes to slot `i`
+ *   (exact width only; trigger slots keep bit `0` and always upcall Java).
+ * - [writeValueMax]: if `> 0`, passive writes with unsigned 32-bit value `> writeValueMax` fall through to Java
+ *   for exact validation (e.g., `511` for `soc-configuration` 9-bit staged words).
  */
 data class MmioMirrorWindowSpec(
     val portName: String,
     val windowSize: Long,
     val slots: List<MmioMirrorSlotSpec>,
     val addressOffset: Long = 0L,
+    val writableMask: Long = 0L,
+    val writeValueMax: Int = 0,
 ) {
+    /** Binary-compatible overload for pre-Phase-7 component JARs compiled against the 4-arg constructor. */
+    constructor(
+        portName: String,
+        windowSize: Long,
+        slots: List<MmioMirrorSlotSpec>,
+        addressOffset: Long = 0L,
+    ) : this(portName, windowSize, slots, addressOffset, 0L, 0)
+
     init {
         require(portName.isNotBlank()) { "MMIO mirror window portName must not be blank" }
         require(addressOffset >= 0L) { "MMIO mirror addressOffset must be non-negative: $addressOffset" }
         require(windowSize in 1L..0x1_0000_0000L) { "MMIO mirror windowSize out of range: $windowSize" }
         require(slots.size in 1..MAX_SLOTS) { "MMIO mirror slot count must be in 1..$MAX_SLOTS (got ${slots.size})" }
+        require(writeValueMax >= 0) { "MMIO mirror writeValueMax must be non-negative: $writeValueMax" }
         val seen = HashSet<Long>(slots.size * 2)
         for (slot in slots) {
             require(slot.offset + slot.widthBytes <= windowSize) {
@@ -64,26 +79,36 @@ data class MmioMirrorWindowSpec(
  * Shared off-heap mirror block handle bound to a single [MmioMirrorWindowSpec].
  *
  * Binary ABI layout (little-endian, 8-byte aligned, matching C++ `FujiDynMmioMirrorHeader` +
- * `FujiDynMmioMirrorSlot`):
- * - `+0x00`: `u64 valid_mask` (bit `i` = 1 enables lock-free read of slot `i`)
- * - `+0x08`: `u32 slot_count` (`1..64`)
- * - `+0x0C`: `u32 reserved` (`0`)
- * - `+0x10 + i * 0x10`: slot `i`:
- *   - `+0x00`: `u32 offset`
- *   - `+0x04`: `u32 width_bytes` (`1`, `2`, or `4`)
- *   - `+0x08`: `u32 value` (zero-extended current register value)
+ * `FujiDynMmioMirrorSlot` + optional 48-byte `FujiDynMmioRwControl`):
+ * - Main block:
+ *   - `+0x00`: `u64 valid_mask` (bit `i` = 1 enables lock-free read of slot `i`)
+ *   - `+0x08`: `u32 slot_count` (`1..64`)
  *   - `+0x0C`: `u32 reserved` (`0`)
+ *   - `+0x10 + i * 0x10`: slot `i`: `{ u32 offset, u32 width_bytes, u32 value, u32 reserved }`
+ * - Optional [rwControlSegment] (`48` bytes, 8-byte aligned):
+ *   - `+0x00`: `u64 writable_mask` (bit `i` = 1 enables lock-free passive write to slot `i`)
+ *   - `+0x08`: `u64 dirty_mask` (C++ sets bit `i` on native write; Java atomically consumes)
+ *   - `+0x10`: `u64 timed_mask` (bit `i` = 1 checks `live_vtick() < timed_until_vtick` on read)
+ *   - `+0x18`: `u64 timed_until_vtick`
+ *   - `+0x20`: `u32 timed_expired_value`
+ *   - `+0x24`: `u32 timed_upcall_on_expire` (`0` = return expired value, `1` = upcall Java)
+ *   - `+0x28`: `u32 write_value_max` (`0` = unrestricted u32, `>0` = fall through if `val > max`)
+ *   - `+0x2C`: `u32 reserved`
  *
- * All value & mask updates use release semantics (`VarHandle.setRelease`) pairing with C++
- * `std::atomic_ref::load(std::memory_order_acquire)` so concurrent SMP host threads never tear.
+ * All value & mask updates use release/acquire semantics (`VarHandle.setRelease` / `getAcquire`)
+ * pairing with C++ `std::atomic_ref` so concurrent SMP host threads never tear.
  */
-class MmioMirrorHandle(
+class MmioMirrorHandle @JvmOverloads constructor(
     val spec: MmioMirrorWindowSpec,
     val segment: MemorySegment,
+    val rwControlSegment: MemorySegment? = null,
 ) {
     val slotCount: Int = spec.slots.size
     val allSlotsMask: Long = if (slotCount == 64) -1L else (1L shl slotCount) - 1L
+    val hasRwControl: Boolean = rwControlSegment != null
     private var validMask: Long = 0L
+    private var writableMask: Long = 0L
+    private var timedMask: Long = 0L
 
     init {
         val needed = requiredBytes(slotCount)
@@ -103,6 +128,19 @@ class MmioMirrorHandle(
             INT_VH.setRelease(segment, base + SLOT_OFF_VALUE, 0)
         }
         LONG_VH.setRelease(segment, OFF_VALID_MASK, 0L)
+        if (rwControlSegment != null) {
+            require(rwControlSegment.byteSize() >= RW_CONTROL_BYTES) {
+                "MMIO mirror RW control MemorySegment too small: ${rwControlSegment.byteSize()} < $RW_CONTROL_BYTES"
+            }
+            require((rwControlSegment.address() and 7L) == 0L) {
+                "MMIO mirror RW control MemorySegment must be 8-byte aligned"
+            }
+            rwControlSegment.fill(0.toByte())
+            INT_VH.setRelease(rwControlSegment, RW_OFF_WRITE_VALUE_MAX, spec.writeValueMax)
+            val initWritable = spec.writableMask and allSlotsMask
+            writableMask = initWritable
+            LONG_VH.setRelease(rwControlSegment, RW_OFF_WRITABLE_MASK, initWritable)
+        }
     }
 
     /** Publishes [value] to [slotIndex] with release semantics without altering `validMask`. */
@@ -122,7 +160,7 @@ class MmioMirrorHandle(
         }
     }
 
-    /** Enables or disables native mirroring for a single slot. */
+    /** Enables or disables native read mirroring for a single slot. */
     fun setSlotValid(slotIndex: Int, valid: Boolean) {
         val bit = 1L shl slotIndex
         val next = if (valid) (validMask or bit) else (validMask and bit.inv())
@@ -141,11 +179,97 @@ class MmioMirrorHandle(
         }
     }
 
-    /** Clears all valid bits so every read falls back to Java until re-populated. */
+    /** Atomically replaces the 64-bit `writableMask` with release semantics (no-op when RW control is absent). */
+    fun setWritableMask(mask: Long) {
+        val rw = rwControlSegment ?: return
+        val masked = mask and allSlotsMask
+        if (masked != writableMask) {
+            writableMask = masked
+            LONG_VH.setRelease(rw, RW_OFF_WRITABLE_MASK, masked)
+        }
+    }
+
+    /** Enables or disables native passive write mirroring for a single slot. */
+    fun setSlotWritable(slotIndex: Int, writable: Boolean) {
+        val rw = rwControlSegment ?: return
+        val bit = 1L shl slotIndex
+        val next = if (writable) (writableMask or bit) else (writableMask and bit.inv())
+        if (next != writableMask) {
+            writableMask = next
+            LONG_VH.setRelease(rw, RW_OFF_WRITABLE_MASK, next)
+        }
+    }
+
+    /** Acquire-reads the current 64-bit `writableMask`. */
+    fun currentWritableMask(): Long =
+        rwControlSegment?.let { LONG_VH.getAcquire(it, RW_OFF_WRITABLE_MASK) as Long } ?: 0L
+
+    /** Acquire-reads the current 64-bit `dirtyMask` written by native passive writes. */
+    fun currentDirtyMask(): Long =
+        rwControlSegment?.let { LONG_VH.getAcquire(it, RW_OFF_DIRTY_MASK) as Long } ?: 0L
+
+    /** Atomically reads and clears all 64 bits of `dirtyMask` (zero-cost fastpath when clean). */
+    fun consumeDirtyMask(): Long {
+        val rw = rwControlSegment ?: return 0L
+        if ((LONG_VH.getAcquire(rw, RW_OFF_DIRTY_MASK) as Long) == 0L) return 0L
+        return LONG_VH.getAndSet(rw, RW_OFF_DIRTY_MASK, 0L) as Long
+    }
+
+    /** Atomically reads and clears only the bits in [subsetMask] from `dirtyMask` (leaving other bits intact). */
+    fun consumeDirtyMask(subsetMask: Long): Long {
+        val rw = rwControlSegment ?: return 0L
+        val cur = LONG_VH.getAcquire(rw, RW_OFF_DIRTY_MASK) as Long
+        if ((cur and subsetMask) == 0L) return 0L
+        return (LONG_VH.getAndBitwiseAnd(rw, RW_OFF_DIRTY_MASK, subsetMask.inv()) as Long) and subsetMask
+    }
+
+    /**
+     * Arms vtick-timed busy read handling for slots in [mask]: while `live_vtick() < untilVtick`,
+     * C++ returns each slot's stored value lock-free; once `live_vtick() >= untilVtick`, C++ either
+     * falls through to Java (`upcallOnExpire = true`) or returns [expiredValue] directly (`false`).
+     * Returns `false` if this handle was created without native RW control (caller should fall back to masking `validMask`).
+     */
+    fun setTimedBusy(
+        mask: Long,
+        untilVtick: Long,
+        expiredValue: Int = 0,
+        upcallOnExpire: Boolean = true,
+    ): Boolean {
+        val rw = rwControlSegment ?: return false
+        val masked = mask and allSlotsMask
+        LONG_VH.setRelease(rw, RW_OFF_TIMED_UNTIL_VTICK, untilVtick)
+        INT_VH.setRelease(rw, RW_OFF_TIMED_EXPIRED_VALUE, expiredValue)
+        INT_VH.setRelease(rw, RW_OFF_TIMED_UPCALL_ON_EXPIRE, if (upcallOnExpire) 1 else 0)
+        timedMask = masked
+        LONG_VH.setRelease(rw, RW_OFF_TIMED_MASK, masked)
+        return true
+    }
+
+    /** Disables vtick-timed busy read handling for all slots in this window. */
+    fun clearTimedBusy() {
+        val rw = rwControlSegment ?: return
+        if (timedMask != 0L) {
+            timedMask = 0L
+            LONG_VH.setRelease(rw, RW_OFF_TIMED_MASK, 0L)
+        }
+    }
+
+    /** Clears all valid, writable, and timed bits so every access falls back to Java until re-populated. */
     fun invalidateAll() {
         if (validMask != 0L) {
             validMask = 0L
             LONG_VH.setRelease(segment, OFF_VALID_MASK, 0L)
+        }
+        val rw = rwControlSegment
+        if (rw != null) {
+            if (writableMask != 0L) {
+                writableMask = 0L
+                LONG_VH.setRelease(rw, RW_OFF_WRITABLE_MASK, 0L)
+            }
+            if (timedMask != 0L) {
+                timedMask = 0L
+                LONG_VH.setRelease(rw, RW_OFF_TIMED_MASK, 0L)
+            }
         }
     }
 
@@ -166,6 +290,15 @@ class MmioMirrorHandle(
         const val SLOT_OFF_OFFSET: Long = 0L
         const val SLOT_OFF_WIDTH: Long = 4L
         const val SLOT_OFF_VALUE: Long = 8L
+
+        const val RW_CONTROL_BYTES: Long = 48L
+        const val RW_OFF_WRITABLE_MASK: Long = 0L
+        const val RW_OFF_DIRTY_MASK: Long = 8L
+        const val RW_OFF_TIMED_MASK: Long = 16L
+        const val RW_OFF_TIMED_UNTIL_VTICK: Long = 24L
+        const val RW_OFF_TIMED_EXPIRED_VALUE: Long = 32L
+        const val RW_OFF_TIMED_UPCALL_ON_EXPIRE: Long = 36L
+        const val RW_OFF_WRITE_VALUE_MAX: Long = 40L
 
         private val LONG_VH: VarHandle =
             ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle()

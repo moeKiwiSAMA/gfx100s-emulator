@@ -102,7 +102,7 @@ _Static_assert(sizeof(FujiDynRunResult) == 64, "FujiDynRunResult must be 64 byte
 #define FUJI_DYN_TIMER_CHANNELS 8u
 #define FUJI_DYN_RO_MMIO_SLOTS  512u
 #define FUJI_DYN_RO_MMIO_RANGES 16u
-#define FUJI_DYN_MMIO_MIRROR_MAX_BANKS 128u
+#define FUJI_DYN_MMIO_MIRROR_MAX_BANKS 256u
 #define FUJI_DYN_MMIO_MIRROR_MAX_SLOTS 64u
 
 /* Generic declarative per-peripheral live MMIO read-mirror block (ABI v1 backward-compatible extension).
@@ -120,6 +120,26 @@ typedef struct FujiDynMmioMirrorSlot {
     uint32_t value;       /* offset 0x08: zero-extended live register value */
     uint32_t reserved;    /* offset 0x0C */
 } FujiDynMmioMirrorSlot;
+
+/* Optional RW passive-write & vtick-timed busy-read control block for fuji_dyn_register_mmio_rw_mirror()
+ * (48 bytes, 8-byte aligned, ABI v1 backward-compatible extension).
+ * - writable_mask: bit i == 1 allows lock-free exact-width writes to slot i directly into slots[i].value
+ *   (release) and sets bit i in dirty_mask (release) with ZERO FFM upcall & ZERO Dynarmic exit.
+ * - write_value_max: if non-zero, writes with value > write_value_max fall through to Java for validation.
+ * - timed_mask: bit i == 1 gates reads of slot i against live_vtick() < timed_until_vtick:
+ *     while live_vtick() < timed_until_vtick: returns slots[i].value lock-free (ZERO upcalls);
+ *     once live_vtick() >= timed_until_vtick: returns timed_expired_value if timed_upcall_on_expire == 0,
+ *     or falls through to Java upcall if timed_upcall_on_expire != 0. */
+typedef struct FujiDynMmioRwControl {
+    uint64_t writable_mask;          /* offset 0x00 */
+    uint64_t dirty_mask;             /* offset 0x08 */
+    uint64_t timed_mask;             /* offset 0x10 */
+    uint64_t timed_until_vtick;      /* offset 0x18 */
+    uint32_t timed_expired_value;    /* offset 0x20 */
+    uint32_t timed_upcall_on_expire; /* offset 0x24 */
+    uint32_t write_value_max;        /* offset 0x28 */
+    uint32_t reserved;               /* offset 0x2C */
+} FujiDynMmioRwControl;
 
 /* Shared off-heap live-state struct (48 bytes) written by C++ before MMIO upcalls & on run exit */
 typedef struct FujiDynLiveState {
@@ -268,6 +288,7 @@ static_assert(sizeof(FujiDynGicCoreShadow) == 224, "FujiDynGicCoreShadow must be
 static_assert(sizeof(FujiDynGicShadow) == 2464, "FujiDynGicShadow must be 2464 bytes");
 static_assert(sizeof(FujiDynMmioMirrorHeader) == 16, "FujiDynMmioMirrorHeader must be 16 bytes");
 static_assert(sizeof(FujiDynMmioMirrorSlot) == 16, "FujiDynMmioMirrorSlot must be 16 bytes");
+static_assert(sizeof(FujiDynMmioRwControl) == 48, "FujiDynMmioRwControl must be 48 bytes");
 #else
 _Static_assert(sizeof(FujiDynTimerChannel) == 32, "FujiDynTimerChannel must be 32 bytes");
 _Static_assert(sizeof(FujiDynTimerShadow) == 264, "FujiDynTimerShadow must be 264 bytes");
@@ -281,6 +302,7 @@ _Static_assert(sizeof(FujiDynGicCoreShadow) == 224, "FujiDynGicCoreShadow must b
 _Static_assert(sizeof(FujiDynGicShadow) == 2464, "FujiDynGicShadow must be 2464 bytes");
 _Static_assert(sizeof(FujiDynMmioMirrorHeader) == 16, "FujiDynMmioMirrorHeader must be 16 bytes");
 _Static_assert(sizeof(FujiDynMmioMirrorSlot) == 16, "FujiDynMmioMirrorSlot must be 16 bytes");
+_Static_assert(sizeof(FujiDynMmioRwControl) == 48, "FujiDynMmioRwControl must be 48 bytes");
 #endif
 
 typedef struct FujiDynEngine FujiDynEngine;
@@ -391,8 +413,9 @@ FUJI_DYN_EXPORT void    fuji_dyn_reset_mmio_stats(FujiDynEngine* engine);
 FUJI_DYN_EXPORT void     fuji_dyn_set_smp_host_threads(FujiDynEngine* engine, uint32_t enabled);
 FUJI_DYN_EXPORT uint32_t fuji_dyn_get_smp_host_threads(FujiDynEngine* engine);
 
-/* ---- Generic Declarative Native MMIO Read-Mirror Bank (ABI v1 backward-compatible extension) ---- */
+/* ---- Generic Declarative Native MMIO Read/Write Mirror Bank (ABI v1 backward-compatible extension) ---- */
 FUJI_DYN_EXPORT int32_t  fuji_dyn_register_mmio_mirror(FujiDynEngine* engine, uint32_t phys_base, uint32_t window_size, const void* mirror_block);
+FUJI_DYN_EXPORT int32_t  fuji_dyn_register_mmio_rw_mirror(FujiDynEngine* engine, uint32_t phys_base, uint32_t window_size, const void* mirror_block, FujiDynMmioRwControl* rw_control);
 FUJI_DYN_EXPORT int32_t  fuji_dyn_unregister_mmio_mirror(FujiDynEngine* engine, uint32_t phys_base);
 FUJI_DYN_EXPORT void     fuji_dyn_clear_mmio_mirrors(FujiDynEngine* engine);
 

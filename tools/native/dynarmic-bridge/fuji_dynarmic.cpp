@@ -1821,12 +1821,13 @@ struct FujiDynEngine {
     uint32_t ro_range_min_addr = 0xFFFFFFFFu;
     uint64_t ro_range_max_end = 0u;
 
-    /* Generic declarative live MMIO read-mirror banks (component-declared, zero peripheral logic in C++) */
+    /* Generic declarative live MMIO read/write-mirror banks (component-declared, zero peripheral logic in C++) */
     struct MmioMirrorBank {
         uint32_t phys_base = 0u;
         uint32_t window_size = 0u;
         FujiDynMmioMirrorHeader* header = nullptr;
         FujiDynMmioMirrorSlot* slots = nullptr;
+        FujiDynMmioRwControl* rw_control = nullptr;
         uint32_t slot_count = 0u;
     };
     struct FlatMmioMirrorEntry {
@@ -1834,9 +1835,10 @@ struct FujiDynEngine {
         uint32_t width_bytes = 0u; /* 0 == empty */
         uint32_t* value_ptr = nullptr;
         uint64_t* valid_mask_ptr = nullptr;
+        FujiDynMmioRwControl* rw_control = nullptr;
         uint64_t valid_bit = 0ull;
     };
-    static constexpr uint32_t MMIO_MIRROR_TABLE_SIZE = 2048u;
+    static constexpr uint32_t MMIO_MIRROR_TABLE_SIZE = 4096u;
     static constexpr uint32_t MMIO_MIRROR_TABLE_MASK = MMIO_MIRROR_TABLE_SIZE - 1u;
     std::array<MmioMirrorBank, FUJI_DYN_MMIO_MIRROR_MAX_BANKS> mmio_mirror_banks{};
     uint32_t mmio_mirror_bank_count = 0u;
@@ -1846,7 +1848,7 @@ struct FujiDynEngine {
     uint64_t mmio_mirror_max_end = 0u;
 
     static inline uint32_t hash_mmio_mirror_addr(uint32_t pa) {
-        return ((pa ^ (pa >> 12)) * 2654435761u) >> 21;
+        return ((pa ^ (pa >> 12)) * 2654435761u) >> 20;
     }
 
     void rebuild_mmio_mirror_table() {
@@ -1873,6 +1875,7 @@ struct FujiDynEngine {
                         e.width_bytes = slot.width_bytes;
                         e.value_ptr = &bank.slots[s].value;
                         e.valid_mask_ptr = &bank.header->valid_mask;
+                        e.rw_control = bank.rw_control;
                         e.valid_bit = 1ull << s;
                         if (is_new) ++mmio_mirror_slot_total;
                         if (pa < mn) mn = pa;
@@ -1887,7 +1890,8 @@ struct FujiDynEngine {
         mmio_mirror_max_end = mx;
     }
 
-    inline bool try_read_mmio_mirror(uint32_t phys_addr, uint32_t sz, uint32_t& out_val) const {
+    inline bool try_read_mmio_mirror(uint32_t phys_addr, uint32_t sz, uint32_t& out_val,
+                                     uint32_t& timed_poll_counter, bool& needs_tick_flush) {
         if (mmio_mirror_slot_total == 0u ||
             phys_addr < mmio_mirror_min_addr ||
             static_cast<uint64_t>(phys_addr) >= mmio_mirror_max_end) [[likely]] {
@@ -1901,7 +1905,53 @@ struct FujiDynEngine {
                 if (e.width_bytes != sz) return false;
                 const uint64_t mask = std::atomic_ref<uint64_t>(*e.valid_mask_ptr).load(std::memory_order_acquire);
                 if ((mask & e.valid_bit) == 0ull) return false;
+                if (e.rw_control != nullptr) {
+                    const uint64_t tmask = std::atomic_ref<uint64_t>(e.rw_control->timed_mask).load(std::memory_order_acquire);
+                    if ((tmask & e.valid_bit) != 0ull) {
+                        const uint64_t deadline = std::atomic_ref<uint64_t>(e.rw_control->timed_until_vtick).load(std::memory_order_acquire);
+                        const uint64_t now = live_vtick();
+                        if (now >= deadline) {
+                            const uint32_t upcall = std::atomic_ref<uint32_t>(e.rw_control->timed_upcall_on_expire).load(std::memory_order_acquire);
+                            if (upcall != 0u) return false;
+                            out_val = std::atomic_ref<uint32_t>(e.rw_control->timed_expired_value).load(std::memory_order_acquire);
+                            return true;
+                        }
+                        /* Flush block-linked ticks via C++-only UserDefined2 (0 JVM upcalls!) so
+                         * tight guest busy-poll loops advance live_vtick() without overshooting. */
+                        const uint64_t rem = deadline - now;
+                        const uint32_t stride_mask = (rem > 64u) ? 7u : 0u;
+                        if (((++timed_poll_counter) & stride_mask) == 0u) {
+                            needs_tick_flush = true;
+                        }
+                    }
+                }
                 out_val = std::atomic_ref<uint32_t>(*e.value_ptr).load(std::memory_order_acquire);
+                return true;
+            }
+            idx = (idx + 1u) & MMIO_MIRROR_TABLE_MASK;
+        }
+        return false;
+    }
+
+    inline bool try_write_mmio_mirror(uint32_t phys_addr, uint32_t sz, uint32_t val) {
+        if (mmio_mirror_slot_total == 0u ||
+            phys_addr < mmio_mirror_min_addr ||
+            static_cast<uint64_t>(phys_addr) >= mmio_mirror_max_end) [[likely]] {
+            return false;
+        }
+        uint32_t idx = hash_mmio_mirror_addr(phys_addr) & MMIO_MIRROR_TABLE_MASK;
+        for (uint32_t probe = 0u; probe < MMIO_MIRROR_TABLE_SIZE; ++probe) {
+            const FlatMmioMirrorEntry& e = mmio_mirror_table[idx];
+            if (e.width_bytes == 0u) return false;
+            if (e.phys_addr == phys_addr) {
+                if (e.width_bytes != sz || e.rw_control == nullptr) return false;
+                const uint64_t wmask = std::atomic_ref<uint64_t>(e.rw_control->writable_mask).load(std::memory_order_acquire);
+                if ((wmask & e.valid_bit) == 0ull) return false;
+                const uint32_t vmax = std::atomic_ref<uint32_t>(e.rw_control->write_value_max).load(std::memory_order_relaxed);
+                if (vmax != 0u && val > vmax) return false;
+                const uint32_t masked_val = (sz == 4u) ? val : ((sz == 2u) ? (val & 0xFFFFu) : (val & 0xFFu));
+                std::atomic_ref<uint32_t>(*e.value_ptr).store(masked_val, std::memory_order_release);
+                std::atomic_ref<uint64_t>(e.rw_control->dirty_mask).fetch_or(e.valid_bit, std::memory_order_release);
                 return true;
             }
             idx = (idx + 1u) & MMIO_MIRROR_TABLE_MASK;
@@ -2636,6 +2686,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     uint32_t run_base_subticks = 0;
     uint64_t run_translated_fetches = 0;
     uint64_t run_fast_mmio_hits = 0;
+    uint32_t run_timed_mirror_polls = 0;
     alignas(4) uint32_t irq_pending = 0;
     std::atomic<uint32_t> pending_xcore_ops{0u};
     std::atomic<uint32_t> mt_core_active{0u};
@@ -3336,9 +3387,13 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
          *     ZERO JVM upcalls, ZERO owner-thread proxy round-trips under 4-core SMP-MT!) */
         if constexpr (sz <= 4u) {
             uint32_t mirror_val = 0u;
-            if (engine->try_read_mmio_mirror(phys_addr, sz, mirror_val)) {
+            bool needs_tick_flush = false;
+            if (engine->try_read_mmio_mirror(phys_addr, sz, mirror_val, run_timed_mirror_polls, needs_tick_flush)) {
                 engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
                 ++run_fast_mmio_hits;
+                if (needs_tick_flush && !stop_latched && jit->IsExecuting()) {
+                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+                }
                 return static_cast<T>(mirror_val);
             }
         }
@@ -3495,6 +3550,15 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 dabt_latched,
                 mt ? nullptr : &engine->mmio_stats);
             return;
+        }
+        /* 2.5 Generic declarative passive RW MMIO write-mirror (lock-free, ZERO JVM upcalls,
+         *     ZERO Dynarmic exit, ZERO owner-thread proxy round-trips under 4-core SMP-MT!) */
+        if constexpr (sz <= 4u) {
+            if (engine->try_write_mmio_mirror(phys_addr, sz, static_cast<uint32_t>(val))) {
+                engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
+                ++run_fast_mmio_hits;
+                return;
+            }
         }
         if (mt && core_id != 0u) {
             if (engine->mmio_write_cb) {
@@ -6577,9 +6641,10 @@ FUJI_DYN_EXPORT uint32_t fuji_dyn_get_smp_host_threads(FujiDynEngine* engine) {
     return engine->smp_host_threads.load(std::memory_order_acquire) ? 1u : 0u;
 }
 
-FUJI_DYN_EXPORT int32_t fuji_dyn_register_mmio_mirror(FujiDynEngine* engine, uint32_t phys_base, uint32_t window_size, const void* mirror_block) {
+FUJI_DYN_EXPORT int32_t fuji_dyn_register_mmio_rw_mirror(FujiDynEngine* engine, uint32_t phys_base, uint32_t window_size, const void* mirror_block, FujiDynMmioRwControl* rw_control) {
     if (!engine || window_size == 0u || !mirror_block) return -1;
     if ((reinterpret_cast<uintptr_t>(mirror_block) & 7u) != 0u) return -1;
+    if (rw_control != nullptr && (reinterpret_cast<uintptr_t>(rw_control) & 7u) != 0u) return -1;
     auto* header = const_cast<FujiDynMmioMirrorHeader*>(reinterpret_cast<const FujiDynMmioMirrorHeader*>(mirror_block));
     const uint32_t slot_count = header->slot_count;
     if (slot_count == 0u || slot_count > FUJI_DYN_MMIO_MIRROR_MAX_SLOTS) return -1;
@@ -6593,7 +6658,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_register_mmio_mirror(FujiDynEngine* engine, uin
     /* Update existing bank at phys_base if present */
     for (uint32_t i = 0u; i < engine->mmio_mirror_bank_count; ++i) {
         if (engine->mmio_mirror_banks[i].phys_base == phys_base) {
-            engine->mmio_mirror_banks[i] = FujiDynEngine::MmioMirrorBank{phys_base, window_size, header, slots, slot_count};
+            engine->mmio_mirror_banks[i] = FujiDynEngine::MmioMirrorBank{phys_base, window_size, header, slots, rw_control, slot_count};
             engine->rebuild_mmio_mirror_table();
             return 0;
         }
@@ -6601,9 +6666,13 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_register_mmio_mirror(FujiDynEngine* engine, uin
     if (engine->mmio_mirror_bank_count >= FUJI_DYN_MMIO_MIRROR_MAX_BANKS) return -2;
     if (engine->mmio_mirror_slot_total + slot_count >= FujiDynEngine::MMIO_MIRROR_TABLE_SIZE) return -2;
     engine->mmio_mirror_banks[engine->mmio_mirror_bank_count++] =
-        FujiDynEngine::MmioMirrorBank{phys_base, window_size, header, slots, slot_count};
+        FujiDynEngine::MmioMirrorBank{phys_base, window_size, header, slots, rw_control, slot_count};
     engine->rebuild_mmio_mirror_table();
     return 0;
+}
+
+FUJI_DYN_EXPORT int32_t fuji_dyn_register_mmio_mirror(FujiDynEngine* engine, uint32_t phys_base, uint32_t window_size, const void* mirror_block) {
+    return fuji_dyn_register_mmio_rw_mirror(engine, phys_base, window_size, mirror_block, nullptr);
 }
 
 FUJI_DYN_EXPORT int32_t fuji_dyn_unregister_mmio_mirror(FujiDynEngine* engine, uint32_t phys_base) {

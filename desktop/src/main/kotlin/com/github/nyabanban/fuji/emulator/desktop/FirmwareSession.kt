@@ -1688,7 +1688,13 @@ class FirmwareSession(
             stage3Ranges = buildStageRanges(activeWindows, setOf("soc-flash", "soc-sd-host"))
             stage4Ranges = buildStageRanges(activeWindows, setOf("soc-vglib-init"))
             mmioPageLabels = buildMmioPageLabels(activeWindows)
-            dynShadow.initialize(host, dyn, activeWindows, relaxedMode)
+            dynShadow.initialize(
+                host,
+                dyn,
+                activeWindows,
+                relaxedMode,
+                extraMirrorPorts = if (relaxedMode) discoveryBus?.nativeMmioMirrorPorts().orEmpty() else emptyList(),
+            )
             dynCluster?.setFastPendingIrqMaskProvider(
                 if (dynShadow.gicShadowEnabled) dynShadow::allCoresPendingIrqMaskFast else null,
             )

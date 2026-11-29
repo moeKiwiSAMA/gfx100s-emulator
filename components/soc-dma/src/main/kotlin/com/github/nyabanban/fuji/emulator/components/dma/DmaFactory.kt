@@ -116,12 +116,12 @@ class DmaFactory : ComponentFactory {
     override val descriptor = DESCRIPTOR
     override fun create(context: ComponentContext, config: Map<String, Any>): HardwareComponent = Dma(context, config)
     class Dma(context: ComponentContext, config: Map<String, Any>) : ScalarComponent("soc-dma", context, config), StatefulComponent, NativeMmioMirrorPort {
-        private var registersMirror: MmioMirrorHandle? = null
-        private var registersMirrorHigh: MmioMirrorHandle? = null
+        private val registersMirrors = arrayOfNulls<MmioMirrorHandle>(4)
         private var muxMirror: MmioMirrorHandle? = null
         private var requestsMirror: MmioMirrorHandle? = null
         private var ch7EnableMirror: MmioMirrorHandle? = null
         private val timerControlMirrors = arrayOfNulls<MmioMirrorHandle>(16)
+        private val timerParamsMirrors = arrayOfNulls<MmioMirrorHandle>(16)
 
         private fun regSubSlot(regOffset: Int): Int = when (regOffset) {
             0x00 -> 0
@@ -129,112 +129,400 @@ class DmaFactory : ComponentFactory {
             else -> -1
         }
 
+        private fun pullDirtyChannel(channelIdx: Int) {
+            val h = registersMirrors[channelIdx / 5] ?: return
+            val slotBase = (channelIdx % 5) * 11
+            val dirty = h.consumeDirtyMask(0x57FL shl slotBase)
+            if (dirty == 0L) return
+            val r = channels[channelIdx].registers
+            if ((dirty and (1L shl slotBase)) != 0L) {
+                r[0] = h.readSlot(slotBase).toLong() and 0xFFFF_FFFFL
+            }
+            for (k in 0..9) {
+                if ((dirty and (1L shl (slotBase + 1 + k))) != 0L) {
+                    r[4 + k] = h.readSlot(slotBase + 1 + k).toLong() and 0xFFFF_FFFFL
+                }
+            }
+        }
+
+        private fun pullAllDirtyChannels() {
+            for (ch in channels.indices) pullDirtyChannel(ch)
+        }
+
+        private fun pullDirtyRequests() {
+            val h = requestsMirror ?: return
+            var rem = h.consumeDirtyMask()
+            while (rem != 0L) {
+                val idx = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                requests[idx] = h.readSlot(idx).toLong() and 0xFFFF_FFFFL
+            }
+        }
+
+        private fun pullDirtyTimers() {
+            timerControlMirrors[4]?.let { h ->
+                if (h.consumeDirtyMask(1L) != 0L) {
+                    ch4ControlWord = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                    ch4ControlWritten = true
+                    if (ch4Programming == CONTROL_READBACK_PROFILE) h.setValidMask(1L)
+                }
+            }
+            timerParamsMirrors[4]?.let { h ->
+                val d = h.consumeDirtyMask(0xFL)
+                if (d != 0L) {
+                    for (i in 0..3) if ((d and (1L shl i)) != 0L) ch4ParamWords[i] = h.readSlot(i).toLong() and 0xFFFF_FFFFL
+                }
+            }
+            timerControlMirrors[7]?.let { h ->
+                if (h.consumeDirtyMask(1L) != 0L) {
+                    ch7ControlWord = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                }
+            }
+            timerParamsMirrors[7]?.let { h ->
+                val d = h.consumeDirtyMask(0xFL)
+                if (d != 0L) {
+                    for (i in 0..3) if ((d and (1L shl i)) != 0L) ch7ParamWords[i] = h.readSlot(i).toLong() and 0xFFFF_FFFFL
+                }
+            }
+            timerControlMirrors[11]?.let { h ->
+                if (h.consumeDirtyMask(1L) != 0L) {
+                    ch11ControlWord = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                    ch11ControlWritten = true
+                    if (ch11Programming == CONTROL_READBACK_PROFILE) h.setValidMask(1L)
+                }
+            }
+            timerParamsMirrors[11]?.let { h ->
+                val d = h.consumeDirtyMask(0xFL)
+                if (d != 0L) {
+                    for (i in 0..3) if ((d and (1L shl i)) != 0L) ch11ParamWords[i] = h.readSlot(i).toLong() and 0xFFFF_FFFFL
+                }
+            }
+            if (ch14TimerEnabled) {
+                timerControlMirrors[14]?.let { h ->
+                    if (h.consumeDirtyMask(1L) != 0L) {
+                        ch14ControlWord = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                    }
+                }
+                timerParamsMirrors[14]?.let { h ->
+                    val d = h.consumeDirtyMask(0xFL)
+                    if (d != 0L) {
+                        for (i in 0..3) if ((d and (1L shl i)) != 0L) ch14ParamWords[i] = h.readSlot(i).toLong() and 0xFFFF_FFFFL
+                    }
+                }
+            }
+            for (t in oneshotTimers) {
+                if (!t.enabled) continue
+                timerControlMirrors[t.channel]?.let { h ->
+                    if (h.consumeDirtyMask(1L) != 0L) {
+                        t.controlWord = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                        t.controlWritten = true
+                    }
+                }
+                timerParamsMirrors[t.channel]?.let { h ->
+                    val d = h.consumeDirtyMask(0xFL)
+                    if (d != 0L) {
+                        for (i in 0..3) if ((d and (1L shl i)) != 0L) t.paramWords[i] = h.readSlot(i).toLong() and 0xFFFF_FFFFL
+                    }
+                }
+            }
+        }
+
+        private fun pullAllDirtyMirrors() {
+            pullAllDirtyChannels()
+            pullDirtyRequests()
+            pullDirtyTimers()
+        }
+
+        private fun discardAllDirtyMirrors() {
+            for (h in registersMirrors) h?.consumeDirtyMask()
+            requestsMirror?.consumeDirtyMask()
+            for (h in timerControlMirrors) h?.consumeDirtyMask()
+            for (h in timerParamsMirrors) h?.consumeDirtyMask()
+        }
+
+        private fun syncChannelWritableMask(channelIdx: Int) {
+            val h = registersMirrors[channelIdx / 5] ?: return
+            if (!h.hasRwControl) return
+            val bits = 0x57FL shl ((channelIdx % 5) * 11)
+            val cur = h.currentWritableMask()
+            val next = if (channels[channelIdx].submittedAt == null) (cur or bits) else (cur and bits.inv())
+            if (next != cur) h.setWritableMask(next)
+        }
+
         private fun syncChannelRegMirror(channelIdx: Int, regOffset: Int, value: Long) {
             val sub = regSubSlot(regOffset)
             if (sub < 0) return
-            if (channelIdx in 0..4) {
-                registersMirror?.writeSlot(channelIdx * 11 + sub, value.toInt())
-            } else if (channelIdx in 5..9) {
-                registersMirrorHigh?.writeSlot((channelIdx - 5) * 11 + sub, value.toInt())
-            }
+            registersMirrors[channelIdx / 5]?.writeSlot((channelIdx % 5) * 11 + sub, value.toInt())
         }
 
         private fun syncChannelMirror(channelIdx: Int) {
-            val h = when (channelIdx) {
-                in 0..4 -> registersMirror
-                in 5..9 -> registersMirrorHigh
-                else -> null
-            } ?: return
-            val base = (if (channelIdx < 5) channelIdx else channelIdx - 5) * 11
+            val h = registersMirrors[channelIdx / 5] ?: return
+            val base = (channelIdx % 5) * 11
             val r = channels[channelIdx].registers
             h.writeSlot(base, r[0].toInt())
             for (k in 0..9) h.writeSlot(base + 1 + k, r[4 + k].toInt())
+            syncChannelWritableMask(channelIdx)
+        }
+
+        private fun syncRegistersWindowMirror(winIdx: Int) {
+            val h = registersMirrors[winIdx] ?: return
+            val startCh = winIdx * 5
+            val endCh = minOf(startCh + 5, channels.size)
+            var wMask = 0L
+            for (ch in startCh until endCh) {
+                val r = channels[ch].registers
+                val base = (ch - startCh) * 11
+                h.writeSlotRaw(base, r[0].toInt())
+                for (k in 0..9) h.writeSlotRaw(base + 1 + k, r[4 + k].toInt())
+                if (channels[ch].submittedAt == null) {
+                    wMask = wMask or (0x57FL shl base)
+                }
+            }
+            if (h.hasRwControl) h.setWritableMask(wMask)
+            h.setValidMask(h.allSlotsMask)
         }
 
         private fun syncAllMirrors() {
-            registersMirror?.let { h ->
-                for (ch in 0..4) {
-                    val r = channels[ch].registers
-                    val base = ch * 11
-                    h.writeSlotRaw(base, r[0].toInt())
-                    for (k in 0..9) h.writeSlotRaw(base + 1 + k, r[4 + k].toInt())
-                }
-                h.setValidMask(h.allSlotsMask)
-            }
-            registersMirrorHigh?.let { h ->
-                for (ch in 5..9) {
-                    val r = channels[ch].registers
-                    val base = (ch - 5) * 11
-                    h.writeSlotRaw(base, r[0].toInt())
-                    for (k in 0..9) h.writeSlotRaw(base + 1 + k, r[4 + k].toInt())
-                }
-                h.setValidMask(h.allSlotsMask)
-            }
+            for (w in registersMirrors.indices) syncRegistersWindowMirror(w)
             muxMirror?.let { h ->
                 for (i in mux.indices) h.writeSlotRaw(i, mux[i].toInt())
                 h.setValidMask(h.allSlotsMask)
             }
             requestsMirror?.let { h ->
                 for (i in requests.indices) h.writeSlotRaw(i, requests[i].toInt())
+                if (h.hasRwControl) h.setWritableMask(h.allSlotsMask)
                 h.setValidMask(h.allSlotsMask)
             }
             ch7EnableMirror?.writeSlot(0, ch7EnableWord.toInt())
+            if (ch4Programming.isNotEmpty()) {
+                timerControlMirrors[4]?.let { h ->
+                    h.writeSlotRaw(0, ch4ControlWord.toInt())
+                    if (h.hasRwControl) h.setWritableMask(1L)
+                    h.setValidMask(if (ch4Programming == CONTROL_READBACK_PROFILE && ch4ControlWritten) 1L else 0L)
+                }
+                timerParamsMirrors[4]?.let { h ->
+                    for (i in 0..3) h.writeSlotRaw(i, ch4ParamWords[i].toInt())
+                    if (h.hasRwControl) h.setWritableMask(0xFL)
+                    h.setValidMask(0L)
+                }
+            }
+            if (ch7Programming == RETAINED_ZERO_PROFILE) {
+                timerControlMirrors[7]?.let { h ->
+                    h.writeSlotRaw(0, ch7ControlWord.toInt())
+                    if (h.hasRwControl) h.setWritableMask(1L)
+                    h.setValidMask(1L)
+                }
+                timerParamsMirrors[7]?.let { h ->
+                    for (i in 0..3) h.writeSlotRaw(i, ch7ParamWords[i].toInt())
+                    if (h.hasRwControl) h.setWritableMask(0xFL)
+                    h.setValidMask(0xFL)
+                }
+            }
+            if (ch11Programming.isNotEmpty()) {
+                timerControlMirrors[11]?.let { h ->
+                    h.writeSlotRaw(0, ch11ControlWord.toInt())
+                    if (h.hasRwControl) h.setWritableMask(1L)
+                    h.setValidMask(if (ch11Programming == CONTROL_READBACK_PROFILE && ch11ControlWritten) 1L else 0L)
+                }
+                timerParamsMirrors[11]?.let { h ->
+                    for (i in 0..3) h.writeSlotRaw(i, ch11ParamWords[i].toInt())
+                    if (h.hasRwControl) h.setWritableMask(0xFL)
+                    h.setValidMask(0L)
+                }
+            }
+            if (ch14TimerEnabled) {
+                timerControlMirrors[14]?.let { h ->
+                    h.writeSlotRaw(0, ch14ControlWord.toInt())
+                    if (h.hasRwControl) h.setWritableMask(1L)
+                    h.setValidMask(1L)
+                }
+                timerParamsMirrors[14]?.let { h ->
+                    for (i in 0..3) h.writeSlotRaw(i, ch14ParamWords[i].toInt())
+                    if (h.hasRwControl) h.setWritableMask(0xFL)
+                    h.setValidMask(0xFL)
+                }
+            }
             for (t in oneshotTimers) {
-                if (t.enabled) timerControlMirrors[t.channel]?.writeSlot(0, t.controlWord.toInt())
+                if (!t.enabled) continue
+                timerControlMirrors[t.channel]?.let { h ->
+                    h.writeSlotRaw(0, t.controlWord.toInt())
+                    if (h.hasRwControl) h.setWritableMask(1L)
+                    h.setValidMask(1L)
+                }
+                timerParamsMirrors[t.channel]?.let { h ->
+                    for (i in 0..3) h.writeSlotRaw(i, t.paramWords[i].toInt())
+                    if (h.hasRwControl) h.setWritableMask(0xFL)
+                    h.setValidMask(0L)
+                }
             }
         }
 
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = buildList {
-            val lowSlots = ArrayList<MmioMirrorSlotSpec>(55)
-            for (ch in 0..4) {
-                val base = ch.toLong() shl 12
-                lowSlots.add(MmioMirrorSlotSpec(base, 4))
-                for (off in 0x10..0x34 step 4) lowSlots.add(MmioMirrorSlotSpec(base + off.toLong(), 4))
+            for (winIdx in 0..3) {
+                val startCh = winIdx * 5
+                val countCh = minOf(5, channels.size - startCh)
+                val slots = ArrayList<MmioMirrorSlotSpec>(countCh * 11)
+                var wMask = 0L
+                for (localCh in 0 until countCh) {
+                    val base = localCh.toLong() shl 12
+                    slots.add(MmioMirrorSlotSpec(base, 4))
+                    for (off in 0x10..0x34 step 4) slots.add(MmioMirrorSlotSpec(base + off.toLong(), 4))
+                    if (channels[startCh + localCh].submittedAt == null) {
+                        wMask = wMask or (0x57FL shl (localCh * 11))
+                    }
+                }
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = "$id.registers",
+                        windowSize = countCh.toLong() shl 12,
+                        slots = slots,
+                        addressOffset = startCh.toLong() shl 12,
+                        writableMask = wMask,
+                    ),
+                )
             }
-            val highSlots = ArrayList<MmioMirrorSlotSpec>(55)
-            for (ch in 0..4) {
-                val base = ch.toLong() shl 12
-                highSlots.add(MmioMirrorSlotSpec(base, 4))
-                for (off in 0x10..0x34 step 4) highSlots.add(MmioMirrorSlotSpec(base + off.toLong(), 4))
-            }
-            add(MmioMirrorWindowSpec("$id.registers", 0x5000L, lowSlots, addressOffset = 0x0000L))
-            add(MmioMirrorWindowSpec("$id.registers", 0x5000L, highSlots, addressOffset = 0x5000L))
             add(MmioMirrorWindowSpec("$id.mux", 0x20L, List(8) { i -> MmioMirrorSlotSpec(i * 4L, 4) }))
-            add(MmioMirrorWindowSpec("$id.requests", 0x80L, List(32) { i -> MmioMirrorSlotSpec(i * 4L, 4) }))
+            add(
+                MmioMirrorWindowSpec(
+                    portName = "$id.requests",
+                    windowSize = 0x80L,
+                    slots = List(32) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+                    writableMask = 0xFFFF_FFFFL,
+                ),
+            )
+            val wordSlot = listOf(MmioMirrorSlotSpec(0L, 4))
+            val paramSlots = List(4) { i -> MmioMirrorSlotSpec(i * 4L, 4) }
+            if (ch4Programming.isNotEmpty()) {
+                add(MmioMirrorWindowSpec(CH4_CONTROL_PORT, 4L, wordSlot, writableMask = 1L))
+                add(MmioMirrorWindowSpec(CH4_PARAMS_PORT, 16L, paramSlots, writableMask = 0xFL))
+            }
             if (ch7Programming == RETAINED_ZERO_PROFILE || ch14TimerEnabled || anyOneshotTimerEnabled) {
-                add(MmioMirrorWindowSpec(CH7_ENABLE_PORT, 4L, listOf(MmioMirrorSlotSpec(0L, 4))))
+                add(MmioMirrorWindowSpec(CH7_ENABLE_PORT, 4L, wordSlot))
+            }
+            if (ch7Programming == RETAINED_ZERO_PROFILE) {
+                add(MmioMirrorWindowSpec(CH7_CONTROL_PORT, 4L, wordSlot, writableMask = 1L))
+                add(MmioMirrorWindowSpec(CH7_PARAMS_PORT, 16L, paramSlots, writableMask = 0xFL))
+            }
+            if (ch11Programming.isNotEmpty()) {
+                add(MmioMirrorWindowSpec(CH11_CONTROL_PORT, 4L, wordSlot, writableMask = 1L))
+                add(MmioMirrorWindowSpec(CH11_PARAMS_PORT, 16L, paramSlots, writableMask = 0xFL))
+            }
+            if (ch14TimerEnabled) {
+                add(MmioMirrorWindowSpec(CH14_CONTROL_PORT, 4L, wordSlot, writableMask = 1L))
+                add(MmioMirrorWindowSpec(CH14_PARAMS_PORT, 16L, paramSlots, writableMask = 0xFL))
             }
             for (t in oneshotTimers) {
-                if (t.enabled) add(MmioMirrorWindowSpec(t.controlPort, 4L, listOf(MmioMirrorSlotSpec(0L, 4))))
+                if (t.enabled) {
+                    add(MmioMirrorWindowSpec(t.controlPort, 4L, wordSlot, writableMask = 1L))
+                    add(MmioMirrorWindowSpec(t.paramsPort, 16L, paramSlots, writableMask = 0xFL))
+                }
             }
         }
 
         override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
             when (portName) {
                 "$id.registers" -> {
-                    if (handle.spec.addressOffset == 0L) registersMirror = handle else registersMirrorHigh = handle
-                    syncAllMirrors()
+                    val winIdx = (handle.spec.addressOffset ushr 12).toInt() / 5
+                    if (winIdx in registersMirrors.indices) {
+                        registersMirrors[winIdx] = handle
+                        syncRegistersWindowMirror(winIdx)
+                    }
                 }
-                "$id.mux" -> { muxMirror = handle; syncAllMirrors() }
-                "$id.requests" -> { requestsMirror = handle; syncAllMirrors() }
+                "$id.mux" -> {
+                    muxMirror = handle
+                    for (i in mux.indices) handle.writeSlotRaw(i, mux[i].toInt())
+                    handle.setValidMask(handle.allSlotsMask)
+                }
+                "$id.requests" -> {
+                    requestsMirror = handle
+                    for (i in requests.indices) handle.writeSlotRaw(i, requests[i].toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(handle.allSlotsMask)
+                    handle.setValidMask(handle.allSlotsMask)
+                }
+                CH4_CONTROL_PORT -> {
+                    timerControlMirrors[4] = handle
+                    handle.writeSlotRaw(0, ch4ControlWord.toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(1L)
+                    handle.setValidMask(if (ch4Programming == CONTROL_READBACK_PROFILE && ch4ControlWritten) 1L else 0L)
+                }
+                CH4_PARAMS_PORT -> {
+                    timerParamsMirrors[4] = handle
+                    for (i in 0..3) handle.writeSlotRaw(i, ch4ParamWords[i].toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(0xFL)
+                    handle.setValidMask(0L)
+                }
                 CH7_ENABLE_PORT -> { ch7EnableMirror = handle; handle.writeSlot(0, ch7EnableWord.toInt()) }
+                CH7_CONTROL_PORT -> {
+                    timerControlMirrors[7] = handle
+                    handle.writeSlotRaw(0, ch7ControlWord.toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(1L)
+                    handle.setValidMask(1L)
+                }
+                CH7_PARAMS_PORT -> {
+                    timerParamsMirrors[7] = handle
+                    for (i in 0..3) handle.writeSlotRaw(i, ch7ParamWords[i].toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(0xFL)
+                    handle.setValidMask(0xFL)
+                }
+                CH11_CONTROL_PORT -> {
+                    timerControlMirrors[11] = handle
+                    handle.writeSlotRaw(0, ch11ControlWord.toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(1L)
+                    handle.setValidMask(if (ch11Programming == CONTROL_READBACK_PROFILE && ch11ControlWritten) 1L else 0L)
+                }
+                CH11_PARAMS_PORT -> {
+                    timerParamsMirrors[11] = handle
+                    for (i in 0..3) handle.writeSlotRaw(i, ch11ParamWords[i].toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(0xFL)
+                    handle.setValidMask(0L)
+                }
+                CH14_CONTROL_PORT -> if (ch14TimerEnabled) {
+                    timerControlMirrors[14] = handle
+                    handle.writeSlotRaw(0, ch14ControlWord.toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(1L)
+                    handle.setValidMask(1L)
+                }
+                CH14_PARAMS_PORT -> if (ch14TimerEnabled) {
+                    timerParamsMirrors[14] = handle
+                    for (i in 0..3) handle.writeSlotRaw(i, ch14ParamWords[i].toInt())
+                    if (handle.hasRwControl) handle.setWritableMask(0xFL)
+                    handle.setValidMask(0xFL)
+                }
                 else -> {
-                    val t = oneshotTimers.firstOrNull { it.enabled && it.controlPort == portName } ?: return
-                    timerControlMirrors[t.channel] = handle
-                    handle.writeSlot(0, t.controlWord.toInt())
+                    val ctrlTimer = oneshotTimers.firstOrNull { it.enabled && it.controlPort == portName }
+                    if (ctrlTimer != null) {
+                        timerControlMirrors[ctrlTimer.channel] = handle
+                        handle.writeSlotRaw(0, ctrlTimer.controlWord.toInt())
+                        if (handle.hasRwControl) handle.setWritableMask(1L)
+                        handle.setValidMask(1L)
+                        return
+                    }
+                    val paramTimer = oneshotTimers.firstOrNull { it.enabled && it.paramsPort == portName }
+                    if (paramTimer != null) {
+                        timerParamsMirrors[paramTimer.channel] = handle
+                        for (i in 0..3) handle.writeSlotRaw(i, paramTimer.paramWords[i].toInt())
+                        if (handle.hasRwControl) handle.setWritableMask(0xFL)
+                        handle.setValidMask(0L)
+                    }
                 }
             }
         }
 
         override fun detachMmioMirrors() {
-            registersMirror?.invalidateAll(); registersMirror = null
-            registersMirrorHigh?.invalidateAll(); registersMirrorHigh = null
+            for (i in registersMirrors.indices) {
+                registersMirrors[i]?.invalidateAll()
+                registersMirrors[i] = null
+            }
             muxMirror?.invalidateAll(); muxMirror = null
             requestsMirror?.invalidateAll(); requestsMirror = null
             ch7EnableMirror?.invalidateAll(); ch7EnableMirror = null
             for (i in timerControlMirrors.indices) {
                 timerControlMirrors[i]?.invalidateAll()
                 timerControlMirrors[i] = null
+            }
+            for (i in timerParamsMirrors.indices) {
+                timerParamsMirrors[i]?.invalidateAll()
+                timerParamsMirrors[i] = null
             }
         }
         override fun interruptRoutes(): List<InterruptRoute> {
@@ -481,6 +769,7 @@ class DmaFactory : ComponentFactory {
          * legacy snapshot tests write non-selector sentinel words (`> 3`).
          */
         private fun resolveRamAddress(ram: DmaMemory, channelIndex: Int, low: Long, size: Long, write: Boolean): Long {
+            pullDirtyRequests()
             val hiWord = requests[channelIndex * 2 + (if (write) 1 else 0)]
             if (hiWord !in 1L..3L) {
                 ram.check(low, size, write)
@@ -612,9 +901,10 @@ class DmaFactory : ComponentFactory {
                 }
             })
             context.ports.register(id, "$id.requests", MmioDevice::class.java, object : MmioDevice {
-                override fun read(offset: Long, size: Int): Long { word(offset, size, 0x80); return requests[(offset / 4).toInt()] }
+                override fun read(offset: Long, size: Int): Long { word(offset, size, 0x80); pullDirtyRequests(); return requests[(offset / 4).toInt()] }
                 override fun write(offset: Long, size: Int, value: Long) {
                     word(offset, size, 0x80); require(value in 0..0xffffffffL)
+                    pullDirtyRequests()
                     val idx = (offset / 4).toInt()
                     requests[idx] = value
                     requestsMirror?.writeSlot(idx, value.toInt())
@@ -625,6 +915,7 @@ class DmaFactory : ComponentFactory {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 4L)
+                        pullDirtyTimers()
                         require(ch4Programming == CONTROL_READBACK_PROFILE && ch4ControlWritten) {
                             "DMA channel 4 control read requires control-readback-after-write-v1 after a write"
                         }
@@ -633,8 +924,13 @@ class DmaFactory : ComponentFactory {
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 4L)
                         require(value in 0L..0xffffffffL) { "DMA channel 4 control write outside u32" }
+                        pullDirtyTimers()
                         ch4ControlWord = value
                         ch4ControlWritten = true
+                        timerControlMirrors[4]?.let { h ->
+                            h.writeSlotRaw(0, value.toInt())
+                            if (ch4Programming == CONTROL_READBACK_PROFILE) h.setValidMask(1L)
+                        }
                     }
                 })
                 context.ports.register(id, CH4_PARAMS_PORT, MmioDevice::class.java, object : MmioDevice {
@@ -646,7 +942,10 @@ class DmaFactory : ComponentFactory {
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 16L)
                         require(value in 0L..0xffffffffL) { "DMA channel 4 param write outside u32" }
-                        ch4ParamWords[(offset / 4L).toInt()] = value
+                        pullDirtyTimers()
+                        val idx = (offset / 4L).toInt()
+                        ch4ParamWords[idx] = value
+                        timerParamsMirrors[4]?.writeSlotRaw(idx, value.toInt())
                     }
                 })
             }
@@ -664,6 +963,7 @@ class DmaFactory : ComponentFactory {
                     override fun readMayMutateSchedule(): Boolean = false
                     override fun beforeInstruction(tick: Long) {
                         check(!closed) { "DMA closed" }
+                        pullDirtyTimers()
                         advanceCh14Timer(tick)
                     }
                     override fun read(offset: Long, size: Int): Long {
@@ -673,6 +973,7 @@ class DmaFactory : ComponentFactory {
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 4L)
                         require(value in 0L..0xffffffffL) { "DMA channel 7 enable write outside u32" }
+                        pullDirtyTimers()
                         if (ch14TimerEnabled && (value and 0x4000_0000L) != 0L) {
                             if ((value and 0x4000L) != 0L) {
                                 val now = context.clock.ticks()
@@ -720,24 +1021,31 @@ class DmaFactory : ComponentFactory {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 4L)
+                        pullDirtyTimers()
                         return ch7ControlWord
                     }
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 4L)
                         require(value in 0L..0xffffffffL) { "DMA channel 7 control write outside u32" }
+                        pullDirtyTimers()
                         ch7ControlWord = value
+                        timerControlMirrors[7]?.writeSlot(0, value.toInt())
                     }
                 })
                 context.ports.register(id, CH7_PARAMS_PORT, MmioDevice::class.java, object : MmioDevice {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 16L)
+                        pullDirtyTimers()
                         return ch7ParamWords[(offset / 4L).toInt()]
                     }
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 16L)
                         require(value in 0L..0xffffffffL) { "DMA channel 7 param write outside u32" }
-                        ch7ParamWords[(offset / 4L).toInt()] = value
+                        pullDirtyTimers()
+                        val idx = (offset / 4L).toInt()
+                        ch7ParamWords[idx] = value
+                        timerParamsMirrors[7]?.writeSlot(idx, value.toInt())
                     }
                 })
             }
@@ -746,24 +1054,31 @@ class DmaFactory : ComponentFactory {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 4L)
+                        pullDirtyTimers()
                         return ch14ControlWord
                     }
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 4L)
                         require(value in 0L..0xffffffffL) { "DMA channel 14 control write outside u32" }
+                        pullDirtyTimers()
                         ch14ControlWord = value
+                        timerControlMirrors[14]?.writeSlot(0, value.toInt())
                     }
                 })
                 context.ports.register(id, CH14_PARAMS_PORT, MmioDevice::class.java, object : MmioDevice {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 16L)
+                        pullDirtyTimers()
                         return ch14ParamWords[(offset / 4L).toInt()]
                     }
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 16L)
                         require(value in 0L..0xffffffffL) { "DMA channel 14 param write outside u32" }
-                        ch14ParamWords[(offset / 4L).toInt()] = value
+                        pullDirtyTimers()
+                        val idx = (offset / 4L).toInt()
+                        ch14ParamWords[idx] = value
+                        timerParamsMirrors[14]?.writeSlot(idx, value.toInt())
                     }
                 })
             }
@@ -772,6 +1087,7 @@ class DmaFactory : ComponentFactory {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 4L)
+                        pullDirtyTimers()
                         require(ch11Programming == CONTROL_READBACK_PROFILE && ch11ControlWritten) {
                             "DMA channel 11 control read requires control-readback-after-write-v1 after a write"
                         }
@@ -780,8 +1096,13 @@ class DmaFactory : ComponentFactory {
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 4L)
                         require(value in 0L..0xffffffffL) { "DMA channel 11 control write outside u32" }
+                        pullDirtyTimers()
                         ch11ControlWord = value
                         ch11ControlWritten = true
+                        timerControlMirrors[11]?.let { h ->
+                            h.writeSlotRaw(0, value.toInt())
+                            if (ch11Programming == CONTROL_READBACK_PROFILE) h.setValidMask(1L)
+                        }
                     }
                 })
                 context.ports.register(id, CH11_PARAMS_PORT, MmioDevice::class.java, object : MmioDevice {
@@ -793,7 +1114,10 @@ class DmaFactory : ComponentFactory {
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 16L)
                         require(value in 0L..0xffffffffL) { "DMA channel 11 param write outside u32" }
-                        ch11ParamWords[(offset / 4L).toInt()] = value
+                        pullDirtyTimers()
+                        val idx = (offset / 4L).toInt()
+                        ch11ParamWords[idx] = value
+                        timerParamsMirrors[11]?.writeSlotRaw(idx, value.toInt())
                     }
                 })
             }
@@ -803,11 +1127,13 @@ class DmaFactory : ComponentFactory {
                     override val clockOrder = 12
                     override fun read(offset: Long, size: Int): Long {
                         word(offset, size, 4L)
+                        pullDirtyTimers()
                         return timer.controlWord
                     }
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 4L)
                         require(value in 0L..0xffffffffL) { "DMA channel ${timer.channel} control write outside u32" }
+                        pullDirtyTimers()
                         timer.controlWord = value
                         timer.controlWritten = true
                         timerControlMirrors[timer.channel]?.writeSlot(0, value.toInt())
@@ -822,7 +1148,10 @@ class DmaFactory : ComponentFactory {
                     override fun write(offset: Long, size: Int, value: Long) {
                         word(offset, size, 16L)
                         require(value in 0L..0xffffffffL) { "DMA channel ${timer.channel} param write outside u32" }
-                        timer.paramWords[(offset / 4L).toInt()] = value
+                        pullDirtyTimers()
+                        val idx = (offset / 4L).toInt()
+                        timer.paramWords[idx] = value
+                        timerParamsMirrors[timer.channel]?.writeSlotRaw(idx, value.toInt())
                     }
                 })
             }
@@ -833,6 +1162,7 @@ class DmaFactory : ComponentFactory {
             val register = (offset and 0xfffL).toInt()
             require(register == 0 || (register in 0x10..0x34 && (register and 3) == 0)) { "DMA reserved register" }
             val channelIndex = (offset ushr 12).toInt()
+            pullDirtyChannel(channelIndex)
             val channel = channels[channelIndex]; val r = channel.registers; val index = register ushr 2
             if (!write) return r[index]
             require(value in 0..0xffffffffL)
@@ -852,6 +1182,7 @@ class DmaFactory : ComponentFactory {
                         r[index] = value; r[0x30 / 4] = 0x10000; channel.deadline = submission.deadline; channel.fromFlash = submission.fromFlash; channel.toPeer = submission.toPeer; channel.destinationBinding=submission.binding; channel.submittedAt = context.clock.ticks()
                         syncChannelRegMirror(channelIndex, 0x28, value)
                         syncChannelRegMirror(channelIndex, 0x30, 0x10000L)
+                        syncChannelWritableMask(channelIndex)
                     }
                     value == 0L || value == 1L || channel.chainedRing || (peer() != null && (value == 0x00201011L || value == 0x00200011L)) || (softwareEnabled() && value == 0x01100001L) || ((channel.spi0 != null || channel.spi2 != null || audioRxEnabled || transmit() != null||destinationRoutes!=null) && value == 0x00201011L) -> {
                         channel.spi0 = null
@@ -867,6 +1198,7 @@ class DmaFactory : ComponentFactory {
                         peer()?.release(channelIndex); if(channel.toPeer)channel.destinationBinding?.peer?.release(channelIndex); channel.destinationBinding=null; r[index] = value; r[0x30 / 4] = r[0x30 / 4] and 0x10000L.inv(); channel.deadline = null; channel.submittedAt = null
                         syncChannelRegMirror(channelIndex, 0x28, value)
                         syncChannelRegMirror(channelIndex, 0x30, r[0x30 / 4])
+                        syncChannelWritableMask(channelIndex)
                     }
                     else -> error("unsupported standalone DMA control transition")
                 }
@@ -1034,6 +1366,7 @@ class DmaFactory : ComponentFactory {
         /** Completes bytes at the explicit deadline; delivery remains a separate strict guard. */
         fun advance(tick: Long) {
             check(!closed){"DMA closed"};require(tick >= 0)
+            pullDirtyTimers()
             advanceCh14Timer(tick)
             for (timer in oneshotTimers) {
                 if (!timer.enabled) continue
@@ -1595,49 +1928,53 @@ class DmaFactory : ComponentFactory {
         }
         override fun start() {check(!closed){"DMA closed"}}
         override fun close() { if(closed)return;try { channels.forEachIndexed { index,c -> if(c.toPeer&&c.submittedAt!=null){c.destinationBinding?.peer?.release(index);c.destinationBinding=null;c.deadline=null;c.submittedAt=null}; if (c.audioRxPeer != null) { c.audioRxPeer?.release(index); c.audioRxPeer = null; c.audioRxPeerName = null; c.deadline = null; c.submittedAt = null } } }finally{closed=true} }
-        override fun state() = (if(transmitName().isEmpty())super.state()-"transmitPeerPort"else super.state())
-            .let{if(routesFile.isEmpty())it-"destinationPeersFile"else it}
-            .let { if (spi0Enabled) it else it - "spi0DmaProfile" }
-            .let { if (spi2Enabled) it else it - "spi2DmaProfile" }
-            .let { if (chainedRingEnabled) it else it - "chainedRingProfile" }
-            .let { if (audioRxEnabled) it else it - "audioRxSourceProfile" }
-            .let { if (ch4Programming.isNotEmpty()) it else it - "channel4Programming" }
-            .let { if (ch7Programming.isNotEmpty()) it else it - "channel7Programming" }
-            .let { if (ch11Programming.isNotEmpty()) it else it - "channel11Programming" }
-            .let { if (ch14TimerEnabled) it else it - "channel14TimerProfile" }
-            .let { if (timer0AllChannels) it else it - "timer0AllChannelsProfile" }
-            .let { if (!auditTransfersEnabled()) it else it - "auditTransfers" }
-            .let { map -> oneshotTimers.fold(map) { acc, t -> val k = t.settingKey; if (k != null && t.configuredValue == t.profileValue) acc else if (k != null) acc - k else acc } } +
-            (if (anyProgrammingEnabled) mapOf("channelProgramming" to buildMap<String, Any?> {
-                put("ch4Control", ch4ControlWord); put("ch4ControlWritten", ch4ControlWritten); put("ch4Params", ch4ParamWords.toList())
-                put("ch7Enable", ch7EnableWord); put("ch7Control", ch7ControlWord); put("ch7Params", ch7ParamWords.toList())
-                put("ch11Control", ch11ControlWord); put("ch11ControlWritten", ch11ControlWritten); put("ch11Params", ch11ParamWords.toList())
-                if (timer0AllChannels) {
-                    put("ch4Deadline", ch4Deadline); put("ch4Expirations", ch4Expirations)
-                    put("ch7Deadline", ch7Deadline); put("ch7Expirations", ch7Expirations)
-                    put("ch11Deadline", ch11Deadline); put("ch11Expirations", ch11Expirations)
-                }
-                for (t in oneshotTimers) if (t.enabled) {
-                    put("${t.prefix}Control", t.controlWord)
-                    put("${t.prefix}ControlWritten", t.controlWritten)
-                    put("${t.prefix}Params", t.paramWords.toList())
-                    put("${t.prefix}Deadline", t.deadline)
-                    put("${t.prefix}Expirations", t.expirations)
-                }
-            }) else emptyMap()) +
-            (if (ch14TimerEnabled) mapOf("ch14Timer" to mapOf(
-                "control" to ch14ControlWord,
-                "params" to ch14ParamWords.toList(),
-                "running" to ch14Running,
-                "deadline" to ch14Deadline,
-                "fireCount" to ch14FireCount,
-            )) else emptyMap()) +
-            mapOf("resetProfile" to "experimental-zero-registers-v1", "timingProfile" to "functional-16-setup-16-bytes-v1",
-            "irqDelivery" to ((values.getValue("interruptPort") as String).isNotEmpty()), "channels" to channels.map { c -> mapOf("registers" to offsets.associate { "0x${it.toString(16)}" to c.registers[it / 4] }, "deadline" to c.deadline, "submittedAt" to c.submittedAt, "irqPending" to c.pending, "completed" to c.completed)+(if(transmitName().isEmpty())emptyMap()else mapOf("toPeer" to c.toPeer)) },
-            "mux" to mux.toList(), "requests" to requests.toList(), "events" to events.toList(), "eventCount" to eventCount, "eventLogTruncated" to (eventCount > events.size))
+        override fun state(): Map<String, Any?> {
+            pullAllDirtyMirrors()
+            return (if(transmitName().isEmpty())super.state()-"transmitPeerPort"else super.state())
+                .let{if(routesFile.isEmpty())it-"destinationPeersFile"else it}
+                .let { if (spi0Enabled) it else it - "spi0DmaProfile" }
+                .let { if (spi2Enabled) it else it - "spi2DmaProfile" }
+                .let { if (chainedRingEnabled) it else it - "chainedRingProfile" }
+                .let { if (audioRxEnabled) it else it - "audioRxSourceProfile" }
+                .let { if (ch4Programming.isNotEmpty()) it else it - "channel4Programming" }
+                .let { if (ch7Programming.isNotEmpty()) it else it - "channel7Programming" }
+                .let { if (ch11Programming.isNotEmpty()) it else it - "channel11Programming" }
+                .let { if (ch14TimerEnabled) it else it - "channel14TimerProfile" }
+                .let { if (timer0AllChannels) it else it - "timer0AllChannelsProfile" }
+                .let { if (!auditTransfersEnabled()) it else it - "auditTransfers" }
+                .let { map -> oneshotTimers.fold(map) { acc, t -> val k = t.settingKey; if (k != null && t.configuredValue == t.profileValue) acc else if (k != null) acc - k else acc } } +
+                (if (anyProgrammingEnabled) mapOf("channelProgramming" to buildMap<String, Any?> {
+                    put("ch4Control", ch4ControlWord); put("ch4ControlWritten", ch4ControlWritten); put("ch4Params", ch4ParamWords.toList())
+                    put("ch7Enable", ch7EnableWord); put("ch7Control", ch7ControlWord); put("ch7Params", ch7ParamWords.toList())
+                    put("ch11Control", ch11ControlWord); put("ch11ControlWritten", ch11ControlWritten); put("ch11Params", ch11ParamWords.toList())
+                    if (timer0AllChannels) {
+                        put("ch4Deadline", ch4Deadline); put("ch4Expirations", ch4Expirations)
+                        put("ch7Deadline", ch7Deadline); put("ch7Expirations", ch7Expirations)
+                        put("ch11Deadline", ch11Deadline); put("ch11Expirations", ch11Expirations)
+                    }
+                    for (t in oneshotTimers) if (t.enabled) {
+                        put("${t.prefix}Control", t.controlWord)
+                        put("${t.prefix}ControlWritten", t.controlWritten)
+                        put("${t.prefix}Params", t.paramWords.toList())
+                        put("${t.prefix}Deadline", t.deadline)
+                        put("${t.prefix}Expirations", t.expirations)
+                    }
+                }) else emptyMap()) +
+                (if (ch14TimerEnabled) mapOf("ch14Timer" to mapOf(
+                    "control" to ch14ControlWord,
+                    "params" to ch14ParamWords.toList(),
+                    "running" to ch14Running,
+                    "deadline" to ch14Deadline,
+                    "fireCount" to ch14FireCount,
+                )) else emptyMap()) +
+                mapOf("resetProfile" to "experimental-zero-registers-v1", "timingProfile" to "functional-16-setup-16-bytes-v1",
+                "irqDelivery" to ((values.getValue("interruptPort") as String).isNotEmpty()), "channels" to channels.map { c -> mapOf("registers" to offsets.associate { "0x${it.toString(16)}" to c.registers[it / 4] }, "deadline" to c.deadline, "submittedAt" to c.submittedAt, "irqPending" to c.pending, "completed" to c.completed)+(if(transmitName().isEmpty())emptyMap()else mapOf("toPeer" to c.toPeer)) },
+                "mux" to mux.toList(), "requests" to requests.toList(), "events" to events.toList(), "eventCount" to eventCount, "eventLogTruncated" to (eventCount > events.size))
+        }
 
         override fun saveSnapshot(): Map<String, Any?> {
             check(!closed) { "DMA closed" }
+            pullAllDirtyMirrors()
             val savedChannels = channels.map { channel ->
                 linkedMapOf<String, Any?>(
                     "registers" to channel.registers.toList(),
@@ -2244,6 +2581,7 @@ class DmaFactory : ComponentFactory {
             } else {
                 syncedPendingMask = -1
             }
+            discardAllDirtyMirrors()
             syncAllMirrors()
         }
     }

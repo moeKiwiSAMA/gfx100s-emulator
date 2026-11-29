@@ -2,6 +2,10 @@ package com.github.nyabanban.fuji.emulator.runtime
 
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
+import com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.nio.ByteBuffer
@@ -39,13 +43,99 @@ internal class ImageFace7c000 private constructor(
     private var pass1Count: Long = 0L,
     private var pass2Count: Long = 0L,
     private var lastFaceCount: Int = 0,
-) {
+) : NativeMmioMirrorPort {
     private var lastDetectedFaces: List<PixelFaceDetector.DetectedFace> = emptyList()
     private var inputScratch: ByteArray = ByteArray(0)
     private var pass2Scratch: ByteArray = ByteArray(0)
     private var lastInputHashValid: Boolean = false
     private var lastInputHash: Long = 0L
     private var lastInputMetaKey: Long = 0L
+    private val mirrors = arrayOfNulls<MmioMirrorHandle>(MIRROR_WINDOW_COUNT)
+
+    private fun pullDirtyWindow(winIdx: Int) {
+        val h = mirrors[winIdx] ?: return
+        var rem = h.consumeDirtyMask()
+        if (rem == 0L) return
+        val baseSlot = winIdx shl 6
+        while (rem != 0L) {
+            val local = java.lang.Long.numberOfTrailingZeros(rem)
+            rem = rem and (rem - 1L)
+            words[baseSlot + local] = h.readSlot(local).toLong() and 0xFFFF_FFFFL
+        }
+    }
+
+    private fun pullDirtyMirrors() {
+        for (w in mirrors.indices) pullDirtyWindow(w)
+    }
+
+    private fun syncPlainSlot(slot: Int) {
+        val winIdx = slot ushr 6
+        if (winIdx !in mirrors.indices) return
+        mirrors[winIdx]?.writeSlot(slot and 63, words[slot].toInt())
+    }
+
+    private fun syncStatusSlots() {
+        mirrors[0]?.let { h0 ->
+            h0.writeSlotRaw(0, observableWord(OFF_RESET, OFF_RESET ushr 2).toInt())
+            h0.writeSlotRaw(1, words[OFF_START ushr 2].toInt())
+        }
+        mirrors[7]?.let { h7 ->
+            h7.writeSlotRaw(0, observableWord(OFF_DMA_READY, OFF_DMA_READY ushr 2).toInt())
+            h7.writeSlotRaw(2, words[OFF_DMA_ARM ushr 2].toInt())
+            h7.writeSlotRaw(12, observableWord(OFF_IRQ_MASKED, OFF_IRQ_MASKED ushr 2).toInt())
+            h7.writeSlotRaw(13, observableWord(OFF_IRQ_RAW_W1C, OFF_IRQ_RAW_W1C ushr 2).toInt())
+            h7.writeSlotRaw(14, words[OFF_IRQ_ENABLE ushr 2].toInt())
+        }
+    }
+
+    private fun syncResultSlots() {
+        val h6 = mirrors[6] ?: return
+        // +0x600..+0x6CC = window 6 slots 0..51
+        val baseSlot = 6 shl 6
+        for (local in 0..51) {
+            h6.writeSlotRaw(local, words[baseSlot + local].toInt())
+        }
+    }
+
+    private fun syncWindowMirror(winIdx: Int) {
+        val h = mirrors[winIdx] ?: return
+        h.consumeDirtyMask()
+        val baseSlot = winIdx shl 6
+        for (local in 0 until 64) {
+            val slot = baseSlot + local
+            h.writeSlotRaw(local, observableWord(slot shl 2, slot).toInt())
+        }
+        if (h.hasRwControl) {
+            h.setWritableMask(windowWritableMask(winIdx))
+        }
+        h.setValidMask(h.allSlotsMask)
+    }
+
+    override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = List(MIRROR_WINDOW_COUNT) { w ->
+        MmioMirrorWindowSpec(
+            portName = "$MIRROR_PORT_PREFIX$w",
+            windowSize = 0x100L,
+            slots = List(64) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+            addressOffset = w.toLong() shl 8,
+            writableMask = windowWritableMask(w),
+        )
+    }
+
+    override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+        if (!portName.startsWith(MIRROR_PORT_PREFIX)) return
+        val w = portName.substring(MIRROR_PORT_PREFIX.length).toIntOrNull() ?: return
+        if (w in mirrors.indices) {
+            mirrors[w] = handle
+            syncWindowMirror(w)
+        }
+    }
+
+    override fun detachMmioMirrors() {
+        for (w in mirrors.indices) {
+            mirrors[w]?.invalidateAll()
+            mirrors[w] = null
+        }
+    }
 
     constructor(profile: String = IRQ130_PROFILE) : this(LongArray(WORD_COUNT), profile) {
         require(profile == IRQ130_PROFILE) { "Unknown $KEY engine profile: $profile" }
@@ -65,6 +155,8 @@ internal class ImageFace7c000 private constructor(
     ): Long {
         val offset = (address - BASE).toInt()
         val slot = offset ushr 2
+        val winIdx = slot ushr 6
+        if (winIdx in mirrors.indices) pullDirtyWindow(winIdx)
         if (!write) {
             return observableWord(offset, slot)
         }
@@ -84,18 +176,22 @@ internal class ImageFace7c000 private constructor(
                         onDeassertIrq130()
                     }
                 }
+                syncStatusSlots()
             }
             OFF_START -> {
                 words[slot] = masked
                 if ((masked and 1L) != 0L) {
+                    pullDirtyMirrors()
                     val opMode = (words[OFF_MODE ushr 2] and 7L).toInt()
                     pendingMode = opMode
                     pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
                 }
+                syncStatusSlots()
             }
             OFF_DMA_ARM -> {
                 words[slot] = masked
                 dmaReadyBits = if (masked == 0L) FACE_7C000_READY_BITS else (dmaReadyBits and masked.inv())
+                syncStatusSlots()
             }
             OFF_IRQ_RAW_W1C -> {
                 words[slot] = masked
@@ -106,6 +202,7 @@ internal class ImageFace7c000 private constructor(
                         onDeassertIrq130()
                     }
                 }
+                syncStatusSlots()
             }
             OFF_IRQ_ENABLE -> {
                 words[slot] = masked
@@ -119,8 +216,15 @@ internal class ImageFace7c000 private constructor(
                     irqAsserted = false
                     onDeassertIrq130()
                 }
+                syncStatusSlots()
             }
-            else -> words[slot] = masked
+            OFF_DMA_READY, OFF_IRQ_MASKED -> {
+                words[slot] = masked
+            }
+            else -> {
+                words[slot] = masked
+                syncPlainSlot(slot)
+            }
         }
         return masked
     }
@@ -136,6 +240,8 @@ internal class ImageFace7c000 private constructor(
         if (address < BASE || address >= BASE + SIZE || ((address - BASE) and 3L) != 0L) return null
         val offset = (address - BASE).toInt()
         val slot = offset ushr 2
+        val winIdx = slot ushr 6
+        if (winIdx in mirrors.indices) pullDirtyWindow(winIdx)
         val prior = observableWord(offset, slot)
         if (!write) {
             return Triple(prior, prior, prior)
@@ -156,18 +262,22 @@ internal class ImageFace7c000 private constructor(
                         onDeassertIrq130?.invoke()
                     }
                 }
+                syncStatusSlots()
             }
             OFF_START -> {
                 words[slot] = masked
                 if ((masked and 1L) != 0L) {
+                    pullDirtyMirrors()
                     val opMode = (words[OFF_MODE ushr 2] and 7L).toInt()
                     pendingMode = opMode
                     pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
                 }
+                syncStatusSlots()
             }
             OFF_DMA_ARM -> {
                 words[slot] = masked
                 dmaReadyBits = if (masked == 0L) FACE_7C000_READY_BITS else (dmaReadyBits and masked.inv())
+                syncStatusSlots()
             }
             OFF_IRQ_RAW_W1C -> {
                 words[slot] = masked
@@ -178,6 +288,7 @@ internal class ImageFace7c000 private constructor(
                         onDeassertIrq130?.invoke()
                     }
                 }
+                syncStatusSlots()
             }
             OFF_IRQ_ENABLE -> {
                 words[slot] = masked
@@ -194,8 +305,15 @@ internal class ImageFace7c000 private constructor(
                         onDeassertIrq130?.invoke()
                     }
                 }
+                syncStatusSlots()
             }
-            else -> words[slot] = masked
+            OFF_DMA_READY, OFF_IRQ_MASKED -> {
+                words[slot] = masked
+            }
+            else -> {
+                words[slot] = masked
+                syncPlainSlot(slot)
+            }
         }
         val next = observableWord(offset, slot)
         return Triple(masked, prior, next)
@@ -209,6 +327,7 @@ internal class ImageFace7c000 private constructor(
     ) {
         val due = pendingCompletionTick ?: return
         if (tick < due) return
+        pullDirtyMirrors()
         pendingCompletionTick = null
         words[OFF_START ushr 2] = words[OFF_START ushr 2] and 1L.inv()
 
@@ -217,11 +336,13 @@ internal class ImageFace7c000 private constructor(
             pass2Count++
         } else {
             performPass1FaceDetect(dmaMemory, skipUnmappedDma)
+            syncResultSlots()
             pass1Count++
         }
 
         dmaReadyBits = FACE_7C000_READY_BITS
         rawIrqStatus = rawIrqStatus or 1L
+        syncStatusSlots()
         val irqEnabled = (words[OFF_IRQ_ENABLE ushr 2] and 1L) != 0L
         if (irqEnabled && !irqAsserted) {
             irqAsserted = true
@@ -464,22 +585,26 @@ internal class ImageFace7c000 private constructor(
         else -> words[slot]
     }
 
-    fun receipt(): Map<String, Any?> = linkedMapOf(
-        "profile" to profile,
-        "confidence" to "DAT",
-        "irqLine" to IRQ_LINE,
-        "nonZeroRegisterCount" to words.count { it != 0L },
-        "pendingCompletionTick" to pendingCompletionTick,
-        "irqAsserted" to irqAsserted,
-        "pass1Count" to pass1Count,
-        "pass2Count" to pass2Count,
-        "lastFaceCount" to lastFaceCount,
-        "lastFaceCenterX" to (lastDetectedFaces.firstOrNull()?.centerX ?: -1f),
-        "lastFaceCenterY" to (lastDetectedFaces.firstOrNull()?.centerY ?: -1f),
-        "lastFaceRollIdx" to (lastDetectedFaces.firstOrNull()?.rollIdx ?: -1),
-    )
+    fun receipt(): Map<String, Any?> {
+        pullDirtyMirrors()
+        return linkedMapOf(
+            "profile" to profile,
+            "confidence" to "DAT",
+            "irqLine" to IRQ_LINE,
+            "nonZeroRegisterCount" to words.count { it != 0L },
+            "pendingCompletionTick" to pendingCompletionTick,
+            "irqAsserted" to irqAsserted,
+            "pass1Count" to pass1Count,
+            "pass2Count" to pass2Count,
+            "lastFaceCount" to lastFaceCount,
+            "lastFaceCenterX" to (lastDetectedFaces.firstOrNull()?.centerX ?: -1f),
+            "lastFaceCenterY" to (lastDetectedFaces.firstOrNull()?.centerY ?: -1f),
+            "lastFaceRollIdx" to (lastDetectedFaces.firstOrNull()?.rollIdx ?: -1),
+        )
+    }
 
     fun snapshot(): Map<String, Any?> {
+        pullDirtyMirrors()
         val saved = linkedMapOf<String, Long>()
         for (i in words.indices) {
             if (words[i] != 0L) {
@@ -503,6 +628,16 @@ internal class ImageFace7c000 private constructor(
 
     companion object {
         private val LITTLE_INT: ValueLayout.OfInt = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
+        private const val MIRROR_WINDOW_COUNT = 8
+        private const val MIRROR_PORT_PREFIX = "discovery.image-face-7c000.w"
+        private fun windowWritableMask(winIdx: Int): Long = when (winIdx) {
+            // Exclude OFF_RESET (0x000, slot 0) and OFF_START (0x004, slot 1)
+            0 -> (-1L) and ((1L shl 0) or (1L shl 1)).inv()
+            // Exclude OFF_DMA_READY (0x700, slot 0), OFF_DMA_ARM (0x708, slot 2),
+            // OFF_IRQ_MASKED (0x730, slot 12), OFF_IRQ_RAW_W1C (0x734, slot 13), OFF_IRQ_ENABLE (0x738, slot 14)
+            7 -> (-1L) and ((1L shl 0) or (1L shl 2) or (1L shl 12) or (1L shl 13) or (1L shl 14)).inv()
+            else -> -1L
+        }
         const val KEY = "imageFace7c000"
         const val RETAINED_PROFILE = "retained-words-zero-v1"
         const val STATUS_READY_PROFILE = "face-status-ready-v1"

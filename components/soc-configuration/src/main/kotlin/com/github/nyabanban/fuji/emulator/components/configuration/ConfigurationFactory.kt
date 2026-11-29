@@ -62,6 +62,40 @@ class ConfigurationFactory : ComponentFactory {
         private val groupMirrors = arrayOfNulls<MmioMirrorHandle>(counts.size)
         private val baseStatusMirrors = arrayOfNulls<MmioMirrorHandle>(BaseParameterState.groups.size)
 
+        private fun stagedSlotStart(group: Int): Int =
+            if (base != null && BaseParameterState.index(group) >= 0) 2 else 0
+
+        private fun stagedWritableMask(group: Int): Long =
+            ((1L shl counts[group]) - 1L) shl stagedSlotStart(group)
+
+        private fun canWriteStagedNatively(group: Int): Boolean {
+            if (pending[group] != null) return false
+            val b = base
+            val idx = BaseParameterState.index(group)
+            if (b != null && idx >= 0) {
+                if (b.busy(idx) || reconfiguration?.active(idx) == true) return false
+            }
+            return true
+        }
+
+        private fun pullDirtyStagedFromMirror(group: Int) {
+            val h = groupMirrors[group] ?: return
+            val dirty = h.consumeDirtyMask()
+            if (dirty == 0L) return
+            val start = stagedSlotStart(group)
+            val words = staged[group]
+            for (w in words.indices) {
+                if ((dirty and (1L shl (start + w))) != 0L) {
+                    words[w] = h.readSlot(start + w).toLong() and 0xFFFF_FFFFL
+                    written[group] = true
+                }
+            }
+        }
+
+        private fun pullAllDirtyMirrors() {
+            for (g in counts.indices) pullDirtyStagedFromMirror(g)
+        }
+
         private fun groupRequestWord(group: Int): Int {
             if (pending[group] != null) return 2
             val b = base
@@ -70,10 +104,12 @@ class ConfigurationFactory : ComponentFactory {
         }
 
         private fun syncGroupMirror(group: Int) {
+            pullDirtyStagedFromMirror(group)
             val h = groupMirrors[group]
             val b = base
             val baseIdx = BaseParameterState.index(group)
-            val busy = groupNextInterested[group] != Long.MAX_VALUE
+            val deadline = groupNextInterested[group]
+            val busy = deadline != Long.MAX_VALUE
             if (h != null) {
                 var slot = 0
                 if (b != null && baseIdx >= 0) {
@@ -85,16 +121,39 @@ class ConfigurationFactory : ComponentFactory {
                     h.writeSlotRaw(slot++, words[w].toInt())
                 }
                 h.writeSlotRaw(slot, groupRequestWord(group))
-                // Mask the 0x80 request status slot while a completion deadline is active so guest polling
-                // traps cleanly into lazy advanceGroup(now) without forcing an 8-tick Dynarmic slice cap.
-                val mask = if (busy) (h.allSlotsMask and (1L shl slot).inv()) else h.allSlotsMask
-                h.setValidMask(mask)
+                val statusBit = 1L shl slot
+                if (busy) {
+                    if (h.hasRwControl) {
+                        h.setWritableMask(0L)
+                        h.setTimedBusy(statusBit, deadline, expiredValue = 0, upcallOnExpire = true)
+                        h.setValidMask(h.allSlotsMask)
+                    } else {
+                        // Legacy read-only mirror fallback: mask 0x80 while busy so polling traps to advanceGroup().
+                        h.setValidMask(h.allSlotsMask and statusBit.inv())
+                    }
+                } else {
+                    if (h.hasRwControl) {
+                        h.clearTimedBusy()
+                        h.setWritableMask(if (canWriteStagedNatively(group)) stagedWritableMask(group) else 0L)
+                    }
+                    h.setValidMask(h.allSlotsMask)
+                }
             }
             if (b != null && baseIdx >= 0) {
                 val bh = baseStatusMirrors[baseIdx]
                 if (bh != null) {
                     bh.writeSlotRaw(0, b.peekStatus(baseIdx).toInt())
-                    bh.setValidMask(if (busy) 0L else bh.allSlotsMask)
+                    if (busy) {
+                        if (bh.hasRwControl) {
+                            bh.setTimedBusy(1L, deadline, expiredValue = 0, upcallOnExpire = true)
+                            bh.setValidMask(bh.allSlotsMask)
+                        } else {
+                            bh.setValidMask(0L)
+                        }
+                    } else {
+                        if (bh.hasRwControl) bh.clearTimedBusy()
+                        bh.setValidMask(bh.allSlotsMask)
+                    }
                 }
             }
         }
@@ -115,7 +174,15 @@ class ConfigurationFactory : ComponentFactory {
                     slots.add(MmioMirrorSlotSpec(0x40L + w * 4L, 4))
                 }
                 slots.add(MmioMirrorSlotSpec(0x80L, 4))
-                add(MmioMirrorWindowSpec("$id.group$g", 0x84L, slots))
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = "$id.group$g",
+                        windowSize = 0x84L,
+                        slots = slots,
+                        writableMask = if (canWriteStagedNatively(g)) stagedWritableMask(g) else 0L,
+                        writeValueMax = 511,
+                    ),
+                )
             }
             if (base != null) {
                 for (idx in BaseParameterState.groups.indices) {
@@ -137,10 +204,9 @@ class ConfigurationFactory : ComponentFactory {
                 }
                 portName.startsWith(basePrefix) -> {
                     val idx = portName.substring(basePrefix.length).toIntOrNull() ?: return
-                    val b = base ?: return
-                    if (idx in baseStatusMirrors.indices) {
+                    if (base != null && idx in baseStatusMirrors.indices) {
                         baseStatusMirrors[idx] = handle
-                        handle.writeSlot(0, b.peekStatus(idx).toInt())
+                        syncGroupMirror(BaseParameterState.groups[idx])
                     }
                 }
             }
@@ -235,6 +301,7 @@ class ConfigurationFactory : ComponentFactory {
         private fun preflightEvent() { require(eventCount<Long.MAX_VALUE) { "configuration event counter overflow" } }
         private fun access(group: Int, offset: Long, size: Int, write: Boolean, value: Long): Long {
             require(size == 4 && offset >= 0 && offset % 4 == 0L) { "configuration aligned words required" }
+            pullDirtyStagedFromMirror(group)
             if (groupNextInterested[group] != Long.MAX_VALUE) {
                 advanceGroup(group, context.clock.ticks())
             }
@@ -296,28 +363,34 @@ class ConfigurationFactory : ComponentFactory {
         fun clockTreeState(): Map<String, Any?> = Spx4ClockTree.toStateMap()
         fun basePllLabels(): List<String> = base?.pllLabels().orEmpty()
 
-        override fun state() = super.state() + mapOf("groupCounts" to counts.toList(), "staged" to staged.flatMap { it.toList() }, "applied" to applied.flatMap { it.toList() },
-            "pending" to pending.map { it?.let { p -> mapOf("deadline" to p.deadline, "values" to p.values.toList()) } }, "written" to written.toList(),
-            "events" to events.toList(), "eventCount" to eventCount, "eventLogTruncated" to (eventCount > events.size), "physicalClockResetEffects" to false, "irq" to false,
-            "baseParametersEnabled" to(base!=null),"baseParameters" to base?.state()) + (reconfiguration?.let { mapOf("reconfiguration" to it.state()) } ?: emptyMap())
+        override fun state(): Map<String, Any?> {
+            pullAllDirtyMirrors()
+            return super.state() + mapOf("groupCounts" to counts.toList(), "staged" to staged.flatMap { it.toList() }, "applied" to applied.flatMap { it.toList() },
+                "pending" to pending.map { it?.let { p -> mapOf("deadline" to p.deadline, "values" to p.values.toList()) } }, "written" to written.toList(),
+                "events" to events.toList(), "eventCount" to eventCount, "eventLogTruncated" to (eventCount > events.size), "physicalClockResetEffects" to false, "irq" to false,
+                "baseParametersEnabled" to (base != null), "baseParameters" to base?.state()) + (reconfiguration?.let { mapOf("reconfiguration" to it.state()) } ?: emptyMap())
+        }
 
-        override fun saveSnapshot(): Map<String, Any?> = linkedMapOf(
-            "schema" to snapshotSchemaVersion,
-            "componentId" to id,
-            "scalars" to saveScalarValues(),
-            "staged" to staged.map { groupWords -> groupWords.toList() },
-            "applied" to applied.map { groupWords -> groupWords.toList() },
-            "written" to written.toList(),
-            "pending" to pending.map { item ->
-                item?.let { pendingItem ->
-                    linkedMapOf("deadline" to pendingItem.deadline, "values" to pendingItem.values.toList())
-                }
-            },
-            "eventCount" to eventCount,
-            "events" to events.toList(),
-            "baseParameters" to base?.saveSnapshot(),
-            "reconfiguration" to reconfiguration?.saveSnapshot(),
-        )
+        override fun saveSnapshot(): Map<String, Any?> {
+            pullAllDirtyMirrors()
+            return linkedMapOf(
+                "schema" to snapshotSchemaVersion,
+                "componentId" to id,
+                "scalars" to saveScalarValues(),
+                "staged" to staged.map { groupWords -> groupWords.toList() },
+                "applied" to applied.map { groupWords -> groupWords.toList() },
+                "written" to written.toList(),
+                "pending" to pending.map { item ->
+                    item?.let { pendingItem ->
+                        linkedMapOf("deadline" to pendingItem.deadline, "values" to pendingItem.values.toList())
+                    }
+                },
+                "eventCount" to eventCount,
+                "events" to events.toList(),
+                "baseParameters" to base?.saveSnapshot(),
+                "reconfiguration" to reconfiguration?.saveSnapshot(),
+            )
+        }
 
         override fun restoreSnapshot(data: Map<String, Any?>) {
             require(data.keys == SNAPSHOT_KEYS) { "Unexpected snapshot keys for $id" }
@@ -439,6 +512,7 @@ class ConfigurationFactory : ComponentFactory {
             if (base != null && validatedBase != null) base.applySnapshot(validatedBase)
             if (reconfiguration != null && validatedReconfiguration != null) reconfiguration.applySnapshot(validatedReconfiguration)
             refreshAllGroupDeadlines()
+            for (g in counts.indices) groupMirrors[g]?.consumeDirtyMask()
             syncAllMirrors()
         }
     }
