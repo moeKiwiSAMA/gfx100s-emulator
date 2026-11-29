@@ -781,6 +781,95 @@ static int test_stroke_path_rgba(void) {
     return 0;
 }
 
+static int test_movie_fastpath_and_nt_fill(void) {
+    /* 1. Exhaustive full-row YYUV422 Movie/LiveView 1:1 fastpath (1024x32 + transparent/semi/opaque OSD + margin words) */
+    const int32_t w = 1024, h = 32, p0_stride = 2560;
+    uint8_t* osd = (uint8_t*)calloc((size_t)(w * h * 4), 1);
+    uint8_t* pic0 = (uint8_t*)malloc((size_t)(h * p0_stride));
+    uint32_t* got = (uint32_t*)calloc((size_t)(w * h), sizeof(uint32_t));
+    if (!osd || !pic0 || !got) return 1;
+    uint32_t rng = 0x13579bdfu;
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; x += 2) {
+            uint8_t* p = pic0 + (size_t)y * (size_t)p0_stride + (size_t)x * 2u;
+            if (x == 0 && (y & 1) == 0) {
+                p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0;
+            } else if (x == 2 && (y & 1) == 0) {
+                p[0] = 0x80; p[1] = 0x80; p[2] = 0; p[3] = 0;
+            } else if (x == 4 && (y & 1) == 0) {
+                p[0] = 0; p[1] = 0; p[2] = 0x80; p[3] = 0x80;
+            } else {
+                rng = rng * 1664525u + 1013904223u;
+                p[0] = (uint8_t)(rng >> 24);
+                p[1] = (uint8_t)(rng >> 16);
+                p[2] = (uint8_t)(rng >> 8);
+                p[3] = (uint8_t)rng;
+            }
+        }
+        /* Mix opaque block (x=32..63), semi-transparent block (x=96..111), and transparent rest */
+        for (int32_t x = 32; x < 64; ++x) {
+            uint8_t* o = osd + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            o[0] = 0xff; o[1] = (uint8_t)(x * 3); o[2] = (uint8_t)(y * 7); o[3] = 0xcc;
+        }
+        for (int32_t x = 96; x < 112; ++x) {
+            uint8_t* o = osd + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            o[0] = 0x77; o[1] = 0x22; o[2] = 0x88; o[3] = 0xee;
+        }
+    }
+    const int32_t cfg[20] = {
+        0, w * 4,
+        0, 0, w, h, p0_stride,
+        0, 0, 0, 0, 0,
+        0, 0, (int32_t)0xff000000u,
+        w, h, w, h, 0 | FUJI_RENDER_CFG_FLAG_YYUV422
+    };
+    fuji_render_composite_planes_matrix(osd, pic0, NULL, NULL, NULL, NULL, cfg, got);
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            uint32_t bg = 0xff000000u | ref_yyuv_to_rgb(pic0 + (size_t)y * (size_t)p0_stride + (size_t)(x & ~1) * 2u, x & 1);
+            uint32_t argb = ref_ror32_8(ref_load_u32(osd + ((size_t)y * (size_t)w + (size_t)x) * 4u));
+            uint32_t a = argb >> 24;
+            uint32_t exp = bg;
+            if (a == 255u) exp = argb;
+            else if (a != 0u) {
+                uint32_t inv = 255u - a;
+                uint32_t r = ref_div255_rounded(((argb >> 16) & 0xffu) * a + ((bg >> 16) & 0xffu) * inv);
+                uint32_t g = ref_div255_rounded(((argb >> 8) & 0xffu) * a + ((bg >> 8) & 0xffu) * inv);
+                uint32_t b = ref_div255_rounded((argb & 0xffu) * a + (bg & 0xffu) * inv);
+                exp = 0xff000000u | (r << 16) | (g << 8) | b;
+            }
+            if (got[(size_t)y * (size_t)w + (size_t)x] != exp) {
+                fprintf(stderr, "FAIL test_movie_fastpath (%d,%d) got=0x%08x exp=0x%08x\n",
+                        x, y, got[(size_t)y * (size_t)w + (size_t)x], exp);
+                free(osd); free(pic0); free(got);
+                return 1;
+            }
+        }
+    }
+    free(osd); free(pic0); free(got);
+
+    /* 2. Large >= 512 KiB non-temporal fill_u32 (aligned + +4/+12 unaligned start + non-multiple tail) */
+    const int32_t nbytes = 600007;
+    uint8_t* fbuf = (uint8_t*)malloc((size_t)nbytes + 32u);
+    if (!fbuf) return 1;
+    const uint32_t pat = 0xa1b2c3d4u;
+    for (int off = 0; off <= 12; off += 4) {
+        memset(fbuf, 0x55, (size_t)nbytes + 32u);
+        fuji_render_fill_u32(fbuf + off, nbytes, pat);
+        for (int32_t i = 0; i < nbytes; ++i) {
+            uint8_t exp = (uint8_t)((pat >> ((i & 3) * 8)) & 0xffu);
+            if (fbuf[off + i] != exp) {
+                fprintf(stderr, "FAIL test_nt_fill off=%d idx=%d got=0x%02x exp=0x%02x\n",
+                        off, i, fbuf[off + i], exp);
+                free(fbuf);
+                return 1;
+            }
+        }
+    }
+    free(fbuf);
+    return 0;
+}
+
 int main(void) {
     printf("[test_render_bridge] abi=%d simd=%d backend=%s\n",
            fuji_render_abi_version(), fuji_render_simd_level(), fuji_render_backend_name());
@@ -794,6 +883,7 @@ int main(void) {
     if (test_composite_planes_matrix_v2() != 0) return 1;
     if (test_composite_lcdc_to_argb_pre() != 0) return 1;
     if (test_composite_planes_yyuv422() != 0) return 1;
+    if (test_movie_fastpath_and_nt_fill() != 0) return 1;
     if (test_isp_bayer_to_yuv_peaking_v2() != 0) return 1;
     if (test_isp_bayer_border_cfa_parity() != 0) return 1;
     if (test_stroke_path_rgba() != 0) return 1;

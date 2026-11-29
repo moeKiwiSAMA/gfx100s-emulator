@@ -432,10 +432,13 @@ static int test_movie_pipeline_kernels(void) {
         return 1;
     }
 
-    /* 2. Test face preview scaler 1024x576 -> 640x360 with black margin words */
+    /* 2. Test face preview scaler 1024x576 -> 640x360 with black margin words + bit-exact scalar parity */
     uint8_t* fsrc = (uint8_t*)malloc(576u * 2560u);
     uint8_t* fdst = (uint8_t*)malloc(360u * 1280u);
-    if (!fsrc || !fdst) return 1;
+    uint8_t* fdst_uyvy = (uint8_t*)malloc(360u * 1280u);
+    uint8_t* fref_yyuv = (uint8_t*)malloc(360u * 1280u);
+    uint8_t* fref_uyvy = (uint8_t*)malloc(360u * 1280u);
+    if (!fsrc || !fdst || !fdst_uyvy || !fref_yyuv || !fref_uyvy) return 1;
     for (size_t i = 0; i < 576u * 2560u; i += 4) {
         if ((i % 64) == 0) {
             fsrc[i] = 0; fsrc[i+1] = 0; fsrc[i+2] = 0; fsrc[i+3] = 0;
@@ -454,6 +457,76 @@ static int test_movie_pipeline_kernels(void) {
         fprintf(stderr, "FAIL: fuji_isp_scale_face_preview_1024x576_to_640x360 rc=%d\n", rc);
         return 1;
     }
+    rc = fuji_isp_scale_face_preview_1024x576_to_640x360(fsrc, 2560, fdst_uyvy, 0, 0);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: fuji_isp_scale_face_preview_1024x576_to_640x360 uyvy rc=%d\n", rc);
+        return 1;
+    }
+    /* Exact scalar reference verification across all 640x360 pixels (both YYUV422 and UYVY422) */
+    {
+        const uint32_t f_denom = 229401u;
+        const uint32_t f_half = 114700u;
+        const uint64_t f_recip = ((1ULL << 45) / (uint64_t)f_denom) + 1ULL;
+        uint8_t r0n[2048], r1n[2048];
+        for (int32_t dy = 0; dy < 360; ++dy) {
+            int32_t sy0 = (dy * 575) / 359;
+            int32_t sy1 = (sy0 + 1 < 575) ? (sy0 + 1) : 575;
+            uint32_t wy = (uint32_t)(dy * 575 - sy0 * 359);
+            uint32_t cy = 359u - wy;
+            for (int32_t i = 0; i < 2048; i += 4) {
+                uint32_t w0, w1;
+                memcpy(&w0, fsrc + (size_t)sy0 * 2560u + (size_t)i, 4);
+                memcpy(&w1, fsrc + (size_t)sy1 * 2560u + (size_t)i, 4);
+                if (w0 == 0u || w0 == 0x00008080u) w0 = 0x80800000u;
+                if (w1 == 0u || w1 == 0x00008080u) w1 = 0x80800000u;
+                memcpy(r0n + i, &w0, 4);
+                memcpy(r1n + i, &w1, 4);
+            }
+            for (int32_t dx = 0; dx < 640; dx += 2) {
+                uint32_t outY[2], outU[2], outV[2];
+                for (int k = 0; k < 2; ++k) {
+                    int32_t d = dx + k;
+                    int32_t sx0 = (d * 1023) / 639;
+                    int32_t sx1 = (sx0 + 1 < 1023) ? (sx0 + 1) : 1023;
+                    uint32_t wx = (uint32_t)(d * 1023 - sx0 * 639);
+                    uint32_t cx = 639u - wx;
+                    int32_t ay = ((sx0 & ~1) << 1) + (sx0 & 1);
+                    int32_t by = ((sx1 & ~1) << 1) + (sx1 & 1);
+                    int32_t au = ((sx0 & ~1) << 1) + 2;
+                    int32_t bu = ((sx1 & ~1) << 1) + 2;
+                    uint32_t ty = (uint32_t)r0n[ay] * cx + (uint32_t)r0n[by] * wx;
+                    uint32_t boty = (uint32_t)r1n[ay] * cx + (uint32_t)r1n[by] * wx;
+                    outY[k] = (uint32_t)(((uint64_t)(ty * cy + boty * wy + f_half) * f_recip) >> 45);
+                    uint32_t tu = (uint32_t)r0n[au] * cx + (uint32_t)r0n[bu] * wx;
+                    uint32_t botu = (uint32_t)r1n[au] * cx + (uint32_t)r1n[bu] * wx;
+                    outU[k] = (uint32_t)(((uint64_t)(tu * cy + botu * wy + f_half) * f_recip) >> 45);
+                    uint32_t tv = (uint32_t)r0n[au + 1] * cx + (uint32_t)r0n[bu + 1] * wx;
+                    uint32_t botv = (uint32_t)r1n[au + 1] * cx + (uint32_t)r1n[bu + 1] * wx;
+                    outV[k] = (uint32_t)(((uint64_t)(tv * cy + botv * wy + f_half) * f_recip) >> 45);
+                }
+                uint32_t u = (outU[0] + outU[1]) >> 1;
+                uint32_t v = (outV[0] + outV[1]) >> 1;
+                uint32_t p_yyuv = outY[0] | (outY[1] << 8) | (u << 16) | (v << 24);
+                uint32_t p_uyvy = u | (outY[0] << 8) | (v << 16) | (outY[1] << 24);
+                memcpy(fref_yyuv + (size_t)dy * 1280u + (size_t)dx * 2u, &p_yyuv, 4);
+                memcpy(fref_uyvy + (size_t)dy * 1280u + (size_t)dx * 2u, &p_uyvy, 4);
+            }
+        }
+        if (memcmp(fdst, fref_yyuv, 360u * 1280u) != 0) {
+            for (size_t idx = 0; idx < 360u * 1280u; ++idx) {
+                if (fdst[idx] != fref_yyuv[idx]) {
+                    fprintf(stderr, "FAIL: face preview YYUV AVX2 vs scalar mismatch at byte %zu (row=%zu col=%zu) got=%u exp=%u\n",
+                            idx, idx / 1280u, idx % 1280u, fdst[idx], fref_yyuv[idx]);
+                    return 1;
+                }
+            }
+        }
+        if (memcmp(fdst_uyvy, fref_uyvy, 360u * 1280u) != 0) {
+            fprintf(stderr, "FAIL: face preview UYVY AVX2 vs scalar mismatch\n");
+            return 1;
+        }
+    }
+    free(fdst_uyvy); free(fref_yyuv); free(fref_uyvy);
     /* Verify pixel (0,0) normalized from 0x00000000 to [Y=0, Cb=128, Cr=128] */
     if (fdst[0] != 0 || fdst[2] != 128 || fdst[3] != 128) {
         fprintf(stderr, "FAIL: face preview margin normalization got [%u,%u,%u,%u]\n", fdst[0], fdst[1], fdst[2], fdst[3]);

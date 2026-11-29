@@ -870,12 +870,16 @@ internal class LiveViewDmaEngine {
         if (memory is DirectGuestRamPort) {
             val directDst = memory.sliceDirect(baseAddr, totalSpan, write = true)
             if (directDst != null) {
-                if (stride == rowBytes) {
+                if (stride == rowBytes && totalSpan < 262144L) {
                     MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
                 } else if (!NativeIspSimdBridge.copyStrided2dDirect(bytes, directDst, rowBytes, stride, height)) {
-                    for (row in 0 until height) {
-                        val offset = row * stride
-                        MemorySegment.copy(bytes, offset, directDst, ValueLayout.JAVA_BYTE, offset.toLong(), rowBytes)
+                    if (stride == rowBytes) {
+                        MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
+                    } else {
+                        for (row in 0 until height) {
+                            val offset = row * stride
+                            MemorySegment.copy(bytes, offset, directDst, ValueLayout.JAVA_BYTE, offset.toLong(), rowBytes)
+                        }
                     }
                 }
                 memory.notifyDirectWrite(baseAddr, totalSpan)

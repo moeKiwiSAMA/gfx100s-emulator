@@ -24,6 +24,7 @@ internal class UltrasonicPiezoController(
     private val clockTicks: () -> Long,
     private val sinkProvider: () -> InterruptSink?,
     private val isClosed: () -> Boolean,
+    private val onStateChanged: () -> Unit = {},
 ) : TickAwareMmioDevice {
     override val clockOrder: Int = 76
     override fun readMayMutateSchedule(): Boolean = false
@@ -63,6 +64,7 @@ internal class UltrasonicPiezoController(
         words[SLOT_START] = words[SLOT_START] and 1L.inv()
         words[SLOT_IRQ_STATUS] = words[SLOT_IRQ_STATUS] or 1L
         completedSweeps++
+        onStateChanged()
 
         if (sink != null) {
             sink.setLine(IRQ_LINE, true)
@@ -119,6 +121,15 @@ internal class UltrasonicPiezoController(
                 words[SLOT_IRQ_STATUS] = (value and 1L.inv()) or nextBit0
             }
             else -> words[slot] = value
+        }
+        onStateChanged()
+    }
+
+    fun readableWord(slot: Int): Long {
+        val stored = words[slot]
+        return when (slot) {
+            SLOT_STOP_IDLE -> if (running) stored and 1L.inv() else stored or 1L
+            else -> stored
         }
     }
 

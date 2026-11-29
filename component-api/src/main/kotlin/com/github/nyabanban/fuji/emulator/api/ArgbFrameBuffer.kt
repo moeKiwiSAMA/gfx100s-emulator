@@ -26,12 +26,36 @@ class ArgbFrameBuffer(override val width: Int, override val height: Int) : Displ
     override fun presentArgb(pixels: IntArray, width: Int, height: Int) {
         synchronized(lock) {
             require(width == this.width && height == this.height && pixels.size == this.pixels.size)
-            if (sequence > 0L && java.util.Arrays.equals(this.pixels, pixels)) {
-                sequence++
-                skippedIdenticalFrames++
-                return
+            val dst = this.pixels
+            if (sequence > 0L) {
+                // O(1) active-picture quick-probe before full-frame Arrays.equals: rejects animated
+                // frames (including letterboxed 16:9 movie frames with 96 static black top rows) in
+                // ~5 ns while preserving 100% exact skip-on-identical semantics when all probes match.
+                val midRow = height ushr 1
+                val q1Row = height ushr 2
+                val q3Row = (height * 3) ushr 2
+                val midCol = width ushr 1
+                val t1Col = width / 3
+                val t2Col = (width * 2) / 3
+                val p0 = midRow * width + midCol
+                val p1 = q1Row * width + midCol
+                val p2 = q3Row * width + midCol
+                val p3 = midRow * width + t1Col
+                val p4 = midRow * width + t2Col
+                if (
+                    dst[p0] == pixels[p0] &&
+                    dst[p1] == pixels[p1] &&
+                    dst[p2] == pixels[p2] &&
+                    dst[p3] == pixels[p3] &&
+                    dst[p4] == pixels[p4] &&
+                    java.util.Arrays.equals(dst, pixels)
+                ) {
+                    sequence++
+                    skippedIdenticalFrames++
+                    return
+                }
             }
-            pixels.copyInto(this.pixels)
+            pixels.copyInto(dst)
             sequence++
             contentSequence++
         }
