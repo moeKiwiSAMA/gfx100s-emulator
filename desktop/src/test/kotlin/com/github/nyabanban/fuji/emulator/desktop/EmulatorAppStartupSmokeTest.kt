@@ -5,8 +5,12 @@ import com.github.nyabanban.fuji.emulator.desktop.theme.UserProfile
 import com.github.nyabanban.fuji.emulator.desktop.theme.UserProfileStore
 import com.github.nyabanban.fuji.emulator.runtime.RelaxedPeripheralFallback
 import javafx.application.Platform
+import javafx.scene.control.Button
+import javafx.scene.control.CheckBox
 import javafx.scene.control.TabPane
 import javafx.stage.Stage
+import javafx.stage.Window
+import javafx.stage.WindowEvent
 import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -15,7 +19,9 @@ import java.nio.file.Path
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class EmulatorAppStartupSmokeTest {
@@ -73,6 +79,29 @@ class EmulatorAppStartupSmokeTest {
                     assertTrue(scene.root.lookup("#diagnostics-state-text") == null, "Legacy Diagnostics state TextArea must be removed")
                     tabPane.selectionModel.select(0)
                     assertTrue(stage.isShowing, "Main entry stage must be showing after start()")
+
+                    // Verify floating face window binds its owner to the Studio stage (not Stage.getOwner() null)
+                    // and that both the titlebar '×' button and WINDOW_CLOSE_REQUEST hide cleanly without NPE.
+                    val showRearToggle = assertNotNull(
+                        scene.root.lookup("#show-face-rear") as? CheckBox,
+                        "Expected #show-face-rear toggle in Controls tab",
+                    )
+                    showRearToggle.isSelected = true
+                    val rearFaceStage = assertNotNull(
+                        Window.getWindows().filterIsInstance<Stage>().firstOrNull { it !== stage && it.isShowing },
+                        "Expected floating rear face window to open when #show-face-rear is selected",
+                    )
+                    assertSame(stage, rearFaceStage.owner, "Floating face Stage must bind studio owner stage")
+                    val faceCloseBtn = assertNotNull(
+                        rearFaceStage.scene.root.lookup(".studio-face-close") as? Button,
+                        "Expected .studio-face-close button in floating face window",
+                    )
+                    faceCloseBtn.fire()
+                    assertFalse(rearFaceStage.isShowing, "Clicking floating face '×' button must hide face window cleanly")
+                    showRearToggle.isSelected = true
+                    assertTrue(rearFaceStage.isShowing, "Re-enabling #show-face-rear must re-show face window")
+                    rearFaceStage.onCloseRequest.handle(WindowEvent(rearFaceStage, WindowEvent.WINDOW_CLOSE_REQUEST))
+                    assertFalse(rearFaceStage.isShowing, "WINDOW_CLOSE_REQUEST on floating face window must hide cleanly")
 
                     // Verify GNOME/compact right-window header never overflows horizontally at 380px across EN and zh_CN
                     stage.width = 380.0

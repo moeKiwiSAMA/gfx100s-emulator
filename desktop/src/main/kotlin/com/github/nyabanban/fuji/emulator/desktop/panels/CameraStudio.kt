@@ -1016,10 +1016,11 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
         togglesGrid.children.clear()
 
         val activeTheme = bodyTheme
+        val studioOwner = this@CameraStudio.owner
         activeTheme.panels.forEach { panel ->
             regions[panel.id] = view(panel)
             val faceStage = Stage().apply {
-                initOwner(owner); initStyle(StageStyle.UNDECORATED); title = "${activeTheme.modelLabel} · ${panelShortLabel(panel)}"
+                initOwner(studioOwner); initStyle(StageStyle.UNDECORATED); title = "${activeTheme.modelLabel} · ${panelShortLabel(panel)}"
                 val handle = Label(panelCaption(panel)).apply {
                     styleClass += "studio-face-handle"
                     minHeight = 18.0; prefHeight = 18.0; maxHeight = 18.0; maxWidth = Double.MAX_VALUE
@@ -1036,7 +1037,7 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
                     minHeight = 18.0; prefHeight = 18.0; maxHeight = 18.0
                     setOnAction {
                         setFaceVisible(panel.id, false)
-                        if (!closed && !owner.isShowing && faceWindows.values.none { it.isShowing } && !evfWindow.isShowing) {
+                        if (!closed && !studioOwner.isShowing && faceWindows.values.none { it.isShowing } && !evfWindow.isShowing) {
                             Platform.exit()
                         }
                     }
@@ -1049,7 +1050,7 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
                 setOnCloseRequest { event ->
                     event.consume()
                     setFaceVisible(panel.id, false)
-                    if (!closed && !owner.isShowing && faceWindows.values.none { it.isShowing } && !evfWindow.isShowing) {
+                    if (!closed && !studioOwner.isShowing && faceWindows.values.none { it.isShowing } && !evfWindow.isShowing) {
                         Platform.exit()
                     }
                 }

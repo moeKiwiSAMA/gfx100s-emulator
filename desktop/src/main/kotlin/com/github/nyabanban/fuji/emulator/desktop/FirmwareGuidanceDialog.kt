@@ -368,9 +368,10 @@ object FirmwareGuidanceDialog {
         onImportDat: ((Path) -> Path)? = null,
     ): Path? {
         var importedResult: Path? = null
+        val parentOwner = owner
         val dialogStage = Stage().apply {
-            if (owner != null) {
-                initOwner(owner)
+            if (parentOwner != null) {
+                initOwner(parentOwner)
                 initModality(Modality.WINDOW_MODAL)
             } else {
                 initModality(Modality.APPLICATION_MODAL)
