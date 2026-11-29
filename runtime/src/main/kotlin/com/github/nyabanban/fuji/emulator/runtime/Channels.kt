@@ -117,6 +117,8 @@ class MmioRouter(
     private val highPageFirstIdx = IntArray(4096)
     private val highPageLastIdx = IntArray(4096)
     private var lastWindowIdx = 0
+    private var lastMissBase = 0L
+    private var lastMissEnd = 0L
     private val clocked = this.windows.map { it.port }.let { ports ->
         val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<MmioDevice, Boolean>())
         ports.filter { seen.add(it) && (it is ScheduledMmioDevice || overridesBeforeInstruction(it)) }
@@ -600,6 +602,9 @@ class MmioRouter(
                 return -1
             }
         }
+        if (address >= lastMissBase && address <= lastMissEnd - size) {
+            return -1
+        }
         val n = windowBases.size
         if (n > 0) {
             val cached = lastWindowIdx
@@ -625,7 +630,10 @@ class MmioRouter(
         }
         // A start in a hole must not straddle into the next known window.
         require(address >= 0 && address <= 0x1_0000_0000L - size) { "MMIO address overflow" }
-        require(low >= n || address + size <= windowBases[low]) { "cross-window MMIO" }
+        val holeEnd = if (low < n) windowBases[low] else 0x1_0000_0000L
+        require(address + size <= holeEnd) { "cross-window MMIO" }
+        lastMissBase = if (low > 0) windowEnds[low - 1] else 0L
+        lastMissEnd = holeEnd
         return -1
     }
     fun read(address: Long, size: Int): Long {
@@ -647,7 +655,7 @@ class MmioRouter(
                 discovery?.refused(sequence,address,size,false,reason=DiscoveryJournal.DEVICE);throw error
             }
         }
-        discoveryDirty = true
+        if (address !in 0xfa000004L..0xfa000fffL) discoveryDirty = true
         if (discovery != null) {
             return try {
                 discovery.access(sequence,address,size,false)
@@ -694,7 +702,7 @@ class MmioRouter(
                 discovery?.refused(sequence,address,size,true,value,DiscoveryJournal.DEVICE);throw error
             }
         } else {
-            discoveryDirty = true
+            if (address !in 0xfa000004L..0xfa000fffL) discoveryDirty = true
             if (discovery != null) try {
                 discovery.access(sequence,address,size,true,value)
             } catch (error: Throwable) {

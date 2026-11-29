@@ -275,17 +275,6 @@ internal object PixelFaceDetector {
         val activeTopCell = activeTop / CELL
         val activeBotCell = activeBot / CELL
 
-        fun boxMean(table: DoubleArray, x0: Int, y0: Int, x1: Int, y1: Int): Double {
-            val ax = x0.coerceIn(0, dw)
-            val ay = y0.coerceIn(0, dh)
-            val bx = x1.coerceIn(ax, dw)
-            val by = y1.coerceIn(ay, dh)
-            val area = (bx - ax) * (by - ay)
-            if (area <= 0) return 0.0
-            val s = table[by * iw + bx] - table[ay * iw + bx] - table[by * iw + ax] + table[ay * iw + ax]
-            return s / area
-        }
-
         // 3. Multi-scale sliding window across enabled hardware scale pyramid,
         //    evaluating upright (0 deg, rollIdx=0) and portrait +-90 deg (rollIdx=3 CW, rollIdx=9 CCW)
         //    orientations over the shared integral tables whenever the fast skinCore pre-filter passes.
@@ -340,29 +329,44 @@ internal object PixelFaceDetector {
             val o84 = (sideCells * 0.84).toInt()
             val o90 = (sideCells * 0.90).toInt()
             val o92 = (sideCells * 0.92).toInt()
+            val coreArea = (o78 - o22) * (o84 - o16)
+            if (coreArea <= 0) continue
+            val invCoreArea = 1.0 / coreArea
+            val coreSkinThreshSum = 18.0 * coreArea
+            val rotCoreArea = (o84 - o16) * (o78 - o22)
+            val invRotCoreArea = 1.0 / rotCoreArea
+            val rotSkinThreshSum = 18.0 * rotCoreArea
 
             var y0 = activeTopCell + 1
             while (y0 + sideCells <= activeBotCell - 1) {
+                val coreRow0 = (y0 + o16) * iw
+                val coreRow1 = (y0 + o84) * iw
+                val rotRow0 = (y0 + o22) * iw
+                val rotRow1 = (y0 + o78) * iw
                 var x0 = 0
                 while (x0 + sideCells <= dw) {
                     // Quick O(1) central skin pre-filter (shared across 0, +90, -90 deg orientations).
                     val coreX0 = x0 + o22
                     val coreX1 = x0 + o78
-                    val coreY0 = y0 + o16
-                    val coreY1 = y0 + o84
-                    val skinCore = boxMean(intSkin, coreX0, coreY0, coreX1, coreY1)
-                    val skinCoreRot = if (skinCore >= 18.0) {
-                        skinCore
+                    val skinCoreSum = intSkin[coreRow1 + coreX1] - intSkin[coreRow0 + coreX1] - intSkin[coreRow1 + coreX0] + intSkin[coreRow0 + coreX0]
+                    val rotCoreX0 = x0 + o16
+                    val rotCoreX1 = x0 + o84
+                    val preRotSum = if (skinCoreSum >= coreSkinThreshSum) {
+                        -1.0
                     } else {
-                        boxMean(intSkin, x0 + o16, y0 + o22, x0 + o84, y0 + o78)
+                        intSkin[rotRow1 + rotCoreX1] - intSkin[rotRow0 + rotCoreX1] - intSkin[rotRow1 + rotCoreX0] + intSkin[rotRow0 + rotCoreX0]
                     }
-                    if (skinCore >= 18.0 || skinCoreRot >= 18.0) {
-                        val skinTop = boxMean(intSkin, coreX0, max(activeTopCell, y0 - pad), coreX1, y0 + o08)
-                        val skinLeft = boxMean(intSkin, max(0, x0 - pad), coreY0, x0 + o10, coreY1)
-                        val skinRight = boxMean(intSkin, x0 + o90, coreY0, min(dw, x0 + sideCells + pad), coreY1)
-
+                    if (skinCoreSum >= coreSkinThreshSum || preRotSum >= rotSkinThreshSum) {
+                        val coreY0 = y0 + o16
+                        val coreY1 = y0 + o84
+                        val rotCoreY0 = y0 + o22
+                        val rotCoreY1 = y0 + o78
+                        val skinCore = skinCoreSum * invCoreArea
                         // --- Orientation 0: Upright (0 deg, rollIdx = 0) ---
-                        if (skinCore >= 18.0) {
+                        if (skinCoreSum >= coreSkinThreshSum) {
+                            val skinTop = boxMeanClamped(intSkin, iw, dw, dh, coreX0, max(activeTopCell, y0 - pad), coreX1, y0 + o08)
+                            val skinLeft = boxMeanClamped(intSkin, iw, dw, dh, max(0, x0 - pad), coreY0, x0 + o10, coreY1)
+                            val skinRight = boxMeanClamped(intSkin, iw, dw, dh, x0 + o90, coreY0, min(dw, x0 + sideCells + pad), coreY1)
                             val borderSkin = (skinTop + skinLeft + skinRight) / 3.0
                             val skinFraming = skinCore - borderSkin
                             val frameFloor = min(20.0, skinCore * 0.48)
@@ -372,32 +376,32 @@ internal object PixelFaceDetector {
                                 val eyeX0 = x0 + o18; val eyeX1 = x0 + o82; val eyeY0 = y0 + o28; val eyeY1 = y0 + o46
                                 val cheekX0 = x0 + o22; val cheekX1 = x0 + o78; val cheekY0 = y0 + o47; val cheekY1 = y0 + o66
 
-                                val skinFore = boxMean(intSkin, foreX0, foreY0, foreX1, foreY1)
-                                val skinEyes = boxMean(intSkin, eyeX0, eyeY0, eyeX1, eyeY1)
-                                val skinCheek = boxMean(intSkin, cheekX0, cheekY0, cheekX1, cheekY1)
+                                val skinFore = boxMeanFast(intSkin, iw, foreX0, foreY0, foreX1, foreY1)
+                                val skinEyes = boxMeanFast(intSkin, iw, eyeX0, eyeY0, eyeX1, eyeY1)
+                                val skinCheek = boxMeanFast(intSkin, iw, cheekX0, cheekY0, cheekX1, cheekY1)
 
-                                val meanY = boxMean(intY, coreX0, coreY0, coreX1, coreY1)
-                                val meanY2 = boxMean(intY2, coreX0, coreY0, coreX1, coreY1)
+                                val meanY = boxMeanFast(intY, iw, coreX0, coreY0, coreX1, coreY1)
+                                val meanY2 = boxMeanFast(intY2, iw, coreX0, coreY0, coreX1, coreY1)
                                 val stdY = sqrt(max(0.0, meanY2 - meanY * meanY))
-                                val yFore = boxMean(intY, foreX0, foreY0, foreX1, foreY1)
+                                val yFore = boxMeanFast(intY, iw, foreX0, foreY0, foreX1, foreY1)
                                 val lumaScale = (meanY / 68.0).coerceIn(0.32, 1.0)
                                 val skinMinSub = 30.0 * lumaScale
                                 val foreSkinOk = skinFore >= skinMinSub || (yFore >= 225.0 && skinFore >= 10.0)
                                 if (skinCore >= 35.0 * lumaScale && foreSkinOk && skinEyes >= 24.0 * lumaScale && skinCheek >= skinMinSub &&
                                     meanY in 20.0..248.0 && stdY in (9.0 * lumaScale)..92.0
                                 ) {
-                                    val yEyes = boxMean(intY, eyeX0, eyeY0, eyeX1, eyeY1)
-                                    val yCheek = boxMean(intY, cheekX0, cheekY0, cheekX1, cheekY1)
+                                    val yEyes = boxMeanFast(intY, iw, eyeX0, eyeY0, eyeX1, eyeY1)
+                                    val yCheek = boxMeanFast(intY, iw, cheekX0, cheekY0, cheekX1, cheekY1)
                                     val eyeBandDip = min(yFore, yCheek) - yEyes
-                                    val yLeftEye = boxMean(intY, eyeX0, eyeY0, x0 + o42, eyeY1)
-                                    val yBridge = boxMean(intY, x0 + o43, eyeY0, x0 + o57, eyeY1)
-                                    val yRightEye = boxMean(intY, x0 + o58, eyeY0, eyeX1, eyeY1)
+                                    val yLeftEye = boxMeanFast(intY, iw, eyeX0, eyeY0, x0 + o42, eyeY1)
+                                    val yBridge = boxMeanFast(intY, iw, x0 + o43, eyeY0, x0 + o57, eyeY1)
+                                    val yRightEye = boxMeanFast(intY, iw, x0 + o58, eyeY0, eyeX1, eyeY1)
                                     val bridgeContrast = yBridge - (yLeftEye + yRightEye) * 0.5
                                     val bridgeMinContrast = yBridge - max(yLeftEye, yRightEye)
                                     val eyeAsymmetry = abs(yLeftEye - yRightEye)
-                                    val yMouth = boxMean(intY, x0 + o30, y0 + o67, x0 + o70, y0 + o80)
+                                    val yMouth = boxMeanFast(intY, iw, x0 + o30, y0 + o67, x0 + o70, y0 + o80)
                                     val mouthDip = yCheek - yMouth
-                                    val yAbove = boxMean(intY, coreX0, max(activeTopCell, y0 - pad), coreX1, y0 + o08)
+                                    val yAbove = boxMeanClamped(intY, iw, dw, dh, coreX0, max(activeTopCell, y0 - pad), coreX1, y0 + o08)
                                     val topContrast = max(0.0, yFore - yAbove)
 
                                     val invLumaScale = 1.0 / lumaScale
@@ -432,19 +436,20 @@ internal object PixelFaceDetector {
                         }
 
                         // --- Portrait +-90 deg orientations (BUG-V3-5-7: mma8452q portrait-cw / portrait-ccw) ---
-                        val rotCoreX0 = x0 + o16
-                        val rotCoreX1 = x0 + o84
-                        val rotCoreY0 = y0 + o22
-                        val rotCoreY1 = y0 + o78
-                        val rotSkinCore = boxMean(intSkin, rotCoreX0, rotCoreY0, rotCoreX1, rotCoreY1)
-                        if (rotSkinCore >= 18.0) {
-                            val rSkinTop = boxMean(intSkin, rotCoreX0, max(activeTopCell, y0 - pad), rotCoreX1, y0 + o10)
-                            val rSkinBot = boxMean(intSkin, rotCoreX0, y0 + o90, rotCoreX1, min(activeBotCell, y0 + sideCells + pad))
+                        val rotSkinCoreSum = if (preRotSum >= 0.0) {
+                            preRotSum
+                        } else {
+                            intSkin[rotRow1 + rotCoreX1] - intSkin[rotRow0 + rotCoreX1] - intSkin[rotRow1 + rotCoreX0] + intSkin[rotRow0 + rotCoreX0]
+                        }
+                        if (rotSkinCoreSum >= rotSkinThreshSum) {
+                            val rotSkinCore = rotSkinCoreSum * invRotCoreArea
+                            val rSkinTop = boxMeanClamped(intSkin, iw, dw, dh, rotCoreX0, max(activeTopCell, y0 - pad), rotCoreX1, y0 + o10)
+                            val rSkinBot = boxMeanClamped(intSkin, iw, dw, dh, rotCoreX0, y0 + o90, rotCoreX1, min(activeBotCell, y0 + sideCells + pad))
                             val rotSideFloor = min(14.0, rotSkinCore * 0.34)
                             if (rSkinTop <= rotSkinCore - rotSideFloor && rSkinBot <= rotSkinCore - rotSideFloor) {
                                 val rotFrameFloor = min(20.0, rotSkinCore * 0.48)
-                                val rMeanY = boxMean(intY, rotCoreX0, rotCoreY0, rotCoreX1, rotCoreY1)
-                                val rMeanY2 = boxMean(intY2, rotCoreX0, rotCoreY0, rotCoreX1, rotCoreY1)
+                                val rMeanY = boxMeanFast(intY, iw, rotCoreX0, rotCoreY0, rotCoreX1, rotCoreY1)
+                                val rMeanY2 = boxMeanFast(intY2, iw, rotCoreX0, rotCoreY0, rotCoreX1, rotCoreY1)
                                 val rStdY = sqrt(max(0.0, rMeanY2 - rMeanY * rMeanY))
                                 val rLumaScale = (rMeanY / 68.0).coerceIn(0.32, 1.0)
                                 if (rotSkinCore >= 35.0 * rLumaScale && rMeanY in 20.0..248.0 && rStdY in (9.0 * rLumaScale)..92.0) {
@@ -452,31 +457,31 @@ internal object PixelFaceDetector {
                                     val rSkinMinSub = 30.0 * rLumaScale
 
                                     // Orientation +90 deg CW (rollIdx = 3, forehead at +X right, chin at -X left, portrait-ccw)
-                                    val rSkinHeadCw = boxMean(intSkin, x0 + o92, rotCoreY0, min(dw, x0 + sideCells + pad), rotCoreY1)
+                                    val rSkinHeadCw = boxMeanClamped(intSkin, iw, dw, dh, x0 + o92, rotCoreY0, min(dw, x0 + sideCells + pad), rotCoreY1)
                                     val rFrameCw = rotSkinCore - (rSkinHeadCw + rSkinTop + rSkinBot) / 3.0
                                     if (rFrameCw >= rotFrameFloor && rSkinHeadCw <= rotSkinCore - rotSideFloor) {
                                         val foreX0 = x0 + o72; val foreX1 = x0 + o90; val foreY0 = y0 + o24; val foreY1 = y0 + o76
                                         val eyeX0 = x0 + o54; val eyeX1 = x0 + o72; val eyeY0 = y0 + o18; val eyeY1 = y0 + o82
                                         val cheekX0 = x0 + o34; val cheekX1 = x0 + o53; val cheekY0 = y0 + o22; val cheekY1 = y0 + o78
-                                        val skinFore = boxMean(intSkin, foreX0, foreY0, foreX1, foreY1)
-                                        val skinEyes = boxMean(intSkin, eyeX0, eyeY0, eyeX1, eyeY1)
-                                        val skinCheek = boxMean(intSkin, cheekX0, cheekY0, cheekX1, cheekY1)
-                                        val yFore = boxMean(intY, foreX0, foreY0, foreX1, foreY1)
+                                        val skinFore = boxMeanFast(intSkin, iw, foreX0, foreY0, foreX1, foreY1)
+                                        val skinEyes = boxMeanFast(intSkin, iw, eyeX0, eyeY0, eyeX1, eyeY1)
+                                        val skinCheek = boxMeanFast(intSkin, iw, cheekX0, cheekY0, cheekX1, cheekY1)
+                                        val yFore = boxMeanFast(intY, iw, foreX0, foreY0, foreX1, foreY1)
                                         if ((skinFore >= rSkinMinSub || (yFore >= 225.0 && skinFore >= 10.0)) &&
                                             skinEyes >= 24.0 * rLumaScale && skinCheek >= rSkinMinSub
                                         ) {
-                                            val yEyes = boxMean(intY, eyeX0, eyeY0, eyeX1, eyeY1)
-                                            val yCheek = boxMean(intY, cheekX0, cheekY0, cheekX1, cheekY1)
+                                            val yEyes = boxMeanFast(intY, iw, eyeX0, eyeY0, eyeX1, eyeY1)
+                                            val yCheek = boxMeanFast(intY, iw, cheekX0, cheekY0, cheekX1, cheekY1)
                                             val eyeBandDip = min(yFore, yCheek) - yEyes
-                                            val yEyeA = boxMean(intY, eyeX0, eyeY0, eyeX1, y0 + o42)
-                                            val yBridge = boxMean(intY, eyeX0, y0 + o43, eyeX1, y0 + o57)
-                                            val yEyeB = boxMean(intY, eyeX0, y0 + o58, eyeX1, eyeY1)
+                                            val yEyeA = boxMeanFast(intY, iw, eyeX0, eyeY0, eyeX1, y0 + o42)
+                                            val yBridge = boxMeanFast(intY, iw, eyeX0, y0 + o43, eyeX1, y0 + o57)
+                                            val yEyeB = boxMeanFast(intY, iw, eyeX0, y0 + o58, eyeX1, eyeY1)
                                             val bridgeContrast = yBridge - (yEyeA + yEyeB) * 0.5
                                             val bridgeMinContrast = yBridge - max(yEyeA, yEyeB)
                                             val eyeAsymmetry = abs(yEyeA - yEyeB)
-                                            val yMouth = boxMean(intY, x0 + o20, y0 + o30, x0 + o33, y0 + o70)
+                                            val yMouth = boxMeanFast(intY, iw, x0 + o20, y0 + o30, x0 + o33, y0 + o70)
                                             val mouthDip = yCheek - yMouth
-                                            val yAbove = boxMean(intY, x0 + o92, rotCoreY0, min(dw, x0 + sideCells + pad), rotCoreY1)
+                                            val yAbove = boxMeanClamped(intY, iw, dw, dh, x0 + o92, rotCoreY0, min(dw, x0 + sideCells + pad), rotCoreY1)
                                             val topContrast = max(0.0, yFore - yAbove)
                                             if (eyeBandDip >= 6.5 * rLumaScale && bridgeContrast >= 4.5 * rLumaScale &&
                                                 (bridgeMinContrast >= 0.0 || bridgeContrast >= 10.0 * rLumaScale) &&
@@ -508,31 +513,31 @@ internal object PixelFaceDetector {
                                     }
 
                                     // Orientation -90 deg CCW (rollIdx = 9, forehead at -X left, chin at +X right, portrait-cw)
-                                    val rSkinHeadCcw = boxMean(intSkin, max(0, x0 - pad), rotCoreY0, x0 + o08, rotCoreY1)
+                                    val rSkinHeadCcw = boxMeanClamped(intSkin, iw, dw, dh, max(0, x0 - pad), rotCoreY0, x0 + o08, rotCoreY1)
                                     val rFrameCcw = rotSkinCore - (rSkinHeadCcw + rSkinTop + rSkinBot) / 3.0
                                     if (rFrameCcw >= rotFrameFloor && rSkinHeadCcw <= rotSkinCore - rotSideFloor) {
                                         val foreX0 = x0 + o10; val foreX1 = x0 + o28; val foreY0 = y0 + o24; val foreY1 = y0 + o76
                                         val eyeX0 = x0 + o28; val eyeX1 = x0 + o46; val eyeY0 = y0 + o18; val eyeY1 = y0 + o82
                                         val cheekX0 = x0 + o47; val cheekX1 = x0 + o66; val cheekY0 = y0 + o22; val cheekY1 = y0 + o78
-                                        val skinFore = boxMean(intSkin, foreX0, foreY0, foreX1, foreY1)
-                                        val skinEyes = boxMean(intSkin, eyeX0, eyeY0, eyeX1, eyeY1)
-                                        val skinCheek = boxMean(intSkin, cheekX0, cheekY0, cheekX1, cheekY1)
-                                        val yFore = boxMean(intY, foreX0, foreY0, foreX1, foreY1)
+                                        val skinFore = boxMeanFast(intSkin, iw, foreX0, foreY0, foreX1, foreY1)
+                                        val skinEyes = boxMeanFast(intSkin, iw, eyeX0, eyeY0, eyeX1, eyeY1)
+                                        val skinCheek = boxMeanFast(intSkin, iw, cheekX0, cheekY0, cheekX1, cheekY1)
+                                        val yFore = boxMeanFast(intY, iw, foreX0, foreY0, foreX1, foreY1)
                                         if ((skinFore >= rSkinMinSub || (yFore >= 225.0 && skinFore >= 10.0)) &&
                                             skinEyes >= 24.0 * rLumaScale && skinCheek >= rSkinMinSub
                                         ) {
-                                            val yEyes = boxMean(intY, eyeX0, eyeY0, eyeX1, eyeY1)
-                                            val yCheek = boxMean(intY, cheekX0, cheekY0, cheekX1, cheekY1)
+                                            val yEyes = boxMeanFast(intY, iw, eyeX0, eyeY0, eyeX1, eyeY1)
+                                            val yCheek = boxMeanFast(intY, iw, cheekX0, cheekY0, cheekX1, cheekY1)
                                             val eyeBandDip = min(yFore, yCheek) - yEyes
-                                            val yEyeA = boxMean(intY, eyeX0, eyeY0, eyeX1, y0 + o42)
-                                            val yBridge = boxMean(intY, eyeX0, y0 + o43, eyeX1, y0 + o57)
-                                            val yEyeB = boxMean(intY, eyeX0, y0 + o58, eyeX1, eyeY1)
+                                            val yEyeA = boxMeanFast(intY, iw, eyeX0, eyeY0, eyeX1, y0 + o42)
+                                            val yBridge = boxMeanFast(intY, iw, eyeX0, y0 + o43, eyeX1, y0 + o57)
+                                            val yEyeB = boxMeanFast(intY, iw, eyeX0, y0 + o58, eyeX1, eyeY1)
                                             val bridgeContrast = yBridge - (yEyeA + yEyeB) * 0.5
                                             val bridgeMinContrast = yBridge - max(yEyeA, yEyeB)
                                             val eyeAsymmetry = abs(yEyeA - yEyeB)
-                                            val yMouth = boxMean(intY, x0 + o67, y0 + o30, x0 + o80, y0 + o70)
+                                            val yMouth = boxMeanFast(intY, iw, x0 + o67, y0 + o30, x0 + o80, y0 + o70)
                                             val mouthDip = yCheek - yMouth
-                                            val yAbove = boxMean(intY, max(0, x0 - pad), rotCoreY0, x0 + o08, rotCoreY1)
+                                            val yAbove = boxMeanClamped(intY, iw, dw, dh, max(0, x0 - pad), rotCoreY0, x0 + o08, rotCoreY1)
                                             val topContrast = max(0.0, yFore - yAbove)
                                             if (eyeBandDip >= 6.5 * rLumaScale && bridgeContrast >= 4.5 * rLumaScale &&
                                                 (bridgeMinContrast >= 0.0 || bridgeContrast >= 10.0 * rLumaScale) &&
@@ -591,14 +596,11 @@ internal object PixelFaceDetector {
 
         // 5. Refine each face box using full-resolution YYUV422 luma around the twin eye sockets so
         //    both face tracking box and firmware CPU Eye-AF (0x025a3c68) lock accurately onto the eyes.
-        val refineFrame = materializedArr ?: run {
-            if (scratch.refineCopy.size < frameLen) scratch.refineCopy = ByteArray(frameLen)
-            MemorySegment.copy(checkNotNull(frameSeg), ValueLayout.JAVA_BYTE, 0L, scratch.refineCopy, 0, frameLen)
-            scratch.refineCopy
-        }
+        //    Read directly from frameSeg when available (avoids copying the entire 614 KB frame just
+        //    to inspect two ~30x30 eye patches!).
         val refined = kept.map { cand ->
             refineWithIrisPair(
-                refineFrame, width, maxRows, strideBytes, activeTop, activeBot,
+                frameSeg, materializedArr, frameLen, width, maxRows, strideBytes, activeTop, activeBot,
                 cand.cx, cand.cy, cand.side, cand.scaleIdx, cand.orientRollIdx, cand.score, scaleEnableMask,
             )
         }.sortedByDescending { it.score }
@@ -619,8 +621,30 @@ internal object PixelFaceDetector {
         return deduped
     }
 
+    private fun boxMeanFast(table: DoubleArray, iw: Int, x0: Int, y0: Int, x1: Int, y1: Int): Double {
+        val area = (x1 - x0) * (y1 - y0)
+        if (area <= 0) return 0.0
+        val row0 = y0 * iw
+        val row1 = y1 * iw
+        return (table[row1 + x1] - table[row0 + x1] - table[row1 + x0] + table[row0 + x0]) / area
+    }
+
+    private fun boxMeanClamped(table: DoubleArray, iw: Int, dw: Int, dh: Int, x0: Int, y0: Int, x1: Int, y1: Int): Double {
+        val ax = x0.coerceIn(0, dw)
+        val ay = y0.coerceIn(0, dh)
+        val bx = x1.coerceIn(ax, dw)
+        val by = y1.coerceIn(ay, dh)
+        val area = (bx - ax) * (by - ay)
+        if (area <= 0) return 0.0
+        val row0 = ay * iw
+        val row1 = by * iw
+        return (table[row1 + bx] - table[row0 + bx] - table[row1 + ax] + table[row0 + ax]) / area
+    }
+
     private fun refineWithIrisPair(
-        frame: ByteArray,
+        frameSeg: MemorySegment?,
+        frameArr: ByteArray?,
+        frameLen: Int,
         width: Int,
         height: Int,
         strideBytes: Int,
@@ -649,8 +673,8 @@ internal object PixelFaceDetector {
             val rxMin = max(2, (initCx + half * 0.12f).roundToInt())
             val rxMax = min(width - 3, (initCx + half * 0.54f).roundToInt())
 
-            val leftEye = findDarkestIrisCenter(frame, strideBytes, lxMin, lxMax, yMin, yMax)
-            val rightEye = findDarkestIrisCenter(frame, strideBytes, rxMin, rxMax, yMin, yMax)
+            val leftEye = findDarkestIrisCenter(frameSeg, frameArr, frameLen, strideBytes, lxMin, lxMax, yMin, yMax)
+            val rightEye = findDarkestIrisCenter(frameSeg, frameArr, frameLen, strideBytes, rxMin, rxMax, yMin, yMax)
 
             if (leftEye != null && rightEye != null) {
                 val dx = rightEye.first - leftEye.first
@@ -691,8 +715,8 @@ internal object PixelFaceDetector {
             val lowerYMin = max(activeTop + 2, (initCy + half * 0.12f).roundToInt())
             val lowerYMax = min(activeBot - 3, (initCy + half * 0.54f).roundToInt())
 
-            val upperEye = findDarkestIrisCenter(frame, strideBytes, xMin, xMax, upperYMin, upperYMax)
-            val lowerEye = findDarkestIrisCenter(frame, strideBytes, xMin, xMax, lowerYMin, lowerYMax)
+            val upperEye = findDarkestIrisCenter(frameSeg, frameArr, frameLen, strideBytes, xMin, xMax, upperYMin, upperYMax)
+            val lowerEye = findDarkestIrisCenter(frameSeg, frameArr, frameLen, strideBytes, xMin, xMax, lowerYMin, lowerYMax)
 
             if (upperEye != null && lowerEye != null) {
                 val eye1 = if (isCw) upperEye else lowerEye
@@ -730,7 +754,9 @@ internal object PixelFaceDetector {
     }
 
     private fun findDarkestIrisCenter(
-        frame: ByteArray,
+        frameSeg: MemorySegment?,
+        frameArr: ByteArray?,
+        frameLen: Int,
         strideBytes: Int,
         xMin: Int,
         xMax: Int,
@@ -741,27 +767,53 @@ internal object PixelFaceDetector {
         var bestX = -1
         var bestY = -1
         var bestSum = Int.MAX_VALUE
-        var y = yMin + 1
-        while (y < yMax - 1) {
-            var x = xMin + 1
-            while (x < xMax - 1) {
-                var s = 0
-                for (dy in -1..1) {
-                    val rowOff = (y + dy) * strideBytes
-                    for (dx in -1..1) {
-                        val px = x + dx
-                        val off = rowOff + (px ushr 1) * 4 + (px and 1)
-                        if (off < frame.size) s += frame[off].toInt() and 0xFF
+        if (frameArr != null) {
+            var y = yMin + 1
+            while (y < yMax - 1) {
+                var x = xMin + 1
+                while (x < xMax - 1) {
+                    var s = 0
+                    for (dy in -1..1) {
+                        val rowOff = (y + dy) * strideBytes
+                        for (dx in -1..1) {
+                            val px = x + dx
+                            val off = rowOff + (px ushr 1) * 4 + (px and 1)
+                            if (off < frameLen) s += frameArr[off].toInt() and 0xFF
+                        }
                     }
+                    if (s < bestSum) {
+                        bestSum = s
+                        bestX = x
+                        bestY = y
+                    }
+                    x += 2
                 }
-                if (s < bestSum) {
-                    bestSum = s
-                    bestX = x
-                    bestY = y
-                }
-                x += 2
+                y += 2
             }
-            y += 2
+        } else {
+            val seg = checkNotNull(frameSeg)
+            var y = yMin + 1
+            while (y < yMax - 1) {
+                var x = xMin + 1
+                while (x < xMax - 1) {
+                    var s = 0
+                    for (dy in -1..1) {
+                        val rowOff = (y + dy) * strideBytes
+                        for (dx in -1..1) {
+                            val px = x + dx
+                            val off = rowOff + (px ushr 1) * 4 + (px and 1)
+                            if (off < frameLen) s += seg.get(ValueLayout.JAVA_BYTE, off.toLong()).toInt() and 0xFF
+                        }
+                    }
+                    if (s < bestSum) {
+                        bestSum = s
+                        bestX = x
+                        bestY = y
+                    }
+                    x += 2
+                }
+                y += 2
+            }
         }
         return if (bestX >= 0) bestX.toFloat() to bestY.toFloat() else null
     }

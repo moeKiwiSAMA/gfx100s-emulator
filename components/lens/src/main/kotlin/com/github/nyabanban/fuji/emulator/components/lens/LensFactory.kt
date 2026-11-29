@@ -681,6 +681,8 @@ class LensFactory : ComponentFactory {
 
             override fun fallbackSubjectDistanceM(): Double = number("subjectDistanceM")
 
+            private val depthSampleScratch = ThreadLocal.withInitial { DoubleArray(25) }
+
             override fun sampleRegionDepthMeters(normX0: Double, normY0: Double, normX1: Double, normY1: Double): Double {
                 val snap = lastDepthSnapshot
                 val buf = snap?.depthMeters
@@ -693,7 +695,7 @@ class LensFactory : ComponentFactory {
                 val y0 = normY0.coerceIn(0.0, 1.0)
                 val x1 = normX1.coerceIn(x0, 1.0)
                 val y1 = normY1.coerceIn(y0, 1.0)
-                val samples = DoubleArray(25)
+                val samples = depthSampleScratch.get()
                 var count = 0
                 for (ry in 0 until 5) {
                     val ny = y0 + (y1 - y0) * ((ry + 0.5) / 5.0)

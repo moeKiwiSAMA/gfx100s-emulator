@@ -1,10 +1,13 @@
 package com.github.nyabanban.fuji.emulator.components.isp
 
+import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.InterruptSink
 import com.github.nyabanban.fuji.emulator.api.LensParameters
 import com.github.nyabanban.fuji.emulator.api.SceneDepthPort
 import com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -147,7 +150,10 @@ internal class PdafHardwareEngine(
     private var lastRoiNormX = 0.5
 
     private val sadBlockBuf = ByteArray(SAD_BLOCK_BYTES)
+    private val sadBlockBb: ByteBuffer = ByteBuffer.wrap(sadBlockBuf).order(ByteOrder.LITTLE_ENDIAN)
     private val lrBlockBuf = ByteArray(LR_BLOCK_BYTES)
+    private val lrBlockBb: ByteBuffer = ByteBuffer.wrap(lrBlockBuf).order(ByteOrder.LITTLE_ENDIAN)
+    private val maxShiftsScratch = IntArray(3)
 
     private fun effectiveIrqEnabled(): Boolean {
         val g0 = (words[OFF_IRQ_GLOBAL_0 / 4] and IRQ_GLOBAL_ENABLE_BIT) != 0L
@@ -265,7 +271,7 @@ internal class PdafHardwareEngine(
     }
 
     private fun fillSadBlock(deltaPx: Double, maxShifts: IntArray) {
-        val bb = ByteBuffer.wrap(sadBlockBuf).order(ByteOrder.LITTLE_ENDIAN)
+        val bb = sadBlockBb
         sadBlockBuf.fill(0)
         // +0x000 satCountL = 0, +0x004 satCountR = 0
         bb.putInt(0x000, 0)
@@ -340,11 +346,10 @@ internal class PdafHardwareEngine(
         }
         val dmaSlots = maxOf(numBlocks, numSubBlocks * 2).coerceIn(1, maxGapSlots)
         val searchReg = words[OFF_SEARCH_RANGE / 4]
-        val maxShifts = intArrayOf(
-            ((searchReg ushr 8) and 0x7FL).toInt().let { if (it in 1..80) it else 40 },
-            ((searchReg ushr 16) and 0x7FL).toInt().let { if (it in 1..80) it else 40 },
-            ((searchReg ushr 24) and 0x7FL).toInt().let { if (it in 1..80) it else 40 },
-        )
+        val maxShifts = maxShiftsScratch
+        maxShifts[0] = ((searchReg ushr 8) and 0x7FL).toInt().let { if (it in 1..80) it else 40 }
+        maxShifts[1] = ((searchReg ushr 16) and 0x7FL).toInt().let { if (it in 1..80) it else 40 }
+        maxShifts[2] = ((searchReg ushr 24) and 0x7FL).toInt().let { if (it in 1..80) it else 40 }
         val minMaxShift = minOf(maxShifts[0], maxShifts[1], maxShifts[2])
 
         val mem = dmaMemoryProvider()
@@ -358,9 +363,13 @@ internal class PdafHardwareEngine(
 
         if (mem != null && sadAddr in 1L..0xFFFF_FFFFL) {
             val sadTotalBytes = dmaSlots.toLong() * SAD_BLOCK_BYTES.toLong()
+            val lrTotalBytes = dmaSlots.toLong() * LR_BLOCK_BYTES.toLong()
             val canWriteSad = runCatching { mem.check(sadAddr, sadTotalBytes, true); true }.getOrDefault(false)
             val canWriteLr = lrEnabled && lrAddr in 1L..0xFFFF_FFFFL &&
-                runCatching { mem.check(lrAddr, dmaSlots.toLong() * LR_BLOCK_BYTES.toLong(), true); true }.getOrDefault(false)
+                runCatching { mem.check(lrAddr, lrTotalBytes, true); true }.getOrDefault(false)
+            val directRam = mem as? DirectGuestRamPort
+            val sadDirectSeg = if (canWriteSad && directRam != null) directRam.sliceDirect(sadAddr, sadTotalBytes, write = true) else null
+            val lrDirectSeg = if (canWriteLr && directRam != null) directRam.sliceDirect(lrAddr, lrTotalBytes, write = true) else null
 
             var hasFilledSad = false
             var lastSadDeltaBits = 0L
@@ -392,7 +401,13 @@ internal class PdafHardwareEngine(
                         lastSadDeltaBits = deltaBits
                         hasFilledSad = true
                     }
-                    mem.write(sadAddr + ip.toLong() * SAD_BLOCK_BYTES.toLong(), ByteBuffer.wrap(sadBlockBuf))
+                    val sadOff = ip.toLong() * SAD_BLOCK_BYTES.toLong()
+                    if (sadDirectSeg != null) {
+                        MemorySegment.copy(sadBlockBuf, 0, sadDirectSeg, ValueLayout.JAVA_BYTE, sadOff, SAD_BLOCK_BYTES)
+                    } else {
+                        sadBlockBb.clear()
+                        mem.write(sadAddr + sadOff, sadBlockBb)
+                    }
                 }
                 if (canWriteLr) {
                     if (!hasFilledLr || deltaBits != lastLrDeltaBits) {
@@ -400,7 +415,13 @@ internal class PdafHardwareEngine(
                         lastLrDeltaBits = deltaBits
                         hasFilledLr = true
                     }
-                    mem.write(lrAddr + ip.toLong() * LR_BLOCK_BYTES.toLong(), ByteBuffer.wrap(lrBlockBuf))
+                    val lrOff = ip.toLong() * LR_BLOCK_BYTES.toLong()
+                    if (lrDirectSeg != null) {
+                        MemorySegment.copy(lrBlockBuf, 0, lrDirectSeg, ValueLayout.JAVA_BYTE, lrOff, LR_BLOCK_BYTES)
+                    } else {
+                        lrBlockBb.clear()
+                        mem.write(lrAddr + lrOff, lrBlockBb)
+                    }
                 }
             }
         }

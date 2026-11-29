@@ -54,6 +54,77 @@ internal class ImageFace7c000 private constructor(
     fun nextDeadline(): Long? = pendingCompletionTick
     fun nextDeadlinePrimitive(): Long = pendingCompletionTick ?: Long.MAX_VALUE
 
+    /** Allocation-free 32-bit aligned access fast path for overflowing relaxed-mode discovery journals. */
+    fun accessFast(
+        address: Long,
+        write: Boolean,
+        value: Long,
+        tick: Long,
+        onDeassertIrq130: () -> Unit,
+        onAssertIrq130: () -> Unit,
+    ): Long {
+        val offset = (address - BASE).toInt()
+        val slot = offset ushr 2
+        if (!write) {
+            return observableWord(offset, slot)
+        }
+        val masked = value and 0xFFFF_FFFFL
+        when (offset) {
+            OFF_RESET -> {
+                words[slot] = masked
+                if (masked == 0L) {
+                    pendingCompletionTick = null
+                    pendingMode = 0
+                    rawIrqStatus = 0L
+                    dmaReadyBits = FACE_7C000_READY_BITS
+                    lastInputHashValid = false
+                    words[OFF_START ushr 2] = words[OFF_START ushr 2] and 1L.inv()
+                    if (irqAsserted) {
+                        irqAsserted = false
+                        onDeassertIrq130()
+                    }
+                }
+            }
+            OFF_START -> {
+                words[slot] = masked
+                if ((masked and 1L) != 0L) {
+                    val opMode = (words[OFF_MODE ushr 2] and 7L).toInt()
+                    pendingMode = opMode
+                    pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
+                }
+            }
+            OFF_DMA_ARM -> {
+                words[slot] = masked
+                dmaReadyBits = if (masked == 0L) FACE_7C000_READY_BITS else (dmaReadyBits and masked.inv())
+            }
+            OFF_IRQ_RAW_W1C -> {
+                words[slot] = masked
+                if ((masked and 1L) != 0L) {
+                    rawIrqStatus = rawIrqStatus and 1L.inv()
+                    if (irqAsserted) {
+                        irqAsserted = false
+                        onDeassertIrq130()
+                    }
+                }
+            }
+            OFF_IRQ_ENABLE -> {
+                words[slot] = masked
+                if ((masked and 1L) != 0L) {
+                    dmaReadyBits = FACE_7C000_READY_BITS
+                    if ((rawIrqStatus and 1L) != 0L && !irqAsserted) {
+                        irqAsserted = true
+                        onAssertIrq130()
+                    }
+                } else if (irqAsserted) {
+                    irqAsserted = false
+                    onDeassertIrq130()
+                }
+            }
+            else -> words[slot] = masked
+        }
+        return masked
+    }
+
     fun access(
         address: Long,
         write: Boolean,

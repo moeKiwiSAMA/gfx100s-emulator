@@ -203,12 +203,28 @@ interface Imx461ExposurePort {
             else -> IMPLICIT_FRAME_PERIOD_UNITS
         }
 
+        /**
+         * Single-frame `SHR` period in ticks for a Still LiveView `MDSEL` drive mode (`VMAX < 64`).
+         *
+         * Observed live on GFX100S 2.13 (`GXUP0004.DAT`):
+         * - BOOST 85fps EVF (`MDSEL = 0xAF`) uses the 1052-unit (`~89.4 kHz`) line clock.
+         * - Standard 60fps LiveView (`MDSEL = 0xB1`, `T[10]`, `CCDTG 0xFFF6C194 = 0x2FFDC` free-running
+         *   sentinel) uses `IMPLICIT_FRAME_PERIOD_UNITS = 905` (`~54.1 kHz` line clock).
+         * - During Still AF (`T[23]`, `MDSEL = 0xB1`, `r04 = 0x03`, `r05 = 0x05`), firmware disables
+         *   DR200 and halves `0xFFF68108/10C` ISP gain (`-1.76 EV`), compensating in low light by
+         *   extending `CCDTG 0xFFF6C194` (e.g. `0x20E18` -> `1804` rows, 30 fps at the same line clock).
+         */
+        fun liveViewBaseFramePeriodUnits(mdsel8: Int, frameRows: Int = 0): Long = when {
+            mdsel8 == MDSEL_EVF_BOOST_FPS -> EVF_BOOST_FPS_FRAME_PERIOD_UNITS
+            frameRows in 256..16383 -> frameRows.toLong()
+            else -> IMPLICIT_FRAME_PERIOD_UNITS
+        }
+
         /** Frame period in `SHR` units for the given `SVR` (long-shutter frame count), `VMAX`, and `MDSEL`. */
-        fun framePeriodUnits(svr12: Int, vmax12: Int, mdsel8: Int = 0): Long {
+        fun framePeriodUnits(svr12: Int, vmax12: Int, mdsel8: Int = 0, frameRows: Int = 0): Long {
             val frames = svr12.coerceAtLeast(0).toLong() + 1L
             if (vmax12 >= 64) return frames * vmax12.toLong()
-            val base = if (mdsel8 == MDSEL_EVF_BOOST_FPS) EVF_BOOST_FPS_FRAME_PERIOD_UNITS else IMPLICIT_FRAME_PERIOD_UNITS
-            return frames * base
+            return frames * liveViewBaseFramePeriodUnits(mdsel8, frameRows)
         }
 
         /** True when the active electronic-shutter row `SHR` (`0x0016/0x0017`) falls inside the programmed frame period. */
@@ -226,7 +242,7 @@ interface Imx461ExposurePort {
                 val period = frames * movieBaseFramePeriodUnits(mdsel8, modeFlags04, movieFrameRows)
                 return shr15 >= 0 && shr15.toLong() < period
             }
-            return shr15 >= 0 && shr15.toLong() < framePeriodUnits(svr12, vmax12, mdsel8)
+            return shr15 >= 0 && shr15.toLong() < framePeriodUnits(svr12, vmax12, mdsel8, movieFrameRows)
         }
 
         /**
@@ -278,11 +294,7 @@ interface Imx461ExposurePort {
                 //   1/125s -> shr=762 (int=143), 1/250s -> shr=833 (int=72 nominal EV 11.1 studio/daylight at f/2.8 ISO 100),
                 //   1/4000s -> shr=900 (int=5).
                 val isEvfBoostFps = state.mdsel8 == MDSEL_EVF_BOOST_FPS
-                val basePeriod16 = if (isEvfBoostFps) {
-                    EVF_BOOST_FPS_FRAME_PERIOD_UNITS
-                } else {
-                    IMPLICIT_FRAME_PERIOD_UNITS
-                }
+                val basePeriod16 = liveViewBaseFramePeriodUnits(state.mdsel8, state.movieFrameRows)
                 val nominalUnits = if (isEvfBoostFps) EVF_BOOST_FPS_NOMINAL_INTEGRATION_UNITS else 70.0
                 val vPeriod16 = maxOf((svr.toLong() + 1L) * basePeriod16, shr.toLong() + 1L)
                 val intUnits = (vPeriod16 - shr.toLong()).coerceAtLeast(1L)

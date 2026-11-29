@@ -58,6 +58,27 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
     var heldOutOfFrameCount: Long = 0L
         private set
 
+    private fun isModeTableTemplateReset(
+        shr15: Int,
+        svr12: Int,
+        vmax12: Int,
+        pgc12: Int,
+        hcgEnabled: Boolean,
+        mdsel8: Int,
+    ): Boolean =
+        // Observed live on GFX100S 2.13 (GXUP0004.DAT): during Still LiveView mode-table reload
+        // (e.g. AF release T[23] -> T[10]), firmware writes static template reset tuples with
+        // PGC=0 (SHR=2) and PGC=36 (0x24, SHR=276 / SHR=4) with HCG=false for 1 frame before AE
+        // restores real exposure. Real calibrated IMX461 ISO 50 L minimum gain is PGC >= 700, so
+        // PGC in 0..63 with HCG == false in Still LiveView is unambiguously the mode-table template.
+        mdsel8 != 0 &&
+            !Imx461ExposurePort.isMovieShutterMode(mdsel8) &&
+            !Imx461ExposurePort.isStillCaptureMode(mdsel8) &&
+            svr12 == 0 &&
+            vmax12 < 64 &&
+            pgc12 in 0..63 &&
+            !hcgEnabled
+
     /**
      * Records the current register values after a complete SPI burst commit; latches them when
      * `regholdActive` is false and the shutter row falls inside the programmed frame period.
@@ -75,6 +96,10 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
         movieFrameRows: Int = 0,
     ) {
         if (regholdActive) return
+        if (latchedState != null && isModeTableTemplateReset(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8)) {
+            heldOutOfFrameCount++
+            return
+        }
         if (Imx461ExposurePort.isShutterWithinFrame(shr15, svr12, vmax12, mdsel8, modeFlags04, movieShr15, movieFrameRows)) {
             val next = Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows)
             if (next == latchedState) return
@@ -150,6 +175,9 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
     ): Imx461ExposureState {
         val prior = clock?.let { unfinishedReadout(it.ticks()) }
         if (prior != null) return prior
+        if (latchedState != null && isModeTableTemplateReset(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8)) {
+            return latchedState!!
+        }
         if (!regholdActive &&
             Imx461ExposurePort.isShutterWithinFrame(shr15, svr12, vmax12, mdsel8, modeFlags04, movieShr15, movieFrameRows)
         ) {

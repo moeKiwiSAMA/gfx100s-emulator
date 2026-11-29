@@ -22,6 +22,7 @@ class Imx461ExposureLatchTest {
         override var mdsel8: Int = 0,
         override var modeFlags04: Int = 0,
         override var movieShr15: Int = 0,
+        var movieFrameRows: Int = 0,
         var regholdActive: Boolean = false,
         private val latch: Imx461ExposureLatch = Imx461ExposureLatch(),
     ) : Imx461ExposurePort {
@@ -35,6 +36,7 @@ class Imx461ExposureLatchTest {
             mdsel: Int = mdsel8,
             flags04: Int = modeFlags04,
             movieShr: Int = movieShr15,
+            movieFrameRows: Int = this.movieFrameRows,
         ) {
             shr15 = shr
             svr12 = svr
@@ -45,11 +47,12 @@ class Imx461ExposureLatchTest {
             mdsel8 = mdsel
             modeFlags04 = flags04
             movieShr15 = movieShr
-            latch.observe(shr15, svr12, vmax12, pgc12, hcgEnabled, regholdActive, mdsel8, modeFlags04, movieShr15)
+            this.movieFrameRows = movieFrameRows
+            latch.observe(shr15, svr12, vmax12, pgc12, hcgEnabled, regholdActive, mdsel8, modeFlags04, movieShr15, this.movieFrameRows)
         }
 
         override val effectiveExposureState: Imx461ExposureState
-            get() = latch.resolveState(shr15, svr12, vmax12, pgc12, hcgEnabled, regholdActive, mdsel8, modeFlags04, movieShr15)
+            get() = latch.resolveState(shr15, svr12, vmax12, pgc12, hcgEnabled, regholdActive, mdsel8, modeFlags04, movieShr15, movieFrameRows)
     }
 
     @Test
@@ -449,5 +452,48 @@ class Imx461ExposureLatchTest {
         latch.observe(shr15 = 450, svr12 = 0, vmax12 = 0, pgc12 = 2200, hcgEnabled = true, mdsel8 = 0x92, modeFlags04 = 0x07, movieShr15 = 641, movieFrameRows = 644)
         val afterCcdtgShrink = latch.resolveState(450, 0, 0, 2200, true, false, 0x92, 0x07, 641, 644)
         assertEquals(644, afterCcdtgShrink.movieFrameRows, "Shrinking CCDTG rows 905 -> 644 must apply immediately without 16.6ms white flash")
+    }
+
+    @Test
+    fun stillLiveViewAfExtendedCcdtgFrameRowsPreventsDarkeningAndHoldsReleaseTemplateReset() {
+        val latch = Imx461ExposureLatch()
+        val port = FakeExposurePort(latch = latch)
+
+        // 1. Standard 60fps Still LiveView (MDSEL=0xB1, CCDTG=0x2FFDC sentinel -> frameRows=0 -> 905 rows):
+        //    SHR=453 -> int=452 rows -> dur = round(452/70 * 1000) = 6457 ns.
+        port.commit(shr = 453, svr = 0, vmax = 0, pgc = 3350, hcg = false, mdsel = 0xB1, flags04 = 0x02, movieFrameRows = 0)
+        val beforeAf = Imx461ExposurePort.computeEffectiveExposure(port)
+        assertEquals(6457L, beforeAf.durationNanos)
+
+        // 2. Low-light Still AF (T[23], MDSEL=0xB1, CCDTG=0x20E18 -> 1804 rows = 30fps at same 54.1kHz line clock):
+        //    SHR=395 -> int=1804-395=1409 rows -> dur = round(1409/70 * 1000) = 20129 ns (NOT 510 rows / 7286 ns!).
+        assertTrue(Imx461ExposurePort.isShutterWithinFrame(shr15 = 1200, svr12 = 0, vmax12 = 0, mdsel8 = 0xB1, movieFrameRows = 1804))
+        assertFalse(Imx461ExposurePort.isShutterWithinFrame(shr15 = 1705, svr12 = 0, vmax12 = 0, mdsel8 = 0xB1, movieFrameRows = 0))
+        port.commit(shr = 395, svr = 0, vmax = 0, pgc = 3423, hcg = false, mdsel = 0xB1, flags04 = 0x03, movieFrameRows = 1804)
+        val duringAf = Imx461ExposurePort.computeEffectiveExposure(port)
+        assertEquals(20129L, duringAf.durationNanos)
+
+        // 3. Bright Still AF (CCDTG=0x206BE -> 863 rows, SHR=4 -> int=859 rows -> dur=12271 ns).
+        port.commit(shr = 4, svr = 0, vmax = 0, pgc = 1363, hcg = false, mdsel = 0xB1, flags04 = 0x03, movieFrameRows = 863)
+        val brightAf = Imx461ExposurePort.computeEffectiveExposure(port)
+        assertEquals(12271L, brightAf.durationNanos)
+
+        // 4. AF release 1-frame 255-reg mode-table reload template tuples (PGC=0/SHR=2, PGC=36/SHR=276,
+        //    PGC=36/SHR=4 with HCG=false) must hold previous latched exposure instead of flashing black/white!
+        val heldBefore = latch.heldOutOfFrameCount
+        port.commit(shr = 2, svr = 0, vmax = 0, pgc = 0, hcg = false, mdsel = 0xB1, flags04 = 0x03, movieFrameRows = 902)
+        port.commit(shr = 276, svr = 0, vmax = 0, pgc = 36, hcg = false, mdsel = 0xB1, flags04 = 0x03, movieFrameRows = 902)
+        port.commit(shr = 4, svr = 0, vmax = 0, pgc = 36, hcg = false, mdsel = 0xB1, flags04 = 0x02, movieFrameRows = 0)
+        assertEquals(heldBefore + 3L, latch.heldOutOfFrameCount)
+        assertEquals(1363, port.effectiveExposureState.pgc12)
+        assertEquals(863, port.effectiveExposureState.movieFrameRows)
+
+        // 5. Genuine AE restore on next frame (PGC >= 700, e.g. ISO 50 L = 700 or ISO 100 = 2066) commits cleanly.
+        port.commit(shr = 453, svr = 0, vmax = 0, pgc = 3350, hcg = false, mdsel = 0xB1, flags04 = 0x02, movieFrameRows = 0)
+        assertEquals(6457L, Imx461ExposurePort.computeEffectiveExposure(port).durationNanos)
+        assertEquals(0, port.effectiveExposureState.movieFrameRows)
+
+        // 6. BOOST 85fps EVF (MDSEL=0xAF) ignores frameRows and preserves 1052-unit period / 361.0 nominal.
+        assertEquals(1052L, Imx461ExposurePort.liveViewBaseFramePeriodUnits(0xAF, 1804))
     }
 }

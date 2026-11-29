@@ -400,13 +400,25 @@ class IspCmdFactory : ComponentFactory {
             (statefulRegisters[Imx461SpiShadow.REG_HMAX_LO] ?: 0) or
                 (((statefulRegisters[Imx461SpiShadow.REG_HMAX_HI] ?: 0) and 0x7F) shl 8)
 
-        private fun currentRawMovieFrameRows(mode: Int): Int {
-            if (!Imx461ExposurePort.isMovieShutterMode(mode)) return 0
+        private fun isLiveViewCcdtgFrameMode(mode: Int): Boolean =
+            mode != 0 &&
+                !Imx461ExposurePort.isStillCaptureMode(mode) &&
+                mode != Imx461ExposurePort.MDSEL_EVF_BOOST_FPS
+
+        private fun currentRawFrameRows(mode: Int): Int {
             val bytes = c000Bytes ?: return 0
-            // Enabled CCDTG pulse entry C194[15:0] holds timing[1] in half SHR2 units.
+            // Enabled CCDTG pulse entry C194[15:0] holds timing[1] in half SHR units.
             val timer = readWord(bytes, 0x194)
             if ((timer ushr 16) != 2L) return 0
-            return (timer.toInt() and 0xFFFF) ushr 1
+            val raw16 = timer.toInt() and 0xFFFF
+            if (Imx461ExposurePort.isMovieShutterMode(mode)) {
+                return raw16 ushr 1
+            }
+            if (!isLiveViewCcdtgFrameMode(mode)) return 0
+            // Still LiveView (MDSEL=0xB1): 0x2FFDC is the free-running 60fps sentinel (0xFFDC),
+            // whereas explicit AF timing writes carry timing[1] in 0x0200..0x7FFF
+            // (e.g. 0x20E18 -> 1804 rows = 30fps low-light AF, 0x2070C -> 902 rows, 0x206BE -> 863 rows).
+            return if (raw16 in 0x0200..0x7FFF) (raw16 ushr 1) else 0
         }
 
         private fun observeCurrentExposureLatch(commitFrameRows: Boolean = true) {
@@ -422,26 +434,33 @@ class IspCmdFactory : ComponentFactory {
             val mode = shadow?.mdsel8() ?: statefulMdsel8()
             val flags04 = shadow?.modeFlags04() ?: statefulModeFlags04()
             val mShr = shadow?.movieShr15() ?: statefulMovieShr15()
-            val rawRows = currentRawMovieFrameRows(mode)
+            val frameMode = isLiveViewCcdtgFrameMode(mode)
+            val rawRows = currentRawFrameRows(mode)
             if (commitFrameRows || exposureLatch.latchedState == null) {
-                committedMovieFrameRows = if (Imx461ExposurePort.isMovieShutterMode(mode)) rawRows else 0
+                committedMovieFrameRows = if (frameMode) rawRows else 0
             } else {
-                // On a bare CCDTG 0x194 frame-period write, do not pair an increased movieFrameRows
-                // with a stale SHR1 (which would fabricate a bright white flash when 0x194 increases
-                // before firmware commits the matching SHR1 burst). Adopt rawRows immediately when:
-                //   (a) the already-written SHR1 was out-of-frame for the old period and now fits, or
-                //   (b) 0x194 decreased (e.g. returning from 4:3 PDAF 0xB1's 905 rows to FHD 60p 0x92's
-                //       644 rows after SPI MDSEL=0x92 ran first) and SHR1 already fits inside rawRows.
-                if (!Imx461ExposurePort.isMovieShutterMode(mode)) return
-                val wasOutOfFrame = !Imx461ExposurePort.isShutterWithinFrame(
-                    shr, svr, vmax, mode, flags04, mShr, committedMovieFrameRows,
-                )
+                if (!frameMode) return
                 val nowInFrame = Imx461ExposurePort.isShutterWithinFrame(
                     shr, svr, vmax, mode, flags04, mShr, rawRows,
                 )
-                val shrunkInFrame = rawRows > 0 && committedMovieFrameRows > rawRows && nowInFrame
-                if ((!wasOutOfFrame && !shrunkInFrame) || !nowInFrame) return
-                committedMovieFrameRows = rawRows
+                if (Imx461ExposurePort.isMovieShutterMode(mode)) {
+                    // On a bare CCDTG 0x194 frame-period write in Movie mode, do not pair an increased
+                    // movieFrameRows with a stale SHR1 (which would fabricate a bright white flash when
+                    // 0x194 increases before firmware commits the matching SHR1 burst). Adopt rawRows
+                    // immediately when:
+                    //   (a) the already-written SHR1 was out-of-frame for the old period and now fits, or
+                    //   (b) 0x194 decreased (e.g. returning from 4:3 PDAF 0xB1's 905 rows to FHD 60p 0x92's
+                    //       644 rows after SPI MDSEL=0x92 ran first) and SHR1 already fits inside rawRows.
+                    val wasOutOfFrame = !Imx461ExposurePort.isShutterWithinFrame(
+                        shr, svr, vmax, mode, flags04, mShr, committedMovieFrameRows,
+                    )
+                    val shrunkInFrame = rawRows > 0 && committedMovieFrameRows > rawRows && nowInFrame
+                    if ((!wasOutOfFrame && !shrunkInFrame) || !nowInFrame) return
+                    committedMovieFrameRows = rawRows
+                } else {
+                    if (!nowInFrame) return
+                    committedMovieFrameRows = rawRows
+                }
             }
             exposureLatch.observe(
                 shr15 = shr,
@@ -453,7 +472,7 @@ class IspCmdFactory : ComponentFactory {
                 mdsel8 = mode,
                 modeFlags04 = flags04,
                 movieShr15 = mShr,
-                movieFrameRows = if (Imx461ExposurePort.isMovieShutterMode(mode)) committedMovieFrameRows else 0,
+                movieFrameRows = if (frameMode) committedMovieFrameRows else 0,
             )
         }
 
@@ -915,7 +934,7 @@ class IspCmdFactory : ComponentFactory {
                                 mdsel8 = mdsel8,
                                 modeFlags04 = modeFlags04,
                                 movieShr15 = movieShr15,
-                                movieFrameRows = if (Imx461ExposurePort.isMovieShutterMode(mdsel8)) committedMovieFrameRows else 0,
+                                movieFrameRows = if (isLiveViewCcdtgFrameMode(mdsel8)) committedMovieFrameRows else 0,
                             )
 
                         override val stillShutterTiming: StillShutterHardwareTiming?
@@ -1471,7 +1490,7 @@ class IspCmdFactory : ComponentFactory {
             if (hasExposureLatch) {
                 exposureLatch.restore(nextExposureLatch.snapshot())
                 committedMovieFrameRows = nextExposureLatch.latchedState?.movieFrameRows
-                    ?: currentRawMovieFrameRows(imx461Shadow?.mdsel8() ?: statefulMdsel8())
+                    ?: currentRawFrameRows(imx461Shadow?.mdsel8() ?: statefulMdsel8())
             } else {
                 committedMovieFrameRows = 0
                 exposureLatch.reset()

@@ -297,6 +297,10 @@ class DiscoveryJournal(
     var count = 0; private set
     var attempts = 0L; private set
     private var sealed = false
+    fun isOverflowing(): Boolean = allowOverflow && count >= capacity && !sealed
+    fun bumpAttemptFast() {
+        attempts++
+    }
     fun begin(seq: Long, physical: Long, width: Int, write: Boolean, input: Long, index: Int, context: DiscoveryContext, execute: Boolean = false, nativeAccessKind: Int = -1): Int {
         check(!sealed) { "Discovery journal is sealed after capacity refusal" }
         attempts++
@@ -548,6 +552,30 @@ class DiscoveryBus(
     private var closed = false
     private val retained69100RegionIndex: Int = this.regions.indexOfFirst { it.id == RETAINED_69100_REGION }
     private val image70000RegionIndex: Int = this.regions.indexOfFirst { it.id == Image70000.REGION }
+    private val playDspFastIndex: Int = this.regions.indexOfFirst { r ->
+        r.dspFa00StatusReady &&
+            r.base == 0xfa000000L &&
+            r.length == 4096 &&
+            r.strategy == DiscoveryStrategy.RETAINED &&
+            r.littleEndian &&
+            r.alignment == 1 &&
+            r.prohibited.isEmpty() &&
+            r.readAllowed == null &&
+            r.writeAllowed == null &&
+            r.retainedDiagnostic == null &&
+            !r.clearC204Start &&
+            !r.faceStatusReady
+    }.let { idx -> if (idx >= 0 && regionKnownFree[idx]) idx else -1 }
+    private val playDspFastBytes: ByteArray? = if (playDspFastIndex >= 0) bytes[playDspFastIndex] else null
+    private val face7c000FastIndex: Int = this.regions.indexOfFirst { r ->
+        r.strategy == DiscoveryStrategy.IMAGE_FACE_7C000 &&
+            r.base == ImageFace7c000.BASE &&
+            r.length == ImageFace7c000.SIZE &&
+            r.alignment == 4 &&
+            r.prohibited.isEmpty() &&
+            r.readAllowed == null &&
+            r.writeAllowed == null
+    }.let { idx -> if (idx >= 0 && regionKnownFree[idx] && face7c000 != null) idx else -1 }
     private val assertScalerF000Irq: () -> Unit = {
         checkNotNull(context.interruptSink()) { "ImageScalerF000 IRQ 133 requires InterruptSink" }
             .setLine(ImageScalerF000.IRQ_LINE, true)
@@ -763,6 +791,78 @@ class DiscoveryBus(
         journal.refuse(slot,reason)
     }
     fun access(sequence: Long, address: Long, width: Int, write: Boolean, value: Long = 0): Long {
+        if (relaxedContinuous && !closed && !accessRefused && journal.isOverflowing()) {
+            val dspBytes = playDspFastBytes
+            if (dspBytes != null && address >= 0xfa000000L && address <= 0xfa001000L - width) {
+                val off = (address - 0xfa000000L).toInt()
+                if (width == 4 && (off and 3) == 0) {
+                    if (!write) {
+                        accessAttempts[playDspFastIndex]++
+                        journal.bumpAttemptFast()
+                        return (dspBytes[off].toLong() and 0xffL) or
+                            ((dspBytes[off + 1].toLong() and 0xffL) shl 8) or
+                            ((dspBytes[off + 2].toLong() and 0xffL) shl 16) or
+                            ((dspBytes[off + 3].toLong() and 0xffL) shl 24)
+                    } else if (value in 0L..0xffff_ffffL) {
+                        accessAttempts[playDspFastIndex]++
+                        journal.bumpAttemptFast()
+                        if (off == 0) {
+                            val readyIdle = (value and 1L.inv()) or PLAY_DSP_FA00_READY_BIT
+                            dspBytes[0] = readyIdle.toByte()
+                            dspBytes[1] = (readyIdle ushr 8).toByte()
+                            dspBytes[2] = (readyIdle ushr 16).toByte()
+                            dspBytes[3] = (readyIdle ushr 24).toByte()
+                            if ((value and 1L) != 0L) {
+                                playDspPendingDueTick = context.tick() + PLAY_DSP_FA00_DELAY_TICKS
+                            }
+                        } else {
+                            dspBytes[off] = value.toByte()
+                            dspBytes[off + 1] = (value ushr 8).toByte()
+                            dspBytes[off + 2] = (value ushr 16).toByte()
+                            dspBytes[off + 3] = (value ushr 24).toByte()
+                        }
+                        return value
+                    }
+                } else if (width == 2 && (off and 1) == 0) {
+                    if (!write) {
+                        accessAttempts[playDspFastIndex]++
+                        journal.bumpAttemptFast()
+                        return (dspBytes[off].toLong() and 0xffL) or ((dspBytes[off + 1].toLong() and 0xffL) shl 8)
+                    } else if (value in 0L..0xffffL) {
+                        accessAttempts[playDspFastIndex]++
+                        journal.bumpAttemptFast()
+                        dspBytes[off] = value.toByte()
+                        dspBytes[off + 1] = (value ushr 8).toByte()
+                        return value
+                    }
+                } else if (width == 1) {
+                    if (!write) {
+                        accessAttempts[playDspFastIndex]++
+                        journal.bumpAttemptFast()
+                        return dspBytes[off].toLong() and 0xffL
+                    } else if (value in 0L..0xffL) {
+                        accessAttempts[playDspFastIndex]++
+                        journal.bumpAttemptFast()
+                        dspBytes[off] = value.toByte()
+                        return value
+                    }
+                }
+            } else if (face7c000FastIndex >= 0 && width == 4 &&
+                address >= ImageFace7c000.BASE && address < ImageFace7c000.BASE + ImageFace7c000.SIZE &&
+                (address and 3L) == 0L && (!write || value in 0L..0xffff_ffffL)
+            ) {
+                accessAttempts[face7c000FastIndex]++
+                journal.bumpAttemptFast()
+                return face7c000!!.accessFast(
+                    address = address,
+                    write = write,
+                    value = value,
+                    tick = context.tick(),
+                    onDeassertIrq130 = deassertFace7c000Irq130,
+                    onAssertIrq130 = assertFace7c000Irq,
+                )
+            }
+        }
         val index=find(address)
         recordAttempt(address,width,index)
         val slot=try { journal.begin(sequence,address,width,write,value,index,context) }

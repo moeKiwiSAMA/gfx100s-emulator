@@ -1108,4 +1108,61 @@ class IspCmdFactoryTest {
         assertEquals(1563L, requireNotNull(Imx461ExposurePort.computeEffectiveStillExposure(exposure)).durationNanos)
         comp.close()
     }
+
+    @Test
+    fun stillLiveViewTracksCcdtg194ExtendedFrameRowsAndIgnoresFreeRunningSentinel() {
+        val ctx = TestContext()
+        val ram = TestRam()
+        ctx.ports.register("cpu", "cpu.memory", DmaMemory::class.java, ram)
+        val comp = factory.create(
+            ctx,
+            defaultConfig(mapOf("clearC204Start" to true, "replyProfile" to IspCmdFactory.REPLY_IMX461_SILICON)),
+        )
+        val c000 = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_C000, MmioDevice::class.java))
+        val c204 = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_C204, MmioDevice::class.java))
+        val c20c = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_C20C, MmioDevice::class.java))
+        val exposure = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_IMX461_EXPOSURE, Imx461ExposurePort::class.java))
+
+        fun spiWrite(vararg pairs: Pair<Int, Int>) {
+            val ptr = 0x028f2100L
+            val off0 = (ptr - 0x028f2000L).toInt()
+            pairs.forEachIndexed { i, (sel, v) ->
+                ram.bytes[off0 + i * 8] = 0x81.toByte()
+                ram.bytes[off0 + i * 8 + 1] = ((sel ushr 8) and 0xFF).toByte()
+                ram.bytes[off0 + i * 8 + 2] = (sel and 0xFF).toByte()
+                ram.bytes[off0 + i * 8 + 3] = (v and 0xFF).toByte()
+            }
+            c20c.write(4L, 4, ptr)
+            c204.write(4L, 4, 0x0001_0000L or pairs.size.toLong())
+            c204.write(0L, 4, 1L)
+        }
+
+        // 1. Standard 60fps LiveView (MDSEL=0xB1) with CCDTG 0x194 = 0x2FFDC free-running sentinel -> movieFrameRows=0 (905)
+        c000.write(0x194L, 4, 0x0002_FFDC)
+        spiWrite(
+            0x0001 to 0xB1,
+            0x0004 to 0x02,
+            0x0012 to 0x00, 0x0013 to 0x00,
+            0x0016 to (453 and 0xFF), 0x0017 to (453 ushr 8),
+            0x002E to (3350 and 0xFF), 0x002F to (3350 ushr 8),
+        )
+        assertEquals(0, exposure.effectiveExposureState.movieFrameRows)
+        assertEquals(6457L, Imx461ExposurePort.computeEffectiveExposure(exposure).durationNanos)
+
+        // 2. Entering low-light Still AF (CCDTG 0x194 = 0x20E18 -> 1804 rows, SHR=395) -> dur = 20129 ns
+        c000.write(0x194L, 4, 0x0002_0E18)
+        spiWrite(
+            0x0001 to 0xB1,
+            0x0004 to 0x03,
+            0x0016 to (395 and 0xFF), 0x0017 to (395 ushr 8),
+            0x002E to (3423 and 0xFF), 0x002F to (3423 ushr 8),
+        )
+        assertEquals(1804, exposure.effectiveExposureState.movieFrameRows)
+        assertEquals(20129L, Imx461ExposurePort.computeEffectiveExposure(exposure).durationNanos)
+
+        // 3. Returning CCDTG 0x194 to 0x2FFDC resets movieFrameRows back to 0 cleanly
+        c000.write(0x194L, 4, 0x0002_FFDC)
+        assertEquals(0, exposure.effectiveExposureState.movieFrameRows)
+        comp.close()
+    }
 }
