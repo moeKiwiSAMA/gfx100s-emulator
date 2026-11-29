@@ -513,6 +513,50 @@ static int test_movie_pipeline_kernels(void) {
     printf("PASS: movie pipeline kernels (1080p Y0L2 pack + face preview 640x360 + H.264 IDR=%dB / P_Skip=%dB, pcm_used=%dB)\n",
            idr_len, p_len, pcm_used0);
 
+    /* 4. Test Phase 4 Y0L2 unpack (1:1 AVX2 + scaled) round-trip parity */
+    uint8_t* unpacked = (uint8_t*)calloc((size_t)h * (size_t)src_stride, 1u);
+    rc = fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422(dst, unpacked, dst_stride, src_stride, 0, 0, 0, w, h, w, h, 0);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422 1:1 rc=%d\n", rc);
+        return 1;
+    }
+    for (int32_t y = 0; y < h; ++y) {
+        const uint8_t* sr = src + (size_t)y * (size_t)src_stride;
+        const uint8_t* ur = unpacked + (size_t)y * (size_t)src_stride;
+        for (int32_t p = 0; p < w / 2; ++p) {
+            if (ur[p * 4] != sr[p * 4] || ur[p * 4 + 1] != sr[p * 4 + 1]) {
+                fprintf(stderr, "FAIL: Y0L2 unpack luma mismatch at (%d,%d)\n", p * 2, y);
+                return 1;
+            }
+        }
+    }
+    uint8_t* scaled_y0l2 = (uint8_t*)calloc(576u * 2048u, 1u);
+    rc = fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422(dst, scaled_y0l2, dst_stride, 2048, 0, 0, 0, w, h, 1024, 576, 0);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422 scaled rc=%d\n", rc);
+        return 1;
+    }
+
+    /* 5. Test Phase 4 RESZ YYUV422 bilinear, box-decimated, and nearest scaler parity */
+    uint8_t* bdst = (uint8_t*)calloc(360u * 1280u, 1u);
+    rc = fuji_isp_scale_yyuv422_bilinear_mt(fsrc, 576LL * 2560LL, bdst, 2560, 1280, 0, 0, 1024, 576, 1024, 640, 360, 1, 1, 0, 0);
+    if (rc != 0 || bdst[0] != 0 || bdst[2] != 128 || bdst[3] != 128) {
+        fprintf(stderr, "FAIL: fuji_isp_scale_yyuv422_bilinear_mt bilinear rc=%d got [%u,%u,%u,%u]\n", rc, bdst[0], bdst[1], bdst[2], bdst[3]);
+        return 1;
+    }
+    rc = fuji_isp_scale_yyuv422_bilinear_mt(fsrc, 576LL * 2560LL, bdst, 2560, 1280, 0, 0, 1024, 576, 1024, 256, 144, 4, 4, 0, 0);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: fuji_isp_scale_yyuv422_bilinear_mt box-decim rc=%d\n", rc);
+        return 1;
+    }
+    rc = fuji_isp_scale_yyuv422_bilinear_mt(fsrc, 576LL * 2560LL, bdst, 2560, 1280, 0, 0, 1024, 576, 1024, 640, 360, 1, 1, 1, 0);
+    if (rc != 0 || bdst[0] != 0 || bdst[2] != 128 || bdst[3] != 128) {
+        fprintf(stderr, "FAIL: fuji_isp_scale_yyuv422_bilinear_mt nearest rc=%d\n", rc);
+        return 1;
+    }
+    printf("PASS: Phase 4 playback/RESZ kernels (Y0L2 unpack 1:1+scaled + YYUV422 bilinear/decim/nearest)\n");
+
+    free(unpacked); free(scaled_y0l2); free(bdst);
     free(src); free(dst); free(ref); free(fsrc); free(fdst); free(page_ptrs);
     free(mb_y); free(mb_cb); free(mb_cr); free(detail);
     free(edges0); free(cedges0); free(poff0); free(pslab0);

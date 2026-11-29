@@ -410,7 +410,7 @@ class VulkanNativeScene3dBridge private constructor(
         fun tryBind(libraryPath: Path): VulkanNativeScene3dBridge? {
             val arena = Arena.ofShared()
             return try {
-                val lookup = SymbolLookup.libraryLookup(libraryPath, arena)
+                val lookup = SymbolLookup.libraryLookup(libraryPath, Arena.global())
                 val linker = Linker.nativeLinker()
                 fun req(name: String, fd: FunctionDescriptor): MethodHandle {
                     val sym = lookup.find(name).orElseThrow {

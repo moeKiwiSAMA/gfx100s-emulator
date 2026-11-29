@@ -718,6 +718,7 @@ class AsyncPerfProfiler(
         stageCalls: LongArray,
         stageMaxNs: LongArray,
         ispBackend: String,
+        source: String = "tier0_probes",
     ): Map<String, Any>? {
         var measuredStageNs = 0L
         for (i in 0..PipelineStage.IO_AUDIO) {
@@ -753,7 +754,7 @@ class AsyncPerfProfiler(
         }
         fun stagePct(id: Int): Double = round1((stageNs[id].toDouble() / denom) * 100.0)
         return linkedMapOf(
-            "source" to "tier0_probes",
+            "source" to source,
             "ispBackend" to ispBackend,
             "cpuPct" to stagePct(PipelineStage.CPU_JIT),
             "ispPct" to stagePct(PipelineStage.ISP_CMOS),
@@ -983,6 +984,7 @@ class AsyncPerfProfiler(
             callTreeNodeCount = 1
             callTreeTruncated = false
             frozenEnd = null
+            telemetry.resetStageMaxes()
             baseline = captureCounters(now)
         }
         telemetry.perfProfilingEnabled = true
@@ -1297,10 +1299,48 @@ class AsyncPerfProfiler(
         val topMmioPages = computeMmioPageDeltas(startSnap.pageTable, endSnap.pageTable, mmioCalls)
         val pageOverflowDelta = (endSnap.pageTable.overflowHits - startSnap.pageTable.overflowHits).coerceAtLeast(0L)
 
-        @Suppress("UNCHECKED_CAST")
-        val pipelineBreakdown = liveSpeed["pipelineBreakdown"] as Map<String, Any>
-        val sliceDiagnostics = computeSliceDiagnosticsDelta(startSnap.sliceDiag, endSnap.sliceDiag)
         val ispBackend = PipelineStage.backendName(endSnap.stages.ispBackendTag)
+        val pacer = pacerProvider()
+        val isUncapped = pacer == null || pacer.uncapped
+        val cumulativeSleptNanos = if (isUncapped) {
+            0L
+        } else {
+            (endSnap.sleptNanos - startSnap.sleptNanos).coerceIn(0L, wallNanos)
+        }
+        val cumulativeMetrics = computeWindowMetricsFromDeltas(
+            deltaWallNanos = wallNanos,
+            deltaVirtualTicks = virtualTicksDelta,
+            deltaAttempts = attemptsDelta,
+            rawSleptNanos = cumulativeSleptNanos,
+            deltaResyncs = (endSnap.resyncCount - startSnap.resyncCount).coerceAtLeast(0L),
+            effectiveTps = pacer?.ticksPerRealSecond ?: ticksPerRealSecond,
+            targetSpeed = pacer?.targetRatio ?: 1.0,
+            isUncapped = isUncapped,
+        )
+        val cumulativeBreakdown = if (wallNanos > 0L) {
+            val dNs = LongArray(PipelineStage.COUNT)
+            val dCalls = LongArray(PipelineStage.COUNT)
+            val dMax = LongArray(PipelineStage.COUNT)
+            for (i in 0 until PipelineStage.COUNT) {
+                dNs[i] = (endSnap.stages.totalNanos[i] - startSnap.stages.totalNanos[i]).coerceAtLeast(0L)
+                dCalls[i] = (endSnap.stages.callCounts[i] - startSnap.stages.callCounts[i]).coerceAtLeast(0L)
+                dMax[i] = endSnap.stages.maxNanos[i].coerceAtLeast(0L)
+            }
+            buildTier0StageBreakdownMap(
+                deltaWallNanos = wallNanos,
+                deltaSleptNanos = cumulativeSleptNanos,
+                stageNs = dNs,
+                stageCalls = dCalls,
+                stageMaxNs = dMax,
+                ispBackend = ispBackend,
+                source = "tier0_probes_cumulative",
+            )
+        } else {
+            null
+        }
+        @Suppress("UNCHECKED_CAST")
+        val pipelineBreakdown = cumulativeBreakdown ?: (liveSpeed["pipelineBreakdown"] as Map<String, Any>)
+        val sliceDiagnostics = computeSliceDiagnosticsDelta(startSnap.sliceDiag, endSnap.sliceDiag)
 
         return assembleReportMap(
             isActive = isActive,
@@ -1313,6 +1353,8 @@ class AsyncPerfProfiler(
             virtualTicksDelta = virtualTicksDelta,
             virtualSeconds = virtualSeconds,
             rtr = rtr,
+            cumulativeMaxAchievableSpeed = if (wallNanos > 0L) cumulativeMetrics.maxAchievableSpeed else null,
+            cumulativeHeadroomPercent = if (wallNanos > 0L) cumulativeMetrics.pacerIdleRatio * 100.0 else null,
             attemptsDelta = attemptsDelta,
             framesDelta = framesDelta,
             avgMips = avgMips,
@@ -1740,6 +1782,8 @@ class AsyncPerfProfiler(
         virtualTicksDelta: Long,
         virtualSeconds: Double,
         rtr: Double,
+        cumulativeMaxAchievableSpeed: Double? = null,
+        cumulativeHeadroomPercent: Double? = null,
         attemptsDelta: Long,
         framesDelta: Long,
         avgMips: Double,
@@ -1826,6 +1870,8 @@ class AsyncPerfProfiler(
             "virtualSeconds" to round4(virtualSeconds),
             "ticksPerRealSecond" to ticksPerRealSecond,
             "realTimeRatio" to round4(rtr),
+            "cumulativeMaxAchievableSpeed" to round3(cumulativeMaxAchievableSpeed ?: rtr),
+            "cumulativeHeadroomPercent" to round1(cumulativeHeadroomPercent ?: 0.0),
             "attemptsDelta" to attemptsDelta,
             "publishedFramesDelta" to framesDelta,
             "avgMips" to round3(avgMips),

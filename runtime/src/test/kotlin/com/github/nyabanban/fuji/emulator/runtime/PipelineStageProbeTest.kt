@@ -392,4 +392,41 @@ class PipelineStageProbeTest {
         profiler.close()
         pacer.close()
     }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun reportMapComputesCumulativeStartToStopTier0BreakdownAcrossMultiWindowRun() {
+        var now = 5_000_000_000L
+        val telemetry = FirmwareTelemetry(clockNanos = { now })
+        val pacer = RealTimePacer(ticksPerRealSecond = 54_000_000.0, targetRatio = 1.0, uncapped = true)
+        val profiler = AsyncPerfProfiler(
+            telemetry = telemetry,
+            clockNanos = { now },
+            pacerProvider = { pacer },
+        )
+        profiler.start(intervalMs = 100L, sampleStacks = false)
+        // First 2.0s: 1.0s VPU + 1.0s SCALER
+        val vpuTok = telemetry.enterStage(PipelineStage.VPU)
+        now += 1_000_000_000L
+        telemetry.exitStage(PipelineStage.VPU, vpuTok)
+        val scTok = telemetry.enterStage(PipelineStage.SCALER)
+        now += 1_000_000_000L
+        telemetry.exitStage(PipelineStage.SCALER, scTok)
+        profiler.speedStats(now) // Advance rolling speed window past VPU+SCALER
+
+        // Next 2.0s: 2.0s CPU_JIT only
+        val cpuTok = telemetry.enterStage(PipelineStage.CPU_JIT)
+        now += 2_000_000_000L
+        telemetry.exitStage(PipelineStage.CPU_JIT, cpuTok)
+        telemetry.virtualTick = 216_000_000L
+        profiler.speedStats(now)
+
+        val report = profiler.stop()
+        val pb = report["pipelineBreakdown"] as Map<String, Any?>
+        assertEquals("tier0_probes_cumulative", pb["source"])
+        assertEquals(50.0, (pb["cpuPct"] as Number).toDouble(), 0.5)
+        assertEquals(25.0, (pb["vpuPct"] as Number).toDouble(), 0.5)
+        assertEquals(25.0, (pb["scalerPct"] as Number).toDouble(), 0.5)
+        profiler.close()
+    }
 }

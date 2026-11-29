@@ -169,8 +169,7 @@ internal object NativeRenderBridge {
             return null
         }
         return try {
-            val arena = Arena.ofShared()
-            val lookup = SymbolLookup.libraryLookup(path.toAbsolutePath().normalize(), arena)
+            val lookup = SymbolLookup.libraryLookup(path.toAbsolutePath().normalize(), Arena.global())
             val linker = Linker.nativeLinker()
             val critical = Linker.Option.critical(true)
 
@@ -181,7 +180,6 @@ internal object NativeRenderBridge {
             val abi = fnAbi.invokeExact() as Int
             if (abi != EXPECTED_ABI_VERSION) {
                 lastLoadError = "ABI mismatch: expected $EXPECTED_ABI_VERSION, got $abi at $path"
-                arena.close()
                 return null
             }
 
@@ -383,7 +381,7 @@ internal object NativeRenderBridge {
 
             Handles(
                 libraryPath = path,
-                arena = arena,
+                arena = Arena.global(),
                 simdLevel = simd,
                 backendName = name,
                 compositePic1Osd0 = compositeHandle,

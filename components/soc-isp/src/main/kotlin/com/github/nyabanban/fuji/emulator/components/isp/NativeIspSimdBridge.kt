@@ -38,7 +38,7 @@ object NativeIspSimdBridge {
     const val FLAG_YYUV422 = 1 shl 5
     const val FLAG_AF_CONTRAST = 1 shl 6
 
-    private val libraryArena = Arena.ofShared()
+    private val libraryArena = Arena.global()
     private val loadLock = Any()
     @Volatile private var lookup: SymbolLookup? = null
     @Volatile private var demosaicMtHandle: MethodHandle? = null

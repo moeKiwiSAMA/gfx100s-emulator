@@ -26,7 +26,7 @@ object NativeOpticalFilterSimdBridge {
 
     const val ABI_VERSION = 1
 
-    private val libraryArena = Arena.ofShared()
+    private val libraryArena = Arena.global()
     private val lookup: SymbolLookup?
     private val blackMistHandle: MethodHandle?
     private val uvFilterHandle: MethodHandle?

@@ -286,20 +286,17 @@ object NativeCodecBridge {
             return null
         }
         return try {
-            val arena = Arena.ofShared()
-            val lookup = SymbolLookup.libraryLookup(path.toAbsolutePath().normalize(), arena)
+            val lookup = SymbolLookup.libraryLookup(path.toAbsolutePath().normalize(), Arena.global())
             val linker = Linker.nativeLinker()
 
             val abiSym = lookup.find("fuji_codec_abi_version").orElse(null)
             if (abiSym == null) {
                 lastLoadError = "Missing fuji_codec_abi_version in $path"
-                arena.close()
                 return null
             }
             val abi = linker.downcallHandle(abiSym, FunctionDescriptor.of(ValueLayout.JAVA_INT)).invokeExact() as Int
             if (abi != EXPECTED_ABI_VERSION) {
                 lastLoadError = "ABI mismatch: expected $EXPECTED_ABI_VERSION, got $abi at $path"
-                arena.close()
                 return null
             }
 
@@ -438,7 +435,7 @@ object NativeCodecBridge {
 
             Handles(
                 libraryPath = path,
-                arena = arena,
+                arena = Arena.global(),
                 capabilities = caps,
                 defaultThreads = threads,
                 backendName = name,

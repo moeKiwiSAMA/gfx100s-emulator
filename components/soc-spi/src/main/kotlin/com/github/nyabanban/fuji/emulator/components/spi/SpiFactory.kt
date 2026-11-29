@@ -271,10 +271,13 @@ class SpiFactory : ComponentFactory {
             h.writeSlotRaw(3, divider.toInt())
             h.writeSlotRaw(4, causes.toInt())
             h.writeSlotRaw(5, requestEnable.toInt())
-            h.setValidMask(h.allSlotsMask)
+            h.setValidMask(if (pending != null) (h.allSlotsMask and ((1L shl 2) or (1L shl 4)).inv()) else h.allSlotsMask)
         }
         private fun syncMirrorStatus() {
-            mirror?.writeSlot(2, statusWord())
+            val h = mirror ?: return
+            h.writeSlotRaw(2, statusWord())
+            h.writeSlotRaw(4, causes.toInt())
+            h.setValidMask(if (pending != null) (h.allSlotsMask and ((1L shl 2) or (1L shl 4)).inv()) else h.allSlotsMask)
         }
         private data class Shift(val at: Long,val tx: Int,val bits: Int)
         data class ParsedSnapshot(
@@ -310,6 +313,14 @@ class SpiFactory : ComponentFactory {
             private const val BISCOM_IDLE_POLL_INTERVAL = 50_000L
             private const val BISCOM_ACTIVE_POLL_INTERVAL = 2_000L
             private const val BISCOM_RELEASE_POLL_INTERVAL = 1_000L
+            private const val BISCOM_FAST_POLL_COUNT = 6
+            private fun nextFastPollInterval(remainingFastPolls: Int): Long = when {
+                remainingFastPolls >= 5 -> BISCOM_ACTIVE_POLL_INTERVAL
+                remainingFastPolls == 4 -> BISCOM_ACTIVE_POLL_INTERVAL * 2L
+                remainingFastPolls == 3 -> BISCOM_ACTIVE_POLL_INTERVAL * 4L
+                remainingFastPolls == 2 -> BISCOM_ACTIVE_POLL_INTERVAL * 8L
+                else -> BISCOM_ACTIVE_POLL_INTERVAL * 16L
+            }
             private const val LENSCOM_READY_ARM_SETTLE_TICKS = 200_000L
             private const val LENSCOM_READY_SPI_QUIET_TICKS = 150_000L
             val resetState = ParsedSnapshot(0, 0, 0, 0, emptyList(), emptyList(), null, 0, emptyList())
@@ -337,7 +348,7 @@ class SpiFactory : ComponentFactory {
             val l = if (isLenscom()) (lenscomNextPollTick ?: 0L) else Long.MAX_VALUE
             return minOf(p, b, l)
         }
-        override fun readMayMutateSchedule(): Boolean = false
+        override fun readMayMutateSchedule(): Boolean = true
         private class SpiEventRing {
             private val cap = 256
             private val ticks = LongArray(cap)
@@ -386,18 +397,28 @@ class SpiFactory : ComponentFactory {
             if ((clockIndex == 0 || clockIndex == 2) && requestLimit > 0) {
                 val fifo = object : SpiDmaFifo {
                     private fun selected() = requestEnable == 3L && enable == 10L && control and 15 == 7L && divider in 2..254 && divider % 2 == 0L
-                    override fun readableBytes() = if (selected()) rx.size else 0
-                    override fun writableBytes() = if (selected()) 8 - tx.size else 0
+                    override fun readableBytes(): Int {
+                        if (!selected()) return 0
+                        drainDueShifts(context.clock.ticks())
+                        return rx.size
+                    }
+                    override fun writableBytes(): Int {
+                        if (!selected()) return 0
+                        drainDueShifts(context.clock.ticks())
+                        return 8 - tx.size
+                    }
                     override fun read(destination: ByteBuffer) {
+                        drainDueShifts(context.clock.ticks())
                         val count = destination.remaining()
                         require(!destination.isReadOnly && count in 1..readableBytes()) { "SPI$clockIndex DMA RX FIFO unavailable" }
                         repeat(count) { destination.put(rx.removeFirst().toByte()) }
                         syncMirrorStatus()
                     }
                     override fun write(source: ByteBuffer) {
+                        val now = context.clock.ticks()
+                        drainDueShifts(now)
                         val count = source.remaining()
                         require(count in 1..writableBytes()) { "SPI$clockIndex DMA TX FIFO unavailable" }
-                        val now = context.clock.ticks()
                         if (pending == null) deadline(now)
                         repeat(count) { tx.addLast(source.get().toInt() and 255) }
                         start(now)
@@ -413,7 +434,7 @@ class SpiFactory : ComponentFactory {
                 val at=deadline(now);pending=Shift(at,tx.removeFirst(),((control and 15)+1).toInt())
             }
         }
-        override fun beforeInstruction(tick: Long) {
+        private fun drainDueShifts(tick: Long) {
             var mirrorDirty = false
             while(pending?.let { it.at<=tick }==true) {
                 val shift=checkNotNull(pending);require(rx.size<8) { "SPI receive FIFO overflow" }
@@ -432,12 +453,12 @@ class SpiFactory : ComponentFactory {
                 events.add(shift.at, shift.bits, word, result); eventCount++
                 panelBacklight?.onShift(shift.bits, word, shift.at)
                 if (isBiscom()) {
-                    biscomFastPolls = 30
+                    biscomFastPolls = BISCOM_FAST_POLL_COUNT
                     val fastTick = shift.at + BISCOM_ACTIVE_POLL_INTERVAL
                     if (biscomNextPollTick == null || biscomNextPollTick!! > fastTick) biscomNextPollTick = fastTick
                 }
                 if (isLenscom()) {
-                    lenscomFastPolls = 30
+                    lenscomFastPolls = BISCOM_FAST_POLL_COUNT
                     lenscomLastSpiTick = shift.at
                     val fastTick = shift.at + BISCOM_ACTIVE_POLL_INTERVAL
                     if (lenscomNextPollTick == null || lenscomNextPollTick!! > fastTick) lenscomNextPollTick = fastTick
@@ -446,12 +467,11 @@ class SpiFactory : ComponentFactory {
                 mirrorDirty = true
             }
             if (mirrorDirty) {
-                val h = mirror
-                if (h != null) {
-                    h.writeSlot(2, statusWord())
-                    h.writeSlot(4, causes.toInt())
-                }
+                syncMirrorStatus()
             }
+        }
+        override fun beforeInstruction(tick: Long) {
+            drainDueShifts(tick)
             if (isLenscom()) {
                 val pollTick = lenscomNextPollTick ?: 0L
                 if (tick >= pollTick) {
@@ -461,7 +481,7 @@ class SpiFactory : ComponentFactory {
                             if (!gic.lineEnabled(lenscomIrqLine)) {
                                 gic.setLine(lenscomIrqLine, false)
                                 lenscomIrqLine = 0
-                                lenscomFastPolls = 30
+                                lenscomFastPolls = BISCOM_FAST_POLL_COUNT
                                 lenscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
                             } else {
                                 lenscomNextPollTick = tick + BISCOM_RELEASE_POLL_INTERVAL
@@ -521,7 +541,7 @@ class SpiFactory : ComponentFactory {
                                         LENSCOM_AUX_FALLING_IRQ -> gpioIn?.setInputLevel(LENSCOM_AUX_GPIO_PORT, LENSCOM_AUX_GPIO_PIN, false)
                                     }
                                     gic.setLine(targetIrq, true)
-                                    lenscomFastPolls = 30
+                                    lenscomFastPolls = BISCOM_FAST_POLL_COUNT
                                     if (st.edge) {
                                         gic.setLine(targetIrq, false)
                                         lenscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
@@ -533,8 +553,9 @@ class SpiFactory : ComponentFactory {
                                     lenscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
                                 }
                             } else if (lenscomFastPolls > 0) {
+                                val interval = nextFastPollInterval(lenscomFastPolls)
                                 lenscomFastPolls--
-                                lenscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
+                                lenscomNextPollTick = tick + interval
                             } else {
                                 lenscomNextPollTick = tick + BISCOM_IDLE_POLL_INTERVAL
                             }
@@ -553,7 +574,7 @@ class SpiFactory : ComponentFactory {
                             if (!gic.lineEnabled(biscomIrqLine)) {
                                 gic.setLine(biscomIrqLine, false)
                                 biscomIrqLine = 0
-                                biscomFastPolls = 30
+                                biscomFastPolls = BISCOM_FAST_POLL_COUNT
                                 biscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
                             } else {
                                 biscomNextPollTick = tick + BISCOM_RELEASE_POLL_INTERVAL
@@ -570,7 +591,7 @@ class SpiFactory : ComponentFactory {
                                     val gpioIn = cachedGpioIn ?: context.ports.find("soc-gpio.inputs", GpioInputPort::class.java)?.also { cachedGpioIn = it }
                                     gpioIn?.setInputLevel(BISCOM_GPIO_PORT, BISCOM_GPIO_PIN, targetIrq == BISCOM_READY_RISING_IRQ)
                                     gic.setLine(targetIrq, true)
-                                    biscomFastPolls = 30
+                                    biscomFastPolls = BISCOM_FAST_POLL_COUNT
                                     if (st.edge) {
                                         gic.setLine(targetIrq, false)
                                         biscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
@@ -582,8 +603,9 @@ class SpiFactory : ComponentFactory {
                                     biscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
                                 }
                             } else if (biscomFastPolls > 0) {
+                                val interval = nextFastPollInterval(biscomFastPolls)
                                 biscomFastPolls--
-                                biscomNextPollTick = tick + BISCOM_ACTIVE_POLL_INTERVAL
+                                biscomNextPollTick = tick + interval
                             } else {
                                 biscomNextPollTick = tick + BISCOM_IDLE_POLL_INTERVAL
                             }
@@ -603,6 +625,7 @@ class SpiFactory : ComponentFactory {
         }
         override fun read(offset: Long,size: Int): Long {
             check(offset,size)
+            if (pending != null) drainDueShifts(context.clock.ticks())
             return when(offset) {
                 0L->control;4L->enable;8L->{check(rx.isNotEmpty()) { "SPI receive FIFO underflow" };val v=rx.removeFirst().toLong();syncMirrorStatus();v}
                 0xcL->statusWord().toLong()
@@ -611,18 +634,19 @@ class SpiFactory : ComponentFactory {
         }
         override fun write(offset: Long,size: Int,value: Long) {
             check(offset,size);require(value in 0..0xffffffffL);val now=context.clock.ticks()
+            if (pending != null) drainDueShifts(now)
             when(offset) {
                 0L->{require(pending==null && value and 0xffffL.inv()==0L && value and 0x30==0L) { "unsupported SPI format or active reconfiguration" };control=value;mirror?.writeSlot(0, control.toInt())}
                 4L->{require(value and 0xbL.inv()==0L) { "SPI slave mode not modeled" };require(pending==null || value and 2==0L || value==enable) { "SPI mode change while shifting" }
                     if(pending==null && value and 2!=0L && tx.isNotEmpty()) deadline(now)
                     enable=value;if(value and 2==0L){pending=null;tx.clear()}else start(now)
-                    mirror?.let { h -> h.writeSlot(1, enable.toInt()); h.writeSlot(2, statusWord()) }}
+                    mirror?.let { h -> h.writeSlot(1, enable.toInt()) };syncMirrorStatus()}
                 8L->{require(control and 15>=3L && divider in 2..254 && divider%2==0L) { "SPI word length/divider not configured" };require(tx.size<8) { "SPI transmit FIFO overflow" }
                     if(pending==null && enable and 2!=0L) deadline(now)
                     tx.addLast((value and 0xffff).toInt());start(now);syncMirrorStatus()}
                 0xcL->error("write to SPI status")
                 0x10L->{require(pending==null) { "SPI clock change while shifting" };divider=value;mirror?.writeSlot(3, divider.toInt())}
-                0x14L->{causes=causes and value.inv();mirror?.writeSlot(4, causes.toInt())}
+                0x14L->{causes=causes and value.inv();syncMirrorStatus()}
                 0x20L->{require(value and 3L.inv()==0L) { "unknown SPI FIFO clear bits" };if(value and 1!=0L) tx.clear();if(value and 2!=0L) rx.clear();syncMirrorStatus()}
                 0x24L->{
                     require(value == 0L || value == 3L && (requestLimit > 0 && (continuous || requestWrites < requestLimit))) { "SPI request enable unsupported or exhausted" }

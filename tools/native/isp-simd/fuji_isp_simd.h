@@ -300,6 +300,54 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_encode_h264_slice_y0l2(
     uint8_t* out_nal
 );
 
+/*
+ * RESZ (0xFFF7E000) packed YYUV422 [Y0,Y1,Cb,Cr] bilinear/decimated/nearest scaler with inline
+ * non-mutating Milbeaut black-margin word normalization (0x00000000 / 0x00008080 -> 0x80800000).
+ * Operates directly on guest RAM pointers (multi-threaded via internal worker pool).
+ * mode: 0 = bilinear (+ optional step_x/step_y box decimation), 1 = nearest-neighbor fast path.
+ * 100% bit-exact match to ImageScalerE000.performPixelDma.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_scale_yyuv422_bilinear_mt(
+    const uint8_t* src,
+    int64_t src_len,
+    uint8_t* dst,
+    int32_t src_stride,
+    int32_t dst_stride,
+    int32_t crop_x,
+    int32_t crop_y,
+    int32_t crop_w,
+    int32_t crop_h,
+    int32_t effective_crop_w,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t step_x,
+    int32_t step_y,
+    int32_t mode,
+    int32_t threads
+);
+
+/*
+ * Playback RESZ (0xFFF7E000, E008=0x103) 10-bit packed 2x2 Y0L2 -> packed 8-bit YYUV422 unpacker.
+ * Operates directly on guest RAM pointers (src already offset by first_tile_row * src_stride).
+ * 100% bit-exact match to ImageScalerE000.readMovieTiles (1:1 AVX2/SSE2 + scaled MT paths).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t src_stride,
+    int32_t dst_stride,
+    int32_t first_tile_row,
+    int32_t crop_x,
+    int32_t crop_y,
+    int32_t crop_w,
+    int32_t crop_h,
+    int32_t width,
+    int32_t height,
+    int32_t threads
+);
+
 #ifdef __cplusplus
 }
 #endif

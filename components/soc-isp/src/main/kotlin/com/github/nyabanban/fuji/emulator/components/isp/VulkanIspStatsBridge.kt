@@ -85,7 +85,7 @@ object VulkanIspStatsBridge {
     private const val OUTPUT_WORDS = 2320
     private const val OUTPUT_BYTES = OUTPUT_WORDS * 4L
 
-    private val libraryArena = Arena.ofShared()
+    private val libraryArena = Arena.global()
     private val loadLock = Any()
     private val hwDispatchLock = Any()
 

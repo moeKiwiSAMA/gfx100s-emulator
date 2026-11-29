@@ -950,10 +950,11 @@ button.btn.warn{border-color:#6b460a;background:#2b1e08;color:var(--amber)}
     badges.push('<span class="badge">Tier 2 Stacks: '+(R.sampleStacks===false?'OFF (0 safepoints)':'ON')+'</span>');
     document.getElementById('headerBadges').innerHTML = badges.join('');
 
-    const actual = Number(S.actualSpeed||R.realTimeRatio||0);
-    const maxSpd = Number(S.maxAchievableSpeed||actual);
-    const headroom = Number(S.headroomPercent||0);
-    const mips = Number(S.effectiveMips||R.avgMips||0);
+    const hasCum = (!R.window || R.window.mode === 'all') && Number(R.wallSeconds||0) > 0.001 && Number(R.virtualTicksDelta||0) > 0;
+    const actual = hasCum ? Number(R.realTimeRatio||0) : Number(S.actualSpeed||R.realTimeRatio||0);
+    const maxSpd = hasCum && R.cumulativeMaxAchievableSpeed!=null ? Number(R.cumulativeMaxAchievableSpeed) : Number(S.maxAchievableSpeed||actual);
+    const headroom = hasCum && R.cumulativeHeadroomPercent!=null ? Number(R.cumulativeHeadroomPercent) : Number(S.headroomPercent||0);
+    const mips = hasCum ? Number(R.effectiveVirtualMips||R.avgMips||0) : Number(S.effectiveMips||R.avgMips||0);
     const tgt = S.uncapped ? 'UNCAPPED (Max)' : fmt(S.targetSpeed||1,2)+'x';
     const kpis = [
       {lbl:'Actual Speed', val:fmt(actual,2)+'x', hint:fmt(actual*100,0)+'% • Target '+tgt},

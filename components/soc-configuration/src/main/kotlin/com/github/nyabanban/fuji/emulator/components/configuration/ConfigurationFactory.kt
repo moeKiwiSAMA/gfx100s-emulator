@@ -53,6 +53,7 @@ class ConfigurationFactory : ComponentFactory {
         private data class Pending(val deadline: Long, val values: LongArray)
         private val pending = arrayOfNulls<Pending>(counts.size)
         private val groupNextInterested = LongArray(counts.size) { Long.MAX_VALUE }
+        private val groupArmedAt = LongArray(counts.size)
         private val activeDeadlineCountCell = IntArray(1)
         private val events = ArrayDeque<Map<String, Any>>()
         private var eventCount = 0L
@@ -72,6 +73,7 @@ class ConfigurationFactory : ComponentFactory {
             val h = groupMirrors[group]
             val b = base
             val baseIdx = BaseParameterState.index(group)
+            val busy = groupNextInterested[group] != Long.MAX_VALUE
             if (h != null) {
                 var slot = 0
                 if (b != null && baseIdx >= 0) {
@@ -83,10 +85,17 @@ class ConfigurationFactory : ComponentFactory {
                     h.writeSlotRaw(slot++, words[w].toInt())
                 }
                 h.writeSlotRaw(slot, groupRequestWord(group))
-                h.setValidMask(h.allSlotsMask)
+                // Mask the 0x80 request status slot while a completion deadline is active so guest polling
+                // traps cleanly into lazy advanceGroup(now) without forcing an 8-tick Dynarmic slice cap.
+                val mask = if (busy) (h.allSlotsMask and (1L shl slot).inv()) else h.allSlotsMask
+                h.setValidMask(mask)
             }
             if (b != null && baseIdx >= 0) {
-                baseStatusMirrors[baseIdx]?.writeSlot(0, b.peekStatus(baseIdx).toInt())
+                val bh = baseStatusMirrors[baseIdx]
+                if (bh != null) {
+                    bh.writeSlotRaw(0, b.peekStatus(baseIdx).toInt())
+                    bh.setValidMask(if (busy) 0L else bh.allSlotsMask)
+                }
             }
         }
 
@@ -191,18 +200,28 @@ class ConfigurationFactory : ComponentFactory {
                         val t = groupNextInterested[group]
                         return if (t == Long.MAX_VALUE) null else t
                     }
-                    override fun nextInterestedTick(): Long = groupNextInterested[group]
-                    override fun readMayMutateSchedule(): Boolean = false
+                    override fun nextInterestedTick(): Long {
+                        val t = groupNextInterested[group]
+                        if (t == Long.MAX_VALUE) return Long.MAX_VALUE
+                        val armed = groupArmedAt[group]
+                        return if (armed > 0L) maxOf(t, armed + 8_192L) else t
+                    }
+                    override fun readMayMutateSchedule(): Boolean = true
                     override fun read(offset: Long, size: Int) = access(group, offset, size, false, 0)
                     override fun write(offset: Long, size: Int, value: Long) { access(group, offset, size, true, value) }
                     override fun beforeInstruction(tick: Long) { advanceGroup(group, tick) }
                 })
             }
             if(base!=null)BaseParameterState.groups.indices.forEach {index->
+                val baseGroup = BaseParameterState.groups[index]
                 context.ports.register(id,"$id.base-status$index",MmioDevice::class.java,object: MmioDevice {
                     override val clockOrder=80+index
+                    override fun readMayMutateSchedule(): Boolean = true
                     override fun read(offset: Long,size: Int): Long {
                         require(offset==0L&&size==4) { "base-parameter exact status word required" }
+                        if (groupNextInterested[baseGroup] != Long.MAX_VALUE) {
+                            advanceGroup(baseGroup, context.clock.ticks())
+                        }
                         return base.read(index,0xf0)
                     }
                     override fun write(offset: Long,size: Int,value: Long) {error("base-parameter status is read-only")}
@@ -216,6 +235,9 @@ class ConfigurationFactory : ComponentFactory {
         private fun preflightEvent() { require(eventCount<Long.MAX_VALUE) { "configuration event counter overflow" } }
         private fun access(group: Int, offset: Long, size: Int, write: Boolean, value: Long): Long {
             require(size == 4 && offset >= 0 && offset % 4 == 0L) { "configuration aligned words required" }
+            if (groupNextInterested[group] != Long.MAX_VALUE) {
+                advanceGroup(group, context.clock.ticks())
+            }
             val index=BaseParameterState.index(group)
             if(base!=null&&index>=0&&(offset==0L||offset==8L)) {
                 if(write){require(pending[group]==null) { "base-parameter write while command 2 is busy" };reconfiguration?.preflightWrite(index);base.write(index,offset.toInt(),value);reconfiguration?.wrote(index,offset.toInt());syncGroupMirror(group);return value}
@@ -235,12 +257,12 @@ class ConfigurationFactory : ComponentFactory {
             if(reconfiguration!=null&&(value==5L||value==6L)) {
                 require(pending[group]==null) { "reconfiguration while command 2 is busy is not supported by this model" }
                 if(value==5L)reconfiguration.begin(index)else reconfiguration.commit(index)
-                refreshGroupDeadline(group); syncGroupMirror(group)
+                groupArmedAt[group] = context.clock.ticks(); refreshGroupDeadline(group); syncGroupMirror(group)
                 return 0
             }
             require(reconfiguration?.active(index)!=true) { "legacy command during reconfiguration is not supported by this model" }
             if(value==3L&&base!=null&&index>=0) {
-                require(pending[group]==null) { "command 3 while command 2 is busy" };base.submit(index);refreshGroupDeadline(group);syncGroupMirror(group);return 0
+                require(pending[group]==null) { "command 3 while command 2 is busy" };base.submit(index);groupArmedAt[group] = context.clock.ticks();refreshGroupDeadline(group);syncGroupMirror(group);return 0
             }
             require(!(base!=null&&index>=0&&base.busy(index))) { "command 2 while base parameters are busy" }
             require(value == 2L && written[group]) { "configuration requires prior value and command 2" }
@@ -252,6 +274,7 @@ class ConfigurationFactory : ComponentFactory {
             }
             val deadline = Math.addExact(now, delay); val snapshot = staged[group].copyOf()
             pending[group] = Pending(deadline, snapshot)
+            groupArmedAt[group] = now
             refreshGroupDeadline(group); syncGroupMirror(group)
             record(mapOf("operation" to "submit", "group" to group, "tick" to now, "deadline" to deadline, "values" to snapshot.toList()))
             return 0

@@ -1470,7 +1470,7 @@ class VulkanNativeOpticsBridge private constructor(
                 )
             val arena = Arena.ofShared()
             return try {
-                val sym = SymbolLookup.libraryLookup(found, arena)
+                val sym = SymbolLookup.libraryLookup(found, Arena.global())
                 val linker = Linker.nativeLinker()
                 fun req(name: String, desc: FunctionDescriptor): MethodHandle {
                     val addr = sym.find(name).orElseThrow {

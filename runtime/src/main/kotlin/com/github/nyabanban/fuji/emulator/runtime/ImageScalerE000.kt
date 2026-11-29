@@ -271,6 +271,35 @@ internal class ImageScalerE000 private constructor(
         val largeSource = srcSpan > FAST_SCALE_SRC_BYTES && stepX == 1 && stepY == 1
         val large = largeDst || largeSource
         val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
+        // Phase 4 native C11 AVX2/MT fast path directly over DirectGuestRamPort (zero 204 MiB copy,
+        // inline non-mutating Milbeaut black-margin word normalization, bit-exact match to Kotlin).
+        val directRam = memory as? DirectGuestRamPort
+        if (disjoint && directRam != null && NativeRuntimeSimdBridge.isScaleYyuv422Available) {
+            val directSrc = directRam.sliceDirect(srcAddr, srcSpan, write = false)
+            val directDst = directRam.sliceDirect(dstAddr, dstSpan, write = true)
+            if (directSrc != null && directDst != null &&
+                NativeRuntimeSimdBridge.scaleYyuv422Direct(
+                    src = directSrc,
+                    srcLen = srcSpan,
+                    dst = directDst,
+                    srcStride = srcStrideBytes,
+                    dstStride = dstStrideBytes,
+                    cropX = cropX,
+                    cropY = cropY,
+                    cropW = cropW,
+                    cropH = cropH,
+                    effectiveCropW = effectiveCropW,
+                    dstW = dstW,
+                    dstH = dstH,
+                    stepX = stepX,
+                    stepY = stepY,
+                    nearestMode = large,
+                )
+            ) {
+                directRam.notifyDirectWrite(dstAddr, dstSpan)
+                return
+            }
+        }
         if (large && disjoint && (highTransfer || largeSource)) {
             val sourceRow = ByteArray(lastRowBytes.toInt())
             val outputRow = ByteArray(dstW * 2)
@@ -572,7 +601,28 @@ internal class ImageScalerE000 private constructor(
         val base = srcAddr + firstTileRow.toLong() * srcStride
         memory.check(base, srcSpan, false)
         memory.check(dstAddr, dstSpan, true)
-        val direct = (memory as? DirectGuestRamPort)?.sliceDirect(base, srcSpan, write = false)
+        val directRam = memory as? DirectGuestRamPort
+        val direct = directRam?.sliceDirect(base, srcSpan, write = false)
+        val directDst = directRam?.sliceDirect(dstAddr, dstSpan, write = true)
+        val disjoint = base + srcSpan <= dstAddr || dstAddr + dstSpan <= base
+        if (direct != null && directDst != null && disjoint &&
+            NativeRuntimeSimdBridge.unpackMovieTilesDirect(
+                src = direct,
+                dst = directDst,
+                srcStride = srcStride,
+                dstStride = dstStride,
+                firstTileRow = firstTileRow,
+                cropX = cropX,
+                cropY = cropY,
+                cropW = cropW,
+                cropH = cropH,
+                width = width,
+                height = height,
+            )
+        ) {
+            directRam.notifyDirectWrite(dstAddr, dstSpan)
+            return
+        }
         val tileWords = direct?.asByteBuffer() ?: run {
             if (movieSource.size < srcSpan) movieSource = ByteArray(srcSpan.toInt())
             val bytes = ByteBuffer.wrap(movieSource, 0, srcSpan.toInt())

@@ -21,17 +21,25 @@ import java.nio.file.Path
  * `-Dfuji.isp.simd=false` / `FUJI_ISP_SIMD=0`.
  */
 internal object NativeRuntimeSimdBridge {
-    private val libraryArena = Arena.ofShared()
+    private val libraryArena = Arena.global()
     private val loadLock = Any()
 
     @Volatile private var attemptedLoad = false
     @Volatile private var packMovieTilesHandle: MethodHandle? = null
+    @Volatile private var unpackMovieTilesHandle: MethodHandle? = null
+    @Volatile private var scaleYyuv422BilinearHandle: MethodHandle? = null
     @Volatile private var scaleFacePreviewHandle: MethodHandle? = null
     @Volatile private var faceIntegralsHandle: MethodHandle? = null
     @Volatile internal var forceDisabled: Boolean = false
 
     val isPackMovieTilesAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && packMovieTilesHandle != null
+
+    val isUnpackMovieTilesAvailable: Boolean
+        get() = !forceDisabled && ensureLoaded() && unpackMovieTilesHandle != null
+
+    val isScaleYyuv422Available: Boolean
+        get() = !forceDisabled && ensureLoaded() && scaleYyuv422BilinearHandle != null
 
     val isScaleFacePreviewAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && scaleFacePreviewHandle != null
@@ -86,6 +94,52 @@ internal object NativeRuntimeSimdBridge {
                             ValueLayout.JAVA_INT, // crop_h
                             ValueLayout.JAVA_INT, // width
                             ValueLayout.JAVA_INT, // height
+                            ValueLayout.JAVA_INT, // threads
+                        ),
+                        critical,
+                    )
+                }
+                unpackMovieTilesHandle = lib.find("fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // src
+                            ValueLayout.ADDRESS, // dst
+                            ValueLayout.JAVA_INT, // src_stride
+                            ValueLayout.JAVA_INT, // dst_stride
+                            ValueLayout.JAVA_INT, // first_tile_row
+                            ValueLayout.JAVA_INT, // crop_x
+                            ValueLayout.JAVA_INT, // crop_y
+                            ValueLayout.JAVA_INT, // crop_w
+                            ValueLayout.JAVA_INT, // crop_h
+                            ValueLayout.JAVA_INT, // width
+                            ValueLayout.JAVA_INT, // height
+                            ValueLayout.JAVA_INT, // threads
+                        ),
+                        critical,
+                    )
+                }
+                scaleYyuv422BilinearHandle = lib.find("fuji_isp_scale_yyuv422_bilinear_mt").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // src
+                            ValueLayout.JAVA_LONG, // src_len
+                            ValueLayout.ADDRESS, // dst
+                            ValueLayout.JAVA_INT, // src_stride
+                            ValueLayout.JAVA_INT, // dst_stride
+                            ValueLayout.JAVA_INT, // crop_x
+                            ValueLayout.JAVA_INT, // crop_y
+                            ValueLayout.JAVA_INT, // crop_w
+                            ValueLayout.JAVA_INT, // crop_h
+                            ValueLayout.JAVA_INT, // effective_crop_w
+                            ValueLayout.JAVA_INT, // dst_w
+                            ValueLayout.JAVA_INT, // dst_h
+                            ValueLayout.JAVA_INT, // step_x
+                            ValueLayout.JAVA_INT, // step_y
+                            ValueLayout.JAVA_INT, // mode
                             ValueLayout.JAVA_INT, // threads
                         ),
                         critical,
@@ -187,6 +241,75 @@ internal object NativeRuntimeSimdBridge {
         val h = packMovieTilesHandle ?: return false
         return try {
             (h.invokeExact(src, dst, srcStride, dstStride, cropX, cropW, cropH, width, height, threads) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun unpackMovieTilesDirect(
+        src: MemorySegment,
+        dst: MemorySegment,
+        srcStride: Int,
+        dstStride: Int,
+        firstTileRow: Int,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+        width: Int,
+        height: Int,
+        threads: Int = 0,
+    ): Boolean {
+        if (forceDisabled || !ensureLoaded()) return false
+        val h = unpackMovieTilesHandle ?: return false
+        return try {
+            (h.invokeExact(src, dst, srcStride, dstStride, firstTileRow, cropX, cropY, cropW, cropH, width, height, threads) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun scaleYyuv422Direct(
+        src: MemorySegment,
+        srcLen: Long,
+        dst: MemorySegment,
+        srcStride: Int,
+        dstStride: Int,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+        effectiveCropW: Int,
+        dstW: Int,
+        dstH: Int,
+        stepX: Int,
+        stepY: Int,
+        nearestMode: Boolean,
+        threads: Int = 0,
+    ): Boolean {
+        if (forceDisabled || !ensureLoaded()) return false
+        val h = scaleYyuv422BilinearHandle ?: return false
+        return try {
+            (
+                h.invokeExact(
+                    src,
+                    srcLen,
+                    dst,
+                    srcStride,
+                    dstStride,
+                    cropX,
+                    cropY,
+                    cropW,
+                    cropH,
+                    effectiveCropW,
+                    dstW,
+                    dstH,
+                    stepX,
+                    stepY,
+                    if (nearestMode) 1 else 0,
+                    threads,
+                ) as Int
+                ) == 0
         } catch (_: Throwable) {
             false
         }

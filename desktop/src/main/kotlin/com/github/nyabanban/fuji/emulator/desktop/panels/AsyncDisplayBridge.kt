@@ -92,14 +92,12 @@ internal object NativeDisplaySurfaceBridge {
             return null
         }
         return runCatching {
-            val arena = Arena.ofShared()
-            val lookup = SymbolLookup.libraryLookup(path.toAbsolutePath().normalize(), arena)
+            val lookup = SymbolLookup.libraryLookup(path.toAbsolutePath().normalize(), Arena.global())
             val linker = Linker.nativeLinker()
             fun sym(name: String): MemorySegment =
                 lookup.find(name).orElseThrow { UnsatisfiedLinkError("Missing symbol $name in $path") }
             val abi = linker.downcallHandle(sym("fuji_render_abi_version"), FunctionDescriptor.of(ValueLayout.JAVA_INT)).invokeExact() as Int
             if (abi != EXPECTED_ABI_VERSION) {
-                arena.close()
                 LOG.warning("[FALLBACK][render] Native render bridge ABI mismatch at $path (got $abi, expected $EXPECTED_ABI_VERSION); falling back to Kotlin scalar")
                 return null
             }
@@ -127,7 +125,7 @@ internal object NativeDisplaySurfaceBridge {
                     Linker.Option.critical(true),
                 )
             }.orElse(null)
-            Handles(arena, fn, compositePreFn, name)
+            Handles(Arena.global(), fn, compositePreFn, name)
         }.onFailure { err ->
             LOG.warning("[FALLBACK][render] Failed to initialize native render bridge at $path (${err.message}); falling back to Kotlin scalar")
         }.getOrNull()
