@@ -219,9 +219,15 @@ class EmulationSpeedPanel(
     private val onProfilerReset: () -> Unit,
     private val onOpenWebReport: () -> Unit = {},
     private val onExportHtmlReport: () -> Unit = {},
+    private val epochMsProvider: () -> Long = System::currentTimeMillis,
+    private val onWindowChanged: (AsyncPerfProfiler.WindowSpec) -> Unit = {},
 ) {
     private var syncingUi = false
     private var latestState: EmulationSpeedViewState? = null
+
+    @Volatile
+    var activeWindowSpec: AsyncPerfProfiler.WindowSpec = AsyncPerfProfiler.WindowSpec.ALL
+        private set
 
     private val statusBadge = Label().apply {
         id = "speed-realtime-status-badge"
@@ -398,7 +404,10 @@ class EmulationSpeedPanel(
         id = "speed-profiler-reset-btn"
         styleClass += "studio-chip-btn"
         textProperty().bind(I18n.bind("speed.profiler.reset"))
-        setOnAction { onProfilerReset() }
+        setOnAction {
+            selectWindowSpec(AsyncPerfProfiler.WindowSpec.ALL, notify = false)
+            onProfilerReset()
+        }
     }
     private val openWebReportBtn = Button().apply {
         id = "speed-profiler-web-btn"
@@ -411,6 +420,46 @@ class EmulationSpeedPanel(
         styleClass += "studio-chip-btn"
         textProperty().bind(I18n.bind("speed.profiler.export_html"))
         setOnAction { onExportHtmlReport() }
+    }
+
+    private val windowAllBtn = ToggleButton().apply {
+        id = "speed-window-all-btn"
+        styleClass += "studio-seg-btn"
+        isSelected = true
+        minWidth = 34.0
+        textProperty().bind(I18n.bind("speed.profiler.window_all"))
+        setOnAction { selectWindowSpec(AsyncPerfProfiler.WindowSpec.ALL) }
+    }
+    private val windowPresetSecs: List<Int> = listOf(5, 15, 30, 60)
+    private val windowPresetBtns: List<ToggleButton> = windowPresetSecs.map { sec ->
+        ToggleButton("${sec}s").apply {
+            styleClass += "studio-seg-btn"
+            minWidth = 34.0
+            setOnAction { selectWindowSpec(AsyncPerfProfiler.WindowSpec.LastSeconds(sec)) }
+        }
+    }
+    private val markNowWindowBtn = ToggleButton().apply {
+        id = "speed-profiler-mark-now-btn"
+        styleClass += "studio-seg-btn"
+        minWidth = 56.0
+        textProperty().bind(I18n.bind("speed.profiler.mark_now"))
+        tooltip = Tooltip().apply { textProperty().bind(I18n.bind("speed.profiler.mark_now.tooltip")) }
+        setOnAction {
+            val t0 = epochMsProvider()
+            selectWindowSpec(AsyncPerfProfiler.WindowSpec.SinceEpoch(t0))
+        }
+    }
+
+    private fun selectWindowSpec(spec: AsyncPerfProfiler.WindowSpec, notify: Boolean = true) {
+        activeWindowSpec = spec
+        windowAllBtn.isSelected = (spec === AsyncPerfProfiler.WindowSpec.All)
+        windowPresetBtns.forEachIndexed { i, btn ->
+            btn.isSelected = (spec is AsyncPerfProfiler.WindowSpec.LastSeconds && spec.seconds == windowPresetSecs[i])
+        }
+        markNowWindowBtn.isSelected = (spec is AsyncPerfProfiler.WindowSpec.SinceEpoch)
+        if (notify) {
+            onWindowChanged(spec)
+        }
     }
     private val intervalCombo = ComboBox<Long>().apply {
         id = "speed-profiler-interval-combo"
@@ -593,6 +642,18 @@ class EmulationSpeedPanel(
             exportHtmlReportBtn,
         ).apply { alignment = Pos.CENTER_LEFT }
 
+        val windowLabel = Label().apply {
+            styleClass += "studio-setting-label"
+            textProperty().bind(I18n.bind("speed.profiler.window_label"))
+        }
+        val windowSelectorRow = FlowPane(4.0, 4.0).apply {
+            alignment = Pos.CENTER_LEFT
+            children.add(windowLabel)
+            children.add(windowAllBtn)
+            children.addAll(windowPresetBtns)
+            children.add(markNowWindowBtn)
+        }
+
         val stageGrid = GridPane().apply {
             hgap = 8.0
             vgap = 5.0
@@ -618,6 +679,7 @@ class EmulationSpeedPanel(
             profilerHeader,
             profilerControlsRow,
             reportActionsRow,
+            windowSelectorRow,
             stageGrid,
             hotspotsTitle,
             hotspotsArea,

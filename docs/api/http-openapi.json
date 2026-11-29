@@ -473,8 +473,8 @@
       "get" : {
         "operationId" : "getProfilerReport",
         "tags" : [ "Profiler" ],
-        "summary" : "Read latest profiler report",
-        "description" : "Returns the current or last completed profiler report without stopping a running session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.",
+        "summary" : "Read latest or time-windowed profiler report",
+        "description" : "Returns the current, last completed, or time-window-sliced profiler report (`window=all`, `windowSec=<1..300>`, `sinceMs=<epochMs>`, or `fromMs=<epochMs>&toMs=<epochMs>`) without stopping an active session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.",
         "parameters" : [ {
           "name" : "format",
           "in" : "query",
@@ -485,10 +485,58 @@
             "enum" : [ "json", "text", "txt" ]
           },
           "example" : "json"
+        }, {
+          "name" : "window",
+          "in" : "query",
+          "required" : false,
+          "description" : "Named window preset (`all`, `5s`, `15s`, `30s`, `60s`, `3m`).",
+          "schema" : {
+            "type" : "string"
+          },
+          "example" : "all"
+        }, {
+          "name" : "windowSec",
+          "in" : "query",
+          "required" : false,
+          "description" : "Rolling trailing window in seconds (`1..300`).",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 1,
+            "maximum" : 300
+          },
+          "example" : "15"
+        }, {
+          "name" : "sinceMs",
+          "in" : "query",
+          "required" : false,
+          "description" : "Aggregate samples from this epoch-millisecond timestamp (`T0`) through latest.",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 0
+          },
+          "example" : "1764390000000"
+        }, {
+          "name" : "fromMs",
+          "in" : "query",
+          "required" : false,
+          "description" : "Inclusive start epoch-millisecond timestamp for an explicit `[fromMs..toMs]` slice.",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 0
+          }
+        }, {
+          "name" : "toMs",
+          "in" : "query",
+          "required" : false,
+          "description" : "Inclusive end epoch-millisecond timestamp for an explicit `[fromMs..toMs]` slice.",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 0
+          }
         } ],
         "responses" : {
           "200" : {
-            "description" : "Latest profiler report.",
+            "description" : "Latest or time-windowed profiler report.",
             "content" : {
               "application/json" : {
                 "schema" : {
@@ -498,6 +546,19 @@
                   "running" : true,
                   "samples" : 610,
                   "elapsedMs" : 3050
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Invalid time-window query parameter.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "windowSec must be in 1..300"
                 }
               }
             }
@@ -522,8 +583,55 @@
       "get" : {
         "operationId" : "getProfilerHtmlReport",
         "tags" : [ "Profiler" ],
-        "summary" : "Serve self-contained interactive HTML profiler report",
-        "description" : "Returns a standalone single-file HTML/CSS/JS interactive performance report (zero external CDN dependencies) containing live speed timeline, Tier 0 stage metrics, Tier 1 MMIO/slice-cap diagnostics, and Tier 2 Flame Graph + Expandable Call Tree.",
+        "summary" : "Serve self-contained interactive D3 Flame Graph & Chart.js profiler report",
+        "description" : "Returns a standalone single-file HTML/CSS/JS interactive performance report (vendored D3 Flame Graph + Chart.js, zero external CDN dependencies) supporting live auto-refresh and optional initial time-window slicing (`window`, `windowSec`, `sinceMs`, `fromMs`/`toMs`).",
+        "parameters" : [ {
+          "name" : "window",
+          "in" : "query",
+          "required" : false,
+          "description" : "Optional initial window (`all`, `5s`, `15s`, `30s`, `60s`, `3m`).",
+          "schema" : {
+            "type" : "string"
+          },
+          "example" : "all"
+        }, {
+          "name" : "windowSec",
+          "in" : "query",
+          "required" : false,
+          "description" : "Optional rolling trailing window in seconds (`1..300`).",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 1,
+            "maximum" : 300
+          }
+        }, {
+          "name" : "sinceMs",
+          "in" : "query",
+          "required" : false,
+          "description" : "Optional `T0 -> Latest` start epoch-millisecond timestamp.",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 0
+          }
+        }, {
+          "name" : "fromMs",
+          "in" : "query",
+          "required" : false,
+          "description" : "Optional range start epoch-millisecond timestamp.",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 0
+          }
+        }, {
+          "name" : "toMs",
+          "in" : "query",
+          "required" : false,
+          "description" : "Optional range end epoch-millisecond timestamp.",
+          "schema" : {
+            "type" : "integer",
+            "minimum" : 0
+          }
+        } ],
         "responses" : {
           "200" : {
             "description" : "Self-contained `text/html; charset=utf-8` interactive profiler report.",
@@ -533,6 +641,19 @@
                   "type" : "string"
                 },
                 "example" : "<!DOCTYPE html>..."
+              }
+            }
+          },
+          "400" : {
+            "description" : "Invalid time-window query parameter.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "windowSec must be in 1..300"
+                }
               }
             }
           },
@@ -557,13 +678,41 @@
         "operationId" : "exportProfilerHtmlReport",
         "tags" : [ "Profiler" ],
         "summary" : "Export interactive HTML profiler report to disk",
-        "description" : "Writes a standalone `fuji-profiler-<utc-timestamp>.html` report to the emulator logs directory and returns the saved file path and size.",
+        "description" : "Writes a standalone `fuji-profiler-<utc-timestamp>.html` report (optionally sliced by `window`, `windowSec`, `sinceMs`, or `fromMs`/`toMs`) to the emulator logs directory and returns the saved file path and size.",
         "requestBody" : {
           "required" : false,
           "content" : {
             "application/json" : {
               "schema" : {
-                "type" : "object"
+                "type" : "object",
+                "properties" : {
+                  "window" : {
+                    "type" : "string",
+                    "description" : "Optional window preset (`all`, `5s`, `15s`, `30s`, `60s`, `3m`).",
+                    "example" : "all"
+                  },
+                  "windowSec" : {
+                    "type" : "integer",
+                    "description" : "Optional rolling window in seconds (`1..300`).",
+                    "minimum" : 1,
+                    "maximum" : 300
+                  },
+                  "sinceMs" : {
+                    "type" : "integer",
+                    "description" : "Optional `T0 -> Latest` epoch-ms start.",
+                    "minimum" : 0
+                  },
+                  "fromMs" : {
+                    "type" : "integer",
+                    "description" : "Optional range start epoch-ms.",
+                    "minimum" : 0
+                  },
+                  "toMs" : {
+                    "type" : "integer",
+                    "description" : "Optional range end epoch-ms.",
+                    "minimum" : 0
+                  }
+                }
               },
               "example" : { }
             }
@@ -586,14 +735,14 @@
             }
           },
           "400" : {
-            "description" : "Non-empty JSON body or wrong Content-Type.",
+            "description" : "Invalid JSON body or out-of-bounds window parameter.",
             "content" : {
               "application/json" : {
                 "schema" : {
                   "$ref" : "#/components/schemas/ErrorResponse"
                 },
                 "example" : {
-                  "error" : "profiler export-html body must be empty or {}"
+                  "error" : "windowSec must be in 1..300"
                 }
               }
             }

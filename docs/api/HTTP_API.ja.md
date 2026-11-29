@@ -84,9 +84,9 @@ httpPort: 8787
 | --- | --- | --- |
 | `POST /api/profiler/start` | 任意クエリ `?intervalMs=5&sampleStacks=true\|false`（`intervalMs >= 1`）または JSON `{"intervalMs": 5, "sampleStacks": false}`（ボディ優先）。`sampleStacks=false` では JVM セーフポイント停止なしで Tier 1 MMIO・スライス診断のみを実行。 | `200` `{"active": true, "sampleIntervalMs": 5, "sampleStacks": true\|false, ...}`。 |
 | `POST /api/profiler/stop` | 任意 `?format=json\|text\|txt`（または `Accept: text/plain`）。 | `200` プロファイリングを停止し、Tier 0 `stageMetrics`・Tier 1 `sliceDiagnostics`/`topMmioPages`・Tier 2 `callTree` を含む JSON またはテキストを返却。 |
-| `GET /api/profiler/report` | 任意 `?format=json\|text\|txt`（または `Accept: text/plain`）。 | `200` 計測を継続したまま最新レポートを取得。 |
-| `GET /api/profiler/report.html` | *（なし）* | `200` `text/html; charset=utf-8` — 外部 CDN ゼロの単一ファイル Paper Timings / Spark 風インタラクティブ Web レポート（KPI カード、速度グラフ Canvas、Tier 0 ステージバー、Tier 1 ソート可能 MMIO/スライス表、Tier 2 展開コールツリー＆クリックズーム対応フレームグラフ）。 |
-| `POST /api/profiler/export-html` | 空ボディまたは `{}`。 | `200` `{"ok": true, "path": "...", "fileName": "fuji-profiler-<ts>.html", "bytes": N}` を `<home>/logs/` に保存。 |
+| `GET /api/profiler/report` | 任意 `?format=json\|text\|txt` および時間窓クエリ（`?window=all\|5s\|15s\|30s\|60s\|3m`、`?windowSec=1..300`、`?sinceMs=<epochMs>`、`?fromMs=<epochMs>&toMs=<epochMs>`）。 | `200` 計測を継続したまま最新または時間窓スライスのレポートを取得。 |
+| `GET /api/profiler/report.html` | 任意時間窓クエリ（`?window=...`、`?windowSec=1..300`、`?sinceMs=...`、`?fromMs=...&toMs=...`）。 | `200` `text/html; charset=utf-8` — 外部 CDN ゼロの単一ファイル D3 Flame Graph & Chart.js インタラクティブ Web レポート（ライブ自動更新、`5s..3m` / `T0 -> 最新` / `[開始..終了]` 時間窓ツールバー、Tier 0/1 チャート、ボトムアップ/アイシクル切替対応フレームグラフ）。 |
+| `POST /api/profiler/export-html` | 空ボディ、`{}`、または時間窓 JSON/クエリ指定（`window`、`windowSec`、`sinceMs`、`fromMs`/`toMs`）。 | `200` `{"ok": true, "path": "...", "fileName": "fuji-profiler-<ts>.html", "bytes": N}` を `<home>/logs/` に保存。 |
 | `POST /api/profiler/reset` | 空ボディまたは `{}`。 | `200` サンプル・コールツリー・速度履歴ウィンドウをリセット。 |
 | `GET /api/speed` | *（なし）* | `200` ライブ速度テレメトリ（`actualSpeed`、`maxAchievableSpeed`、`headroomPercent`、`targetSpeed`、`uncapped`、`realtimeStatus`、Tier 0 `stages`、`ispBackend`、履歴 `history`）。 |
 | `POST /api/speed` | 非空サブセット：`{"targetSpeed": 0.1..10.0, "uncapped": bool, "reset": true}`。 | `200` `RealTimePacer` の目標速度または無制限モードを即時更新して最新テレメトリを返却。 |

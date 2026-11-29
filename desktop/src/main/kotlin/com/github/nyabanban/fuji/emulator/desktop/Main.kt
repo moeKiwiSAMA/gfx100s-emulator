@@ -843,10 +843,20 @@ class EmulatorRuntime @JvmOverloads constructor(
         return speedStatus()
     }
 
-    fun speedAndProfilerSnapshot(): Map<String, Any?> = linkedMapOf(
-        "speed" to speedStatus(),
-        "profiler" to profiler.reportMap(),
-    )
+    fun speedAndProfilerSnapshot(
+        windowSpec: AsyncPerfProfiler.WindowSpec = AsyncPerfProfiler.WindowSpec.ALL,
+    ): Map<String, Any?> {
+        val rep = profiler.reportMap(windowSpec)
+        val spd = if (windowSpec === AsyncPerfProfiler.WindowSpec.All) {
+            speedStatus()
+        } else {
+            (rep["speedStats"] as? Map<*, *>) ?: speedStatus()
+        }
+        return linkedMapOf(
+            "speed" to spd,
+            "profiler" to rep,
+        )
+    }
     private fun shouldAutoProfile(): Boolean {
         if (profilerAutoStart) return true
         val raw = config["profiler"] ?: return false

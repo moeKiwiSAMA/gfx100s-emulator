@@ -140,23 +140,32 @@ class ControlServer(
             path == "/api/profiler/report" && request.requestMethod == "GET" -> {
                 val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
                 val query = parseQueryParams(request.requestURI.rawQuery)
-                if (wantsText(request, query)) respondText(request, 200, activeProfiler.formatTextReport())
-                else respond(request, 200, activeProfiler.reportMap())
+                val win = parseProfilerWindowSpec(query, emptyMap())
+                if (wantsText(request, query)) respondText(request, 200, activeProfiler.formatTextReport(win))
+                else respond(request, 200, activeProfiler.reportMap(win))
             }
             path == "/api/profiler/report.html" && request.requestMethod == "GET" -> {
                 val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
-                val html = activeProfiler.renderHtmlReport()
+                val query = parseQueryParams(request.requestURI.rawQuery)
+                val win = parseProfilerWindowSpec(query, emptyMap())
+                val html = activeProfiler.renderHtmlReport(win)
                 respondRaw(request, 200, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
             }
             path == "/api/profiler/export-html" && request.requestMethod == "POST" -> {
                 val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
+                val query = parseQueryParams(request.requestURI.rawQuery)
                 val rawBody = readBody(request)
-                if (rawBody.isNotEmpty() && String(rawBody, Charsets.UTF_8).trim().isNotEmpty()) {
+                val body = if (rawBody.isNotEmpty() && String(rawBody, Charsets.UTF_8).trim().isNotEmpty()) {
                     requireJson(request)
-                    val body = readJsonObject(rawBody)
-                    require(body.isEmpty()) { "profiler export-html body must be empty or {}" }
+                    val parsed = readJsonObject(rawBody)
+                    val allowed = setOf("window", "windowSec", "sinceMs", "fromMs", "toMs")
+                    require(parsed.keys.all { it in allowed }) { "profiler export-html accepts only $allowed" }
+                    parsed
+                } else {
+                    emptyMap()
                 }
-                val saved = activeProfiler.exportHtmlReport(profilerLogsDir)
+                val win = parseProfilerWindowSpec(query, body)
+                val saved = activeProfiler.exportHtmlReport(profilerLogsDir, win)
                     ?: return respond(request, 500, mapOf("error" to "failed to export HTML report"))
                 val bytes = runCatching { java.nio.file.Files.size(saved) }.getOrDefault(0L)
                 respond(
@@ -553,6 +562,39 @@ class ControlServer(
         Formats.map(Formats.json.readValue(bytes, Map::class.java))
     } catch (e: com.fasterxml.jackson.core.JsonProcessingException) {
         throw IllegalArgumentException("JSON object required", e)
+    }
+
+    private fun parseProfilerWindowSpec(
+        query: Map<String, String>,
+        body: Map<String, Any?>,
+    ): AsyncPerfProfiler.WindowSpec {
+        fun parseIntOpt(key: String): Int? {
+            val b = body[key]
+            if (b != null) {
+                require(b is Number && b.toDouble().isFinite() && b.toDouble() == b.toInt().toDouble()) { "$key must be integer" }
+                return b.toInt()
+            }
+            return query[key]?.let { it.toIntOrNull() ?: throw IllegalArgumentException("invalid $key") }
+        }
+        fun parseLongOpt(key: String): Long? {
+            val b = body[key]
+            if (b != null) {
+                require(b is Number && b.toDouble().isFinite() && b.toDouble() == b.toLong().toDouble()) { "$key must be integer" }
+                return b.toLong()
+            }
+            return query[key]?.let { it.toLongOrNull() ?: throw IllegalArgumentException("invalid $key") }
+        }
+        val winStr = (body["window"]?.let {
+            require(it is String) { "window must be string" }
+            it
+        }) ?: query["window"]
+        return AsyncPerfProfiler.WindowSpec.fromParams(
+            window = winStr,
+            windowSec = parseIntOpt("windowSec"),
+            sinceMs = parseLongOpt("sinceMs"),
+            fromMs = parseLongOpt("fromMs"),
+            toMs = parseLongOpt("toMs"),
+        )
     }
     private fun requireExactInt(raw: Any?, field: String, range: IntRange): Int {
         require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() == raw.toLong().toDouble()) {

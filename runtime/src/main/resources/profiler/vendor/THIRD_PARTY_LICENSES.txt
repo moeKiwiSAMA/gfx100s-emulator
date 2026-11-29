@@ -1,0 +1,45 @@
+Third-Party Open-Source Assets Bundled for Offline Interactive Profiler Reports
+===============================================================================
+
+All files in this directory are vendored locally and inlined into standalone
+HTML profiler reports so zero external CDN or runtime network requests occur.
+
+- File     : d3.min.js
+  Package  : d3 v7.9.0
+  License  : BSD-3-Clause
+  Upstream : https://github.com/d3/d3
+  Size     : 279706 bytes
+  SHA-256  : f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539
+
+- File     : d3-flamegraph.min.js
+  Package  : d3-flame-graph v4.1.3
+  License  : Apache-2.0
+  Upstream : https://github.com/spiermar/d3-flame-graph
+  Size     : 58595 bytes
+  SHA-256  : 1ab27c9ad4e7bf7e1460c69810d6d968d5362c60918aac345b8bf1e1e8912c18
+
+- File     : d3-flamegraph.css
+  Package  : d3-flame-graph v4.1.3
+  License  : Apache-2.0
+  Upstream : https://github.com/spiermar/d3-flame-graph
+  Size     : 786 bytes
+  SHA-256  : 131f0ae4075ae7c1262b4004d186b3eb3c7c1fdae6b2c77bcd3373e3c4cdd0dd
+
+- File     : chart.umd.min.js
+  Package  : Chart.js v4.4.8
+  License  : MIT
+  Upstream : https://github.com/chartjs/Chart.js
+  Size     : 206241 bytes
+  SHA-256  : 688fc7ca8a4e987c5d39215220e63caef3801d4a71758757634232dddece618b
+
+-------------------------------------------------------------------------------
+1. d3 v7.9.0 — BSD-3-Clause License
+Copyright 2010-2023 Mike Bostock. All rights reserved.
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the BSD-3-Clause conditions are met.
+
+2. d3-flame-graph v4.1.3 — Apache License 2.0
+Copyright 2017 Martin Spier. Licensed under the Apache License, Version 2.0.
+
+3. Chart.js v4.4.8 — MIT License
+Copyright 2014-2024 Chart.js Contributors. Licensed under the MIT License.

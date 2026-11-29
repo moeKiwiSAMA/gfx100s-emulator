@@ -29,8 +29,8 @@
 | Core & Catalog | `PATCH` | `/api/v1/components/{id}` | Patch live settings of a hardware component |
 | Profiler | `POST` | `/api/profiler/start` | Start asynchronous performance profiler |
 | Profiler | `POST` | `/api/profiler/stop` | Stop profiler and fetch report |
-| Profiler | `GET` | `/api/profiler/report` | Read latest profiler report |
-| Profiler | `GET` | `/api/profiler/report.html` | Serve self-contained interactive HTML profiler report |
+| Profiler | `GET` | `/api/profiler/report` | Read latest or time-windowed profiler report |
+| Profiler | `GET` | `/api/profiler/report.html` | Serve self-contained interactive D3 Flame Graph & Chart.js profiler report |
 | Profiler | `POST` | `/api/profiler/export-html` | Export interactive HTML profiler report to disk |
 | Profiler | `POST` | `/api/profiler/reset` | Clear accumulated profiler samples and reset baseline |
 | Profiler | `GET` | `/api/speed` | Get live emulation speed, max achievable ceiling, and pipeline breakdown |
@@ -352,19 +352,25 @@ curl -s -X POST "http://127.0.0.1:18080/api/profiler/stop"
 
 ### `GET /api/profiler/report`
 
-**Read latest profiler report** — Returns the current or last completed profiler report without stopping a running session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.
+**Read latest or time-windowed profiler report** — Returns the current, last completed, or time-window-sliced profiler report (`window=all`, `windowSec=<1..300>`, `sinceMs=<epochMs>`, or `fromMs=<epochMs>&toMs=<epochMs>`) without stopping an active session. Supports `text/plain` via `?format=text|txt` or `Accept: text/plain`.
 
 **Parameters**
 
 | Name | In | Type | Required | Description |
 | --- | --- | --- | --- | --- |
 | `format` | `query` | `string` | no | Response format override (`json`, `text`, or `txt`). (values: `json`, `text`, `txt`) |
+| `window` | `query` | `string` | no | Named window preset (`all`, `5s`, `15s`, `30s`, `60s`, `3m`). |
+| `windowSec` | `query` | `integer` | no | Rolling trailing window in seconds (`1..300`). (range: `1..300`) |
+| `sinceMs` | `query` | `integer` | no | Aggregate samples from this epoch-millisecond timestamp (`T0`) through latest. (range: `0..`) |
+| `fromMs` | `query` | `integer` | no | Inclusive start epoch-millisecond timestamp for an explicit `[fromMs..toMs]` slice. (range: `0..`) |
+| `toMs` | `query` | `integer` | no | Inclusive end epoch-millisecond timestamp for an explicit `[fromMs..toMs]` slice. (range: `0..`) |
 
 **Responses**
 
 | Status | Content-Type | Description |
 | --- | --- | --- |
-| `200` | `application/json` | Latest profiler report. |
+| `200` | `application/json` | Latest or time-windowed profiler report. |
+| `400` | `application/json` | Invalid time-window query parameter. |
 | `404` | `application/json` | Profiler not attached to this session. |
 
 **Success Response Example (`200`)**
@@ -385,24 +391,45 @@ curl -s "http://127.0.0.1:18080/api/profiler/report?format=json"
 
 ### `GET /api/profiler/report.html`
 
-**Serve self-contained interactive HTML profiler report** — Returns a standalone single-file HTML/CSS/JS interactive performance report (zero external CDN dependencies) containing live speed timeline, Tier 0 stage metrics, Tier 1 MMIO/slice-cap diagnostics, and Tier 2 Flame Graph + Expandable Call Tree.
+**Serve self-contained interactive D3 Flame Graph & Chart.js profiler report** — Returns a standalone single-file HTML/CSS/JS interactive performance report (vendored D3 Flame Graph + Chart.js, zero external CDN dependencies) supporting live auto-refresh and optional initial time-window slicing (`window`, `windowSec`, `sinceMs`, `fromMs`/`toMs`).
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+| --- | --- | --- | --- | --- |
+| `window` | `query` | `string` | no | Optional initial window (`all`, `5s`, `15s`, `30s`, `60s`, `3m`). |
+| `windowSec` | `query` | `integer` | no | Optional rolling trailing window in seconds (`1..300`). (range: `1..300`) |
+| `sinceMs` | `query` | `integer` | no | Optional `T0 -> Latest` start epoch-millisecond timestamp. (range: `0..`) |
+| `fromMs` | `query` | `integer` | no | Optional range start epoch-millisecond timestamp. (range: `0..`) |
+| `toMs` | `query` | `integer` | no | Optional range end epoch-millisecond timestamp. (range: `0..`) |
 
 **Responses**
 
 | Status | Content-Type | Description |
 | --- | --- | --- |
 | `200` | `text/html` | Self-contained `text/html; charset=utf-8` interactive profiler report. |
+| `400` | `application/json` | Invalid time-window query parameter. |
 | `404` | `application/json` | Profiler not attached to this session. |
 
 **curl Example**
 
 ```bash
-curl -s "http://127.0.0.1:18080/api/profiler/report.html"
+curl -s "http://127.0.0.1:18080/api/profiler/report.html?window=all"
 ```
 
 ### `POST /api/profiler/export-html`
 
-**Export interactive HTML profiler report to disk** — Writes a standalone `fuji-profiler-<utc-timestamp>.html` report to the emulator logs directory and returns the saved file path and size.
+**Export interactive HTML profiler report to disk** — Writes a standalone `fuji-profiler-<utc-timestamp>.html` report (optionally sliced by `window`, `windowSec`, `sinceMs`, or `fromMs`/`toMs`) to the emulator logs directory and returns the saved file path and size.
+
+**Request Body (`application/json`)**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `window` | `string` | no | Optional window preset (`all`, `5s`, `15s`, `30s`, `60s`, `3m`). |
+| `windowSec` | `integer` | no | Optional rolling window in seconds (`1..300`). (range: `1..300`) |
+| `sinceMs` | `integer` | no | Optional `T0 -> Latest` epoch-ms start. (range: `0..`) |
+| `fromMs` | `integer` | no | Optional range start epoch-ms. (range: `0..`) |
+| `toMs` | `integer` | no | Optional range end epoch-ms. (range: `0..`) |
 
 **Request Example**
 
@@ -415,7 +442,7 @@ curl -s "http://127.0.0.1:18080/api/profiler/report.html"
 | Status | Content-Type | Description |
 | --- | --- | --- |
 | `200` | `application/json` | Interactive HTML report exported. |
-| `400` | `application/json` | Non-empty JSON body or wrong Content-Type. |
+| `400` | `application/json` | Invalid JSON body or out-of-bounds window parameter. |
 | `404` | `application/json` | Profiler not attached to this session. |
 
 **Success Response Example (`200`)**

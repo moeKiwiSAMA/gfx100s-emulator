@@ -770,7 +770,7 @@ class EmulatorApp : Application() {
                         uncapped = uncapped,
                         reset = reset,
                     )
-                    val snap = runtime.speedAndProfilerSnapshot()
+                    val snap = runtime.speedAndProfilerSnapshot(emulationSpeedPanel.activeWindowSpec)
                     Platform.runLater {
                         emulationSpeedPanel.observeSnapshot(snap)
                         val isUncapped = updatedSpeed["uncapped"] == true
@@ -789,7 +789,7 @@ class EmulatorApp : Application() {
             onProfilerStart = { intervalMs, sampleStacks ->
                 CompletableFuture.runAsync({
                     runtime.profiler.start(intervalMs, sampleStacks)
-                    val snap = runtime.speedAndProfilerSnapshot()
+                    val snap = runtime.speedAndProfilerSnapshot(emulationSpeedPanel.activeWindowSpec)
                     Platform.runLater {
                         emulationSpeedPanel.observeSnapshot(snap)
                         lastProblem = null
@@ -802,7 +802,7 @@ class EmulatorApp : Application() {
             onProfilerStop = {
                 CompletableFuture.runAsync({
                     runtime.profiler.stop()
-                    val snap = runtime.speedAndProfilerSnapshot()
+                    val snap = runtime.speedAndProfilerSnapshot(emulationSpeedPanel.activeWindowSpec)
                     Platform.runLater {
                         emulationSpeedPanel.observeSnapshot(snap)
                         lastProblem = null
@@ -827,11 +827,12 @@ class EmulatorApp : Application() {
             },
             onOpenWebReport = {
                 CompletableFuture.runAsync({
-                    val httpPort = (runtime.config["httpPort"] as? Number)?.toInt()
+                    val win = emulationSpeedPanel.activeWindowSpec
+                    val httpPort = runtime.server?.address?.port ?: (runtime.config["httpPort"] as? Number)?.toInt()
                     val targetUri = if (runtime.server != null && httpPort != null && httpPort > 0) {
-                        java.net.URI("http://127.0.0.1:$httpPort/api/profiler/report.html")
+                        java.net.URI("http://127.0.0.1:$httpPort/api/profiler/report.html${win.querySuffix()}")
                     } else {
-                        runtime.profiler.exportHtmlReport(runtime.home.resolve("logs"))?.toUri()
+                        runtime.profiler.exportHtmlReport(runtime.home.resolve("logs"), win)?.toUri()
                     }
                     if (targetUri != null) {
                         val opened = runCatching {
@@ -858,13 +859,23 @@ class EmulatorApp : Application() {
             },
             onExportHtmlReport = {
                 CompletableFuture.runAsync({
-                    val saved = runtime.profiler.exportHtmlReport(runtime.home.resolve("logs"))
+                    val win = emulationSpeedPanel.activeWindowSpec
+                    val saved = runtime.profiler.exportHtmlReport(runtime.home.resolve("logs"), win)
                     Platform.runLater {
                         lastProblem = null
                         if (saved != null) {
                             status.text = I18n.t("speed.status.html_exported", saved.fileName.toString())
                         }
                     }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+            epochMsProvider = { runtime.profiler.currentEpochMs() },
+            onWindowChanged = { win ->
+                CompletableFuture.runAsync({
+                    val snap = runtime.speedAndProfilerSnapshot(win)
+                    Platform.runLater { emulationSpeedPanel.observeSnapshot(snap) }
                 }, uiBackgroundExecutor).whenComplete { _, err ->
                     if (err != null) Platform.runLater { error(err) }
                 }
@@ -1309,7 +1320,7 @@ class EmulatorApp : Application() {
             hostSnap + mapOf("machine" to machine, "switchingToStill" to runtime.session.studioSwitchingToStill())
         }.thenApplyAsync({ snapshot ->
             val speedSnapshot = if (showSpeedTab) {
-                runCatching { runtime.speedAndProfilerSnapshot() }.getOrNull()
+                runCatching { runtime.speedAndProfilerSnapshot(emulationSpeedPanel.activeWindowSpec) }.getOrNull()
             } else {
                 if (sampleBackgroundSpeed) {
                     runCatching { runtime.speedStatus() }
