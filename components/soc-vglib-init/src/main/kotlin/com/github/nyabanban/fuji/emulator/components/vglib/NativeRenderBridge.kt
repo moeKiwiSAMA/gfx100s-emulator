@@ -37,6 +37,7 @@ internal object NativeRenderBridge {
         val fillRectRgba: MethodHandle,
         val fillPolygonRgba: MethodHandle,
         val fillLinearGradientRectRgba: MethodHandle?,
+        val strokePathRgba: MethodHandle?,
         val compositePlanesMatrix: MethodHandle?,
         val compositeLcdcToArgbPre: MethodHandle?,
     )
@@ -61,6 +62,15 @@ internal object NativeRenderBridge {
 
     val hasDirectArgbPreComposite: Boolean
         get() = handles?.compositeLcdcToArgbPre != null
+
+    val hasFilteredMorton: Boolean
+        get() = handles?.blitFilteredMorton != null
+
+    val hasLinearGradientRect: Boolean
+        get() = handles?.fillLinearGradientRectRgba != null
+
+    val hasStrokePath: Boolean
+        get() = handles?.strokePathRgba != null
 
     private fun isDisabledByConfig(): Boolean {
         val prop = System.getProperty("fuji.render.native")?.trim()?.lowercase()
@@ -379,6 +389,30 @@ internal object NativeRenderBridge {
                 )
             }.orElse(null)
 
+            val strokePathRgbaHandle = lookup.find("fuji_render_stroke_path_rgba").map { s ->
+                linker.downcallHandle(
+                    s,
+                    FunctionDescriptor.ofVoid(
+                        ValueLayout.ADDRESS,     // frame
+                        ValueLayout.JAVA_INT,    // canvas_width
+                        ValueLayout.ADDRESS,     // seg_x0
+                        ValueLayout.ADDRESS,     // seg_y0
+                        ValueLayout.ADDRESS,     // seg_x1
+                        ValueLayout.ADDRESS,     // seg_y1
+                        ValueLayout.JAVA_INT,    // seg_count
+                        ValueLayout.JAVA_DOUBLE, // rx
+                        ValueLayout.JAVA_DOUBLE, // ry
+                        ValueLayout.JAVA_INT,    // left
+                        ValueLayout.JAVA_INT,    // top
+                        ValueLayout.JAVA_INT,    // right
+                        ValueLayout.JAVA_INT,    // bottom
+                        ValueLayout.JAVA_INT,    // color_aabbggrr
+                        ValueLayout.JAVA_INT,    // src_over
+                    ),
+                    critical,
+                )
+            }.orElse(null)
+
             Handles(
                 libraryPath = path,
                 arena = Arena.global(),
@@ -393,6 +427,7 @@ internal object NativeRenderBridge {
                 fillRectRgba = fillRectHandle,
                 fillPolygonRgba = fillPolygonHandle,
                 fillLinearGradientRectRgba = fillLinearGradientRectHandle,
+                strokePathRgba = strokePathRgbaHandle,
                 compositePlanesMatrix = compositePlanesMatrixHandle,
                 compositeLcdcToArgbPre = compositeLcdcToArgbPreHandle,
             )
@@ -483,12 +518,15 @@ internal object NativeRenderBridge {
         return true
     }
 
-    fun fillU32(dst: ByteArray, byteCount: Int, patternLe: Int): Boolean {
+    fun fillU32Direct(dst: MemorySegment, byteCount: Int, patternLe: Int): Boolean {
         val h = handles ?: return false
         if (byteCount <= 0) return true
-        h.fillU32.invokeExact(MemorySegment.ofArray(dst), byteCount, patternLe)
+        h.fillU32.invokeExact(dst, byteCount, patternLe)
         return true
     }
+
+    fun fillU32(dst: ByteArray, byteCount: Int, patternLe: Int): Boolean =
+        fillU32Direct(MemorySegment.ofArray(dst), byteCount, patternLe)
 
     fun mortonTile8x8(
         linearSrc: ByteArray,
@@ -508,9 +546,9 @@ internal object NativeRenderBridge {
         return true
     }
 
-    fun blitMortonQuad(
-        texture: ByteArray,
-        frame: ByteArray,
+    fun blitMortonQuadDirect(
+        texture: MemorySegment,
+        frame: MemorySegment,
         canvasWidth: Int,
         texWidth: Int,
         texHeight: Int,
@@ -526,8 +564,8 @@ internal object NativeRenderBridge {
     ): Boolean {
         val h = handles ?: return false
         h.blitMortonQuad.invokeExact(
-            MemorySegment.ofArray(texture),
-            MemorySegment.ofArray(frame),
+            texture,
+            frame,
             canvasWidth,
             texWidth,
             texHeight,
@@ -544,15 +582,80 @@ internal object NativeRenderBridge {
         return true
     }
 
-    fun blitFilteredMorton(
-        texture: ByteArray, frame: ByteArray, canvasWidth: Int, width: Int, height: Int, pitch: Int,
+    fun blitMortonQuad(
+        texture: ByteArray,
+        frame: ByteArray,
+        canvasWidth: Int,
+        texWidth: Int,
+        texHeight: Int,
+        pitchTiles: Int,
+        rowStart: Int,
+        rowEnd: Int,
+        colStart: Int,
+        colEnd: Int,
+        left: Double,
+        top: Double,
+        scaleX: Double,
+        scaleY: Double,
+    ): Boolean = blitMortonQuadDirect(
+        MemorySegment.ofArray(texture),
+        MemorySegment.ofArray(frame),
+        canvasWidth,
+        texWidth,
+        texHeight,
+        pitchTiles,
+        rowStart,
+        rowEnd,
+        colStart,
+        colEnd,
+        left,
+        top,
+        scaleX,
+        scaleY,
+    )
+
+    fun blitFilteredMortonDirect(
+        texture: MemorySegment, frame: MemorySegment, canvasWidth: Int, width: Int, height: Int, pitch: Int,
         top: Int, bottom: Int, left: Int, right: Int,
         u0: Double, v0: Double, duDx: Double, dvDx: Double, duDy: Double, dvDy: Double,
     ): Boolean {
         val handle = handles?.blitFilteredMorton ?: return false
         handle.invokeExact(
-            MemorySegment.ofArray(texture), MemorySegment.ofArray(frame), canvasWidth, width, height, pitch,
+            texture, frame, canvasWidth, width, height, pitch,
             top, bottom, left, right, u0, v0, duDx, dvDx, duDy, dvDy,
+        )
+        return true
+    }
+
+    fun blitFilteredMorton(
+        texture: ByteArray, frame: ByteArray, canvasWidth: Int, width: Int, height: Int, pitch: Int,
+        top: Int, bottom: Int, left: Int, right: Int,
+        u0: Double, v0: Double, duDx: Double, dvDx: Double, duDy: Double, dvDy: Double,
+    ): Boolean = blitFilteredMortonDirect(
+        MemorySegment.ofArray(texture), MemorySegment.ofArray(frame), canvasWidth, width, height, pitch,
+        top, bottom, left, right, u0, v0, duDx, dvDx, duDy, dvDy,
+    )
+
+    fun fillRectRgbaDirect(
+        frame: MemorySegment,
+        canvasWidth: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        colorAabbggrr: Int,
+        srcOver: Boolean,
+    ): Boolean {
+        val h = handles ?: return false
+        h.fillRectRgba.invokeExact(
+            frame,
+            canvasWidth,
+            left,
+            top,
+            right,
+            bottom,
+            colorAabbggrr,
+            if (srcOver) 1 else 0,
         )
         return true
     }
@@ -566,15 +669,46 @@ internal object NativeRenderBridge {
         bottom: Int,
         colorAabbggrr: Int,
         srcOver: Boolean,
+    ): Boolean = fillRectRgbaDirect(
+        MemorySegment.ofArray(frame),
+        canvasWidth,
+        left,
+        top,
+        right,
+        bottom,
+        colorAabbggrr,
+        srcOver,
+    )
+
+    fun fillPolygonRgbaDirect(
+        frame: MemorySegment,
+        canvasWidth: Int,
+        edgeX0: DoubleArray,
+        edgeY0: DoubleArray,
+        edgeX1: DoubleArray,
+        edgeY1: DoubleArray,
+        edgeCount: Int,
+        top: Int,
+        bottom: Int,
+        clipLeft: Int,
+        clipRight: Int,
+        colorAabbggrr: Int,
+        srcOver: Boolean,
     ): Boolean {
         val h = handles ?: return false
-        h.fillRectRgba.invokeExact(
-            MemorySegment.ofArray(frame),
+        if (edgeCount <= 0 || top >= bottom || clipLeft >= clipRight) return true
+        h.fillPolygonRgba.invokeExact(
+            frame,
             canvasWidth,
-            left,
+            MemorySegment.ofArray(edgeX0),
+            MemorySegment.ofArray(edgeY0),
+            MemorySegment.ofArray(edgeX1),
+            MemorySegment.ofArray(edgeY1),
+            edgeCount,
             top,
-            right,
             bottom,
+            clipLeft,
+            clipRight,
             colorAabbggrr,
             if (srcOver) 1 else 0,
         )
@@ -595,22 +729,51 @@ internal object NativeRenderBridge {
         clipRight: Int,
         colorAabbggrr: Int,
         srcOver: Boolean,
+    ): Boolean = fillPolygonRgbaDirect(
+        MemorySegment.ofArray(frame),
+        canvasWidth,
+        edgeX0,
+        edgeY0,
+        edgeX1,
+        edgeY1,
+        edgeCount,
+        top,
+        bottom,
+        clipLeft,
+        clipRight,
+        colorAabbggrr,
+        srcOver,
+    )
+
+    fun fillLinearGradientRectRgbaDirect(
+        frame: MemorySegment,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        m3: Double,
+        m4: Double,
+        m5: Double,
+        rampLut: IntArray,
+        srcOver: Boolean,
     ): Boolean {
-        val h = handles ?: return false
-        if (edgeCount <= 0 || top >= bottom || clipLeft >= clipRight) return true
-        h.fillPolygonRgba.invokeExact(
-            MemorySegment.ofArray(frame),
+        val fn = handles?.fillLinearGradientRectRgba ?: return false
+        if (left >= right || top >= bottom || rampLut.isEmpty()) return true
+        fn.invokeExact(
+            frame,
             canvasWidth,
-            MemorySegment.ofArray(edgeX0),
-            MemorySegment.ofArray(edgeY0),
-            MemorySegment.ofArray(edgeX1),
-            MemorySegment.ofArray(edgeY1),
-            edgeCount,
+            canvasHeight,
+            left,
             top,
+            right,
             bottom,
-            clipLeft,
-            clipRight,
-            colorAabbggrr,
+            m3,
+            m4,
+            m5,
+            MemorySegment.ofArray(rampLut),
+            rampLut.size,
             if (srcOver) 1 else 0,
         )
         return true
@@ -629,26 +792,93 @@ internal object NativeRenderBridge {
         m5: Double,
         rampLut: IntArray,
         srcOver: Boolean,
+    ): Boolean = fillLinearGradientRectRgbaDirect(
+        MemorySegment.ofArray(frame),
+        canvasWidth,
+        canvasHeight,
+        left,
+        top,
+        right,
+        bottom,
+        m3,
+        m4,
+        m5,
+        rampLut,
+        srcOver,
+    )
+
+    fun strokePathRgbaDirect(
+        frame: MemorySegment,
+        canvasWidth: Int,
+        segX0: DoubleArray,
+        segY0: DoubleArray,
+        segX1: DoubleArray,
+        segY1: DoubleArray,
+        segCount: Int,
+        rx: Double,
+        ry: Double,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        colorAabbggrr: Int,
+        srcOver: Boolean,
     ): Boolean {
-        val fn = handles?.fillLinearGradientRectRgba ?: return false
-        if (left >= right || top >= bottom || rampLut.isEmpty()) return true
+        val fn = handles?.strokePathRgba ?: return false
+        if (segCount <= 0 || left >= right || top >= bottom) return true
         fn.invokeExact(
-            MemorySegment.ofArray(frame),
+            frame,
             canvasWidth,
-            canvasHeight,
+            MemorySegment.ofArray(segX0),
+            MemorySegment.ofArray(segY0),
+            MemorySegment.ofArray(segX1),
+            MemorySegment.ofArray(segY1),
+            segCount,
+            rx,
+            ry,
             left,
             top,
             right,
             bottom,
-            m3,
-            m4,
-            m5,
-            MemorySegment.ofArray(rampLut),
-            rampLut.size,
+            colorAabbggrr,
             if (srcOver) 1 else 0,
         )
         return true
     }
+
+    fun strokePathRgba(
+        frame: ByteArray,
+        canvasWidth: Int,
+        segX0: DoubleArray,
+        segY0: DoubleArray,
+        segX1: DoubleArray,
+        segY1: DoubleArray,
+        segCount: Int,
+        rx: Double,
+        ry: Double,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        colorAabbggrr: Int,
+        srcOver: Boolean,
+    ): Boolean = strokePathRgbaDirect(
+        MemorySegment.ofArray(frame),
+        canvasWidth,
+        segX0,
+        segY0,
+        segX1,
+        segY1,
+        segCount,
+        rx,
+        ry,
+        left,
+        top,
+        right,
+        bottom,
+        colorAabbggrr,
+        srcOver,
+    )
 
     fun compositePlanesWithMatrix(
         osdBytes: ByteArray?,

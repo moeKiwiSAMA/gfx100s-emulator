@@ -306,6 +306,11 @@ struct L2TableWatch {
     uint32_t sec = 0u;     /* 1 MiB virtual section index (0..4095) */
 };
 
+struct MixedL2CacheEntry {
+    uint32_t sec = 0u;
+    std::array<uint8_t, 256> page_prot{};
+};
+
 struct FastmemCoreView {
     uint8_t* base = nullptr;
 #if defined(__linux__)
@@ -314,6 +319,7 @@ struct FastmemCoreView {
     std::array<uint8_t, 4096> sec_base_prot{};
     std::array<uint64_t, 16384> protected_4k_pages{};
     std::vector<uint32_t> ro_4k_pages;
+    std::vector<MixedL2CacheEntry> mixed_l2_cache;
     uint32_t last_l1_page = 0xFFFFFFFFu;
     std::vector<uint32_t> last_l2_pages;
     std::vector<L2TableWatch> last_l2_tables;
@@ -321,6 +327,30 @@ struct FastmemCoreView {
     bool needs_ro_reset = false;
     alignas(4) uint32_t pt_dirty = 0u;
     FastmemSyncSig sig{};
+
+    inline MixedL2CacheEntry* find_mixed_l2(uint32_t sec) {
+        for (auto& e : mixed_l2_cache) {
+            if (e.sec == sec) return &e;
+        }
+        return nullptr;
+    }
+
+    inline const MixedL2CacheEntry* find_mixed_l2(uint32_t sec) const {
+        for (const auto& e : mixed_l2_cache) {
+            if (e.sec == sec) return &e;
+        }
+        return nullptr;
+    }
+
+    inline void erase_mixed_l2(uint32_t sec) {
+        for (size_t i = 0; i < mixed_l2_cache.size(); ++i) {
+            if (mixed_l2_cache[i].sec == sec) {
+                mixed_l2_cache[i] = mixed_l2_cache.back();
+                mixed_l2_cache.pop_back();
+                return;
+            }
+        }
+    }
 
     inline bool is_page_protected(uint32_t page) const {
         const uint32_t p = page & 0xFFFFFu;
@@ -393,6 +423,7 @@ struct FujiFastmemArena {
             v.sec_base_prot.fill(FM_NONE);
             v.protected_4k_pages.fill(0ull);
             v.ro_4k_pages.clear();
+            v.mixed_l2_cache.clear();
             v.ro_4k_pages.reserve(1024);
             v.last_l1_page = 0xFFFFFFFFu;
             v.last_l2_pages.clear();
@@ -534,6 +565,7 @@ struct FujiFastmemArena {
         jit_stats.fastmem_invalidate_all_total.fetch_add(1u, std::memory_order_relaxed);
         for (uint32_t i = 0u; i < num_views; ++i) {
             std::atomic_ref<uint32_t>(views[i].sig.valid).store(0u, std::memory_order_release);
+            std::atomic_ref<uint32_t>(views[i].pt_dirty).store(0u, std::memory_order_release);
             if (reset_ro) views[i].needs_ro_reset = true;
         }
     }
@@ -737,6 +769,7 @@ struct FujiFastmemArena {
         for (uint32_t i = 0u; i < num_views; ++i) {
             for (uint32_t s = s0; s <= s1 && s < 4096u; ++s) {
                 views[i].sec_base_prot[s] = FM_MIXED;
+                views[i].erase_mixed_l2(s);
             }
         }
     }
@@ -815,6 +848,7 @@ struct FujiFastmemArena {
                         if (v.sec_base_prot[s] != FM_NONE) {
                             protect_mapped_span_view(v, s << 20, 1u << 20, FM_NONE);
                             v.sec_base_prot[s] = FM_NONE;
+                            v.erase_mixed_l2(s);
                         }
                         if (!touches_code && has_code_range(s << 20, 1u << 20)) {
                             touches_code = true;
@@ -835,17 +869,33 @@ struct FujiFastmemArena {
                         if (t.base_1k != l2_1k) continue;
                         std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
                         if (t.sec < 4096u) {
-                            if (v.sec_base_prot[t.sec] != FM_NONE) {
+                            const uint32_t va_page = (t.sec << 20) | (l2_idx << 12);
+                            const uint32_t span = is_large_page ? 65536u : 4096u;
+                            const uint32_t va_base = is_large_page ? (va_page & ~0xFFFFu) : va_page;
+                            if (v.sec_base_prot[t.sec] == FM_MIXED) {
+                                if (auto* mc = v.find_mixed_l2(t.sec)) {
+                                    const uint32_t idx0 = is_large_page ? (l2_idx & ~15u) : l2_idx;
+                                    const uint32_t idx1 = is_large_page ? (idx0 + 16u) : (idx0 + 1u);
+                                    bool any_mapped = false;
+                                    for (uint32_t k = idx0; k < idx1; ++k) {
+                                        if (mc->page_prot[k] != FM_NONE) {
+                                            mc->page_prot[k] = FM_NONE;
+                                            any_mapped = true;
+                                        }
+                                    }
+                                    if (any_mapped) {
+                                        protect_mapped_span_view(v, va_base, span, FM_NONE);
+                                    }
+                                } else {
+                                    protect_mapped_span_view(v, t.sec << 20, 1u << 20, FM_NONE);
+                                    v.sec_base_prot[t.sec] = FM_NONE;
+                                }
+                            } else if (v.sec_base_prot[t.sec] != FM_NONE) {
                                 protect_mapped_span_view(v, t.sec << 20, 1u << 20, FM_NONE);
                                 v.sec_base_prot[t.sec] = FM_NONE;
                             }
-                            if (!touches_code) {
-                                const uint32_t va_page = (t.sec << 20) | (l2_idx << 12);
-                                const uint32_t span = is_large_page ? 65536u : 4096u;
-                                const uint32_t va_base = is_large_page ? (va_page & ~0xFFFFu) : va_page;
-                                if (has_code_range(va_base, span)) {
-                                    touches_code = true;
-                                }
+                            if (!touches_code && has_code_range(va_base, span)) {
+                                touches_code = true;
                             }
                         }
                     }
@@ -1132,6 +1182,12 @@ struct FujiFastmemArena {
                 const uint32_t sec = ppage >> 8;
                 if (v.sec_base_prot[sec] == FM_RW && desired[sec] == FM_RW) {
                     protect_mapped_span_view(v, ppage << 12, 4096u, FM_RW);
+                } else if (v.sec_base_prot[sec] == FM_MIXED && desired[sec] == FM_MIXED) {
+                    if (const auto* mc = v.find_mixed_l2(sec)) {
+                        if (mc->page_prot[ppage & 0xFFu] == FM_RW) {
+                            protect_mapped_span_view(v, ppage << 12, 4096u, FM_RW);
+                        }
+                    }
                 }
             }
             v.clear_protected_pages_fast();
@@ -1154,30 +1210,80 @@ struct FujiFastmemArena {
             }
             protect_mapped_span_view(v, s << 20, (e - s) << 20, target);
             for (uint32_t k = s; k < e; ++k) {
+                if (v.sec_base_prot[k] == FM_MIXED) v.erase_mixed_l2(k);
                 v.sec_base_prot[k] = target;
                 sec_changed[k] = 1u;
             }
             s = e;
         }
 
-        /* Apply mixed L2 4 KiB sections with coalesced sub-runs */
+        /* Apply mixed L2 4 KiB sections with per-section page_prot caching: skip unchanged pages
+         * completely (0 mprotect calls when unchanged, minimal changed sub-runs otherwise). */
+        struct MixedL2Delta {
+            uint32_t sec;
+            std::array<uint64_t, 4> dirty_bits{};
+        };
+        std::vector<MixedL2Delta> mixed_l2_deltas;
         for (const auto& ml2 : mixed_l2_sections) {
             const uint32_t sec = ml2.sec;
-            uint32_t idx = 0u;
-            while (idx < 256u) {
-                const uint8_t p = ml2.page_prot[idx];
-                uint32_t end_idx = idx + 1u;
-                while (end_idx < 256u && ml2.page_prot[end_idx] == p) {
-                    ++end_idx;
+            MixedL2CacheEntry* cached = (v.sec_base_prot[sec] == FM_MIXED) ? v.find_mixed_l2(sec) : nullptr;
+            if (cached != nullptr) {
+                if (cached->page_prot == ml2.page_prot) {
+                    continue;
                 }
-                protect_mapped_span_view(v, (sec << 20) + (idx << 12), (end_idx - idx) << 12, p);
-                idx = end_idx;
+                MixedL2Delta delta{sec, {}};
+                uint32_t idx = 0u;
+                while (idx < 256u) {
+                    if (cached->page_prot[idx] == ml2.page_prot[idx]) {
+                        ++idx;
+                        continue;
+                    }
+                    const uint8_t p = ml2.page_prot[idx];
+                    uint32_t end_idx = idx + 1u;
+                    while (end_idx < 256u &&
+                           cached->page_prot[end_idx] != ml2.page_prot[end_idx] &&
+                           ml2.page_prot[end_idx] == p) {
+                        ++end_idx;
+                    }
+                    protect_mapped_span_view(v, (sec << 20) + (idx << 12), (end_idx - idx) << 12, p);
+                    for (uint32_t k = idx; k < end_idx; ++k) {
+                        cached->page_prot[k] = p;
+                        delta.dirty_bits[k >> 6] |= (1ull << (k & 63u));
+                    }
+                    idx = end_idx;
+                }
+                mixed_l2_deltas.push_back(delta);
+            } else {
+                uint32_t idx = 0u;
+                while (idx < 256u) {
+                    const uint8_t p = ml2.page_prot[idx];
+                    uint32_t end_idx = idx + 1u;
+                    while (end_idx < 256u && ml2.page_prot[end_idx] == p) {
+                        ++end_idx;
+                    }
+                    protect_mapped_span_view(v, (sec << 20) + (idx << 12), (end_idx - idx) << 12, p);
+                    idx = end_idx;
+                }
+                if (auto* existing = v.find_mixed_l2(sec)) {
+                    existing->page_prot = ml2.page_prot;
+                } else {
+                    v.mixed_l2_cache.push_back(MixedL2CacheEntry{sec, ml2.page_prot});
+                }
+                v.sec_base_prot[sec] = FM_MIXED;
+                sec_changed[sec] = 1u;
             }
-            v.sec_base_prot[sec] = FM_MIXED;
-            sec_changed[sec] = 1u;
         }
 
         if (!strict_align) {
+            auto mixed_page_rewritten = [&](uint32_t sec, uint32_t idx) -> bool {
+                if (sec_changed[sec] != 0u) return true;
+                for (const auto& d : mixed_l2_deltas) {
+                    if (d.sec == sec) {
+                        return (d.dirty_bits[idx >> 6] & (1ull << (idx & 63u))) != 0ull;
+                    }
+                }
+                return false;
+            };
             auto ensure_ro_page = [&](uint32_t ppage) {
                 if (ppage >= (1u << 20)) return;
                 const uint32_t sec = ppage >> 8;
@@ -1187,11 +1293,14 @@ struct FujiFastmemArena {
                         v.mark_page_protected(ppage);
                     }
                 } else if (desired[sec] == FM_MIXED) {
-                    for (const auto& ml2 : mixed_l2_sections) {
-                        if (ml2.sec == sec && ml2.page_prot[ppage & 0xFFu] == FM_RW) {
-                            protect_mapped_span_view(v, ppage << 12, 4096u, FM_RO);
-                            v.mark_page_protected(ppage);
-                            break;
+                    const uint32_t idx = ppage & 0xFFu;
+                    if (mixed_page_rewritten(sec, idx) || !v.is_page_protected(ppage)) {
+                        for (const auto& ml2 : mixed_l2_sections) {
+                            if (ml2.sec == sec && ml2.page_prot[idx] == FM_RW) {
+                                protect_mapped_span_view(v, ppage << 12, 4096u, FM_RO);
+                                v.mark_page_protected(ppage);
+                                break;
+                            }
                         }
                     }
                 }
@@ -2066,7 +2175,9 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             auto* c = static_cast<CoreState*>(arg);
             const uint32_t va = val & ~0xFFFu;
             c->mmu.flush_va(va);
-            c->invalidate_fastmem_local();
+            if (c->engine->fastmem.is_pt_dirty(c->core_id)) {
+                c->invalidate_fastmem_local();
+            }
             if (c->has_non_global_pages) {
                 c->request_jit_inval(va, 4096u);
             }
@@ -2075,45 +2186,97 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         static std::uint64_t tlb_va_all_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
             const uint32_t va = val & ~0xFFFu;
+            bool any_non_global = c->has_non_global_pages;
+            for (const auto& cc : c->engine->cores) {
+                if (cc && cc->has_non_global_pages) { any_non_global = true; break; }
+            }
             if (c->engine->mt_epoch_active.load(std::memory_order_acquire)) {
                 c->mmu.flush_va(va);
-                c->invalidate_fastmem_local();
+                bool pt_was_dirty = false;
+                {
+                    std::lock_guard<std::mutex> lk(c->engine->meta_lock);
+                    pt_was_dirty = c->engine->fastmem.any_pt_dirty();
+                    if (pt_was_dirty) {
+                        c->engine->fastmem.invalidate_all();
+                        c->engine->fastmem.sync_for_core(
+                            c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
+                            c->engine->watched_code_pages, true);
+                    }
+                }
                 if (c->has_non_global_pages) c->request_jit_inval(va, 4096u);
-                c->engine->broadcast_xcore_op_mt(c->core_id, XCORE_TLB_FLUSH_ALL | XCORE_FASTMEM_RESYNC | XCORE_ICACHE_CLEAR);
+                uint32_t ops = XCORE_TLB_FLUSH_ALL;
+                if (pt_was_dirty) ops |= XCORE_FASTMEM_RESYNC;
+                if (any_non_global || c->engine->code_pages_dirty.load(std::memory_order_acquire)) {
+                    ops |= XCORE_ICACHE_CLEAR;
+                }
+                c->engine->broadcast_xcore_op_mt(c->core_id, ops);
                 return 0;
             }
+            const bool pt_was_dirty = c->engine->fastmem.any_pt_dirty();
             for (auto& cc : c->engine->cores) {
                 if (cc) {
                     cc->mmu.flush_va(va);
-                    cc->invalidate_fastmem_local();
+                    if (pt_was_dirty) cc->invalidate_fastmem_local();
                     if (cc->has_non_global_pages) cc->request_jit_inval(va, 4096u);
                 }
+            }
+            if (pt_was_dirty) {
+                c->engine->fastmem.sync_for_core(
+                    c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
+                    c->engine->watched_code_pages, true);
             }
             return 0;
         }
         static std::uint64_t tlb_asid_local_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
             c->mmu.flush_asid(static_cast<uint8_t>(val & 0xFFu));
-            c->invalidate_fastmem_local();
+            if (c->has_non_global_pages || c->engine->fastmem.is_pt_dirty(c->core_id)) {
+                c->invalidate_fastmem_local();
+            }
             if (c->has_non_global_pages) c->request_jit_clear();
             return 0;
         }
         static std::uint64_t tlb_asid_all_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
             const uint8_t asid = static_cast<uint8_t>(val & 0xFFu);
+            bool any_non_global = c->has_non_global_pages;
+            for (const auto& cc : c->engine->cores) {
+                if (cc && cc->has_non_global_pages) { any_non_global = true; break; }
+            }
             if (c->engine->mt_epoch_active.load(std::memory_order_acquire)) {
                 c->mmu.flush_asid(asid);
-                c->invalidate_fastmem_local();
+                bool pt_was_dirty = false;
+                {
+                    std::lock_guard<std::mutex> lk(c->engine->meta_lock);
+                    pt_was_dirty = c->engine->fastmem.any_pt_dirty();
+                    if (pt_was_dirty) {
+                        c->engine->fastmem.invalidate_all();
+                        c->engine->fastmem.sync_for_core(
+                            c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
+                            c->engine->watched_code_pages, true);
+                    }
+                }
                 if (c->has_non_global_pages) c->request_jit_clear();
-                c->engine->broadcast_xcore_op_mt(c->core_id, XCORE_TLB_FLUSH_ALL | XCORE_FASTMEM_RESYNC | XCORE_ICACHE_CLEAR);
+                uint32_t ops = XCORE_TLB_FLUSH_ALL;
+                if (pt_was_dirty) ops |= XCORE_FASTMEM_RESYNC;
+                if (any_non_global || c->engine->code_pages_dirty.load(std::memory_order_acquire)) {
+                    ops |= XCORE_ICACHE_CLEAR;
+                }
+                c->engine->broadcast_xcore_op_mt(c->core_id, ops);
                 return 0;
             }
+            const bool pt_was_dirty = c->engine->fastmem.any_pt_dirty();
             for (auto& cc : c->engine->cores) {
                 if (cc) {
                     cc->mmu.flush_asid(asid);
-                    cc->invalidate_fastmem_local();
+                    if (pt_was_dirty || cc->has_non_global_pages) cc->invalidate_fastmem_local();
                     if (cc->has_non_global_pages) cc->request_jit_clear();
                 }
+            }
+            if (pt_was_dirty) {
+                c->engine->fastmem.sync_for_core(
+                    c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
+                    c->engine->watched_code_pages, true);
             }
             return 0;
         }
@@ -2568,7 +2731,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         }
     }
 
-    void process_pending_xcore_ops() {
+    void process_pending_xcore_ops(bool allow_fastmem_sync = true) {
         const uint32_t ops = pending_xcore_ops.load(std::memory_order_acquire);
         if (ops == 0u) [[likely]] return;
         if ((ops & XCORE_TLB_FLUSH_ALL) != 0u) {
@@ -2594,7 +2757,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             }
         }
         if ((ops & XCORE_FASTMEM_RESYNC) != 0u) {
-            sync_fastmem_safe(true);
+            if (allow_fastmem_sync) {
+                sync_fastmem_safe(true);
+            } else {
+                engine->fastmem.invalidate_core(core_id);
+            }
         }
         if ((ops & XCORE_IRQ_CHECK) != 0u) {
             if (load_irq_pending() != 0u && (jit->Cpsr() & CPSR_I_BIT) == 0u) {
@@ -2741,7 +2908,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                     engine->fastmem.sync_for_core(core_id, engine->bus, cp15, is_user_mode(), engine->watched_code_pages, pt_was_dirty);
                 }
                 if (all_cores) {
-                    engine->broadcast_xcore_op_mt(core_id, XCORE_TLB_FLUSH_ALL | XCORE_FASTMEM_RESYNC);
+                    const uint32_t ops = pt_was_dirty
+                        ? (XCORE_TLB_FLUSH_ALL | XCORE_FASTMEM_RESYNC)
+                        : XCORE_TLB_FLUSH_ALL;
+                    engine->broadcast_xcore_op_mt(core_id, ops);
                 }
                 return;
             }
@@ -6015,7 +6185,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
             for (uint32_t i = 0u; i < ncores; ++i) {
                 if (engine->cores[i]) {
                     CoreState* pc = engine->cores[i].get();
-                    pc->process_pending_xcore_ops();
+                    pc->process_pending_xcore_ops((epoch_mask & (1u << i)) != 0u);
                     if (auto_irq_post && pc->stop_latched && pc->stop_reason == FUJI_DYN_STOP_IRQ) {
                         pc->stop_latched = false;
                         pc->stop_reason = FUJI_DYN_STOP_QUANTUM;

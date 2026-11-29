@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
+import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.GraphicsSuccessors
 import com.github.nyabanban.fuji.emulator.api.GraphicsFillSpans
@@ -95,6 +96,7 @@ internal class GraphicsFillExecution(
 
     private var patternScratch = ByteArray(0)
     private var readbackScratch = ByteArray(0)
+    private val sampleScratch = ByteArray(16)
 
     private fun ensureScratch(existing: ByteArray, size: Int) = if (existing.size >= size) existing else ByteArray(size)
 
@@ -115,6 +117,24 @@ internal class GraphicsFillExecution(
 
     private fun pattern(count: Int, packed: Long) = ByteArray(count).also { fillPattern(it, count, packed) }
 
+    private fun fastDirectProof(length: Int, packed: Long): Map<String, Any> {
+        val sample = minOf(16, length)
+        val word = packed.toInt()
+        var i = 0
+        while (i < sample) {
+            INT_LE_HANDLE.set(sampleScratch, i, word)
+            i += 4
+        }
+        val sampleHex = HexFormat.of().formatHex(sampleScratch, 0, sample)
+        return mapOf(
+            "bytes" to length,
+            "completionEvents" to "NONE",
+            "sha256" to FAST_CONTINUOUS_SHA256,
+            "firstBytes" to sampleHex,
+            "lastBytes" to sampleHex,
+        )
+    }
+
     private fun proof(readback: ByteArray, length: Int = readback.size, computeDigest: Boolean = true): Map<String, Any> {
         val hex = HexFormat.of()
         val sample = minOf(16, length)
@@ -133,7 +153,14 @@ internal class GraphicsFillExecution(
     fun execute(memory: DmaMemory, words: LongArray, control: Long): Map<String, Any> {
         val count = size(words[0], words[1], control)
         memory.check(words[0], count.toLong(), true)
-        if (!skipAuditDigests) {
+        if (skipAuditDigests) {
+            val directPort = memory as? DirectGuestRamPort
+            val directDst = directPort?.sliceDirect(words[0], count.toLong(), write = true)
+            if (directDst != null && NativeRenderBridge.fillU32Direct(directDst, count, words[2].toInt())) {
+                directPort.notifyDirectWrite(words[0], count.toLong())
+                return fastDirectProof(count, words[2])
+            }
+        } else {
             memory.check(words[0], count.toLong(), false)
         }
         val expected = ensureScratch(patternScratch, count).also { patternScratch = it }

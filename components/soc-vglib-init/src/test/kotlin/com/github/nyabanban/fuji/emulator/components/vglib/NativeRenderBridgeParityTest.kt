@@ -1,6 +1,7 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
 import com.github.nyabanban.fuji.emulator.api.ArgbFrameBuffer
+import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.GraphicsMode2Workspace
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -848,5 +849,153 @@ class NativeRenderBridgeParityTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun strokePathAndDirectGuestRamExecutionMatchKotlinBitForBit() {
+        val requireNative = System.getenv("FUJI_REQUIRE_RENDER_NATIVE") == "1"
+        if (!requireNative) {
+            assumeTrue(
+                NativeRenderBridge.isAvailable && NativeRenderBridge.hasStrokePath,
+                "Native render bridge stroke_path_rgba not present (${NativeRenderBridge.lastLoadError})",
+            )
+        }
+        assertTrue(NativeRenderBridge.isAvailable)
+        assertTrue(NativeRenderBridge.hasStrokePath, "Expected fuji_render_stroke_path_rgba symbol")
+
+        // 1. StrokePath native vs Kotlin parity (opaque, translucent overlapping srcOver, replace, single-point dot, clipped scissor)
+        val subpaths = listOf(
+            SolidCommandRects.Subpath(
+                listOf(
+                    SolidCommandRects.Point(14.3, 10.7),
+                    SolidCommandRects.Point(110.5, 52.2),
+                    SolidCommandRects.Point(22.1, 56.8),
+                    SolidCommandRects.Point(96.4, 8.9),
+                ),
+                closed = true,
+            ),
+            SolidCommandRects.Subpath(listOf(SolidCommandRects.Point(64.0, 32.0)), closed = false),
+        )
+        val scissor = SolidCommandRects.Scissor(8, 6, 120, 60)
+        for ((color, srcOver) in listOf(
+            0xff00bee1.toInt() to true,
+            0x7833cc55 to true,
+            0x60aabbcc to false,
+        )) {
+            val fNat = ByteArray(128 * 64 * 4) { (it * 23 + 11).toByte() }
+            val fKot = fNat.copyOf()
+            val stroke = SolidCommandRects.StrokePath(subpaths, rx = 2.75, ry = 1.85, color = color, srcOver = srcOver, scissor = scissor, canvasWidth = 128)
+            stroke.paint(fNat, allowNative = true)
+            stroke.paint(fKot, allowNative = false)
+            assertContentEquals(fKot, fNat, "StrokePath mismatch color=0x${color.toUInt().toString(16)} srcOver=$srcOver")
+        }
+
+        // 1b. Large translucent bounding box (> 131,072 pixels -> exercises heap bitset fallback in C)
+        val largeSubpaths = listOf(
+            SolidCommandRects.Subpath(
+                listOf(
+                    SolidCommandRects.Point(10.0, 10.0),
+                    SolidCommandRects.Point(1010.0, 10.0),
+                    SolidCommandRects.Point(1010.0, 750.0),
+                    SolidCommandRects.Point(10.0, 750.0),
+                ),
+                closed = true,
+            ),
+        )
+        val largeNat = ByteArray(1024 * 768 * 4) { (it * 7 + 3).toByte() }
+        val largeKot = largeNat.copyOf()
+        val largeStroke = SolidCommandRects.StrokePath(largeSubpaths, rx = 2.0, ry = 2.0, color = 0x804488cc.toInt(), srcOver = true)
+        largeStroke.paint(largeNat, allowNative = true)
+        largeStroke.paint(largeKot, allowNative = false)
+        assertContentEquals(largeKot, largeNat, "Large translucent StrokePath mismatch")
+
+        // 2. Zero-copy DirectGuestRamPort GraphicsCommandExecution & GraphicsFillExecution bit-exact parity
+        val heapBase = 0x06fe6000L
+        val cmdTarget = 0x06893000L
+        val frameBytes = 0x300000
+        val heap = GraphicsMode2Workspace.parse(mapOf("base" to heapBase, "bytes" to 0xa00000))
+        val inputs = java.util.zip.GZIPInputStream(requireNotNull(javaClass.getResourceAsStream("/language-page/heap-slices.bin.gz"))).use { it.readBytes() }
+        val directInputsBuf = ByteBuffer.allocateDirect(inputs.size).apply { put(inputs); flip() }
+        val directInputsSeg = MemorySegment.ofBuffer(directInputsBuf)
+        val directFrameBuf = ByteBuffer.allocateDirect(frameBytes)
+        val directFrameSeg = MemorySegment.ofBuffer(directFrameBuf)
+        var directWriteNotifies = 0
+
+        val directMem = object : DmaMemory, DirectGuestRamPort {
+            override fun check(address: Long, size: Long, write: Boolean) = Unit
+            override fun read(address: Long, destination: ByteBuffer) {
+                if (address == cmdTarget) {
+                    val dup = directFrameBuf.duplicate().position(0).limit(destination.remaining())
+                    destination.put(dup)
+                } else {
+                    val off = (address - heapBase).toInt()
+                    val dup = directInputsBuf.duplicate().position(off).limit(off + destination.remaining())
+                    destination.put(dup)
+                }
+            }
+            override fun write(address: Long, source: ByteBuffer) {
+                val dup = directFrameBuf.duplicate().position(0).limit(source.remaining())
+                dup.put(source)
+            }
+            override fun sliceDirect(address: Long, size: Long, write: Boolean): MemorySegment? = when {
+                address == cmdTarget && size <= frameBytes -> directFrameSeg.asSlice(0L, size)
+                address >= heapBase && (address - heapBase) + size <= inputs.size ->
+                    directInputsSeg.asSlice(address - heapBase, size)
+                else -> null
+            }
+            override fun notifyDirectWrite(address: Long, size: Long) {
+                if (address == cmdTarget && size == frameBytes.toLong()) directWriteNotifies++
+            }
+        }
+
+        val refFrame = ByteArray(frameBytes)
+        val refMem = object : DmaMemory {
+            override fun check(address: Long, size: Long, write: Boolean) = Unit
+            override fun read(address: Long, destination: ByteBuffer) {
+                if (address == cmdTarget) destination.put(refFrame)
+                else destination.put(inputs, (address - heapBase).toInt(), destination.remaining())
+            }
+            override fun write(address: Long, source: ByteBuffer) { source.get(refFrame) }
+        }
+
+        val cmdFirst = mapOf("address" to 0x06fe6040L, "countWord" to 1501L, "control" to 0x0100ffffL)
+        val cmdSecond = cmdFirst + mapOf("address" to 0x07066040L, "countWord" to 2619L)
+        val cmdRef = GraphicsCommandExecution(heap, cmdTarget, solidRects = true, continuous = false)
+        val cmdDirect = GraphicsCommandExecution(heap, cmdTarget, solidRects = true, continuous = true)
+
+        // GraphicsFillExecution direct vs strict parity
+        val fillCfg = mapOf("profile" to GraphicsFillExecution.PROFILE, "submissionLimit" to 2, "surfaceBase" to cmdTarget, "surfaceBytes" to frameBytes)
+        val fillWords = longArrayOf(cmdTarget, cmdTarget + frameBytes, 0xff223344L)
+        val rFillRef = GraphicsFillExecution(fillCfg, continuous = false).execute(refMem, fillWords, GraphicsFillExecution.CONTROL)
+        val rFillDirect = GraphicsFillExecution(fillCfg, continuous = true).execute(directMem, fillWords, GraphicsFillExecution.CONTROL)
+        assertEquals(rFillRef["bytes"], rFillDirect["bytes"])
+        assertEquals(rFillRef["firstBytes"], rFillDirect["firstBytes"])
+        assertEquals(rFillRef["lastBytes"], rFillDirect["lastBytes"])
+        assertEquals(1, directWriteNotifies, "Expected notifyDirectWrite from direct GraphicsFillExecution")
+
+        // GraphicsCommandExecution direct vs strict parity on top of filled framebuffer
+        cmdRef.execute(refMem, cmdFirst, cmdSecond)
+        cmdDirect.execute(directMem, cmdFirst, cmdSecond)
+        assertEquals(2, directWriteNotifies, "Expected notifyDirectWrite from direct GraphicsCommandExecution")
+
+        val gotDirectFrame = ByteArray(frameBytes)
+        directFrameBuf.duplicate().position(0).get(gotDirectFrame)
+        assertContentEquals(refFrame, gotDirectFrame, "Zero-copy DirectGuestRamPort VGLIB framebuffer differs from strict reference")
+
+        // A/B micro-benchmark: ByteArray-copy GraphicsCommandExecution vs DirectGuestRamPort zero-copy
+        fun medMs(block: () -> Unit): Double = List(11) {
+            val s = System.nanoTime(); block(); System.nanoTime() - s
+        }.sorted()[5] / 1e6
+        val cmdCopyLive = GraphicsCommandExecution(heap, cmdTarget, solidRects = true, continuous = true)
+        repeat(3) {
+            cmdCopyLive.execute(refMem, cmdFirst, cmdSecond)
+            cmdDirect.execute(directMem, cmdFirst, cmdSecond)
+        }
+        val copyMs = medMs { cmdCopyLive.execute(refMem, cmdFirst, cmdSecond) }
+        val directMs = medMs { cmdDirect.execute(directMem, cmdFirst, cmdSecond) }
+        println(
+            "PHASE6_VGLIB_DIRECT_AB copyContinuousMs=${"%.3f".format(copyMs)} " +
+                "directZeroCopyMs=${"%.3f".format(directMs)} speedup=${"%.2fx".format(copyMs / directMs)}",
+        )
     }
 }

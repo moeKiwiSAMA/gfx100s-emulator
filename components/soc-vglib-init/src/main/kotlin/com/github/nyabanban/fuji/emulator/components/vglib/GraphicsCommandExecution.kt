@@ -54,6 +54,8 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
 
     private var frameScratch: ByteArray? = null
     private var textureScratch = ByteArray(0)
+    private var geometryScratch = ByteArray(0)
+    private var bindingsScratch = ByteArray(0)
 
     init {
         require(target in 0..0x100000000L-BYTES && target and 3L == 0L)
@@ -88,8 +90,8 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         val linearFilter: Boolean,
     )
 
-    private fun groups(bytes: ByteArray, marker: Int, terminalPadding: Boolean = false, maxGroups: Int = 128): Map<Int,List<Packet>> {
-        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    private fun groups(bytes: ByteArray, marker: Int, terminalPadding: Boolean = false, maxGroups: Int = 128, length: Int = bytes.size): Map<Int,List<Packet>> {
+        val buffer = ByteBuffer.wrap(bytes, 0, length).order(ByteOrder.LITTLE_ENDIAN)
         val result = linkedMapOf<Int,MutableList<Packet>>()
         var current: MutableList<Packet>? = null
         while (buffer.hasRemaining()) {
@@ -450,6 +452,102 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         )
     }
 
+    private fun canPaintDrawDirect(draw: Draw): Boolean {
+        val isSubRectOrOffset = draw.rectX != 0 || draw.rectY != 0 ||
+            draw.texWidth != draw.width || draw.texHeight != draw.height || draw.customUv != null
+        val exactCopy = !isSubRectOrOffset && draw.isAxisAligned && draw.scaleX == 1.0 && draw.scaleY == 1.0 &&
+            draw.left == kotlin.math.floor(draw.left) && draw.top == kotlin.math.floor(draw.top)
+        return if (isSubRectOrOffset || !draw.isAxisAligned || (draw.linearFilter && !exactCopy)) {
+            draw.linearFilter && NativeRenderBridge.hasFilteredMorton
+        } else {
+            NativeRenderBridge.isAvailable
+        }
+    }
+
+    private fun paintDrawDirect(draw: Draw, texture: MemorySegment, frame: MemorySegment, canvasWidth: Int = WIDTH): Boolean {
+        fun edge(position: Double) = ceil(position - 0.5).toInt()
+        val pitchTiles = draw.pitch / 8
+        val isSubRectOrOffset = draw.rectX != 0 || draw.rectY != 0 ||
+            draw.texWidth != draw.width || draw.texHeight != draw.height || draw.customUv != null
+        val exactCopy = !isSubRectOrOffset && draw.isAxisAligned && draw.scaleX == 1.0 && draw.scaleY == 1.0 &&
+            draw.left == kotlin.math.floor(draw.left) && draw.top == kotlin.math.floor(draw.top)
+        if (isSubRectOrOffset || !draw.isAxisAligned || (draw.linearFilter && !exactCopy)) {
+            if (!draw.linearFilter) return false
+            val m0 = draw.m0; val m1 = draw.m1; val m3 = draw.m3; val m4 = draw.m4; val m6 = draw.m6; val m7 = draw.m7
+            val det = m0 * m4 - m1 * m3
+            if (abs(det) <= 1e-9) return true
+            val invDet = 1.0 / det
+            val rxD = draw.rectX.toDouble()
+            val ryD = draw.rectY.toDouble()
+            val originVgX = m6 + m0 * rxD + m3 * ryD
+            val originVgY = m7 + m1 * rxD + m4 * ryD
+            val w = draw.width.toDouble()
+            val h = draw.height.toDouble()
+            val ch = draw.canvasHeight.toDouble()
+            val c0x = originVgX; val c0y = ch - originVgY
+            val c1x = originVgX + m0 * w; val c1y = ch - (originVgY + m1 * w)
+            val c2x = originVgX + m0 * w + m3 * h; val c2y = ch - (originVgY + m1 * w + m4 * h)
+            val c3x = originVgX + m3 * h; val c3y = ch - (originVgY + m4 * h)
+            val minSx = minOf(minOf(c0x, c1x), minOf(c2x, c3x))
+            val maxSx = maxOf(maxOf(c0x, c1x), maxOf(c2x, c3x))
+            val minSy = minOf(minOf(c0y, c1y), minOf(c2y, c3y))
+            val maxSy = maxOf(maxOf(c0y, c1y), maxOf(c2y, c3y))
+            val rowStart = maxOf(ceil(minSy - 0.5).toInt(), draw.scissor.clipTop)
+            val rowEnd = minOf(ceil(maxSy - 0.5).toInt(), draw.scissor.clipBottom)
+            val colStart = maxOf(ceil(minSx - 0.5).toInt(), draw.scissor.clipLeft)
+            val colEnd = minOf(ceil(maxSx - 0.5).toInt(), draw.scissor.clipRight)
+            if (rowStart >= rowEnd || colStart >= colEnd) return true
+            val texW = draw.texWidth
+            val texH = draw.texHeight
+            val sx0 = colStart + 0.5
+            val sy0 = rowStart + 0.5
+            val customUv = draw.customUv
+            val u0: Double; val v0: Double; val duDx: Double; val dvDx: Double; val duDy: Double; val dvDy: Double
+            if (customUv != null) {
+                val tw = texW.toDouble(); val th = texH.toDouble()
+                val yVg0 = ch - sy0
+                duDx = tw * customUv[0]; dvDx = th * customUv[3]
+                duDy = -tw * customUv[1]; dvDy = -th * customUv[4]
+                u0 = tw * (customUv[0] * sx0 + customUv[1] * yVg0 + customUv[2])
+                v0 = th * (customUv[3] * sx0 + customUv[4] * yVg0 + customUv[5])
+            } else {
+                val startDx = sx0 - originVgX
+                val startDy = ch - sy0 - originVgY
+                duDx = m4 * invDet; dvDx = -m1 * invDet
+                duDy = m3 / det; dvDy = -m0 / det
+                u0 = (m4 * startDx - m3 * startDy) / det
+                v0 = (-m1 * startDx + m0 * startDy) / det
+            }
+            if (texW <= 0 || texH <= 0 || pitchTiles <= 0 || canvasWidth <= 0) return true
+            return NativeRenderBridge.blitFilteredMortonDirect(
+                texture, frame, canvasWidth, texW, texH, pitchTiles,
+                rowStart, rowEnd, colStart, colEnd,
+                u0, v0, duDx, dvDx, duDy, dvDy,
+            )
+        }
+        val rowStart = maxOf(edge(draw.top), draw.scissor.clipTop)
+        val rowEnd = minOf(edge(draw.top + draw.scaleY * draw.height), draw.scissor.clipBottom)
+        val colStart = maxOf(edge(draw.left), draw.scissor.clipLeft)
+        val colEnd = minOf(edge(draw.left + draw.scaleX * draw.width), draw.scissor.clipRight)
+        if (rowStart >= rowEnd || colStart >= colEnd) return true
+        return NativeRenderBridge.blitMortonQuadDirect(
+            texture = texture,
+            frame = frame,
+            canvasWidth = canvasWidth,
+            texWidth = draw.width,
+            texHeight = draw.height,
+            pitchTiles = pitchTiles,
+            rowStart = rowStart,
+            rowEnd = rowEnd,
+            colStart = colStart,
+            colEnd = colEnd,
+            left = draw.left,
+            top = draw.top,
+            scaleX = draw.scaleX,
+            scaleY = draw.scaleY,
+        )
+    }
+
     private fun paint(draw: Draw, texture: ByteArray, frame: ByteArray, canvasWidth: Int = WIDTH) {
         fun edge(position: Double) = ceil(position - 0.5).toInt()
         val pitchTiles = draw.pitch / 8
@@ -715,12 +813,21 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         val (geometryDescriptor,materialDescriptor) = descriptors(first,second,successor)
         val (geometryAddress,geometryBytes) = geometryDescriptor
         val (materialAddress,materialBytes) = materialDescriptor
-        val geometry = read(memory,geometryAddress,geometryBytes)
-        val bindings = read(memory,materialAddress,materialBytes)
+        val geometry: ByteArray
+        val bindings: ByteArray
+        if (skipAuditDigests) {
+            geometry = if (geometryScratch.size >= geometryBytes) geometryScratch else ByteArray(geometryBytes).also { geometryScratch = it }
+            readInto(memory, geometryAddress, geometry, geometryBytes)
+            bindings = if (bindingsScratch.size >= materialBytes) bindingsScratch else ByteArray(materialBytes).also { bindingsScratch = it }
+            readInto(memory, materialAddress, bindings, materialBytes)
+        } else {
+            geometry = read(memory,geometryAddress,geometryBytes)
+            bindings = read(memory,materialAddress,materialBytes)
+        }
         val datePage = first["countWord"] == 1724L
         val maxGroups = if (extended) 16384 else 128
-        val vertices = groups(geometry,0x85f004,extended || datePage || first["countWord"] == 1578L,maxGroups)
-        val materials = groups(bindings,0xa6f004,extended,maxGroups = maxGroups)
+        val vertices = groups(geometry,0x85f004,extended || datePage || first["countWord"] == 1578L,maxGroups,geometryBytes)
+        val materials = groups(bindings,0xa6f004,extended,maxGroups = maxGroups,length = materialBytes)
         var effWidth = canvasWidth
         var effHeight = canvasHeight
         if (extended && effWidth == WIDTH && effHeight == HEIGHT) {
@@ -858,30 +965,61 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         }
         val frameBytes = effWidth * effHeight * 4
         memory.check(target,frameBytes.toLong(),true)
-        val frame = frameScratch?.takeIf { it.size >= frameBytes } ?: ByteArray(frameBytes).also { frameScratch = it }
-        readInto(memory,target,frame,frameBytes)
-        val before = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(frame, frameBytes)
-        for (id in vertices.keys) {
-            solids[id]?.paint(frame)
-            draws[id]?.let { draw ->
-                val texBytes = draw.pitch * draw.rows * 4
-                val tex = if (textureScratch.size >= texBytes) textureScratch else ByteArray(texBytes).also { textureScratch = it }
-                readInto(memory,draw.texture,tex,texBytes)
-                paint(draw,tex,frame,effWidth)
+        val directPort = memory as? DirectGuestRamPort
+        val directDst = directPort?.sliceDirect(target, frameBytes.toLong(), write = true)
+        val before: String
+        val afterSha: String
+        if (skipAuditDigests && solids.isEmpty() && draws.isEmpty()) {
+            before = FAST_CONTINUOUS_SHA256
+            afterSha = FAST_CONTINUOUS_SHA256
+        } else if (skipAuditDigests && directDst != null && NativeRenderBridge.isAvailable &&
+            solids.values.all { it.canPaintDirect() } && draws.values.all { canPaintDrawDirect(it) }
+        ) {
+            before = FAST_CONTINUOUS_SHA256
+            for (id in vertices.keys) {
+                solids[id]?.let { shape ->
+                    check(shape.paintDirect(directDst)) { "Direct shape paint failed for ${shape.javaClass.simpleName}" }
+                }
+                draws[id]?.let { draw ->
+                    val texBytes = draw.pitch * draw.rows * 4
+                    val directTex = directPort.sliceDirect(draw.texture, texBytes.toLong(), write = false)
+                    val texSeg = if (directTex != null) {
+                        directTex
+                    } else {
+                        val tex = if (textureScratch.size >= texBytes) textureScratch else ByteArray(texBytes).also { textureScratch = it }
+                        readInto(memory, draw.texture, tex, texBytes)
+                        MemorySegment.ofArray(tex)
+                    }
+                    check(paintDrawDirect(draw, texSeg, directDst, effWidth)) { "Direct draw paint failed" }
+                }
             }
-        }
-        val directDst = (memory as? DirectGuestRamPort)?.sliceDirect(target, frameBytes.toLong(), write = true)
-        if (directDst != null) {
-            MemorySegment.copy(frame, 0, directDst, ValueLayout.JAVA_BYTE, 0L, frameBytes)
-            memory.notifyDirectWrite(target, frameBytes.toLong())
+            directPort.notifyDirectWrite(target, frameBytes.toLong())
+            afterSha = FAST_CONTINUOUS_SHA256
         } else {
-            val buffer = ByteBuffer.wrap(frame, 0, frameBytes).asReadOnlyBuffer()
-            memory.write(target,buffer)
-            check(!buffer.hasRemaining()) { "Command framebuffer write incomplete" }
+            val frame = frameScratch?.takeIf { it.size >= frameBytes } ?: ByteArray(frameBytes).also { frameScratch = it }
+            readInto(memory,target,frame,frameBytes)
+            before = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(frame, frameBytes)
+            for (id in vertices.keys) {
+                solids[id]?.paint(frame)
+                draws[id]?.let { draw ->
+                    val texBytes = draw.pitch * draw.rows * 4
+                    val tex = if (textureScratch.size >= texBytes) textureScratch else ByteArray(texBytes).also { textureScratch = it }
+                    readInto(memory,draw.texture,tex,texBytes)
+                    paint(draw,tex,frame,effWidth)
+                }
+            }
+            if (directDst != null) {
+                MemorySegment.copy(frame, 0, directDst, ValueLayout.JAVA_BYTE, 0L, frameBytes)
+                directPort.notifyDirectWrite(target, frameBytes.toLong())
+            } else {
+                val buffer = ByteBuffer.wrap(frame, 0, frameBytes).asReadOnlyBuffer()
+                memory.write(target,buffer)
+                check(!buffer.hasRemaining()) { "Command framebuffer write incomplete" }
+            }
+            afterSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(frame, frameBytes)
         }
-        val afterSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(frame, frameBytes)
-        val geomSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(geometry)
-        val matSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(bindings)
+        val geomSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(geometry, geometryBytes)
+        val matSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(bindings, materialBytes)
         return mapOf("target" to target, "sequences" to draws.keys.map { it.toUInt().toLong() },
             "geometryGroups" to vertices.size, "materialGroups" to materials.size, "beforeSha256" to before,
             "sha256" to afterSha, "geometrySha256" to geomSha, "materialSha256" to matSha,

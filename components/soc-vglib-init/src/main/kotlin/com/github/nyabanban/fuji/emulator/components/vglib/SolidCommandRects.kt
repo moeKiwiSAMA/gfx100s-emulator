@@ -1,6 +1,7 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
 import com.github.nyabanban.fuji.emulator.components.vglib.GraphicsCommandExecution.Packet
+import java.lang.foreign.MemorySegment
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -16,6 +17,7 @@ internal object SolidCommandRects {
     private const val HEIGHT = 768
     private const val CUBIC_TOLERANCE = 0.25
     private const val MAX_CUBIC_DEPTH = 8
+    private val RECT_PATH = byteArrayOf(2, 4, 4, 4, 0)
     private val geometry = listOf(0x5ef00e,0x63f004,0x40f004,0x40f004,0x41f046,0x4f004,0x5f004,
         0x2f004,0x3f004,0x653004,0x66f004,0x80f026,0x6f004)
     private val material = listOf(0x1a61004,0x1a11004,0x1b01004,0x1b31004,0x1aa1004,0x1841004,0x1842004,
@@ -77,6 +79,8 @@ internal object SolidCommandRects {
 
     internal interface Shape {
         fun paint(frame: ByteArray)
+        fun canPaintDirect(): Boolean = false
+        fun paintDirect(frame: MemorySegment): Boolean = false
     }
 
     internal data class StreamState(
@@ -120,6 +124,16 @@ internal object SolidCommandRects {
         val srcOver: Boolean = true,
         val canvasWidth: Int = WIDTH,
     ) : Shape {
+        override fun canPaintDirect(): Boolean =
+            (srcOver && ((color ushr 24) and 255) == 0) || left >= right || top >= bottom || NativeRenderBridge.isAvailable
+
+        override fun paintDirect(frame: MemorySegment): Boolean {
+            val alpha = (color ushr 24) and 255
+            if (srcOver && alpha == 0) return true
+            if (left >= right || top >= bottom) return true
+            return NativeRenderBridge.fillRectRgbaDirect(frame, canvasWidth, left, top, right, bottom, color, srcOver)
+        }
+
         override fun paint(frame: ByteArray) {
             val alpha = (color ushr 24) and 255
             if (srcOver && alpha == 0) return
@@ -146,6 +160,27 @@ internal object SolidCommandRects {
         val canvasWidth: Int = WIDTH,
         val canvasHeight: Int = HEIGHT,
     ) : Shape {
+        override fun canPaintDirect(): Boolean =
+            left >= right || top >= bottom || rampLut.isEmpty() || NativeRenderBridge.hasLinearGradientRect
+
+        override fun paintDirect(frame: MemorySegment): Boolean {
+            if (left >= right || top >= bottom || rampLut.isEmpty()) return true
+            return NativeRenderBridge.fillLinearGradientRectRgbaDirect(
+                frame = frame,
+                canvasWidth = canvasWidth,
+                canvasHeight = canvasHeight,
+                left = left,
+                top = top,
+                right = right,
+                bottom = bottom,
+                m3 = m3,
+                m4 = m4,
+                m5 = m5,
+                rampLut = rampLut,
+                srcOver = srcOver,
+            )
+        }
+
         override fun paint(frame: ByteArray) {
             paint(frame, allowNative = true)
         }
@@ -285,7 +320,69 @@ internal object SolidCommandRects {
         private val scissor: Scissor = FULL_SCISSOR,
         private val canvasWidth: Int = WIDTH,
     ) : Shape {
+        override fun canPaintDirect(): Boolean = NativeRenderBridge.isAvailable
+
+        private fun paintNativeSegment(frame: MemorySegment): Boolean {
+            if (scissor.clipLeft >= scissor.clipRight || scissor.clipTop >= scissor.clipBottom) return true
+            val alpha = (color ushr 24) and 255
+            if (srcOver && alpha == 0) return true
+            var minX = Double.POSITIVE_INFINITY
+            var maxX = Double.NEGATIVE_INFINITY
+            var minY = Double.POSITIVE_INFINITY
+            var maxY = Double.NEGATIVE_INFINITY
+            var totalEdges = 0
+            for (subpath in subpaths) {
+                val pts = subpath.points
+                val sz = pts.size
+                for (i in 0 until sz) {
+                    val pt = pts[i]
+                    if (pt.x < minX) minX = pt.x
+                    if (pt.x > maxX) maxX = pt.x
+                    if (pt.y < minY) minY = pt.y
+                    if (pt.y > maxY) maxY = pt.y
+                }
+                if (sz >= 2) {
+                    totalEdges += sz - 1
+                    if (pts[sz - 1] != pts[0]) totalEdges++
+                }
+            }
+            if (!minX.isFinite() || minX >= scissor.clipRight || maxX < scissor.clipLeft || minY >= scissor.clipBottom || maxY < scissor.clipTop) return true
+            val top = ceil(minY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
+            val bottom = ceil(maxY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
+            if (top >= bottom || totalEdges <= 0) return true
+            val ex0 = DoubleArray(totalEdges)
+            val ey0 = DoubleArray(totalEdges)
+            val ex1 = DoubleArray(totalEdges)
+            val ey1 = DoubleArray(totalEdges)
+            var n = 0
+            for (subpath in subpaths) {
+                val pts = subpath.points
+                if (pts.size < 2) continue
+                for (i in 0 until pts.size - 1) {
+                    val p0 = pts[i]
+                    val p1 = pts[i + 1]
+                    if (p0.y != p1.y) {
+                        ex0[n] = p0.x; ey0[n] = p0.y; ex1[n] = p1.x; ey1[n] = p1.y; n++
+                    }
+                }
+                val last = pts[pts.size - 1]
+                val first = pts[0]
+                if (last != first && last.y != first.y) {
+                    ex0[n] = last.x; ey0[n] = last.y; ex1[n] = first.x; ey1[n] = first.y; n++
+                }
+            }
+            return n == 0 || NativeRenderBridge.fillPolygonRgbaDirect(
+                frame, canvasWidth, ex0, ey0, ex1, ey1, n,
+                top, bottom, scissor.clipLeft, scissor.clipRight, color, srcOver,
+            )
+        }
+
+        override fun paintDirect(frame: MemorySegment): Boolean = paintNativeSegment(frame)
+
         override fun paint(frame: ByteArray) {
+            if (NativeRenderBridge.isAvailable && paintNativeSegment(MemorySegment.ofArray(frame))) {
+                return
+            }
             if (scissor.clipLeft >= scissor.clipRight || scissor.clipTop >= scissor.clipBottom) return
             val alpha = (color ushr 24) and 255
             if (srcOver && alpha == 0) return
@@ -305,46 +402,6 @@ internal object SolidCommandRects {
             val top = ceil(minY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
             val bottom = ceil(maxY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
             if (top >= bottom) return
-            if (NativeRenderBridge.isAvailable) {
-                var totalEdges = 0
-                for (subpath in subpaths) {
-                    val sz = subpath.points.size
-                    if (sz >= 2) {
-                        totalEdges += sz - 1
-                        if (subpath.points[sz - 1] != subpath.points[0]) totalEdges++
-                    }
-                }
-                if (totalEdges > 0) {
-                    val ex0 = DoubleArray(totalEdges)
-                    val ey0 = DoubleArray(totalEdges)
-                    val ex1 = DoubleArray(totalEdges)
-                    val ey1 = DoubleArray(totalEdges)
-                    var n = 0
-                    for (subpath in subpaths) {
-                        val pts = subpath.points
-                        if (pts.size < 2) continue
-                        for (i in 0 until pts.size - 1) {
-                            val p0 = pts[i]
-                            val p1 = pts[i + 1]
-                            if (p0.y != p1.y) {
-                                ex0[n] = p0.x; ey0[n] = p0.y; ex1[n] = p1.x; ey1[n] = p1.y; n++
-                            }
-                        }
-                        val last = pts[pts.size - 1]
-                        val first = pts[0]
-                        if (last != first && last.y != first.y) {
-                            ex0[n] = last.x; ey0[n] = last.y; ex1[n] = first.x; ey1[n] = first.y; n++
-                        }
-                    }
-                    if (n == 0 || NativeRenderBridge.fillPolygonRgba(
-                            frame, canvasWidth, ex0, ey0, ex1, ey1, n,
-                            top, bottom, scissor.clipLeft, scissor.clipRight, color, srcOver,
-                        )
-                    ) {
-                        return
-                    }
-                }
-            }
             val xs = ArrayList<Double>()
             for (row in top until bottom) {
                 val yc = row + 0.5
@@ -393,7 +450,80 @@ internal object SolidCommandRects {
         private val scissor: Scissor = FULL_SCISSOR,
         private val canvasWidth: Int = WIDTH,
     ) : Shape {
+        override fun canPaintDirect(): Boolean = NativeRenderBridge.hasStrokePath
+
+        private fun paintNativeSegment(frame: MemorySegment): Boolean {
+            if (scissor.clipLeft >= scissor.clipRight || scissor.clipTop >= scissor.clipBottom) return true
+            val alpha = (color ushr 24) and 255
+            if (srcOver && alpha == 0) return true
+            var minX = Double.POSITIVE_INFINITY
+            var maxX = Double.NEGATIVE_INFINITY
+            var minY = Double.POSITIVE_INFINITY
+            var maxY = Double.NEGATIVE_INFINITY
+            var totalSegs = 0
+            for (subpath in subpaths) {
+                val pts = subpath.points
+                val sz = pts.size
+                if (sz == 0) continue
+                for (i in 0 until sz) {
+                    val pt = pts[i]
+                    if (pt.x < minX) minX = pt.x
+                    if (pt.x > maxX) maxX = pt.x
+                    if (pt.y < minY) minY = pt.y
+                    if (pt.y > maxY) maxY = pt.y
+                }
+                if (sz == 1) {
+                    totalSegs++
+                } else {
+                    totalSegs += sz - 1
+                    if (subpath.closed && pts[sz - 1] != pts[0]) totalSegs++
+                }
+            }
+            if (!minX.isFinite() || totalSegs == 0) return true
+            val left = floor(minX - rx - 0.5).toInt().coerceIn(scissor.clipLeft, scissor.clipRight)
+            val right = ceil(maxX + rx - 0.5).toInt().coerceIn(scissor.clipLeft, scissor.clipRight)
+            val top = floor(minY - ry - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
+            val bottom = ceil(maxY + ry - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
+            if (left >= right || top >= bottom) return true
+            val sx0 = DoubleArray(totalSegs)
+            val sy0 = DoubleArray(totalSegs)
+            val sx1 = DoubleArray(totalSegs)
+            val sy1 = DoubleArray(totalSegs)
+            var n = 0
+            for (subpath in subpaths) {
+                val pts = subpath.points
+                val sz = pts.size
+                if (sz == 0) continue
+                if (sz == 1) {
+                    val p = pts[0]
+                    sx0[n] = p.x; sy0[n] = p.y; sx1[n] = p.x; sy1[n] = p.y; n++
+                    continue
+                }
+                for (i in 0 until sz - 1) {
+                    val p0 = pts[i]; val p1 = pts[i + 1]
+                    sx0[n] = p0.x; sy0[n] = p0.y; sx1[n] = p1.x; sy1[n] = p1.y; n++
+                }
+                if (subpath.closed && pts[sz - 1] != pts[0]) {
+                    val last = pts[sz - 1]; val first = pts[0]
+                    sx0[n] = last.x; sy0[n] = last.y; sx1[n] = first.x; sy1[n] = first.y; n++
+                }
+            }
+            return NativeRenderBridge.strokePathRgbaDirect(
+                frame, canvasWidth, sx0, sy0, sx1, sy1, n,
+                rx, ry, left, top, right, bottom, color, srcOver,
+            )
+        }
+
+        override fun paintDirect(frame: MemorySegment): Boolean = paintNativeSegment(frame)
+
         override fun paint(frame: ByteArray) {
+            paint(frame, allowNative = true)
+        }
+
+        internal fun paint(frame: ByteArray, allowNative: Boolean) {
+            if (allowNative && NativeRenderBridge.hasStrokePath && paintNativeSegment(MemorySegment.ofArray(frame))) {
+                return
+            }
             if (scissor.clipLeft >= scissor.clipRight || scissor.clipTop >= scissor.clipBottom) return
             val alpha = (color ushr 24) and 255
             if (srcOver && alpha == 0) return
@@ -487,24 +617,37 @@ internal object SolidCommandRects {
     }
 
     private fun isAxisAlignedPositive(matrix: List<Double>): Boolean =
-        matrix.size == 9 && matrix.all { it.isFinite() } && listOf(1, 2, 3, 5).all { matrix[it] == 0.0 } &&
-            matrix[8] == 1.0 && matrix[0] > 0.0 && matrix[4] > 0.0
+        matrix.size == 9 &&
+            matrix[0] > 0.0 && matrix[0].isFinite() &&
+            matrix[1] == 0.0 && matrix[2] == 0.0 && matrix[3] == 0.0 &&
+            matrix[4] > 0.0 && matrix[4].isFinite() &&
+            matrix[5] == 0.0 &&
+            matrix[6].isFinite() && matrix[7].isFinite() &&
+            matrix[8] == 1.0
 
     /**
      * Accepts any finite, non-degenerate 2D OpenVG affine matrix (including 90°/180°/270°
      * portrait HUD rotation and arbitrary ±θ Electronic Level tilt, `BUG-V3-2-1`).
      */
     private fun validMatrix(matrix: List<Double>): Boolean {
-        if (matrix.size != 9 || !matrix.all { it.isFinite() }) return false
+        if (matrix.size != 9) return false
+        for (i in 0 until 9) {
+            if (!matrix[i].isFinite()) return false
+        }
         if (matrix[2] != 0.0 || matrix[5] != 0.0 || matrix[8] != 1.0) return false
         val det = matrix[0] * matrix[4] - matrix[1] * matrix[3]
         return abs(det) > 1e-9
     }
 
     private fun validLink(link: List<Int>, linked: List<Int>, canvasWidth: Int = WIDTH): Boolean {
+        if (link.size != 5 || linked.size != 6) return false
         val expectedWord = 0x0960_0000 or (canvasWidth shl 2)
-        return (link.drop(1) == listOf(0, 0x200, expectedWord, 0) || link.drop(1) == listOf(0, 0x200, 0x9601000, 0)) &&
-            linked.dropLast(1) == link && linked.last() in listOf(0x1040002, 0x1040102)
+        if (link[1] != 0 || link[2] != 0x200 || (link[3] != expectedWord && link[3] != 0x9601000) || link[4] != 0) return false
+        for (i in 0 until 5) {
+            if (linked[i] != link[i]) return false
+        }
+        val tail = linked[5]
+        return tail == 0x1040002 || tail == 0x1040102
     }
 
     private fun expectedCoordCount(path: ByteArray): Int? {
@@ -767,8 +910,8 @@ internal object SolidCommandRects {
         if (!extended) return decode(vertex, fragment, target, false, read)
 
         val (fragNoXform, colorTransform) = extractColorTransform(fragment)
-        val normVertex = if ((vertex.size == geometry.size + 1 || vertex.size == fullStrokeGeometry.size + 1) && vertex.first().header == 0x41f046) {
-            vertex.drop(1)
+        val normVertex = if ((vertex.size == geometry.size + 1 || vertex.size == fullStrokeGeometry.size + 1) && vertex[0].header == 0x41f046) {
+            vertex.subList(1, vertex.size)
         } else {
             vertex
         }
@@ -789,19 +932,26 @@ internal object SolidCommandRects {
         val isGradientMaterial = !isSolidMaterial && GraphicsCommandExecution.headersMatch(normFragment, gradientMaterial)
         if (GraphicsCommandExecution.headersMatch(normVertex, geometry) && (isSolidMaterial || isGradientMaterial)) {
             val expectedValues = if (isGradientMaterial) gradientValues else values
-            if (normFragment.any { packet -> expectedValues[packet.header]?.let { packet.data.single() != it } == true }) return null
-            if (normFragment[19].data.single() !in listOf(0, 1)) return null // 0x1151004
+            for (i in normFragment.indices) {
+                val packet = normFragment[i]
+                val expectedVal = expectedValues[packet.header]
+                if (expectedVal != null && packet.data.single() != expectedVal) return null
+            }
+            val w19 = normFragment[19].data.single()
+            if (w19 != 0 && w19 != 1) return null // 0x1151004
             val xformEnableWord = normFragment[21].data.single() // 0x1848004
             if (xformEnableWord != 0 && !(xformEnableWord == 0x01000000 && colorTransform != null)) return null
             val preBlendMode = normFragment[5].data.single()
             val blendMode = normFragment[22].data.single()
             // DMP OpenVG 0x01841004: bit 3 = blend_enable (8 = SRC_OVER, 0 = SRC/replace), bits[2:1] = vg_blend_mode, bit 0 = mask_en
-            if (preBlendMode !in listOf(0, 8) || blendMode !in listOf(0, 8)) return null
+            if ((preBlendMode != 0 && preBlendMode != 8) || (blendMode != 0 && blendMode != 8)) return null
             val scissor = parseScissor(normFragment[17].data, canvasWidth, canvasHeight)
             val viewportWord = ((canvasHeight shl 2) shl 16) or (canvasWidth shl 2)
-            val validViewport = setOf(0xc001000, viewportWord)
-            if (normVertex[0].data != listOf(0x3f800000, 0) ||
-                normVertex[2].data.single() !in validViewport || normVertex[3].data.single() !in validViewport ||
+            val v0 = normVertex[0].data
+            val v2 = normVertex[2].data.single()
+            val v3 = normVertex[3].data.single()
+            if (v0.size != 2 || v0[0] != 0x3f800000 || v0[1] != 0 ||
+                (v2 != 0xc001000 && v2 != viewportWord) || (v3 != 0xc001000 && v3 != viewportWord) ||
                 normVertex[9].data.single() != 0x2100 || normVertex[10].data.single() != 0x6004 ||
                 normVertex[12].data.single() != 1) return null
             val matLinkIdx = if (isGradientMaterial) 39 else 32
@@ -821,30 +971,41 @@ internal object SolidCommandRects {
             if (expectedCoordCount(path) != coordCount) return null
             val coordBytes = read(normVertex[5].data.single().toUInt().toLong(), coordCount * 4)
             var axisRectBounds: IntArray? = null
-            if (isAxisAlignedPositive(matrix) && path.contentEquals(byteArrayOf(2, 4, 4, 4, 0)) && coordCount == 8) {
+            if (isAxisAlignedPositive(matrix) && path.contentEquals(RECT_PATH) && coordCount == 8) {
                 val buffer = ByteBuffer.wrap(coordBytes).order(ByteOrder.LITTLE_ENDIAN)
-                val points = List(4) { buffer.float.toDouble() to buffer.float.toDouble() }
-                if (points.all { it.first.isFinite() && it.second.isFinite() } &&
-                    points.toSet().size == 4 && points.map { it.first }.distinct().size == 2 &&
-                    points.map { it.second }.distinct().size == 2 && points.indices.all { index ->
-                        val next = points[(index + 1) % 4]
-                        points[index].first == next.first || points[index].second == next.second
-                    }) {
-                    fun horizontal(value: Double) = ceil(matrix[6] + matrix[0] * value - 0.5).toInt()
-                        .coerceIn(scissor.clipLeft, scissor.clipRight)
-                    fun vertical(value: Double) = ceil(canvasHeight - matrix[7] - matrix[4] * value - 0.5).toInt()
-                        .coerceIn(scissor.clipTop, scissor.clipBottom)
-                    axisRectBounds = intArrayOf(
-                        horizontal(points.minOf { it.first }),
-                        vertical(points.maxOf { it.second }),
-                        horizontal(points.maxOf { it.first }),
-                        vertical(points.minOf { it.second }),
-                    )
+                val x0 = buffer.float.toDouble(); val y0 = buffer.float.toDouble()
+                val x1 = buffer.float.toDouble(); val y1 = buffer.float.toDouble()
+                val x2 = buffer.float.toDouble(); val y2 = buffer.float.toDouble()
+                val x3 = buffer.float.toDouble(); val y3 = buffer.float.toDouble()
+                if (x0.isFinite() && y0.isFinite() && x1.isFinite() && y1.isFinite() &&
+                    x2.isFinite() && y2.isFinite() && x3.isFinite() && y3.isFinite() &&
+                    (x0 == x1 || y0 == y1) && (x1 == x2 || y1 == y2) &&
+                    (x2 == x3 || y2 == y3) && (x3 == x0 || y3 == y0)
+                ) {
+                    val minX = minOf(minOf(x0, x1), minOf(x2, x3))
+                    val maxX = maxOf(maxOf(x0, x1), maxOf(x2, x3))
+                    val minY = minOf(minOf(y0, y1), minOf(y2, y3))
+                    val maxY = maxOf(maxOf(y0, y1), maxOf(y2, y3))
+                    if (minX < maxX && minY < maxY &&
+                        (x0 == minX || x0 == maxX) && (x1 == minX || x1 == maxX) &&
+                        (x2 == minX || x2 == maxX) && (x3 == minX || x3 == maxX) &&
+                        (y0 == minY || y0 == maxY) && (y1 == minY || y1 == maxY) &&
+                        (y2 == minY || y2 == maxY) && (y3 == minY || y3 == maxY) &&
+                        !(x0 == x1 && y0 == y1) && !(x0 == x2 && y0 == y2) && !(x0 == x3 && y0 == y3) &&
+                        !(x1 == x2 && y1 == y2) && !(x1 == x3 && y1 == y3) && !(x2 == x3 && y2 == y3)
+                    ) {
+                        val l = ceil(matrix[6] + matrix[0] * minX - 0.5).toInt().coerceIn(scissor.clipLeft, scissor.clipRight)
+                        val t = ceil(canvasHeight - matrix[7] - matrix[4] * maxY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
+                        val r = ceil(matrix[6] + matrix[0] * maxX - 0.5).toInt().coerceIn(scissor.clipLeft, scissor.clipRight)
+                        val b = ceil(canvasHeight - matrix[7] - matrix[4] * minY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
+                        axisRectBounds = intArrayOf(l, t, r, b)
+                    }
                 }
             }
             if (isGradientMaterial) {
                 // Linear gradient: 0x1037046 (9x f24 inverse paint matrix), 0x168f016 == [0,0,0], 0x16bf004 == 0 + 0x16cf3fc (128-entry color ramp LUT)
-                if (normFragment[31].data != listOf(0, 0, 0)) return null
+                val g31 = normFragment[31].data
+                if (g31.size != 3 || g31[0] != 0 || g31[1] != 0 || g31[2] != 0) return null
                 if (normFragment[34].data.single() != 0) return null
                 val gradMatrix = normFragment[30].data.map { decodeFloat24(it) ?: return null }
                 if (gradMatrix.size != 9) return null
@@ -877,18 +1038,25 @@ internal object SolidCommandRects {
         // 15-packet fullStrokeGeometry (0x5ef00e..0x41f046 + 10 stroke packets) paired with full-state solid material
         // (with optional DMP OpenVG color transform 0x180f01e when 0x1848004 == 0x01000000).
         if (GraphicsCommandExecution.headersMatch(normVertex, fullStrokeGeometry) && isSolidMaterial) {
-            if (normFragment.any { packet -> values[packet.header]?.let { packet.data.single() != it } == true }) return null
-            if (normFragment[19].data.single() !in listOf(0, 1)) return null // 0x1151004
+            for (i in normFragment.indices) {
+                val packet = normFragment[i]
+                val expectedVal = values[packet.header]
+                if (expectedVal != null && packet.data.single() != expectedVal) return null
+            }
+            val w19 = normFragment[19].data.single()
+            if (w19 != 0 && w19 != 1) return null // 0x1151004
             val xformEnableWord = normFragment[21].data.single() // 0x1848004
             if (xformEnableWord != 0 && !(xformEnableWord == 0x01000000 && colorTransform != null)) return null
             val preBlendMode = normFragment[5].data.single()
             val blendMode = normFragment[22].data.single()
-            if (preBlendMode !in listOf(0, 8) || blendMode !in listOf(0, 8)) return null
+            if ((preBlendMode != 0 && preBlendMode != 8) || (blendMode != 0 && blendMode != 8)) return null
             val scissor = parseScissor(normFragment[17].data, canvasWidth, canvasHeight)
             val viewportWord = ((canvasHeight shl 2) shl 16) or (canvasWidth shl 2)
-            val validViewport = setOf(0xc001000, viewportWord)
-            if (normVertex[0].data != listOf(0x3f800000, 0) ||
-                normVertex[2].data.single() !in validViewport || normVertex[3].data.single() !in validViewport) return null
+            val v0 = normVertex[0].data
+            val v2 = normVertex[2].data.single()
+            val v3 = normVertex[3].data.single()
+            if (v0.size != 2 || v0[0] != 0x3f800000 || v0[1] != 0 ||
+                (v2 != 0xc001000 && v2 != viewportWord) || (v3 != 0xc001000 && v3 != viewportWord)) return null
             val shapeTarget = normFragment[9].data.single().toUInt().toLong()
             require(shapeTarget == target) {
                 "Full-state stroke target 0x${shapeTarget.toString(16)} != configured target 0x${target.toString(16)}"
@@ -921,11 +1089,15 @@ internal object SolidCommandRects {
         }
 
         if (GraphicsCommandExecution.headersMatch(vertex, strokeGeometry) && GraphicsCommandExecution.headersMatch(fragNoXform, strokeMaterial)) {
-            if (fragNoXform.any { packet -> strokeMaterialValues[packet.header]?.let { packet.data.single() != it } == true }) return null
+            for (i in fragNoXform.indices) {
+                val packet = fragNoXform[i]
+                val expectedVal = strokeMaterialValues[packet.header]
+                if (expectedVal != null && packet.data.single() != expectedVal) return null
+            }
             val xformEnableWord = fragNoXform[2].data.single() // 0x1848004
             if (xformEnableWord != 0 && !(xformEnableWord == 0x01000000 && colorTransform != null)) return null
             val blendMode = fragNoXform[3].data.single()
-            if (blendMode !in listOf(0, 8)) return null
+            if (blendMode != 0 && blendMode != 8) return null
             // 0x654004 encodes stroke cap (bits 17:16) and join (bits 21:20) styles (e.g., 0x110000, 0x010000, 0x020000).
             val capJoin = vertex[5].data.single()
             if ((capJoin and 0x00330000.inv()) != 0 || vertex[6].data.single() != 0x2000 ||

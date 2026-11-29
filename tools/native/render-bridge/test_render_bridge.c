@@ -688,6 +688,99 @@ static int test_composite_planes_yyuv422(void) {
     return 0;
 }
 
+static int test_stroke_path_rgba(void) {
+    const int32_t w = 64, h = 48;
+    const size_t nbytes = (size_t)(w * h * 4);
+    uint8_t* got = (uint8_t*)malloc(nbytes);
+    uint8_t* ref = (uint8_t*)malloc(nbytes);
+    const double x0[5] = { 5.0, 55.0, 55.0,  5.0, 22.0 };
+    const double y0[5] = { 6.0,  6.0, 40.0, 40.0, 22.0 };
+    const double x1[5] = { 55.0, 55.0,  5.0,  5.0, 22.0 };
+    const double y1[5] = {  6.0, 40.0, 40.0,  6.0, 22.0 };
+    const uint32_t colors[3] = { 0xff11cc88u, 0x8022aaeeu, 0x8022aaeeu };
+    const int32_t src_overs[3] = { 1, 1, 0 };
+    for (int tc = 0; tc < 3; ++tc) {
+        for (size_t i = 0; i < nbytes; ++i) {
+            uint8_t v = (uint8_t)((i * 37u + (unsigned)tc * 53u) & 0xffu);
+            got[i] = v;
+            ref[i] = v;
+        }
+        const double rx = 2.5, ry = 1.75;
+        const int32_t cl = 3, ct = 4, cr = 60, cb = 44;
+        fuji_render_stroke_path_rgba(got, w, x0, y0, x1, y1, 5, rx, ry, cl, ct, cr, cb, colors[tc], src_overs[tc]);
+
+        /* Reference matching SolidCommandRects.StrokePath.paint exactly */
+        uint8_t* cov = (uint8_t*)calloc((size_t)(w * h), 1);
+        const double inv_rx = 1.0 / rx, inv_ry = 1.0 / ry;
+        double min_x = x0[0], max_x = x0[0], min_y = y0[0], max_y = y0[0];
+        for (int s = 0; s < 5; ++s) {
+            if (x0[s] < min_x) min_x = x0[s];
+            if (x0[s] > max_x) max_x = x0[s];
+            if (x1[s] < min_x) min_x = x1[s];
+            if (x1[s] > max_x) max_x = x1[s];
+            if (y0[s] < min_y) min_y = y0[s];
+            if (y0[s] > max_y) max_y = y0[s];
+            if (y1[s] < min_y) min_y = y1[s];
+            if (y1[s] > max_y) max_y = y1[s];
+        }
+        int32_t bl = (int32_t)floor(min_x - rx - 0.5); if (bl < cl) bl = cl; if (bl > cr) bl = cr;
+        int32_t br = (int32_t)ceil(max_x + rx - 0.5);  if (br < cl) br = cl; if (br > cr) br = cr;
+        int32_t bt = (int32_t)floor(min_y - ry - 0.5); if (bt < ct) bt = ct; if (bt > cb) bt = cb;
+        int32_t bb = (int32_t)ceil(max_y + ry - 0.5);  if (bb < ct) bb = ct; if (bb > cb) bb = cb;
+        for (int s = 0; s < 5; ++s) {
+            double lox = x0[s] < x1[s] ? x0[s] : x1[s];
+            double hix = x0[s] > x1[s] ? x0[s] : x1[s];
+            double loy = y0[s] < y1[s] ? y0[s] : y1[s];
+            double hiy = y0[s] > y1[s] ? y0[s] : y1[s];
+            int32_t sl = (int32_t)floor(lox - rx - 0.5); if (sl < bl) sl = bl; if (sl > br) sl = br;
+            int32_t sr = (int32_t)ceil(hix + rx - 0.5);  if (sr < bl) sr = bl; if (sr > br) sr = br;
+            int32_t st = (int32_t)floor(loy - ry - 0.5); if (st < bt) st = bt; if (st > bb) st = bb;
+            int32_t sb = (int32_t)ceil(hiy + ry - 0.5);  if (sb < bt) sb = bt; if (sb > bb) sb = bb;
+            const double ax = x0[s] * inv_rx, ay = y0[s] * inv_ry;
+            const double bx = x1[s] * inv_rx, by = y1[s] * inv_ry;
+            const double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+            for (int r = st; r < sb; ++r) {
+                for (int c = sl; c < sr; ++c) {
+                    if (cov[r * w + c]) continue;
+                    const double px = (c + 0.5) * inv_rx, py = (r + 0.5) * inv_ry;
+                    double t = (len2 <= 1e-18) ? 0.0 : ((px - ax) * dx + (py - ay) * dy) / len2;
+                    if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+                    const double qx = ax + t * dx - px, qy = ay + t * dy - py;
+                    if (qx * qx + qy * qy <= 1.0) cov[r * w + c] = 1;
+                }
+            }
+        }
+        const uint32_t alpha = (colors[tc] >> 24) & 0xffu;
+        const uint32_t blue = (colors[tc] >> 16) & 0xffu;
+        const uint32_t green = (colors[tc] >> 8) & 0xffu;
+        const uint32_t red = colors[tc] & 0xffu;
+        for (int r = ct; r < cb; ++r) {
+            for (int c = cl; c < cr; ++c) {
+                if (!cov[r * w + c]) continue;
+                uint8_t* d = ref + (size_t)(r * w + c) * 4u;
+                if (!src_overs[tc] || alpha == 255u) {
+                    d[0] = (uint8_t)alpha; d[1] = (uint8_t)blue; d[2] = (uint8_t)green; d[3] = (uint8_t)red;
+                } else {
+                    uint32_t oa = d[0];
+                    uint32_t covg = alpha * 255u + oa * (255u - alpha);
+                    d[0] = (uint8_t)ref_div255_rounded(covg);
+                    d[1] = (uint8_t)((blue * alpha * 255u + d[1] * oa * (255u - alpha) + covg / 2u) / covg);
+                    d[2] = (uint8_t)((green * alpha * 255u + d[2] * oa * (255u - alpha) + covg / 2u) / covg);
+                    d[3] = (uint8_t)((red * alpha * 255u + d[3] * oa * (255u - alpha) + covg / 2u) / covg);
+                }
+            }
+        }
+        free(cov);
+        if (memcmp(got, ref, nbytes) != 0) {
+            fprintf(stderr, "FAIL test_stroke_path_rgba tc=%d\n", tc);
+            free(got); free(ref);
+            return 1;
+        }
+    }
+    free(got); free(ref);
+    return 0;
+}
+
 int main(void) {
     printf("[test_render_bridge] abi=%d simd=%d backend=%s\n",
            fuji_render_abi_version(), fuji_render_simd_level(), fuji_render_backend_name());
@@ -703,6 +796,7 @@ int main(void) {
     if (test_composite_planes_yyuv422() != 0) return 1;
     if (test_isp_bayer_to_yuv_peaking_v2() != 0) return 1;
     if (test_isp_bayer_border_cfa_parity() != 0) return 1;
+    if (test_stroke_path_rgba() != 0) return 1;
     printf("[test_render_bridge] ALL PASS\n");
     return 0;
 }

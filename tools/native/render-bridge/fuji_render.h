@@ -165,6 +165,32 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
 );
 
 /**
+ * Rasterizes an OpenVG stroked path defined by seg_count capsule segments
+ * (seg_x0[i], seg_y0[i]) -> (seg_x1[i], seg_y1[i]) with elliptical half-widths (rx, ry)
+ * clipped to [clip_left, clip_right) x [clip_top, clip_bottom) in an RGBA8888 framebuffer
+ * (byte layout [alpha, blue, green, red]).
+ * Bit-identical to SolidCommandRects.StrokePath.paint (zero allocation for opaque strokes,
+ * compact 1-bit coverage bitset for translucent src-over strokes).
+ */
+FUJI_RENDER_EXPORT void fuji_render_stroke_path_rgba(
+    uint8_t* frame,
+    int32_t canvas_width,
+    const double* seg_x0,
+    const double* seg_y0,
+    const double* seg_x1,
+    const double* seg_y1,
+    int32_t seg_count,
+    double rx,
+    double ry,
+    int32_t clip_left,
+    int32_t clip_top,
+    int32_t clip_right,
+    int32_t clip_bottom,
+    uint32_t color_aabbggrr,
+    int32_t src_over
+);
+
+/**
  * Converts ARGB8888 straight-alpha pixels to premultiplied INT_ARGB_PRE directly into dst_pre
  * (which may alias src_argb for in-place conversion).
  * Fast-streams opaque blocks without extra passes.

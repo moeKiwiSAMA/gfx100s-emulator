@@ -4002,3 +4002,186 @@ FUJI_RENDER_EXPORT int32_t fuji_render_isp_bayer_to_yuv_peaking(
     if (y_ring_buf != stack_y_ring) free(y_ring_buf);
     return stamped_pixels;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Kernel 6c: fuji_render_stroke_path_rgba (Exact StrokePath.paint)          */
+/* ------------------------------------------------------------------------- */
+
+FUJI_RENDER_EXPORT void fuji_render_stroke_path_rgba(
+    uint8_t* frame,
+    int32_t canvas_width,
+    const double* seg_x0,
+    const double* seg_y0,
+    const double* seg_x1,
+    const double* seg_y1,
+    int32_t seg_count,
+    double rx,
+    double ry,
+    int32_t clip_left,
+    int32_t clip_top,
+    int32_t clip_right,
+    int32_t clip_bottom,
+    uint32_t color_aabbggrr,
+    int32_t src_over
+) {
+    if (frame == NULL || seg_x0 == NULL || seg_y0 == NULL || seg_x1 == NULL || seg_y1 == NULL) return;
+    if (seg_count <= 0 || canvas_width <= 0 || clip_left >= clip_right || clip_top >= clip_bottom) return;
+    if (!(rx > 0.0) || !(ry > 0.0)) return;
+    const uint32_t alpha = (color_aabbggrr >> 24) & 0xffu;
+    if (src_over && alpha == 0u) return;
+
+    const uint32_t blue  = (color_aabbggrr >> 16) & 0xffu;
+    const uint32_t green = (color_aabbggrr >> 8) & 0xffu;
+    const uint32_t red   = color_aabbggrr & 0xffu;
+    const uint32_t packed_le = alpha | (blue << 8) | (green << 16) | (red << 24);
+    const int opaque_write = (!src_over || alpha == 255u);
+    const uint32_t inv_alpha = 255u - alpha;
+    const uint32_t alpha_weight = alpha * 255u;
+    const uint32_t blue_w  = blue * alpha_weight;
+    const uint32_t green_w = green * alpha_weight;
+    const uint32_t red_w   = red * alpha_weight;
+    const size_t row_stride = (size_t)canvas_width << 2;
+
+    double min_x = seg_x0[0], max_x = seg_x0[0];
+    double min_y = seg_y0[0], max_y = seg_y0[0];
+    for (int32_t i = 0; i < seg_count; ++i) {
+        const double x0 = seg_x0[i], y0 = seg_y0[i], x1 = seg_x1[i], y1 = seg_y1[i];
+        if (x0 < min_x) min_x = x0;
+        if (x0 > max_x) max_x = x0;
+        if (x1 < min_x) min_x = x1;
+        if (x1 > max_x) max_x = x1;
+        if (y0 < min_y) min_y = y0;
+        if (y0 > max_y) max_y = y0;
+        if (y1 < min_y) min_y = y1;
+        if (y1 > max_y) max_y = y1;
+    }
+    int32_t left = (int32_t)floor(min_x - rx - 0.5);
+    int32_t right = (int32_t)ceil(max_x + rx - 0.5);
+    int32_t top = (int32_t)floor(min_y - ry - 0.5);
+    int32_t bottom = (int32_t)ceil(max_y + ry - 0.5);
+    if (left < clip_left) left = clip_left;
+    if (left > clip_right) left = clip_right;
+    if (right < clip_left) right = clip_left;
+    if (right > clip_right) right = clip_right;
+    if (top < clip_top) top = clip_top;
+    if (top > clip_bottom) top = clip_bottom;
+    if (bottom < clip_top) bottom = clip_top;
+    if (bottom > clip_bottom) bottom = clip_bottom;
+    if (left >= right || top >= bottom) return;
+
+    const int32_t box_w = right - left;
+    const int32_t box_h = bottom - top;
+    const double inv_rx = 1.0 / rx;
+    const double inv_ry = 1.0 / ry;
+
+    uint64_t stack_bits[2048]; /* 16 KiB = up to 131,072 pixels on stack, zero malloc */
+    uint64_t* bits = NULL;
+    if (!opaque_write) {
+        const size_t total_px = (size_t)box_w * (size_t)box_h;
+        const size_t nwords = (total_px + 63u) >> 6;
+        if (nwords <= 2048u) {
+            bits = stack_bits;
+            memset(bits, 0, nwords * sizeof(uint64_t));
+        } else {
+            bits = (uint64_t*)calloc(nwords, sizeof(uint64_t));
+            if (bits == NULL) return;
+        }
+    }
+
+    for (int32_t s = 0; s < seg_count; ++s) {
+        const double x0 = seg_x0[s], y0 = seg_y0[s], x1 = seg_x1[s], y1 = seg_y1[s];
+        const double lo_x = x0 < x1 ? x0 : x1;
+        const double hi_x = x0 > x1 ? x0 : x1;
+        const double lo_y = y0 < y1 ? y0 : y1;
+        const double hi_y = y0 > y1 ? y0 : y1;
+        int32_t seg_l = (int32_t)floor(lo_x - rx - 0.5);
+        int32_t seg_r = (int32_t)ceil(hi_x + rx - 0.5);
+        int32_t seg_t = (int32_t)floor(lo_y - ry - 0.5);
+        int32_t seg_b = (int32_t)ceil(hi_y + ry - 0.5);
+        if (seg_l < left) seg_l = left;
+        if (seg_r > right) seg_r = right;
+        if (seg_t < top) seg_t = top;
+        if (seg_b > bottom) seg_b = bottom;
+        if (seg_l >= seg_r || seg_t >= seg_b) continue;
+
+        const double ax = x0 * inv_rx;
+        const double ay = y0 * inv_ry;
+        const double bx = x1 * inv_rx;
+        const double by = y1 * inv_ry;
+        const double dx = bx - ax;
+        const double dy = by - ay;
+        const double len2 = dx * dx + dy * dy;
+        const int is_point = (len2 <= 1e-18);
+
+        if (opaque_write) {
+            for (int32_t row = seg_t; row < seg_b; ++row) {
+                const double py = ((double)row + 0.5) * inv_ry;
+                uint8_t* row_ptr = frame + (size_t)row * row_stride;
+                const double py_minus_ay = py - ay;
+                if (is_point) {
+                    const double qy2 = py_minus_ay * py_minus_ay;
+                    if (qy2 > 1.0) continue;
+                    for (int32_t col = seg_l; col < seg_r; ++col) {
+                        const double px = ((double)col + 0.5) * inv_rx;
+                        const double qx = ax - px;
+                        if (qx * qx + qy2 <= 1.0) {
+                            store_u32_le(row_ptr + ((size_t)col << 2), packed_le);
+                        }
+                    }
+                } else {
+                    const double y_proj = py_minus_ay * dy;
+                    for (int32_t col = seg_l; col < seg_r; ++col) {
+                        const double px = ((double)col + 0.5) * inv_rx;
+                        double t = ((px - ax) * dx + y_proj) / len2;
+                        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+                        const double qx = ax + t * dx - px;
+                        const double qy = ay + t * dy - py;
+                        if (qx * qx + qy * qy <= 1.0) {
+                            store_u32_le(row_ptr + ((size_t)col << 2), packed_le);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int32_t row = seg_t; row < seg_b; ++row) {
+                const double py = ((double)row + 0.5) * inv_ry;
+                const size_t row_idx_base = (size_t)(row - top) * (size_t)box_w;
+                uint8_t* row_ptr = frame + (size_t)row * row_stride;
+                const double y_proj = (py - ay) * dy;
+                for (int32_t col = seg_l; col < seg_r; ++col) {
+                    const size_t idx = row_idx_base + (size_t)(col - left);
+                    const uint64_t mask = 1ull << (idx & 63u);
+                    if ((bits[idx >> 6] & mask) != 0ull) continue;
+                    const double px = ((double)col + 0.5) * inv_rx;
+                    double t = 0.0;
+                    if (!is_point) {
+                        t = ((px - ax) * dx + y_proj) / len2;
+                        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+                    }
+                    const double qx = ax + t * dx - px;
+                    const double qy = ay + t * dy - py;
+                    if (qx * qx + qy * qy <= 1.0) {
+                        bits[idx >> 6] |= mask;
+                        uint8_t* d = row_ptr + ((size_t)col << 2);
+                        const uint32_t old_alpha = d[0];
+                        if (old_alpha == 0u) {
+                            store_u32_le(d, packed_le);
+                        } else {
+                            const uint32_t old_weight = old_alpha * inv_alpha;
+                            const uint32_t coverage = alpha_weight + old_weight;
+                            const uint32_t half_cov = coverage >> 1;
+                            d[0] = (uint8_t)div255_rounded_u32(coverage);
+                            d[1] = (uint8_t)((blue_w  + d[1] * old_weight + half_cov) / coverage);
+                            d[2] = (uint8_t)((green_w + d[2] * old_weight + half_cov) / coverage);
+                            d[3] = (uint8_t)((red_w   + d[3] * old_weight + half_cov) / coverage);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (bits != NULL && bits != stack_bits) {
+        free(bits);
+    }
+}
