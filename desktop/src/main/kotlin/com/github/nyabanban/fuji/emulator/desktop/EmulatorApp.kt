@@ -17,7 +17,6 @@ import com.github.nyabanban.fuji.emulator.desktop.panels.OpticalFilterPane
 import com.github.nyabanban.fuji.emulator.desktop.panels.OrientationIbisPane
 import com.github.nyabanban.fuji.emulator.desktop.panels.MomentaryHoldPolicy
 import com.github.nyabanban.fuji.emulator.desktop.panels.PanelCatalog
-import com.github.nyabanban.fuji.emulator.desktop.panels.PanelControl
 import com.github.nyabanban.fuji.emulator.desktop.panels.SliderDragGuard
 import com.github.nyabanban.fuji.emulator.desktop.panels.StudioTypography
 import com.github.nyabanban.fuji.emulator.desktop.panels.WifiNetworkPanel
@@ -80,7 +79,6 @@ class EmulatorApp : Application() {
     private var appLocaleListener: javafx.beans.value.ChangeListener<java.util.Locale>? = null
     private val configPane = VBox(8.0)
     private lateinit var configurationScroll: ScrollPane
-    private val detailsText = TextArea().apply { isEditable = false; isWrapText = true }
     private val diagnosticsController = DiagnosticsRefreshController()
     private val uiBackgroundExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "fuji-ui-bg").apply { isDaemon = true }
@@ -226,17 +224,6 @@ class EmulatorApp : Application() {
             configurationScroll.vvalue=if(range>0) (target.layoutY/range).coerceIn(0.0,1.0) else 0.0
             root.layout()
         }
-    }
-    private fun inspect(control: PanelControl) {
-        val localized = if (I18n.localeCode() == I18n.CODE_ZH_CN) control.labelZh else control.label
-        detailsText.text = I18n.t(
-            "app.inspect.template",
-            localized,
-            control.label,
-            control.bindingStatus,
-            control.firmwareBinding,
-            control.basis.joinToString("\n"),
-        )
     }
     override fun start(stage: Stage) {
         Thread.currentThread().setUncaughtExceptionHandler { thread, uncaught ->
@@ -907,11 +894,6 @@ class EmulatorApp : Application() {
             content = lensScroll
             isClosable = false
         }
-        val evidenceTab = Tab().apply {
-            textProperty().bind(I18n.bind("app.tab.evidence"))
-            content = detailsText
-            isClosable = false
-        }
         side = TabPane().apply {
             minWidth = 0.0; prefWidth = 370.0; maxWidth = Double.MAX_VALUE; styleClass += "studio-sidebar"
             tabs.addAll(
@@ -919,7 +901,6 @@ class EmulatorApp : Application() {
                 audioTab,
                 wifiTab,
                 configTab,
-                evidenceTab,
                 speedTab)
             selectionModel.selectedItemProperty().addListener { _, _, selected ->
                 if (selected === lensTab || selected === wifiTab || selected === speedTab) {
@@ -931,7 +912,7 @@ class EmulatorApp : Application() {
             stage,
             { key, down -> buttonDispatcher.submit(key, down) },
             ::configure,
-            ::inspect,
+            {},
             ::error,
             sendSetting = { componentId, settingKey, value -> patchLatest(componentId, mapOf(settingKey to value)) },
             sendSettingValue = { componentId, settingKey, value -> patchLatest(componentId, mapOf(settingKey to value)) },
