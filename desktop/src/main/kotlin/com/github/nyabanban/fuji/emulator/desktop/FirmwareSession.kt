@@ -642,6 +642,7 @@ class FirmwareSession(
             rawImageSpec = rawImageSpec,
             log = log,
             flashImage = flashImageForBoot,
+            relaxedMode = relaxedMode,
         )
         val loadedRaw = artifacts.loadedRaw
         val image = artifacts.image
@@ -1622,8 +1623,7 @@ class FirmwareSession(
                             if (irqUnmasked || deadlineShortened || otherCoreWoken || powerHoldDeasserted) {
                                 if (profiling && deadlineShortened) {
                                     telemetry.sliceDeadlineShortenedCount += 1L
-                                    val pg = physicalAddress and 0xFFFF_F000L
-                                    telemetry.sliceHaltMmioPages[pg] = (telemetry.sliceHaltMmioPages[pg] ?: 0L) + 1L
+                                    telemetry.recordSliceHaltMmioPage(physicalAddress)
                                 }
                                 dyn.haltRun()
                             }
@@ -1647,7 +1647,7 @@ class FirmwareSession(
             verifiedShutterCode = false
             stillModeTransition.clear()
             bootMode = artifacts.bootMode
-            nativeSha = sha256(dynLib)
+            nativeSha = cachedRegularFileSha256(dynLib)
             stopped = false
             reason = "running"
             dynarmic = dyn

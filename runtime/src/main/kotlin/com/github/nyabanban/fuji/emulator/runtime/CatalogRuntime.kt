@@ -663,14 +663,24 @@ class CatalogRuntime(val catalog: AddressCatalog, val mode: String, private val 
                 }
             }
             val configuredInput=rawInputs[c.id]?.let(Formats::map)
+            val explicitInput=configuredInput!=null && configuredInput["strategy"]!=DiscoveryStrategy.REFUSE.id
             val length=Math.toIntExact(c.size)
-            val read=IntArray(length); val write=IntArray(length)
-            for(offset in 0 until length)for(width in c.widths) {
-                val readQuery=catalog.query(c.space,c.base+offset,width,"read",mode=mode,componentProfiles=activeComponentProfiles)
-                val writeQuery=catalog.query(c.space,c.base+offset,width,"write",mode=mode)
-                val explicitInput=configuredInput!=null && configuredInput["strategy"]!=DiscoveryStrategy.REFUSE.id
-                if(readQuery.permitted || (explicitInput && readQuery.refusalReason=="candidate policy refuses"))read[offset]=read[offset] or width
-                if(writeQuery.permitted || (explicitInput && writeQuery.refusalReason=="candidate policy refuses"))write[offset]=write[offset] or width
+            val permKey = CandidatePermissionCacheKey(catalog.artifactSha256, c.id, mode, activeComponentProfiles, explicitInput)
+            val cachedPerms = candidatePermissionCache[permKey]
+            val (read, write) = if (cachedPerms != null) {
+                cachedPerms.first.clone() to cachedPerms.second.clone()
+            } else {
+                val computedRead = IntArray(length)
+                val computedWrite = IntArray(length)
+                for(offset in 0 until length)for(width in c.widths) {
+                    val readQuery=catalog.query(c.space,c.base+offset,width,"read",mode=mode,componentProfiles=activeComponentProfiles)
+                    val writeQuery=catalog.query(c.space,c.base+offset,width,"write",mode=mode)
+                    if(readQuery.permitted || (explicitInput && readQuery.refusalReason=="candidate policy refuses"))computedRead[offset]=computedRead[offset] or width
+                    if(writeQuery.permitted || (explicitInput && writeQuery.refusalReason=="candidate policy refuses"))computedWrite[offset]=computedWrite[offset] or width
+                }
+                if (candidatePermissionCache.size >= 256) candidatePermissionCache.clear()
+                candidatePermissionCache[permKey] = computedRead.clone() to computedWrite.clone()
+                computedRead to computedWrite
             }
             buildRegion(
                 id = c.id,
@@ -1037,6 +1047,15 @@ class CatalogRuntime(val catalog: AddressCatalog, val mode: String, private val 
         return snapshot+mapOf("profile" to profile,"accesses" to accesses)+selectionFields
     }
     companion object {
+        private data class CandidatePermissionCacheKey(
+            val artifactSha256: String,
+            val candidateId: String,
+            val mode: String,
+            val componentProfiles: Map<String, String>,
+            val explicitInput: Boolean,
+        )
+        private val candidatePermissionCache = java.util.concurrent.ConcurrentHashMap<CandidatePermissionCacheKey, Pair<IntArray, IntArray>>()
+
         fun mode(config: Map<String,Any?>): String = (config["executionMode"] ?: "discovery").also { require(it in setOf("discovery","strict",RelaxedPeripheralFallback.MODE)) { "Unknown execution mode" } } as String
         fun load(home: Path,config: Map<String,Any>): CatalogRuntime {
             val catalog=config["addressDictionary"]?.let { require(it is String && it.isNotBlank());AddressCatalog.load(home.resolve(it)) } ?: AddressCatalog.bundled()

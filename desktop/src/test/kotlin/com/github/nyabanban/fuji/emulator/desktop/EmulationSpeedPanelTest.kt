@@ -77,10 +77,10 @@ class EmulationSpeedPanelTest {
         assertTrue(state.hotspotLines[1].contains("0xFFF73000"))
 
         I18n.setLocale("zh_CN")
-        assertEquals("模拟调速", I18n.t("app.tab.speed"))
+        assertEquals("时钟与性能", I18n.t("app.tab.speed"))
         assertEquals("当前可达到的最大模拟速度", I18n.t("speed.kpi.max.title"))
         I18n.setLocale("en")
-        assertEquals("Emulation Speed", I18n.t("app.tab.speed"))
+        assertEquals("Clock & Perf", I18n.t("app.tab.speed"))
         assertEquals("Max Achievable Speed", I18n.t("speed.kpi.max.title"))
         assertTrue(I18n.t("speed.trend.legend").contains("Max Achievable Ceiling"))
         assertTrue(I18n.t("speed.profiler.open_web").contains("Web"))

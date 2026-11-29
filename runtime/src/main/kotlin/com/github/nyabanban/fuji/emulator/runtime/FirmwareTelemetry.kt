@@ -242,7 +242,47 @@ class FirmwareTelemetry(
         private set
     // Legacy maps retained for benchmark diagnostic tests (active only under perfProfilingEnabled).
     val sliceDeadlineCapDevices: HashMap<String, Long> = HashMap()
-    val sliceHaltMmioPages: HashMap<Long, Long> = HashMap()
+    private val haltPageKeys = LongArray(MMIO_PAGE_TABLE_SIZE) { -1L }
+    private val haltPageCounts = LongArray(MMIO_PAGE_TABLE_SIZE)
+    private val haltOverflowPages = HashMap<Long, Long>()
+    val sliceHaltMmioPages: Map<Long, Long>
+        get() {
+            val out = LinkedHashMap<Long, Long>()
+            for (i in 0 until MMIO_PAGE_TABLE_SIZE) {
+                val key = haltPageKeys[i]
+                val count = haltPageCounts[i]
+                if (key >= 0L && count > 0L) {
+                    out[key shl 12] = count
+                }
+            }
+            if (haltOverflowPages.isNotEmpty()) {
+                out.putAll(haltOverflowPages)
+            }
+            return out
+        }
+
+    /** Records a slice-halting MMIO page hit with zero boxing/treeification on steady state. */
+    fun recordSliceHaltMmioPage(physicalAddress: Long) {
+        val pageIndex = (physicalAddress and 0xFFFF_F000L) ushr 12
+        var slot = ((pageIndex * 0x9E3779B97F4A7C15UL.toLong()) ushr 56).toInt() and MMIO_PAGE_TABLE_MASK
+        var probes = 0
+        while (probes < MMIO_PAGE_TABLE_SIZE) {
+            val existing = haltPageKeys[slot]
+            if (existing == pageIndex) {
+                haltPageCounts[slot] += 1L
+                return
+            }
+            if (existing < 0L) {
+                haltPageKeys[slot] = pageIndex
+                haltPageCounts[slot] = 1L
+                return
+            }
+            slot = (slot + 1) and MMIO_PAGE_TABLE_MASK
+            probes++
+        }
+        val pg = pageIndex shl 12
+        haltOverflowPages[pg] = (haltOverflowPages[pg] ?: 0L) + 1L
+    }
 
     /**
      * Records a Tier 1 slice-deadline-cap device hit with zero heap allocations on steady state
@@ -285,7 +325,9 @@ class FirmwareTelemetry(
         sliceCapCounts.fill(0L)
         sliceCapOverflowHits = 0L
         sliceDeadlineCapDevices.clear()
-        sliceHaltMmioPages.clear()
+        haltPageKeys.fill(-1L)
+        haltPageCounts.fill(0L)
+        haltOverflowPages.clear()
     }
 
     // Fixed-size open-addressed 4 KiB MMIO page counter table (owner-thread writer only, zero allocation).

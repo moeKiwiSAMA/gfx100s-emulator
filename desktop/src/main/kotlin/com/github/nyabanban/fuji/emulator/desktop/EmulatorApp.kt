@@ -84,7 +84,10 @@ class EmulatorApp : Application() {
         Thread(task, "fuji-ui-bg").apply { isDaemon = true }
     }
     private lateinit var emulationSpeedPanel: EmulationSpeedPanel
+    private lateinit var sceneTab: Tab
+    private lateinit var controlsTab: Tab
     private lateinit var lensTab: Tab
+    private lateinit var filterTab: Tab
     private lateinit var configTab: Tab
     private lateinit var audioTab: Tab
     private lateinit var wifiTab: Tab
@@ -739,14 +742,12 @@ class EmulatorApp : Application() {
                 }
             }.whenComplete { _, err -> if (err != null) error(err) }
         }
-        audioTab = Tab().apply {
-            textProperty().bind(I18n.bind("app.tab.audio"))
-            content = ScrollPane(audioIoPanel.root).apply { isFitToWidth = true }
-            isClosable = false
-        }
         wifiTab = Tab().apply {
             textProperty().bind(I18n.bind("app.tab.wifi"))
-            content = ScrollPane(wifiNetworkPanel.root).apply { isFitToWidth = true }
+            content = ScrollPane(wifiNetworkPanel.root).apply {
+                isFitToWidth = true
+                hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
+            }
             isClosable = false
         }
         emulationSpeedPanel = EmulationSpeedPanel(
@@ -884,29 +885,31 @@ class EmulatorApp : Application() {
             }
             isClosable = false
         }
-        val lensScroll = ScrollPane(
-            VBox(8.0, lensProfileTabPanel.root, opticalFilterTabPanel.root, orientationIbisPane.root).apply {
-                padding = Insets(0.0, 0.0, 8.0, 0.0)
-            },
-        ).apply { isFitToWidth = true }
+        val lensScroll = ScrollPane(lensProfileTabPanel.root).apply {
+            isFitToWidth = true
+            hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
+        }
         lensTab = Tab().apply {
             textProperty().bind(I18n.bind("app.tab.lens"))
             content = lensScroll
             isClosable = false
         }
+        val filterScroll = ScrollPane(
+            VBox(8.0, opticalFilterTabPanel.root).apply {
+                padding = Insets(8.0)
+                styleClass += "camera-studio"
+            },
+        ).apply {
+            isFitToWidth = true
+            hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
+        }
+        filterTab = Tab().apply {
+            textProperty().bind(I18n.bind("app.tab.filter"))
+            content = filterScroll
+            isClosable = false
+        }
         side = TabPane().apply {
             minWidth = 0.0; prefWidth = 370.0; maxWidth = Double.MAX_VALUE; styleClass += "studio-sidebar"
-            tabs.addAll(
-                lensTab,
-                audioTab,
-                wifiTab,
-                configTab,
-                speedTab)
-            selectionModel.selectedItemProperty().addListener { _, _, selected ->
-                if (selected === lensTab || selected === wifiTab || selected === speedTab) {
-                    refresh()
-                }
-            }
         }
         studio = CameraStudio(
             stage,
@@ -972,17 +975,7 @@ class EmulatorApp : Application() {
             patchOpticalFilter = { changes -> patchLatest("optical-filter", changes) },
             onOpenFilterRack = {
                 showControls(true)
-                side.selectionModel.select(lensTab)
-                Platform.runLater {
-                    val root = lensScroll.scene?.root ?: return@runLater
-                    root.applyCss()
-                    root.layout()
-                    val content = lensScroll.content ?: return@runLater
-                    val travel = content.layoutBounds.height - lensScroll.viewportBounds.height
-                    if (travel > 0.0) {
-                        lensScroll.vvalue = (opticalFilterTabPanel.root.boundsInParent.minY / travel).coerceIn(0.0, 1.0)
-                    }
-                }
+                side.selectionModel.select(filterTab)
             },
             onOpenLensProfile = { lensProfileWindow.setVisible(true) },
             applyAudioPatch = audioAdapter::applyPatchAsync,
@@ -1003,6 +996,37 @@ class EmulatorApp : Application() {
                 }
             },
         )
+        studio.attachControlsCard(orientationIbisPane.root)
+        sceneTab = Tab().apply {
+            textProperty().bind(I18n.bind("app.tab.scene"))
+            content = ScrollPane(
+                VBox(8.0, studio.sceneControl).apply {
+                    padding = Insets(8.0)
+                    styleClass += "camera-studio"
+                },
+            ).apply {
+                isFitToWidth = true
+                hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
+            }
+            isClosable = false
+        }
+        audioTab = Tab().apply {
+            textProperty().bind(I18n.bind("app.tab.audio"))
+            content = ScrollPane(
+                VBox(
+                    0.0,
+                    VBox(studio.audioQuickControl).apply {
+                        padding = Insets(8.0, 8.0, 0.0, 8.0)
+                        styleClass += "camera-studio"
+                    },
+                    audioIoPanel.root,
+                ),
+            ).apply {
+                isFitToWidth = true
+                hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
+            }
+            isClosable = false
+        }
         studio.readShutterHalfReady = { runtime.owner.submit { runtime.session.stillShutterHalfReady() } }
         studio.readShutterBusy = { runtime.owner.submit { runtime.session.stillShutterBusy() } }
         inputBindings = runCatching {
@@ -1057,7 +1081,7 @@ class EmulatorApp : Application() {
             styleClass += "studio-card"
             VBox.setMargin(this, Insets(0.0, 8.0, 4.0, 8.0))
         }
-        val controlsTab = Tab().apply {
+        controlsTab = Tab().apply {
             textProperty().bind(I18n.bind("app.tab.controls"))
             content = ScrollPane(studio.root).apply {
                 isFitToWidth = true
@@ -1065,67 +1089,35 @@ class EmulatorApp : Application() {
             }
             isClosable = false
         }
-        side.tabs.add(0, controlsTab)
-        val address = TextField("0xFFFC41E0").apply {
-            promptText = I18n.t("app.dict.prompt.address")
-            HBox.setHgrow(this, Priority.ALWAYS)
-        }
-        val width = ComboBox<Int>().apply { items.addAll(1, 2, 4, 8); value = 4 }
-        val protocolWidths = (runtime.catalog.catalog.logicalSpaces.map { it.id to it.wordBits } +
-            runtime.catalog.catalog.protocolCandidateSpaces.map { it.id to it.wordBits }).toMap()
-        val space = ComboBox<String>().apply { items.setAll(listOf("cpu-physical") + protocolWidths.keys); value = "cpu-physical" }
-        val unit = Label(I18n.t("app.dict.unit.bytes")).apply { styleClass += "studio-setting-label" }
-        fun refreshDictPromptAndUnit() {
-            val bits = protocolWidths[space.value]
-            unit.text = I18n.t(if (bits == null) "app.dict.unit.bytes" else "app.dict.unit.bits")
-            address.promptText = I18n.t(if (bits == null) "app.dict.prompt.address" else "app.dict.prompt.selector")
-        }
-        space.valueProperty().addListener { _, _, selected ->
-            address.clear()
-            val bits = protocolWidths[selected]
-            width.items.setAll(if (bits == null) listOf(1, 2, 4, 8) else listOf(bits))
-            width.value = bits ?: 4
-            refreshDictPromptAndUnit()
-        }
-        val dictionaryText = TextArea().apply { isEditable = false; isWrapText = true }
-        val lookup = Button().apply {
-            textProperty().bind(I18n.bind("app.dict.lookup"))
-            setOnAction {
-                val params = try { catalogQueryParameters(space.value, address.text, width.value) } catch (problem: IllegalArgumentException) { error(problem); return@setOnAction }
-                runtime.owner.submit { runtime.catalog.query(params) }.whenComplete { result, problem ->
-                    Platform.runLater {
-                        if (problem != null) error(problem) else dictionaryText.text = Formats.jsonText(result)
-                    }
-                }
+        side.tabs.setAll(
+            sceneTab,
+            controlsTab,
+            lensTab,
+            filterTab,
+            audioTab,
+            wifiTab,
+            speedTab,
+            configTab,
+        )
+        side.selectionModel.selectedItemProperty().addListener { _, _, selected ->
+            if (
+                selected === sceneTab ||
+                selected === controlsTab ||
+                selected === lensTab ||
+                selected === filterTab ||
+                selected === audioTab ||
+                selected === wifiTab ||
+                selected === speedTab
+            ) {
+                refresh()
             }
         }
-        val unknown = Button().apply {
-            textProperty().bind(I18n.bind("app.dict.unknown"))
-            setOnAction {
-                runtime.owner.submit { runtime.session.discoveryState() }.whenComplete { result, problem ->
-                    Platform.runLater {
-                        if (problem != null) error(problem) else dictionaryText.text = Formats.jsonText(result)
-                    }
-                }
-            }
-        }
-        val dictTop = VBox(6.0,
-            HBox(6.0, space, address).apply { alignment = javafx.geometry.Pos.CENTER_LEFT },
-            HBox(6.0, width, unit, Region().apply { HBox.setHgrow(this, Priority.ALWAYS) }, lookup, unknown).apply { alignment = javafx.geometry.Pos.CENTER_LEFT }
-        ).apply { padding = Insets(8.0) }
-        val dictionaryTab = Tab().apply {
-            textProperty().bind(I18n.bind("app.tab.dictionary"))
-            content = BorderPane(dictionaryText, dictTop, null, null, null)
-            isClosable = false
-        }
-        side.tabs.add(dictionaryTab)
         appLocaleListener = I18n.onLocaleChange { newLocale ->
             val refresh: () -> Unit = {
                 syncLanguageSelector()
                 stage.title = I18n.t("app.title.main", themeController.bodyTheme.modelLabel)
                 boot.text = I18n.t(bootStateKey)
                 controlsToggle.accessibleText = I18n.t("app.controls.toggle")
-                refreshDictPromptAndUnit()
                 refreshThemeSelectorsDisplay()
                 themeController.updateLanguage(I18n.localeCode(newLocale))
             }
@@ -1253,13 +1245,15 @@ class EmulatorApp : Application() {
     private fun refresh() {
         if (uiBackgroundExecutor.isShutdown || !::studio.isInitialized || !::uiStateComponentIdSets.isInitialized || !busy.compareAndSet(false, true)) return
         val selectedTab = side.selectionModel.selectedItem
+        val showControlsTab = entryStage.isShowing && selectedTab === controlsTab
         val showLensOpticsTab = entryStage.isShowing && selectedTab === lensTab
+        val showFilterTab = entryStage.isShowing && selectedTab === filterTab
         val showSpeedTab = entryStage.isShowing && selectedTab === speedTab
         val showAudioTab = entryStage.isShowing && selectedTab === audioTab
         val showWifiTab = entryStage.isShowing && selectedTab === wifiTab
         val configChanged = runtime.host.configRevision != lastObservedConfigRevision
         val needLensState = configChanged || showLensOpticsTab || lensProfileWindow.isShowing
-        val needOrientationIbisState = configChanged || showLensOpticsTab
+        val needOrientationIbisState = configChanged || showControlsTab
         val nowNanos = System.nanoTime()
         val sampleBackgroundSpeed = interactiveStarted && !paused.get() && (nowNanos - lastBackgroundSpeedSampleNanos) >= 1_000_000_000L
         if (showSpeedTab || sampleBackgroundSpeed) {
@@ -1369,7 +1363,11 @@ class EmulatorApp : Application() {
                 }
                 if (configChanged || showLensOpticsTab) {
                     lensProfileTabPanel.observeSnapshot(snapshot)
+                }
+                if (configChanged || showFilterTab) {
                     opticalFilterTabPanel.observeSnapshot(snapshot)
+                }
+                if (configChanged || showControlsTab) {
                     orientationIbisPane.observeSnapshot(snapshot)
                 }
                 if (configChanged || lensProfileWindow.isShowing) lensProfileWindow.observeSnapshot(snapshot)

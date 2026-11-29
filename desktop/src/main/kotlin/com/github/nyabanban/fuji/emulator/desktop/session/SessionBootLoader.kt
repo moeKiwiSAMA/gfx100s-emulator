@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.desktop.session
 
+import com.github.nyabanban.fuji.emulator.api.LazyDigestImagePort
 import com.github.nyabanban.fuji.emulator.api.MemoryLayout
 import com.github.nyabanban.fuji.emulator.api.ReadOnlyImagePort
 import com.github.nyabanban.fuji.emulator.cpu.ArmCpuBackend
@@ -28,6 +29,7 @@ import java.nio.file.Path
 internal object SessionBootLoader {
     const val STAGE2_XIP_BASE = 0xf0007000L
     const val STAGE2_XIP_SIZE = 0x1000L
+    private const val DEFERRED_NOR_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
     private val STAGE2_XIP_DISCOVERY_PROFILES = setOf(
         "bootrom-stage1-ddr-init-v2",
@@ -112,6 +114,7 @@ internal object SessionBootLoader {
         rawImageSpec: CustomFirmwareConfig.RawImageSpec?,
         log: Logger,
         flashImage: ReadOnlyImagePort? = null,
+        relaxedMode: Boolean = false,
     ): LoadedArtifacts {
         val file = config["firmwareFile"] as? String ?: ""
         val loadedRaw = rawImageSpec?.let { CustomFirmwareConfig.loadRawImage(home, it) }
@@ -137,6 +140,8 @@ internal object SessionBootLoader {
         } else {
             null
         }
+        fun resolvedNorShaOrDeferred(port: ReadOnlyImagePort): String? =
+            if (relaxedMode && port is LazyDigestImagePort) port.cachedSha256OrNull() else port.sha256
         val loader = when {
             loadedRaw != null -> null
             image != null -> try {
@@ -174,7 +179,7 @@ internal object SessionBootLoader {
                     "[FLASH-BOOT] Loaded boot.bin ({} bytes) directly from NOR Flash @ 0x{} (norSha256={})",
                     bootSize,
                     bootOffset.toString(16),
-                    nor.sha256,
+                    resolvedNorShaOrDeferred(nor) ?: "deferred-relaxed",
                 )
                 bootBytes
             }
@@ -184,7 +189,7 @@ internal object SessionBootLoader {
             customContracts["norFlashBoot"] = linkedMapOf<String, Any?>(
                 "mode" to if (isBootRom) "boot-rom-nor" else "flash-direct",
                 "norLength" to flashImage.length,
-                "norSha256" to flashImage.sha256,
+                "norSha256" to (resolvedNorShaOrDeferred(flashImage) ?: DEFERRED_NOR_SHA256),
             )
         }
         if (allowCustom && image != null) {
@@ -231,7 +236,7 @@ internal object SessionBootLoader {
                 "initrdSha256" to loadedRaw.initrdSha256,
             )
         }
-        val firmwareSha = loadedRaw?.imageSha256 ?: image?.actualSha256 ?: flashImage?.sha256 ?: meta.sha256
+        val firmwareSha = loadedRaw?.imageSha256 ?: image?.actualSha256 ?: flashImage?.let(::resolvedNorShaOrDeferred) ?: meta.sha256
         val bootMode = when {
             loadedRaw != null -> "custom-raw-image"
             image == null && !isBootRom -> "flash-direct"

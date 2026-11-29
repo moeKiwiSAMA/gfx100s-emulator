@@ -17,20 +17,40 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
         CatalogWindow(w.text("id"),w.text("componentId"),w.text("portId"),w.text("deviceId"),w.text("definitionId"),
             w.text("space"),w.long("base"),w.long("size"),w["optional"] as Boolean,w.text("kind"),
             portRegisters.getValue(w.text("definitionId")),w)
+    private data class ProfileVariantSpec(val id: String, val componentId: String, val profile: String)
+    private val profileVariantSpecs: List<ProfileVariantSpec> = profileWindowRows(data).map {
+        ProfileVariantSpec(it.text("id"), it.text("componentId"), it.text("profile"))
+    }
     val windows: List<CatalogWindow> = immutableList(rows(data["windows"]).map(::window).sortedBy { it.base })
     val allWindows: List<CatalogWindow> = immutableList(windows + profileWindowRows(data).flatMap { rows(it["windows"]).map(::window) })
     private val alternativeLayouts=profileWindowRows(data).associate { variant ->
         variant.text("id") to immutableList(selectedWindowRows(data,mapOf(variant.text("componentId") to variant.text("profile"))).map(::window).sortedBy {it.base})
     }
+    private val multiProfileWindowsCache = java.util.concurrent.ConcurrentHashMap<Map<String, String>, List<CatalogWindow>>()
     fun windowsFor(componentProfiles:Map<String,String>):List<CatalogWindow> {
-        val selected=profileWindowRows(data).filter {componentProfiles[it.text("componentId")]==it.text("profile")}
-        if(selected.isEmpty())return windows
-        if(selected.size==1)return alternativeLayouts.getValue(selected.single().text("id"))
-        return immutableList(selectedWindowRows(data,componentProfiles).map(::window).sortedBy {it.base})
+        if(componentProfiles.isEmpty() || profileVariantSpecs.isEmpty()) return windows
+        var matchCount = 0
+        var singleId = ""
+        for (v in profileVariantSpecs) {
+            if (componentProfiles[v.componentId] == v.profile) {
+                matchCount++
+                singleId = v.id
+            }
+        }
+        if(matchCount==0)return windows
+        if(matchCount==1)return alternativeLayouts.getValue(singleId)
+        val key = java.util.Collections.unmodifiableMap(HashMap(componentProfiles))
+        return multiProfileWindowsCache.computeIfAbsent(key) {
+            immutableList(selectedWindowRows(data, it).map(::window).sortedBy { w -> w.base })
+        }
     }
     val candidates = immutableList(rows(data["candidates"]).map { c -> CandidateRegion(c.text("id"),c.text("deviceId"),c.text("space"),
         c.long("base"),c.long("endExclusive"),c.text("policy"),c.ints("widths"),Math.toIntExact(c.long("alignment")),c.text("byteOrder"),
         c["initialFill"]?.let { Math.toIntExact(valueLong(it)) },immutableList(rows(c["prohibited"]).map { Interval(it.long("base"),it.long("endExclusive")) }),c) })
+    private val sortedCpuPhysicalCandidates: List<CandidateRegion> = candidates.filter { it.space == "cpu-physical" }.sortedBy { it.base }
+    private val spacesEndById: Map<String, Long> = rows(data["spaces"]).associate { it.text("id") to it.long("endExclusive") }
+    private val devicesByComponentId: Map<String, Map<String, Any?>> = rows(data["devices"]).associateBy { it.text("componentId") }
+    private val componentDescriptorsCache = java.util.concurrent.ConcurrentHashMap<String, Map<String, Any?>>()
     val memoryProfiles = java.util.Collections.unmodifiableMap(obj(data["memoryProfiles"]).mapValues { (_,v) -> immutableList(rows(v)) })
     val componentIds = immutableList(rows(data["devices"]).map { it.text("componentId") })
     val diagnosticProfiles = immutableList(rows(data["diagnosticProfiles"] ?: emptyList<Any>()).map(::CatalogRetainedDiagnostic))
@@ -149,25 +169,27 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
         }
         return provenanceEntity + mapOf("id" to id,"property" to path,"value" to current,"provenance" to (logicalSource ?: candidateSource ?: provenance),"status" to if(current==null) "UNKNOWN" else if(logicalSource==null && provenance==null) "DECLARED_UNVERIFIED" else "DECLARED") + entity.filterKeys { it in setOf("componentId", "componentProfile", "registerId", "accessInheritedFromRegister", "declaredWriteWidths", "effectiveWriteWidths", "writeWidthsByProfile", "inheritedAccessProvenance", "logicalSpaceId", "logicalInstanceId", "portId", "coordinateKind", "cpuRoutable", "physicalAddress", "selector", "wordBits", "effectiveReadable", "effectiveWritable", "protocolCandidateSpaceId", "requestId", "deviceOwner", "implementationStatus", "runtimeActivation", "permitted", "transportComponentId", "transportPort") }
     }
-    private fun componentDevice(componentId: String) = rows(data["devices"]).singleOrNull { it["componentId"] == componentId }
+    private fun componentDevice(componentId: String) = devicesByComponentId[componentId]
         ?: error("component absent from dictionary: " + componentId)
 
     fun componentDependencies(componentId: String): List<String> = deviceDependencies(componentDevice(componentId))
 
     fun componentDescriptor(componentId: String): Map<String, Any?> {
         val device = componentDevice(componentId)
-        val selected=allWindows.filter {it.componentId==componentId}
-        val used=selected.map {it.definitionId}.toSet()
-        val definitions=rows(device["ports"]).filter {it["id"] in used}.map { port ->
-            port.filterKeys {it in setOf("id","kind","byteOrder")} + mapOf("registers" to rows(port["registers"]).map { register ->
-                register.filterKeys {it in setOf("id","offset","size","alignment","count","stride","readWidths","writeWidths","writeWidthsByProfile","writeOffsets","readOffsetsByWidth","writeOffsetsByWidth","masks","behaviorId")}
-            })
+        return componentDescriptorsCache.computeIfAbsent(componentId) {
+            val selected=allWindows.filter {it.componentId==componentId}
+            val used=selected.map {it.definitionId}.toSet()
+            val definitions=rows(device["ports"]).filter {it["id"] in used}.map { port ->
+                port.filterKeys {it in setOf("id","kind","byteOrder")} + mapOf("registers" to rows(port["registers"]).map { register ->
+                    register.filterKeys {it in setOf("id","offset","size","alignment","count","stride","readWidths","writeWidths","writeWidthsByProfile","writeOffsets","readOffsetsByWidth","writeOffsetsByWidth","masks","behaviorId")}
+                })
+            }
+            val logical=logicalSpaces.filter {it.componentId==componentId}
+            val contract = linkedMapOf("schema" to 2,"componentId" to componentId,"definitions" to definitions,
+                "ports" to selected.map {mapOf("id" to it.portId,"size" to it.size,"definitionId" to it.definitionId)}) + device.filterKeys { it == "profiles" } + (if(logical.isEmpty()) emptyMap() else mapOf("logicalSpaces" to logical.map(::logicalDescriptor)))
+            val dependencies = deviceDependencies(device)
+            freezeMap(if (dependencies.isEmpty()) contract else contract + ("depends" to dependencies))
         }
-        val logical=logicalSpaces.filter {it.componentId==componentId}
-        val contract = linkedMapOf("schema" to 2,"componentId" to componentId,"definitions" to definitions,
-            "ports" to selected.map {mapOf("id" to it.portId,"size" to it.size,"definitionId" to it.definitionId)}) + device.filterKeys { it == "profiles" } + (if(logical.isEmpty()) emptyMap() else mapOf("logicalSpaces" to logical.map(::logicalDescriptor)))
-        val dependencies = deviceDependencies(device)
-        return if (dependencies.isEmpty()) contract else contract + ("depends" to dependencies)
     }
     fun queryLogical(space:String,selector:Long,wordBits:Int=16,direction:String?=null,componentProfiles:Map<String,String> = emptyMap()):Map<String,Any?> =
         queryLogicalCatalog(logicalSpaces,space,selector,wordBits,direction,componentProfiles)
@@ -250,8 +272,8 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
         if(width<=0||address<0||address>=ARM32_LIMIT||address>ARM32_LIMIT-width.toLong())return result("UNASSIGNED",reason="address/width outside ARM32")
         require(mode in setOf("strict","discovery","relaxed")) { "unknown execution mode" }
         require(direction==null||direction in setOf("read","write","execute")) { "unknown access direction" }
-        val sp=rows(data["spaces"]).singleOrNull { it["id"]==space } ?: return result("UNASSIGNED",reason="unknown address space")
-        if(address>sp.long("endExclusive")-width)return result("UNASSIGNED",reason="outside selected address space")
+        val spEnd=spacesEndById[space] ?: return result("UNASSIGNED",reason="unknown address space")
+        if(address>spEnd-width)return result("UNASSIGNED",reason="outside selected address space")
         if(view!=null&&space!="cpu-physical")return result("UNKNOWN",reason="TEST fixture has no declared mapping in this address space",extra=mapOf("evidenceClass" to view.confidence))
         if(space=="flash-logical") {
             val touched=rows(data["imageDomains"]?:emptyList<Any>()).filter{it.long("base")<address+width&&address<it.long("endExclusive")}
@@ -268,7 +290,8 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
             return result(if(mappings.isEmpty())"UNKNOWN" else "MAPPED",reason=if(mappings.isEmpty())"no static mapping; guest-virtual translation requires an owner snapshot" else null,extra=mapOf("mappings" to mappings,"dynamicReadPerformed" to false))
         }
         val end=address+width
-        val touched=(view?.windows ?: windowsFor(componentProfiles)).filter { it.space==space&&it.base<end&&address<it.endExclusive }
+        val activeWinList = view?.windows ?: windowsFor(componentProfiles)
+        val touched = findOverlappingWindowsSorted(activeWinList, space, address, end)
         if(touched.isNotEmpty()) {
             if(touched.size!=1||!touched.single().interval.contains(address,width))return result("CROSS_BOUNDARY",reason="access crosses a known window boundary",extra=mapOf("intersectedWindowIds" to touched.map { it.id }))
             val w=touched.single();path.add("window:"+w.id)
@@ -297,14 +320,14 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
             val m=ram.single();val permission=when(direction){"read"->1L;"write"->2L;"execute"->4L;else->0L}
             return result("RAM",reason=if(permission!=0L&&m.long("permissions") and permission==0L)"RAM permission denied" else null,extra=mapOf("memoryProfile" to memoryProfile,"region" to m,"policy" to "explicit-ram-backing")+runtimeDetails)
         }
-        val cs=(if(view==null)candidates else emptyList()).filter { it.space==space&&it.base<end&&address<it.endExclusive }
+        val cs = if (view == null) findOverlappingCandidatesSorted(sortedCpuPhysicalCandidates, address, end) else emptyList()
         if(cs.isNotEmpty()) {
             if(cs.size!=1||!cs.single().interval.contains(address,width))return result("CROSS_BOUNDARY",reason="candidate boundary or gap")
             val c=cs.single();path.add("candidate:"+c.id)
             if(c.prohibited.any { it.base<end&&address<it.endExclusive })return result("PROHIBITED",candidate=c,reason="explicit prohibited hole")
-            val candidates=rows(c.data["registers"]).map(::register)
+            val candidateRegisters=c.parsedRegisters
             val relative=address-c.base
-            val touchedRegisters=candidates.filter { r -> (0 until r.count).any { i -> val start=r.offset+i*r.stride;start<relative+width&&relative<start+r.size } }
+            val touchedRegisters=candidateRegisters.filter { r -> (0 until r.count).any { i -> val start=r.offset+i*r.stride;start<relative+width&&relative<start+r.size } }
             if(touchedRegisters.size>1||(touchedRegisters.size==1&&!touchedRegisters.single().contains(relative,width)))return result("CROSS_BOUNDARY",candidate=c,reason="candidate access crosses a declared field/register boundary")
             val r=touchedRegisters.singleOrNull()
             val widths=if(r==null)c.widths else when(direction){"read"->r.readWidths;"write"->r.writeWidths;"execute"->emptyList();else->(r.readWidths+r.writeWidths).distinct()}
@@ -328,14 +351,108 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
         return cuts.toList().zipWithNext().map{(a,b)->val q=query(space,a,1,memoryProfile=memoryProfile,mode=mode,view=view,componentProfiles=componentProfiles,runtimeRAM=runtimeRAM);mapOf("base" to a,"endExclusive" to b,"classification" to q.classification,"regionId" to(q.window?.id?:q.candidate?.id),"refusalReason" to q.refusalReason)+if(q.details["staticDictionaryDeclaration"]==false)mapOf("evidenceClass" to "HYPOTHESIS","staticDictionaryDeclaration" to false,"region" to q.details["region"])else emptyMap()}
     }
     companion object {
+        private val bundledInstance: AddressCatalog by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            AddressCatalog::class.java.getResourceAsStream("/catalog/compiled.json")?.use {
+                CatalogIO.readCompiled(it.readNBytes(CatalogIO.MAX_BYTES + 1))
+            } ?: error("bundled address dictionary missing")
+        }
+
         fun load(path:Path):AddressCatalog = if(Files.isDirectory(path)||path.fileName.toString().endsWith(".yaml"))CatalogCompiler.compile(if(Files.isDirectory(path))path else path.parent) else {require(Files.size(path)<=CatalogIO.MAX_BYTES){"compiled dictionary exceeds limit"};CatalogIO.readCompiled(Files.readAllBytes(path))}
-        fun bundled():AddressCatalog = AddressCatalog::class.java.getResourceAsStream("/catalog/compiled.json")?.use {CatalogIO.readCompiled(it.readNBytes(CatalogIO.MAX_BYTES+1))} ?: error("bundled address dictionary missing")
+        fun bundled():AddressCatalog = bundledInstance
         private fun freeze(value:Any?):Any? = when(value) {
+            is FrozenStringMap -> value
             is Map<*,*> -> freezeMap(obj(value))
             is List<*> -> java.util.Collections.unmodifiableList(value.map(::freeze))
             else -> value
         }
-        private fun freezeMap(value:Map<String,Any?>):Map<String,Any?> = java.util.Collections.unmodifiableMap(value.mapValues{freeze(it.value)})
-        private fun register(r:Map<String,Any?>)=CatalogRegister(r.text("id"),r.long("offset"),Math.toIntExact(r.long("size")),Math.toIntExact(r.long("count")),r.long("stride"),r.ints("readWidths"),r.ints("writeWidths"),Math.toIntExact(r.long("alignment")),r.text("status"),r.text("behaviorId"),immutableList(rows(r["fields"]).map{CatalogField(it.text("id"),Math.toIntExact(it.long("bitOffset")),Math.toIntExact(it.long("bitWidth")),it)}),r)
+        private fun freezeMap(value:Map<String,Any?>):Map<String,Any?> =
+            if (value is FrozenStringMap) value else FrozenStringMap(java.util.Collections.unmodifiableMap(value.mapValues{freeze(it.value)}))
+        internal fun register(r:Map<String,Any?>)=CatalogRegister(r.text("id"),r.long("offset"),Math.toIntExact(r.long("size")),Math.toIntExact(r.long("count")),r.long("stride"),r.ints("readWidths"),r.ints("writeWidths"),Math.toIntExact(r.long("alignment")),r.text("status"),r.text("behaviorId"),immutableList(rows(r["fields"]).map{CatalogField(it.text("id"),Math.toIntExact(it.long("bitOffset")),Math.toIntExact(it.long("bitWidth")),it)}),r)
+
+        private fun findOverlappingWindowsSorted(windows: List<CatalogWindow>, space: String, address: Long, end: Long): List<CatalogWindow> {
+            val size = windows.size
+            if (size == 0) return emptyList()
+            var lo = 0
+            var hi = size - 1
+            // Find last window with base < end
+            var lastIdx = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (windows[mid].base < end) {
+                    lastIdx = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (lastIdx < 0) return emptyList()
+            // Disjoint sorted cpu-physical windows: scan backward while endExclusive > address
+            var firstHit: CatalogWindow? = null
+            var extraHits: MutableList<CatalogWindow>? = null
+            var idx = lastIdx
+            while (idx >= 0) {
+                val w = windows[idx]
+                if (w.endExclusive <= address) break
+                if (w.space == space && w.base < end) {
+                    if (firstHit == null) {
+                        firstHit = w
+                    } else {
+                        if (extraHits == null) {
+                            extraHits = ArrayList(2)
+                            extraHits.add(firstHit)
+                        }
+                        extraHits.add(w)
+                    }
+                }
+                idx--
+            }
+            if (extraHits != null) {
+                extraHits.reverse()
+                return extraHits
+            }
+            return if (firstHit != null) listOf(firstHit) else emptyList()
+        }
+
+        private fun findOverlappingCandidatesSorted(candidates: List<CandidateRegion>, address: Long, end: Long): List<CandidateRegion> {
+            val size = candidates.size
+            if (size == 0) return emptyList()
+            var lo = 0
+            var hi = size - 1
+            var lastIdx = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (candidates[mid].base < end) {
+                    lastIdx = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (lastIdx < 0) return emptyList()
+            var firstHit: CandidateRegion? = null
+            var extraHits: MutableList<CandidateRegion>? = null
+            var idx = lastIdx
+            while (idx >= 0) {
+                val c = candidates[idx]
+                if (c.endExclusive <= address) break
+                if (c.base < end) {
+                    if (firstHit == null) {
+                        firstHit = c
+                    } else {
+                        if (extraHits == null) {
+                            extraHits = ArrayList(2)
+                            extraHits.add(firstHit)
+                        }
+                        extraHits.add(c)
+                    }
+                }
+                idx--
+            }
+            if (extraHits != null) {
+                extraHits.reverse()
+                return extraHits
+            }
+            return if (firstHit != null) listOf(firstHit) else emptyList()
+        }
     }
 }

@@ -2721,6 +2721,128 @@ static void test_auto_irq_and_gicd_fastpath(FujiDynEngine* eng, TestMmioState* m
     std::printf("  [PASS] 25. AUTO_EXCP_IRQ (ST + SMP-MT) & GICD_ITARGETSR/ICFGR/ISENABLER/ISPENDR zero-upcall fastpath\n");
 }
 
+static void test_shared_4k_l2_table_pt_write_retains_jit_and_invalidates_code_page(FujiDynEngine* eng) {
+    /* Regression test for menu FLASH <-> SET UP stutter:
+     * Four 1 KiB ARMv7 L2 coarse page tables share one 4 KiB physical page (0x000A4000..0x000A4FFF):
+     *   - 0x000A4000: L2 table for 1 MiB section 1 (0x00100000, contains code @ 0x00100000)
+     *   - 0x000A4400: L2 table for 1 MiB section 2 (0x00200000, RAM data buffers only)
+     *   - 0x000A4800: L2 table for 1 MiB section 3 (0x00300000, RAM data buffers only)
+     *   - 0x000A4C00: L2 table for 1 MiB section 0x400 (0x40000000, MMIO peripheral)
+     *
+     * Part A: Guest modifies L2 entries in 0x000A4400 (data) and 0x000A4C00 (MMIO) + TLBIALL + ICIALLU.
+     *   Because neither 4 KiB page contains translated code, the JIT cache MUST be retained
+     *   (translated_fetches == 0 when re-running the hot loop!).
+     * Part B: Guest remaps the 4 KiB code page at VA 0x00100000 via 0x000A4000 (from PA 0x00100000
+     *   returning 42 to PA 0x00101000 returning 99) + TLBIALL + ICIALLU.
+     *   Because VA 0x00100000 DOES contain translated code, ICIALLU MUST invalidate the stale JIT block
+     *   and return 99! */
+    const uint32_t L1_BASE = 0x00090000u;
+    const uint32_t L2_PAGE = 0x000A4000u;
+    const uint32_t L2_SEC1 = L2_PAGE + 0x000u; /* section 1: 0x00100000 */
+    const uint32_t L2_SEC2 = L2_PAGE + 0x400u; /* section 2: 0x00200000 */
+    const uint32_t L2_SEC3 = L2_PAGE + 0x800u; /* section 3: 0x00300000 */
+    const uint32_t L2_MMIO = L2_PAGE + 0xC00u; /* section 0x400: 0x40000000 */
+
+    std::vector<uint32_t> l1(4096u, 0u);
+    /* Section 0 (0x00000000..0x000FFFFF): identity RW Normal cacheable (driver code + page tables) */
+    l1[0] = 0x00000000u | (3u << 10) | 0xEu;
+    /* Sections 1, 2, 3, and 0x400 -> four 1 KiB L2 tables packed in ONE 4 KiB page 0x000A4000 */
+    l1[1] = L2_SEC1 | 0x1u;
+    l1[2] = L2_SEC2 | 0x1u;
+    l1[3] = L2_SEC3 | 0x1u;
+    l1[0x400] = L2_MMIO | 0x1u;
+    CHECK(fuji_dyn_mem_write(eng, L1_BASE, l1.data(), static_cast<uint32_t>(l1.size() * 4u)) == 0, "write L1");
+
+    std::vector<uint32_t> l2_4k(1024u, 0u);
+    /* L2_SEC1[0]: VA 0x00100000 -> PA 0x00100000 (Small Page, AP=RW, C=1, B=1) */
+    l2_4k[0x000u + 0u] = 0x00100000u | (3u << 4) | 0xEu;
+    /* L2_SEC1[1]: VA 0x00101000 -> PA 0x00101000 */
+    l2_4k[0x000u + 1u] = 0x00101000u | (3u << 4) | 0xEu;
+    /* L2_SEC2[0x10]: VA 0x00210000 -> PA 0x00210000 (data page, B=0) */
+    l2_4k[0x100u + 0x10u] = 0x00210000u | (3u << 4) | 0xAu;
+    /* L2_SEC3[0x10]: VA 0x00310000 -> PA 0x00310000 */
+    l2_4k[0x200u + 0x10u] = 0x00310000u | (3u << 4) | 0xEu;
+    /* L2_MMIO[0x00]: VA 0x40000000 -> PA 0x40000000 (Device, B=1, C=0) */
+    l2_4k[0x300u + 0x00u] = 0x40000000u | (3u << 4) | 0x6u;
+    CHECK(fuji_dyn_mem_write(eng, L2_PAGE, l2_4k.data(), static_cast<uint32_t>(l2_4k.size() * 4u)) == 0, "write shared 4K L2");
+
+    const uint32_t fn_42[] = { 0xE3A0002Au, 0xE12FFF1Eu }; /* mov r0, #42; bx lr */
+    const uint32_t fn_99[] = { 0xE3A00063u, 0xE12FFF1Eu }; /* mov r0, #99; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, 0x00100000u, fn_42, sizeof(fn_42)) == 0, "write fn_42");
+    CHECK(fuji_dyn_mem_write(eng, 0x00101000u, fn_99, sizeof(fn_99)) == 0, "write fn_99");
+
+    /* Driver @ 0x00060000:
+     *   if r1 != 0: str r2, [r1]; dsb; mcr TLBIALL; mcr ICIALLU; dsb; isb
+     *   blx r3   (calls VA 0x00100000)
+     *   wfi */
+    const uint32_t DRIVER_PA = 0x00060000u;
+    const uint32_t driver[] = {
+        0xE3510000u, /* cmp r1, #0 */
+        0x0A000005u, /* beq +5 (skip PT write + barriers -> blx r3) */
+        0xE5812000u, /* str r2, [r1] */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE080F17u, /* mcr p15, 0, r0, c8, c7, 0 (TLBIALL) */
+        0xEE070F15u, /* mcr p15, 0, r0, c7, c5, 0 (ICIALLU) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF33u, /* blx r3 */
+        0xE320F003u  /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, DRIVER_PA, driver, sizeof(driver)) == 0, "write driver");
+
+    fuji_dyn_reset_core(eng, 0);
+    fuji_dyn_set_cpsr(eng, 0, 0x000001D3u);
+    fuji_dyn_set_cp15(eng, 0, 0, 2, 0, 0, L1_BASE);       /* TTBR0 */
+    fuji_dyn_set_cp15(eng, 0, 0, 2, 0, 2, 0u);            /* TTBCR = 0 */
+    fuji_dyn_set_cp15(eng, 0, 0, 3, 0, 0, 0xFFFFFFFFu);   /* DACR = Manager */
+    fuji_dyn_set_cp15(eng, 0, 0, 1, 0, 0, 0x00C5087Du);   /* SCTLR.M = 1 */
+    fuji_dyn_clear_cache(eng);
+
+    auto run_driver = [&](uint32_t pt_addr, uint32_t pt_val) -> FujiDynRunResult {
+        fuji_dyn_set_reg(eng, 0, 0, 0u);
+        fuji_dyn_set_reg(eng, 0, 1, pt_addr);
+        fuji_dyn_set_reg(eng, 0, 2, pt_val);
+        fuji_dyn_set_reg(eng, 0, 3, 0x00100000u);
+        fuji_dyn_set_reg(eng, 0, 15, DRIVER_PA);
+        FujiDynRunResult r{};
+        CHECK(fuji_dyn_run_fast(eng, 0, 10000ull, 0, 0, &r) == 0, "run shared L2 driver");
+        CHECK(r.stop_reason == FUJI_DYN_STOP_WFI, "shared L2 driver must reach WFI");
+        return r;
+    };
+
+    /* Step 1: Warm up JIT cache on both driver (0x00060000) and fn_42 (0x00100000),
+     * including the one-time Fastmem RO-fault fallback recompile of str r2, [r1] on watched L2 page. */
+    (void)run_driver(0u, 0u);
+    CHECK(fuji_dyn_get_reg(eng, 0, 0) == 42u, "warmup must return 42");
+    const uint32_t data_pte_addr = L2_SEC2 + (0x10u * 4u);
+    const uint32_t mmio_pte_addr = L2_MMIO + (0x00u * 4u);
+    (void)run_driver(data_pte_addr, 0x00210000u | (3u << 4) | 0xEu);
+    (void)run_driver(data_pte_addr, 0x00210000u | (3u << 4) | 0xAu);
+    CHECK(fuji_dyn_get_reg(eng, 0, 0) == 42u, "warmup data PTE toggle must return 42");
+
+    /* Step 2 (Part A): Toggle data PTE (L2_SEC2) and MMIO PTE (L2_MMIO) + TLBIALL + ICIALLU.
+     * Both share 4 KiB page 0x000A4000 with L2_SEC1, but neither overlaps any translated code page,
+     * so JIT cache MUST stay hot (0 translated_fetches on subsequent runs!). */
+    FujiDynRunResult r_data = run_driver(data_pte_addr, 0x00210000u | (3u << 4) | 0xEu);
+    CHECK(fuji_dyn_get_reg(eng, 0, 0) == 42u, "data PTE toggle must still return 42");
+    CHECK(r_data.translated_fetches == 0u, "non-code L2 PTE write in shared 4K frame must NOT wipe JIT cache");
+
+    FujiDynRunResult r_mmio = run_driver(mmio_pte_addr, 0x40000000u | (3u << 4) | 0x2u);
+    CHECK(fuji_dyn_get_reg(eng, 0, 0) == 42u, "MMIO PTE toggle must still return 42");
+    CHECK(r_mmio.translated_fetches == 0u, "MMIO L2 PTE write in shared 4K frame must NOT wipe JIT cache");
+
+    /* Step 3 (Part B): Remap the ACTUAL code page VA 0x00100000 -> PA 0x00101000 via L2_SEC1[0] + TLBIALL + ICIALLU.
+     * Because VA 0x00100000 IS a translated code page, ICIALLU MUST invalidate stale code and return 99! */
+    const uint32_t code_pte_addr = L2_SEC1 + (0u * 4u);
+    FujiDynRunResult r_code = run_driver(code_pte_addr, 0x00101000u | (3u << 4) | 0xEu);
+    CHECK(fuji_dyn_get_reg(eng, 0, 0) == 99u, "remapped code L2 PTE + ICIALLU must execute new code (99)");
+    CHECK(r_code.translated_fetches > 0u, "remapped code L2 PTE + ICIALLU must re-fetch invalidated code");
+
+    fuji_dyn_reset_core(eng, 0);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 26. Shared 4 KiB L2 table exact 1 KiB tracking (retains JIT on data/MMIO PTE, invalidates on code PTE)\n");
+}
+
 int main() {
     CHECK(fuji_dyn_abi_version() == FUJI_DYN_ABI_VERSION, "ABI version mismatch");
     FujiDynEngine* eng = fuji_dyn_create(4, 0xFFFF0000u);
@@ -2760,9 +2882,10 @@ int main() {
     test_64bit_alignment_normal_nc_device_and_strexd(eng);
     test_vfp_fpexc_lazy_undef_and_cache_invalidation(eng);
     test_auto_irq_and_gicd_fastpath(eng, &mmio);
+    test_shared_4k_l2_table_pt_write_retains_jit_and_invalidates_code_page(eng);
     bench_mips(eng);
 
     fuji_dyn_destroy(eng);
-    std::printf("[DYNARMIC-BRIDGE] ALL 26/26 SELF-TESTS PASSED!\n");
+    std::printf("[DYNARMIC-BRIDGE] ALL 27/27 SELF-TESTS PASSED!\n");
     return 0;
 }

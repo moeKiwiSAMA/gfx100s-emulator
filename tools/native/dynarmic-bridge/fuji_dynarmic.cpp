@@ -300,6 +300,11 @@ struct FastmemSyncSig {
     uint32_t bus_gen = 0u;
 };
 
+struct L2TableWatch {
+    uint32_t base_1k = 0u; /* ARMv7 1 KiB coarse L2 page table base (phys_addr >> 10) */
+    uint32_t sec = 0u;     /* 1 MiB virtual section index (0..4095) */
+};
+
 struct FastmemCoreView {
     uint8_t* base = nullptr;
 #if defined(__linux__)
@@ -310,7 +315,8 @@ struct FastmemCoreView {
     std::vector<uint32_t> ro_4k_pages;
     uint32_t last_l1_page = 0xFFFFFFFFu;
     std::vector<uint32_t> last_l2_pages;
-    std::vector<uint32_t> last_l2_secs;
+    std::vector<L2TableWatch> last_l2_tables;
+    bool l2_tables_complete = false;
     bool needs_ro_reset = false;
     alignas(4) uint32_t pt_dirty = 0u;
     FastmemSyncSig sig{};
@@ -361,7 +367,8 @@ struct FujiFastmemArena {
             v.ro_4k_pages.reserve(1024);
             v.last_l1_page = 0xFFFFFFFFu;
             v.last_l2_pages.clear();
-            v.last_l2_secs.clear();
+            v.last_l2_tables.clear();
+            v.l2_tables_complete = false;
             v.needs_ro_reset = false;
             v.pt_dirty = false;
             v.sig = FastmemSyncSig{};
@@ -521,6 +528,18 @@ struct FujiFastmemArena {
     inline bool is_page_protected(uint32_t core, uint32_t page) const {
         if (!active()) return false;
         return views[view_index(core)].is_page_protected(page);
+    }
+
+    inline bool is_watched_pt_page(uint32_t core, uint32_t ppage) const {
+        if (!active()) return false;
+        const FastmemCoreView& v = views[view_index(core)];
+        if (v.last_l1_page != 0xFFFFFFFFu && ppage >= v.last_l1_page && ppage < v.last_l1_page + 4u) {
+            return true;
+        }
+        for (uint32_t l2p : v.last_l2_pages) {
+            if (l2p == ppage) return true;
+        }
+        return false;
     }
 
     inline bool has_watched_pt_in_range(uint32_t core, uint32_t first_p, uint32_t last_p) const {
@@ -737,45 +756,63 @@ struct FujiFastmemArena {
 
     /* O(1) architectural fastpath when guest modifies an active L1/L2 page-table entry:
      * demote ONLY the affected 1 MiB section(s) to FM_NONE and defer full resync until TLBI/CP15.
-     * Returns the affected 1 MiB section index (or 0xFFFFFFFFu if unknown/multiple). */
-    uint32_t on_pt_write_o1(uint32_t writer_core, uint32_t phys_addr, const Cp15State& cp15) {
+     * Tracks exact 1 KiB ARMv7 L2 tables (up to 4 share one 4 KiB page) and returns true ONLY if
+     * the modified VA range(s) contain translated code pages (or if tracking is incomplete). */
+    template <typename HasCodeFn>
+    bool on_pt_write_o1(uint32_t writer_core, uint32_t phys_addr, uint32_t write_sz,
+                        uint32_t old_val, uint32_t new_val, const Cp15State& cp15,
+                        HasCodeFn&& has_code_range) {
         (void)writer_core;
         (void)cp15;
-        if (!active()) return 0xFFFFFFFFu;
+        if (!active()) return true;
         const uint32_t ppage = phys_addr >> 12;
-        uint32_t affected_sec = 0xFFFFFFFFu;
-        uint32_t affected_count = 0u;
+        const uint32_t aligned_start = phys_addr & ~3u;
+        const uint32_t aligned_end = (phys_addr + std::max<uint32_t>(write_sz, 1u) + 3u) & ~3u;
+        bool any_valid_view = false;
+        bool touches_code = false;
         for (uint32_t i = 0u; i < num_views; ++i) {
             FastmemCoreView& v = views[i];
             if (std::atomic_ref<uint32_t>(v.sig.valid).load(std::memory_order_acquire) == 0u || !v.sig.mmu_on) continue;
+            any_valid_view = true;
             if (v.last_l1_page != 0xFFFFFFFFu && ppage >= v.last_l1_page && ppage < v.last_l1_page + 4u) {
                 std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
                 const uint32_t l1_base = v.last_l1_page << 12;
-                const uint32_t s = (phys_addr - l1_base) >> 2;
-                if (s < 4096u) {
-                    if (affected_sec != s) {
-                        affected_sec = s;
-                        ++affected_count;
-                    }
-                    if (v.sec_base_prot[s] != FM_NONE) {
-                        protect_mapped_span_view(v, s << 20, 1u << 20, FM_NONE);
-                        v.sec_base_prot[s] = FM_NONE;
+                for (uint32_t slot_pa = aligned_start; slot_pa < aligned_end; slot_pa += 4u) {
+                    const uint32_t s = (slot_pa - l1_base) >> 2;
+                    if (s < 4096u) {
+                        if (v.sec_base_prot[s] != FM_NONE) {
+                            protect_mapped_span_view(v, s << 20, 1u << 20, FM_NONE);
+                            v.sec_base_prot[s] = FM_NONE;
+                        }
+                        if (!touches_code && has_code_range(s << 20, 1u << 20)) {
+                            touches_code = true;
+                        }
                     }
                 }
             } else {
-                for (size_t k = 0; k < v.last_l2_pages.size(); ++k) {
-                    if (v.last_l2_pages[k] == ppage) {
+                if (!v.l2_tables_complete) {
+                    std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
+                    touches_code = true;
+                    continue;
+                }
+                const bool is_large_page = ((old_val & 3u) == 1u) || ((new_val & 3u) == 1u);
+                for (uint32_t slot_pa = aligned_start; slot_pa < aligned_end; slot_pa += 4u) {
+                    const uint32_t l2_1k = slot_pa >> 10;
+                    const uint32_t l2_idx = (slot_pa & 0x3FFu) >> 2;
+                    for (const auto& t : v.last_l2_tables) {
+                        if (t.base_1k != l2_1k) continue;
                         std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
-                        if (k < v.last_l2_secs.size()) {
-                            const uint32_t s = v.last_l2_secs[k];
-                            if (s < 4096u) {
-                                if (affected_sec != s) {
-                                    affected_sec = s;
-                                    ++affected_count;
-                                }
-                                if (v.sec_base_prot[s] != FM_NONE) {
-                                    protect_mapped_span_view(v, s << 20, 1u << 20, FM_NONE);
-                                    v.sec_base_prot[s] = FM_NONE;
+                        if (t.sec < 4096u) {
+                            if (v.sec_base_prot[t.sec] != FM_NONE) {
+                                protect_mapped_span_view(v, t.sec << 20, 1u << 20, FM_NONE);
+                                v.sec_base_prot[t.sec] = FM_NONE;
+                            }
+                            if (!touches_code) {
+                                const uint32_t va_page = (t.sec << 20) | (l2_idx << 12);
+                                const uint32_t span = is_large_page ? 65536u : 4096u;
+                                const uint32_t va_base = is_large_page ? (va_page & ~0xFFFFu) : va_page;
+                                if (has_code_range(va_base, span)) {
+                                    touches_code = true;
                                 }
                             }
                         }
@@ -783,7 +820,7 @@ struct FujiFastmemArena {
                 }
             }
         }
-        return (affected_count == 1u) ? affected_sec : 0xFFFFFFFFu;
+        return !any_valid_view || touches_code;
     }
 
     inline bool has_ram_in_section(uint32_t sec) const {
@@ -850,7 +887,8 @@ struct FujiFastmemArena {
         desired.fill(FM_NONE);
         uint32_t watched_l1_page = 0xFFFFFFFFu;
         std::vector<uint32_t> watched_l2_pages;
-        std::vector<uint32_t> watched_l2_secs;
+        std::vector<L2TableWatch> watched_l2_tables;
+        bool l2_tables_complete = false;
         struct MixedL2Section {
             uint32_t sec;
             std::array<uint8_t, 256> page_prot;
@@ -875,7 +913,49 @@ struct FujiFastmemArena {
                 const uint32_t ttbr0_mask = (0xFFFFC000u >> n) & 0xFFFFFF80u;
                 watched_l1_page = (cp15.ttbr0 & ttbr0_mask) >> 12;
 
-                /* Walk ONLY sections overlapping mapped RAM (plus record all L2 table pages in RAM) */
+                /* Scan ALL 4096 L1 entries so every active 1 KiB L2 table (including MMIO/non-identity
+                 * sections) is tracked with exact (base_1k, sec) granularity. */
+                auto record_l2_table = [&](uint32_t l2_base, uint32_t sec_idx) {
+                    watched_l2_tables.push_back(L2TableWatch{l2_base >> 10, sec_idx});
+                    const uint32_t l2_pp = l2_base >> 12;
+                    if (std::find(watched_l2_pages.begin(), watched_l2_pages.end(), l2_pp) == watched_l2_pages.end()) {
+                        watched_l2_pages.push_back(l2_pp);
+                    }
+                };
+                if (n == 0u && (ttbcr & (1u << 4)) == 0u) {
+                    const uint32_t l1_base = cp15.ttbr0 & ttbr0_mask;
+                    if (const auto* l1_ram = bus.find_ram(l1_base, 16384u)) {
+                        const uint32_t* l1_words = reinterpret_cast<const uint32_t*>(l1_ram->ptr + (l1_base - l1_ram->base));
+                        for (uint32_t s = 0u; s < 4096u; ++s) {
+                            const uint32_t l1 = l1_words[s];
+                            if ((l1 & 3u) == 1u) {
+                                record_l2_table(l1 & 0xFFFFFC00u, s);
+                            }
+                        }
+                        l2_tables_complete = true;
+                    }
+                }
+                if (!l2_tables_complete) {
+                    for (uint32_t s = 0u; s < 4096u; ++s) {
+                        const uint32_t va = s << 20;
+                        const bool use_ttbr1 = (n > 0u) && ((va >> (32u - n)) != 0u);
+                        if ((!use_ttbr1 && (ttbcr & (1u << 4)) != 0u) ||
+                            (use_ttbr1 && (ttbcr & (1u << 5)) != 0u)) {
+                            continue;
+                        }
+                        const uint32_t ttbr = use_ttbr1 ? cp15.ttbr1 : cp15.ttbr0;
+                        const uint32_t ttbr_mask = use_ttbr1 ? 0xFFFFC000u : ttbr0_mask;
+                        const uint32_t l1_base = ttbr & ttbr_mask;
+                        const uint32_t l1_idx = use_ttbr1 ? s : (s & ((0x1000u >> n) - 1u));
+                        uint32_t l1 = 0u;
+                        if (bus.read_phys_u32(l1_base + (l1_idx << 2), l1) && (l1 & 3u) == 1u) {
+                            record_l2_table(l1 & 0xFFFFFC00u, s);
+                        }
+                    }
+                    l2_tables_complete = true;
+                }
+
+                /* Walk ONLY sections overlapping mapped RAM to compute Fastmem section/page protections */
                 for (const auto& r : regions) {
                     const uint32_t s0 = r.base >> 20;
                     const uint32_t s1 = static_cast<uint32_t>((r.end - 1ull) >> 20);
@@ -895,11 +975,6 @@ struct FujiFastmemArena {
                         const uint32_t l1_type = l1 & 3u;
                         if (l1_type == 1u) {
                             const uint32_t l2_base = l1 & 0xFFFFFC00u;
-                            const uint32_t l2_pp = l2_base >> 12;
-                            if (watched_l2_pages.size() < 256u) {
-                                watched_l2_pages.push_back(l2_pp);
-                                watched_l2_secs.push_back(s);
-                            }
                             const uint32_t dom = (l1 >> 5) & 0xFu;
                             const uint32_t dom_acc = (cp15.dacr >> (dom * 2u)) & 3u;
                             if (dom_acc == 0u || dom_acc == 2u) continue;
@@ -1094,7 +1169,8 @@ struct FujiFastmemArena {
 
         v.last_l1_page = watched_l1_page;
         v.last_l2_pages = std::move(watched_l2_pages);
-        v.last_l2_secs = std::move(watched_l2_secs);
+        v.last_l2_tables = std::move(watched_l2_tables);
+        v.l2_tables_complete = l2_tables_complete;
         std::atomic_ref<uint32_t>(v.pt_dirty).store(0u, std::memory_order_release);
         v.sig.mmu_on = mmu_on;
         v.sig.user_mode = user_mode;
@@ -3384,6 +3460,14 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         if (!tr.is_global) has_non_global_pages = true;
         if (tr.is_ram) {
             const bool is_low32 = tr.phys_addr < 0x100000000ull;
+            uint32_t old_pt_word = 0u;
+            bool have_old_pt_word = false;
+            const uint32_t wr_ppage = is_low32 ? static_cast<uint32_t>(tr.phys_addr >> 12) : 0u;
+            const bool watched_pt = is_low32 &&
+                (mmu.is_watched_pt_page(wr_ppage) || engine->fastmem.is_watched_pt_page(core_id, wr_ppage));
+            if (watched_pt && !mmu.is_watched_pt_page(wr_ppage)) {
+                mmu.watch_pt_pages(engine->fastmem.views[engine->fastmem.view_index(core_id)].last_l1_page, wr_ppage);
+            }
             if (tr.host_page_ptr != nullptr) {
                 if (is_low32 && !engine->fastmem.dual_view &&
                     engine->fastmem.is_page_protected(core_id, static_cast<uint32_t>(tr.phys_addr >> 12))) {
@@ -3392,9 +3476,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 auto* ptr = tr.host_page_ptr + (va & 0xFFFu);
                 bool stored = false;
                 if constexpr (sizeof(T) == sizeof(uint32_t)) {
-                    if (is_low32 && engine->fastmem.dual_view &&
-                        (reinterpret_cast<uintptr_t>(ptr) % std::atomic_ref<uint32_t>::required_alignment) == 0 &&
-                        mmu.is_watched_pt_page(static_cast<uint32_t>(tr.phys_addr >> 12))) {
+                    if (watched_pt && engine->fastmem.dual_view &&
+                        (reinterpret_cast<uintptr_t>(ptr) % std::atomic_ref<uint32_t>::required_alignment) == 0) {
                         // Firmware frequently reinstalls the same short descriptor. Use atomic_ref
                         // consistently for both the unchanged-PTE check and the modified-PTE store
                         // so concurrent MT cores never mix atomic_ref with non-atomic memcpy (UB).
@@ -3405,30 +3488,48 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
                             return;
                         }
+                        old_pt_word = expected;
+                        have_old_pt_word = true;
                         word.store(static_cast<uint32_t>(val), std::memory_order_release);
                         stored = true;
                     }
                 }
                 if (!stored) {
+                    if (watched_pt && !have_old_pt_word) {
+                        (void)engine->bus.read_phys_u32(static_cast<uint32_t>(tr.phys_addr) & ~3u, old_pt_word);
+                        have_old_pt_word = true;
+                    }
                     std::memcpy(ptr, &val, sz);
                 }
-            } else if (engine->bus.mem_write(tr.phys_addr, &val, sz) != 0) {
-                latch_dabt(va, (1u << 11) | FAULT_SYNC_EXTERNAL_ABORT);
-                return;
+            } else {
+                if (watched_pt) {
+                    (void)engine->bus.read_phys_u32(static_cast<uint32_t>(tr.phys_addr) & ~3u, old_pt_word);
+                    have_old_pt_word = true;
+                }
+                if (engine->bus.mem_write(tr.phys_addr, &val, sz) != 0) {
+                    latch_dabt(va, (1u << 11) | FAULT_SYNC_EXTERNAL_ABORT);
+                    return;
+                }
             }
             if (is_low32) {
                 const uint32_t pa32 = static_cast<uint32_t>(tr.phys_addr);
                 const uint32_t ppage = pa32 >> 12;
-                if (mmu.is_watched_pt_page(ppage)) {
+                if (watched_pt) {
                     mmu.flush();
-                    uint32_t sec = 0xFFFFFFFFu;
+                    const uint32_t new_pt_word = static_cast<uint32_t>(val);
+                    auto has_code = [&](uint32_t va_base, uint32_t span) {
+                        return engine->has_code_pages(va_base, span);
+                    };
+                    bool touches_code = false;
                     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
                         std::lock_guard<std::mutex> lk(engine->meta_lock);
-                        sec = engine->fastmem.on_pt_write_o1(core_id, pa32, cp15);
+                        touches_code = engine->fastmem.on_pt_write_o1(
+                            core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
                     } else {
-                        sec = engine->fastmem.on_pt_write_o1(core_id, pa32, cp15);
+                        touches_code = engine->fastmem.on_pt_write_o1(
+                            core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
                     }
-                    if (sec == 0xFFFFFFFFu || engine->has_code_pages(sec << 20, 1u << 20)) {
+                    if (touches_code) {
                         engine->code_pages_dirty.store(true, std::memory_order_release);
                     }
                 }
@@ -3504,16 +3605,26 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         if (is_low32) {
             const uint32_t pa32 = static_cast<uint32_t>(tr.phys_addr);
             const uint32_t ppage = pa32 >> 12;
-            if (mmu.is_watched_pt_page(ppage)) {
+            if (mmu.is_watched_pt_page(ppage) || engine->fastmem.is_watched_pt_page(core_id, ppage)) {
+                if (!mmu.is_watched_pt_page(ppage)) {
+                    mmu.watch_pt_pages(engine->fastmem.views[engine->fastmem.view_index(core_id)].last_l1_page, ppage);
+                }
                 mmu.flush();
-                uint32_t sec = 0xFFFFFFFFu;
+                const uint32_t old_pt_word = static_cast<uint32_t>(expected);
+                const uint32_t new_pt_word = static_cast<uint32_t>(val);
+                auto has_code = [&](uint32_t va_base, uint32_t span) {
+                    return engine->has_code_pages(va_base, span);
+                };
+                bool touches_code = false;
                 if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lk(engine->meta_lock);
-                    sec = engine->fastmem.on_pt_write_o1(core_id, pa32, cp15);
+                    touches_code = engine->fastmem.on_pt_write_o1(
+                        core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
                 } else {
-                    sec = engine->fastmem.on_pt_write_o1(core_id, pa32, cp15);
+                    touches_code = engine->fastmem.on_pt_write_o1(
+                        core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
                 }
-                if (sec == 0xFFFFFFFFu || engine->has_code_pages(sec << 20, 1u << 20)) {
+                if (touches_code) {
                     engine->code_pages_dirty.store(true, std::memory_order_release);
                 }
             }

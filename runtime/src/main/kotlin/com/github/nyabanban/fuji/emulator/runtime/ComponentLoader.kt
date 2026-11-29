@@ -82,7 +82,10 @@ class ComponentHost @JvmOverloads constructor(
 
     private fun scanComponentJars(jarPaths: List<Path>): List<ScannedComponentJar> {
         if (jarPaths.size < 4) {
-            return jarPaths.map { path -> ScannedComponentJar(ComponentJar.read(path, catalog), sha256(path)) }
+            return jarPaths.map { path ->
+                val jarSha = cachedRegularFileSha256(path)
+                ScannedComponentJar(ComponentJar.read(path, catalog, jarSha), jarSha)
+            }
         }
         val threads = minOf(jarPaths.size, Runtime.getRuntime().availableProcessors().coerceIn(2, 8))
         val pool = Executors.newFixedThreadPool(threads) { runnable ->
@@ -91,7 +94,8 @@ class ComponentHost @JvmOverloads constructor(
         return try {
             val futures = jarPaths.map { path ->
                 pool.submit<ScannedComponentJar> {
-                    ScannedComponentJar(ComponentJar.read(path, catalog), sha256(path))
+                    val jarSha = cachedRegularFileSha256(path)
+                    ScannedComponentJar(ComponentJar.read(path, catalog, jarSha), jarSha)
                 }
             }
             futures.map { future ->
@@ -436,8 +440,33 @@ internal fun requiresGuiceInjection(type: Class<*>): Boolean {
     return false
 }
 
+private data class FileDigestStamp(
+    val realPath: Path,
+    val sizeBytes: Long,
+    val lastModifiedNanos: Long,
+    val fileKey: Any?,
+)
+
+private val fileDigestCache = java.util.concurrent.ConcurrentHashMap<FileDigestStamp, String>()
+
+fun cachedRegularFileSha256(path: Path): String {
+    val stamp = runCatching {
+        val real = path.toRealPath()
+        val attrs = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes::class.java)
+        if (!attrs.isRegularFile) return@runCatching null
+        val mtime = attrs.lastModifiedTime().toInstant()
+        val mtimeNanos = mtime.epochSecond * 1_000_000_000L + mtime.nano.toLong()
+        FileDigestStamp(real, attrs.size(), mtimeNanos, attrs.fileKey())
+    }.getOrNull() ?: return sha256(path)
+    fileDigestCache[stamp]?.let { return it }
+    val computed = sha256(path)
+    if (fileDigestCache.size >= 512) fileDigestCache.clear()
+    fileDigestCache[stamp] = computed
+    return computed
+}
+
 fun sha256(path: Path): String = Files.newInputStream(path).use { stream ->
     val digest = MessageDigest.getInstance("SHA-256"); val buffer = ByteArray(65536)
     while (true) { val n = stream.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
-    digest.digest().joinToString("") { "%02x".format(it) }
+    java.util.HexFormat.of().formatHex(digest.digest())
 }

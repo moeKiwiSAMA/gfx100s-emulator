@@ -64,6 +64,9 @@ data class CandidateRegion(
 ) {
     val size: Long get() = endExclusive - base
     val interval: Interval get() = Interval(base, endExclusive)
+    internal val parsedRegisters: List<CatalogRegister> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        immutableList(rows(data["registers"]).map(AddressCatalog.Companion::register))
+    }
     fun toMap(): Map<String, Any?> = data
 }
 
@@ -86,16 +89,38 @@ data class CatalogQuery(
     ) + details
 }
 
+internal class FrozenStringMap(private val delegate: MutableMap<String, Any?>) : MutableMap<String, Any?> by delegate {
+    override fun equals(other: Any?): Boolean = delegate == other
+    override fun hashCode(): Int = delegate.hashCode()
+    override fun toString(): String = delegate.toString()
+}
+
 internal fun valueLong(value: Any?): Long = when (value) {
     is String -> if (value.startsWith("0x", true)) value.substring(2).toLong(16) else value.toLong()
     is Byte, is Short, is Int, is Long -> (value as Number).toLong()
     else -> error("integer or hexadecimal string required: " + value)
 }
 internal fun obj(value: Any?): Map<String, Any?> {
+    if (value is FrozenStringMap) return value
     require(value is Map<*, *> && value.keys.all { it is String }) { "string-keyed object required" }
     @Suppress("UNCHECKED_CAST") return value as Map<String, Any?>
 }
-internal fun rows(value: Any?): List<Map<String, Any?>> = (value as? List<*> ?: error("array required")).map(::obj)
+internal fun rows(value: Any?): List<Map<String, Any?>> {
+    val list = value as? List<*> ?: error("array required")
+    if (list.isEmpty()) return emptyList()
+    var allFrozen = true
+    for (i in list.indices) {
+        if (list[i] !is FrozenStringMap) {
+            allFrozen = false
+            break
+        }
+    }
+    if (allFrozen) {
+        @Suppress("UNCHECKED_CAST")
+        return list as List<Map<String, Any?>>
+    }
+    return list.map(::obj)
+}
 internal fun Map<String, Any?>.text(key: String): String = get(key) as? String ?: error("string required: " + key)
 internal fun Map<String, Any?>.long(key: String): Long = valueLong(get(key))
 internal fun <T> immutableList(value:List<T>):List<T> = java.util.Collections.unmodifiableList(value)

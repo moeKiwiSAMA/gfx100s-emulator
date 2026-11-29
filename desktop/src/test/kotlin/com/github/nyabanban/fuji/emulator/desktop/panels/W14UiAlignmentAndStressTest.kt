@@ -235,7 +235,15 @@ class W14UiAlignmentAndStressTest {
                 applyPatchAsync = { CompletableFuture.completedFuture(emptyMap<String, Any?>()) },
             )
             val ibisPanel = OrientationIbisPane(patchComponent = { _, _ -> CompletableFuture.completedFuture(Unit) })
-            sidebarBox.children.setAll(studio.root, lensPanel.root, filterPanel.root, audioPanel.root, ibisPanel.root)
+            sidebarBox.children.setAll(
+                studio.root,
+                studio.sceneControl,
+                studio.audioQuickControl,
+                lensPanel.root,
+                filterPanel.root,
+                audioPanel.root,
+                ibisPanel.root,
+            )
 
             // Populate long realistic Vulkan GPU name and multiple filter slots!
             lensPanel.observeSnapshot(
@@ -404,7 +412,7 @@ class W14UiAlignmentAndStressTest {
                 patchOpticalFilter = { p -> patches += ("optical-filter" to p); CompletableFuture.completedFuture(Unit) },
             )
             val bridge = AsyncDisplayBridge()
-            stressRoot.children.setAll(studio.root, lensPanel.root, filterPanel.root)
+            stressRoot.children.setAll(studio.root, studio.sceneControl, studio.audioQuickControl, lensPanel.root, filterPanel.root)
             owner.show()
             studio.showAll(0.7)
 

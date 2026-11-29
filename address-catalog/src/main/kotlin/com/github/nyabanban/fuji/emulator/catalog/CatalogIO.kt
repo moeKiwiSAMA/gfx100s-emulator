@@ -13,6 +13,8 @@ import java.security.MessageDigest
 
 object CatalogIO {
     const val MAX_BYTES=16*1024*1024
+    private const val MAX_COMPILED_CACHE = 8
+    private val compiledCache = java.util.concurrent.ConcurrentHashMap<String, AddressCatalog>()
     val json=ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     private val yaml=ObjectMapper(YAMLFactory.builder().loaderOptions(LoaderOptions().apply {maxAliasesForCollections=0;codePointLimit=16*1024*1024}).build()).enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     fun sha256(bytes:ByteArray):String=java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
@@ -27,10 +29,15 @@ object CatalogIO {
     fun writeText(path:Path,text:String) {require(!text.contains('\r')&&!text.startsWith('\uFEFF'));Files.createDirectories(path.toAbsolutePath().parent);Files.writeString(path,text.trimEnd('\n')+"\n",StandardCharsets.UTF_8)}
     fun readCompiled(bytes:ByteArray):AddressCatalog {
         require(bytes.size<=MAX_BYTES){"compiled dictionary exceeds limit"}
+        val rawSha=sha256(bytes)
+        compiledCache[rawSha]?.let { return it }
         val envelope=obj(json.readValue(readText(bytes),Map::class.java));require(envelope.keys==setOf("schema","payloadSha256","data")&&valueLong(envelope["schema"])==1L)
         val data=obj(envelope["data"]);require(sha256(canonical(data))==envelope["payloadSha256"]){"compiled dictionary digest differs"}
         CatalogCompiler.validate(data)
-        return AddressCatalog(data,envelope.text("payloadSha256"))
+        val built=AddressCatalog(data,envelope.text("payloadSha256"))
+        if(compiledCache.size>=MAX_COMPILED_CACHE)compiledCache.clear()
+        compiledCache[rawSha]=built
+        return built
     }
     fun compiledBytes(catalog:AddressCatalog):ByteArray=canonical(linkedMapOf("schema" to 1,"payloadSha256" to catalog.artifactSha256,"data" to catalog.data))
 }

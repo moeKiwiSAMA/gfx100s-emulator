@@ -560,6 +560,9 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
     val opticalFilterPane: OpticalFilterPane
     val batteryChargingPane: BatteryChargingPane
     val quickAudioStripPane: QuickAudioStripPane
+    val sceneControl: Region get() = sourceSelectorPane.root
+    val audioQuickControl: Region get() = quickAudioStripPane.root
+    private val controlsBox = VBox(8.0).apply { padding = Insets(8.0) }
     val root = BorderPane()
     val viewTitleProperty = SimpleStringProperty(I18n.t("studio.view.default_title"))
     var selectedView = "rear"; private set
@@ -880,18 +883,16 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
             id = "raw-readback-card"
             styleClass += "studio-card"
         }
-        root.center = VBox(
-            8.0,
+        controlsBox.children.setAll(
             shootingControlsPane.root,
             controlsCard,
             readbackCard,
             viewfinderCard,
             facesCard,
-            sourceSelectorPane.root,
             opticalFilterPane.root,
             batteryChargingPane.root,
-            quickAudioStripPane.root,
-        ).apply { padding = Insets(8.0) }
+        )
+        root.center = controlsBox
         refreshAllBodyIndicators()
         updateButtons()
         pendingText.styleClass += "studio-control-status"
@@ -3445,6 +3446,12 @@ class CameraStudio(private val owner: Stage, sendButton: (String, Boolean) -> Co
     }
     fun observePowerStatus(status: Map<String, Any?>?) {
         batteryChargingPane.observeStatusMap(status)
+    }
+    fun attachControlsCard(node: Node) {
+        if (node !in controlsBox.children) {
+            val idx = controlsBox.children.indexOf(opticalFilterPane.root).let { if (it >= 0) it else controlsBox.children.size }
+            controlsBox.children.add(idx, node)
+        }
     }
     fun releaseAll(includeLatching: Boolean = true) {
         cancelAndReleaseTouch()

@@ -152,6 +152,10 @@ class LensFactory : ComponentFactory {
 
             private val computeBackendLock = Any()
             @Volatile
+            private var lensClosed: Boolean = false
+            @Volatile
+            private var vulkanWarmupThread: Thread? = null
+            @Volatile
             private var desiredOpticsBackend: OpticsBackendPreference =
                 OpticsBackendPreference.parse(mergedConfig["opticsBackend"] as? String)
             @Volatile
@@ -165,7 +169,15 @@ class LensFactory : ComponentFactory {
             @Volatile
             private var cachedOpticalFilterStackPort: OpticalFilterStackPort? = null
 
+            private fun resolveVulkanPipelineCachePath(): Path? {
+                if (!context.relaxedMode) return null
+                val dir = context.directory.toAbsolutePath().normalize()
+                val resolved = dir.resolve("vulkan-pipeline-cache.bin").normalize()
+                return if (resolved.startsWith(dir) && resolved != dir) resolved else null
+            }
+
             private fun ensureComputeBackend(): VulkanOpticalBackend = synchronized(computeBackendLock) {
+                check(!lensClosed) { "Lens component is closed" }
                 val desired = desiredOpticsBackend
                 val desiredDev = desiredVulkanDevice
                 val existing = computeBackend
@@ -175,6 +187,7 @@ class LensFactory : ComponentFactory {
                     preference = desired,
                     allowSoftwareVulkan = java.lang.Boolean.getBoolean("fuji.vulkan.allowSoftware"),
                     preferredDevice = desiredDev,
+                    pipelineCachePath = resolveVulkanPipelineCachePath(),
                 ).also { created ->
                     computeBackend = created
                     val devs = created.availableDevices()
@@ -1192,8 +1205,30 @@ class LensFactory : ComponentFactory {
                 )
             }
 
+            override fun start() {
+                cachedIbisShiftPort = context.ports.find(IbisShiftPort.PORT_NAME, IbisShiftPort::class.java)
+                cachedOpticalFilterStackPort = context.ports.find(OpticalFilterStackPort.PORT_NAME, OpticalFilterStackPort::class.java)
+                if (context.relaxedMode && boolVal("opticsEnabled") && desiredOpticsBackend != OpticsBackendPreference.CPU) {
+                    vulkanWarmupThread = Thread(
+                        {
+                            runCatching { ensureComputeBackend() }
+                        },
+                        "fuji-lens-vk-warmup",
+                    ).apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+
             override fun close() {
+                vulkanWarmupThread?.let { t ->
+                    vulkanWarmupThread = null
+                    t.interrupt()
+                    runCatching { t.join(500L) }
+                }
                 synchronized(computeBackendLock) {
+                    lensClosed = true
                     runCatching { computeBackend?.close() }
                     computeBackend = null
                 }

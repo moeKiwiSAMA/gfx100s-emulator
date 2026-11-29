@@ -34,6 +34,10 @@ class CmosFactory(
             private var framesExposed: Long = 0L
             private var exhausted: Boolean = false
             private var asyncOpticsWorker: AsyncOpticsWorker? = null
+            @Volatile
+            private var componentStarted: Boolean = false
+            @Volatile
+            private var sceneWarmupThread: Thread? = null
             private val frameGeneration = java.util.concurrent.atomic.AtomicLong(0L)
             private var lastExposeStateSig: Long = 0L
             private var hasExposedFrame: Boolean = false
@@ -156,13 +160,81 @@ class CmosFactory(
 
             private var lastFocusMotorBusyTick: Long = Long.MIN_VALUE
 
+            private fun stopSceneWarmupThread() {
+                sceneWarmupThread?.let { t ->
+                    sceneWarmupThread = null
+                    t.interrupt()
+                    runCatching { t.join(500L) }
+                }
+            }
+
             private fun resetAsyncOpticsWorker() {
+                stopSceneWarmupThread()
                 clearReadout()
                 asyncOpticsWorker?.close()
                 asyncOpticsWorker = null
                 cachedSyncSpatialSrcRed = null
                 cachedSyncSpatialFrame = null
                 lastFocusMotorBusyTick = Long.MIN_VALUE
+            }
+
+            private fun triggerAsyncBootWarmupOnOwner() {
+                if (!context.relaxedMode || !(values["loop"] as Boolean) || exhausted) return
+                val file = (values["sourceFile"] as? String).orEmpty()
+                if (file.isEmpty()) return
+                val source = sceneSource ?: return
+                val supportsRadiance = source is SceneSource3D || source is SceneSource2D || source is LinearRgbFrameSource
+                if (!supportsRadiance) return
+                val opticalFilter = findOpticalFilter()
+                val filterStack = findOpticalFilterStack()
+                val ibis = findIbisShiftPort()
+                val orientation = if (source is SceneSource3D) findOrientationPort() else null
+                val lensParams = context.ports.find("mount", MountPort::class.java)?.attachedLens()
+                    ?: context.ports.find("lens", LensPort::class.java)?.parameters()
+                    ?: WARMUP_DEFAULT_LENS
+                val initialPose = if (source is SceneSource3D) {
+                    CameraPose3D.fromOrientationAndIbis(
+                        orientation = orientation,
+                        ibis = ibis,
+                        tick = context.clock.ticks(),
+                        focalLengthMm = lensParams.focalLengthMm,
+                    ).also { latestScenePose3D = it }
+                } else {
+                    null
+                }
+                val warmupExposure = Exposure(
+                    startTick = context.clock.ticks(),
+                    durationNanos = WARMUP_DURATION_NANOS,
+                    iso = WARMUP_ISO,
+                    lens = lensParams,
+                )
+                if (opticalFilter != null && opticalFilter.enabled) {
+                    val worker = asyncOpticsWorker ?: AsyncOpticsWorker(FRAME_BYTES).also { asyncOpticsWorker = it }
+                    worker.submitWarmup(
+                        source = source,
+                        pose = initialPose,
+                        opticalFilter = opticalFilter,
+                        filterStack = filterStack,
+                        exposure = warmupExposure,
+                        geometry = SENSOR_GEOMETRY,
+                    )
+                } else {
+                    stopSceneWarmupThread()
+                    sceneWarmupThread = Thread(
+                        {
+                            runCatching { sampleRadianceFrame(source, initialPose) }
+                        },
+                        "fuji-cmos-scene-warmup",
+                    ).apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+
+            override fun start() {
+                componentStarted = true
+                triggerAsyncBootWarmupOnOwner()
             }
 
             private fun buildRequest(settings: Map<String, Any>): SceneSourceRequest {
@@ -310,6 +382,9 @@ class CmosFactory(
                 exhausted = false
                 hasExposedFrame = false
                 frameGeneration.incrementAndGet()
+                if (componentStarted && previous !== nextSource) {
+                    triggerAsyncBootWarmupOnOwner()
+                }
             }
 
             override fun expose(exposure: Exposure, destination: java.nio.ByteBuffer): Int =
@@ -500,19 +575,24 @@ class CmosFactory(
                 val supportsRadiance = source is SceneSource3D || source is SceneSource2D || source is LinearRgbFrameSource
 
                 if (opticalFilter != null && opticalFilter.enabled && supportsRadiance) {
+                    val relaxedLiveAsync = componentStarted && context.relaxedMode
                     val useAsync = allowAsync && when {
                         source is SceneSource3D -> {
-                            val dynamicHandheldShake = orientation?.accelEnabled == true && orientation.shakeAmpDeg > 0.0
-                            val dynamicAnimated3D = source is LiveStreamSceneSource && source.latestFrameSequence > 0L
-                            val lensPort = context.ports.find("lens", LensPort::class.java)
-                            val nowTick = context.clock.ticks()
-                            val motorBusy = (lensPort as? ModularLensPort)?.focusMotorBusy == true
-                            if (motorBusy) {
-                                lastFocusMotorBusyTick = nowTick
+                            if (relaxedLiveAsync) {
+                                true
+                            } else {
+                                val dynamicHandheldShake = orientation?.accelEnabled == true && orientation.shakeAmpDeg > 0.0
+                                val dynamicAnimated3D = source is LiveStreamSceneSource && source.latestFrameSequence > 0L
+                                val lensPort = context.ports.find("lens", LensPort::class.java)
+                                val nowTick = context.clock.ticks()
+                                val motorBusy = (lensPort as? ModularLensPort)?.focusMotorBusy == true
+                                if (motorBusy) {
+                                    lastFocusMotorBusyTick = nowTick
+                                }
+                                val recentFocusSweep = motorBusy ||
+                                    (lastFocusMotorBusyTick != Long.MIN_VALUE && (nowTick - lastFocusMotorBusyTick) in 0L..10_800_000L)
+                                dynamicHandheldShake || dynamicAnimated3D || recentFocusSweep
                             }
-                            val recentFocusSweep = motorBusy ||
-                                (lastFocusMotorBusyTick != Long.MIN_VALUE && (nowTick - lastFocusMotorBusyTick) in 0L..10_800_000L)
-                            dynamicHandheldShake || dynamicAnimated3D || recentFocusSweep
                         }
                         source is LiveStreamSceneSource -> source.latestFrameSequence > 0L
                         source is SceneSource2D -> true
@@ -783,11 +863,13 @@ class CmosFactory(
 
         private val lock = java.util.concurrent.locks.ReentrantLock()
         private val jobAvailable = lock.newCondition()
+        private val jobCompleted = lock.newCondition()
         @Volatile
         private var closed = false
         private val buffers = PublishedBayerBuffers(frameBytes)
         private val exposureScaler = ExposureBayerScaler()
         private var hasReadyFrame: Boolean = false
+        private var jobInFlight: Boolean = false
         private var publishedGeneration: Long = 0L
         private var publishedDurationNanos: Long = -1L
         private var publishedIso: Int = -1
@@ -924,6 +1006,53 @@ class CmosFactory(
             return if (scale.isFinite() && scale > 0.0) scale else 0.0
         }
 
+        fun submitWarmup(
+            source: SceneSource,
+            pose: CameraPose3D?,
+            opticalFilter: OpticalSceneFilter,
+            filterStack: OpticalFilterStackPort?,
+            exposure: Exposure,
+            geometry: SensorGeometry,
+        ) {
+            val poseKey = pose?.quantizedFullKey() ?: 0L
+            val liveSeq = (source as? LiveStreamSceneSource)?.latestFrameSequence ?: -1L
+            val filterRev = filterStack?.revision ?: 0L
+            val filterTrans = filterStack?.totalTransmittance() ?: 1.0
+            val filterTransBits = filterTrans.toRawBits()
+            val opticsVer = opticalFilter.opticalStateVersion()
+            lock.lock()
+            try {
+                if (closed || hasReadyFrame) return
+                lastSubmittedSource = source
+                lastSubmittedFilter = opticalFilter
+                if (liveSeq >= 0L) lastSubmittedSeq = liveSeq
+                lastSubmittedPoseKey = poseKey
+                lastSubmittedDurationNanos = exposure.durationNanos
+                lastSubmittedIso = exposure.iso
+                lastSubmittedLens = exposure.lens
+                lastSubmittedFilterRev = filterRev
+                lastSubmittedFilterTransBits = filterTransBits
+                lastSubmittedOpticsVersion = opticsVer
+                pendingJob = PendingJob(
+                    source = source,
+                    readout = null,
+                    pose = pose,
+                    poseKey = poseKey,
+                    filter = opticalFilter,
+                    filterStack = filterStack,
+                    filterTransmittance = filterTrans,
+                    opticsVersion = opticsVer,
+                    sourceSeq = liveSeq,
+                    exposure = exposure,
+                    geometry = geometry,
+                    frameIndex = 0L,
+                )
+                jobAvailable.signalAll()
+            } finally {
+                lock.unlock()
+            }
+        }
+
         fun exposeDoubleBuffered(
             source: SceneSource,
             readout: ReadoutImage?,
@@ -958,6 +1087,20 @@ class CmosFactory(
             var pubSeq = -1L
             lock.lock()
             try {
+                while (
+                    !closed &&
+                    !hasReadyFrame &&
+                    lastSubmittedSource === source &&
+                    lastSubmittedFilter === opticalFilter &&
+                    (jobInFlight || pendingJob != null)
+                ) {
+                    try {
+                        jobCompleted.await()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
                 if (hasReadyFrame && lastSubmittedSource === source && lastSubmittedFilter === opticalFilter) {
                     readyRef = buffers.pinForOwner()
                     readyGen = publishedGeneration
@@ -1170,68 +1313,79 @@ class CmosFactory(
                         if (closed) return
                         val next = pendingJob
                         pendingJob = null
+                        if (next != null) jobInFlight = true
                         next
                     } finally {
                         lock.unlock()
                     }
                 } ?: continue
 
-                runCatching {
-                    if (!job.filter.enabled) return@runCatching
-                    val target = buffers.back
-                    val gpuSpec = if (job.source is SceneSource3D && job.pose != null && job.filter.supportsGpuScene3d() &&
-                        (job.filterStack == null || !job.filterStack.hasActiveSpatialEffects() || job.filter.handlesSpatialFilterStack(job.filterStack))
-                    ) {
-                        job.source.gpuScene3dRenderSpec(job.pose)
-                    } else {
-                        null
+                try {
+                    runCatching {
+                        if (!job.filter.enabled) return@runCatching
+                        val target = buffers.back
+                        val gpuSpec = if (job.source is SceneSource3D && job.pose != null && job.filter.supportsGpuScene3d() &&
+                            (job.filterStack == null || !job.filterStack.hasActiveSpatialEffects() || job.filter.handlesSpatialFilterStack(job.filterStack))
+                        ) {
+                            job.source.gpuScene3dRenderSpec(job.pose)
+                        } else {
+                            null
+                        }
+                        val gpuWritten = if (gpuSpec != null) {
+                            job.filter.tryFilterGpuScene3dToBayer(
+                                spec = gpuSpec,
+                                exposure = job.exposure,
+                                geometry = job.geometry,
+                                destination = java.nio.ByteBuffer.wrap(target),
+                                frameIndex = job.frameIndex,
+                            )
+                        } else {
+                            -1
+                        }
+                        var publishedSeqFromJob = job.sourceSeq
+                        if (gpuWritten <= 0) {
+                            val rawFrame = job.readout?.radiance ?: sampleRadianceFrame(job.source, job.pose) ?: return@runCatching
+                            if (publishedSeqFromJob < 0L) publishedSeqFromJob = rawFrame.sequence
+                            val frame = applySpatialWithBuffers(rawFrame, job.filterStack, job.exposure, job.frameIndex, isWorker = true, opticalFilter = job.filter)
+                            job.filter.filterRadianceFrame(
+                                frame = frame,
+                                exposure = job.exposure,
+                                geometry = job.geometry,
+                                destination = java.nio.ByteBuffer.wrap(target),
+                                frameIndex = job.frameIndex,
+                            )
+                        } else if (publishedSeqFromJob < 0L && gpuSpec != null) {
+                            publishedSeqFromJob = gpuSpec.sequence
+                        }
+                        val blackLevel = job.filter.sensorBlackLevelAdu(job.geometry.bitDepth)
+                        lock.lock()
+                        try {
+                            if (!closed && lastSubmittedSource === job.source && lastSubmittedFilter === job.filter) {
+                                buffers.publishBack()
+                                hasReadyFrame = true
+                                publishedGeneration++
+                                publishedDurationNanos = job.exposure.durationNanos
+                                publishedIso = job.exposure.iso
+                                publishedAperture = job.exposure.lens.aperture
+                                publishedTransmission = job.exposure.lens.transmission
+                                publishedFilterTransmittance = job.filterTransmittance
+                                publishedBlackLevel = blackLevel
+                                publishedBitDepth = job.geometry.bitDepth
+                                publishedPoseKey = job.poseKey
+                                publishedFocalLengthMm = job.exposure.lens.focalLengthMm
+                                publishedFocusDistanceM = job.exposure.lens.focusDistanceM
+                                publishedOpticsVersion = job.opticsVersion
+                                publishedSeq = publishedSeqFromJob
+                            }
+                        } finally {
+                            lock.unlock()
+                        }
                     }
-                    val gpuWritten = if (gpuSpec != null) {
-                        job.filter.tryFilterGpuScene3dToBayer(
-                            spec = gpuSpec,
-                            exposure = job.exposure,
-                            geometry = job.geometry,
-                            destination = java.nio.ByteBuffer.wrap(target),
-                            frameIndex = job.frameIndex,
-                        )
-                    } else {
-                        -1
-                    }
-                    var publishedSeqFromJob = job.sourceSeq
-                    if (gpuWritten <= 0) {
-                        val rawFrame = job.readout?.radiance ?: sampleRadianceFrame(job.source, job.pose) ?: return@runCatching
-                        if (publishedSeqFromJob < 0L) publishedSeqFromJob = rawFrame.sequence
-                        val frame = applySpatialWithBuffers(rawFrame, job.filterStack, job.exposure, job.frameIndex, isWorker = true, opticalFilter = job.filter)
-                        job.filter.filterRadianceFrame(
-                            frame = frame,
-                            exposure = job.exposure,
-                            geometry = job.geometry,
-                            destination = java.nio.ByteBuffer.wrap(target),
-                            frameIndex = job.frameIndex,
-                        )
-                    } else if (publishedSeqFromJob < 0L && gpuSpec != null) {
-                        publishedSeqFromJob = gpuSpec.sequence
-                    }
-                    val blackLevel = job.filter.sensorBlackLevelAdu(job.geometry.bitDepth)
+                } finally {
                     lock.lock()
                     try {
-                        if (!closed && lastSubmittedSource === job.source && lastSubmittedFilter === job.filter) {
-                            buffers.publishBack()
-                            hasReadyFrame = true
-                            publishedGeneration++
-                            publishedDurationNanos = job.exposure.durationNanos
-                            publishedIso = job.exposure.iso
-                            publishedAperture = job.exposure.lens.aperture
-                            publishedTransmission = job.exposure.lens.transmission
-                            publishedFilterTransmittance = job.filterTransmittance
-                            publishedBlackLevel = blackLevel
-                            publishedBitDepth = job.geometry.bitDepth
-                            publishedPoseKey = job.poseKey
-                            publishedFocalLengthMm = job.exposure.lens.focalLengthMm
-                            publishedFocusDistanceM = job.exposure.lens.focusDistanceM
-                            publishedOpticsVersion = job.opticsVersion
-                            publishedSeq = publishedSeqFromJob
-                        }
+                        jobInFlight = false
+                        jobCompleted.signalAll()
                     } finally {
                         lock.unlock()
                     }
@@ -1245,8 +1399,10 @@ class CmosFactory(
                 if (closed) return
                 closed = true
                 pendingJob = null
+                jobInFlight = false
                 hasReadyFrame = false
                 jobAvailable.signalAll()
+                jobCompleted.signalAll()
             } finally {
                 lock.unlock()
             }
@@ -1279,6 +1435,9 @@ class CmosFactory(
         const val SENSOR_HEIGHT = 576
         const val SENSOR_BIT_DEPTH = 16
         const val FRAME_BYTES = SENSOR_WIDTH * SENSOR_HEIGHT * 2
+        const val WARMUP_DURATION_NANOS = 1000L
+        const val WARMUP_ISO = 100
+        val WARMUP_DEFAULT_LENS = LensParameters("GF45-100mmF4 R LM OIS WR", 45.0, 4.0, 2.5, 0.91, -0.02)
         val SENSOR_GEOMETRY = SensorGeometry(
             width = SENSOR_WIDTH,
             height = SENSOR_HEIGHT,
