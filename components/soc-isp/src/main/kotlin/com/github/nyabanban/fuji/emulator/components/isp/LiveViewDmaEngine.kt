@@ -213,6 +213,7 @@ internal class LiveViewDmaEngine {
         val fracW: Double = 1.0,
         val centerX: Double = 0.5,
         val centerY: Double = 0.5,
+        val letterboxFitHeight: Int = 0,
     ) {
         val isZoomed: Boolean get() = fracW < ZOOM_DEADBAND_MAX
 
@@ -234,10 +235,18 @@ internal class LiveViewDmaEngine {
         val zoomed: Boolean,
     ) {
         val cacheKey: Long
-            get() = (cropX.toLong() shl 36) or
-                (cropY.toLong() shl 24) or
-                (cropW.toLong() shl 12) or
-                cropH.toLong()
+            get() {
+                val base = (cropX.toLong() shl 36) or
+                    (cropY.toLong() shl 24) or
+                    (cropW.toLong() shl 12) or
+                    cropH.toLong()
+                return if (offX == 0 && offY == 0) {
+                    base
+                } else {
+                    val dstPack = (offY.toLong() shl 48) or (fitH.toLong() shl 32) or (offX.toLong() shl 16) or fitW.toLong()
+                    base xor (dstPack * 0x9E3779B97F4A7C15UL.toLong())
+                }
+            }
     }
 
     private class CachedYuvSlot {
@@ -505,7 +514,8 @@ internal class LiveViewDmaEngine {
     ): ByteArray {
         val prevRaw = cachedRawBytes
         if (lastExposeReusedCachedRaw && prevRaw != null) {
-            consecutiveRawChanges = 0
+            // Same-tick second live-view channel (e.g. IRQ 108 right after IRQ 107) reuses this
+            // tick's exposed Bayer buffer without resetting the streaming-motion streak.
             return prevRaw
         }
         val sensorGen = sensor.currentFrameGeneration()
@@ -761,11 +771,19 @@ internal class LiveViewDmaEngine {
         // maps a 16:9 (1024x576) optical scene onto 4:3 LCD (1024x768) / EVF (1280x960) by center-cropping
         // the sensor to 4:3 (768x576 @ x=128) with even Bayer alignment, eliminating 96px/120px black bars
         // and double-framing across 4:3, 3:2, 1:1, 5:4, 7:6 while preserving 1.000 square-pixel AR.
+        //
+        // When `letterboxFitHeight` is set (e.g. Movie Preview AF-S sweep where LV1 temporarily switches
+        // from 1024x576 @ slot+96*stride to full 4:3 1024x768 @ slot while LCDC1 continues cropping the
+        // centered 1024x576 window at rows [96..671]), aspect-match to `dstW x letterboxFitHeight` centered
+        // at `offY = (dstH - letterboxFitHeight) / 2` so horizontal/vertical FoV stays locked at 1.000x
+        // without a spurious 1.333x zoom jump during AF-ON.
+        val activeFitH = if (cropZoom.letterboxFitHeight in 2 until dstH) cropZoom.letterboxFitHeight else dstH
+        val activeOffY = ((dstH - activeFitH) / 2).coerceAtLeast(0)
         val baseCropW: Int
         val baseCropH: Int
         val srcAspect = srcW.toDouble() / srcH.toDouble()
-        val dstAspect = dstW.toDouble() / dstH.toDouble()
-        if (srcW == dstW && srcH == dstH) {
+        val dstAspect = dstW.toDouble() / activeFitH.toDouble()
+        if (srcW == dstW && srcH == activeFitH) {
             baseCropW = srcW
             baseCropH = srcH
         } else if (srcAspect > dstAspect + 1e-4) {
@@ -790,19 +808,19 @@ internal class LiveViewDmaEngine {
                 cropW = safeBaseW,
                 cropH = safeBaseH,
                 offX = 0,
-                offY = 0,
+                offY = activeOffY,
                 fitW = dstW,
-                fitH = dstH,
+                fitH = activeFitH,
                 zoomed = isCropped,
             )
         }
         // Apply hardware crop zoom (35mm FORMAT MODE 1.23x, MF Dual Display PIC1 5.35x, Focus Check 3.79x..8.04x)
         // relative to the aspect-matched base window so 35mm ON genuinely zooms 1.23x vs 35mm OFF (BUG-V3-2-5).
         var cropW = ((safeBaseW * cropZoom.fracW).roundToInt().coerceIn(32, safeBaseW)) and 1.inv()
-        var cropH = ((cropW.toDouble() * dstH.toDouble() / dstW.toDouble()).roundToInt()) and 1.inv()
+        var cropH = ((cropW.toDouble() * activeFitH.toDouble() / dstW.toDouble()).roundToInt()) and 1.inv()
         if (cropH > safeBaseH) {
             cropH = safeBaseH and 1.inv()
-            cropW = ((cropH.toDouble() * dstW.toDouble() / dstH.toDouble()).roundToInt().coerceIn(32, safeBaseW)) and 1.inv()
+            cropW = ((cropH.toDouble() * dstW.toDouble() / activeFitH.toDouble()).roundToInt().coerceIn(32, safeBaseW)) and 1.inv()
         }
         cropW = cropW.coerceIn(32, srcW and 1.inv())
         cropH = cropH.coerceIn(32, srcH and 1.inv())
@@ -810,7 +828,7 @@ internal class LiveViewDmaEngine {
         val maxCropY = (srcH - cropH).coerceAtLeast(0)
         val cropX = ((maxCropX * cropZoom.centerX).roundToInt().coerceIn(0, maxCropX)) and 1.inv()
         val cropY = ((maxCropY * cropZoom.centerY).roundToInt().coerceIn(0, maxCropY)) and 1.inv()
-        return ResolvedCropRect(cropX, cropY, cropW, cropH, offX = 0, offY = 0, fitW = dstW, fitH = dstH, zoomed = true)
+        return ResolvedCropRect(cropX, cropY, cropW, cropH, offX = 0, offY = activeOffY, fitW = dstW, fitH = activeFitH, zoomed = true)
     }
 
     private fun ensureSrcXMap(dstW: Int, srcW: Int, cropX: Int, cropW: Int, fitW: Int, offX: Int, endX: Int, sameDims: Boolean): IntArray {
@@ -1034,10 +1052,10 @@ internal class LiveViewDmaEngine {
             dstStrideBytes = stride,
             outputFormat = outputFormat,
             flags = flags,
-            offX = activeCrop?.cropX ?: 0,
-            offY = activeCrop?.cropY ?: 0,
-            fitW = activeCrop?.cropW ?: dstW,
-            fitH = activeCrop?.cropH ?: dstH,
+            offX = activeCrop?.cropX ?: (cropRect?.offX ?: 0),
+            offY = activeCrop?.cropY ?: (cropRect?.offY ?: 0),
+            fitW = activeCrop?.cropW ?: (cropRect?.fitW ?: dstW),
+            fitH = activeCrop?.cropH ?: (cropRect?.fitH ?: dstH),
             gainR1024 = exposure.gainR1024,
             gainG1024 = exposure.gainG1024,
             gainB1024 = exposure.gainB1024,
@@ -1095,9 +1113,15 @@ internal class LiveViewDmaEngine {
         // GPU-Resident Optics -> CMOS -> ISP Demosaic [+ GPU ISP Stats Reduction] Fusion fast path:
         // Runs Pass 0..6 in ONE single Vulkan command buffer (including 4:3 LCD/EVF aspect crop via
         // FLAG_SRC_CROP and 9,280 B AE/Hist/CDAF stats readback) with ZERO 1.2 MB Bayer host readback!
+        val baseCropSpec = if (cropZoom.letterboxFitHeight > 0) {
+            CropZoom(letterboxFitHeight = cropZoom.letterboxFitHeight)
+        } else {
+            CropZoom.FULL_FRAME
+        }
         if (statsConfig == null || sensor.supportsFusedIspStats()) {
-            val baseViewRect = resolveCropRect(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, height, CropZoom.FULL_FRAME)
+            val baseViewRect = resolveCropRect(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, height, baseCropSpec)
             val cropRect = if (cropZoom.isZoomed) resolveCropRect(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, height, cropZoom) else baseViewRect
+            if (!(cropRect.zoomed && (cropRect.offY > 0 || cropRect.fitH < height))) {
             val cropKey = cropRect.cacheKey
             val gainSig = exposure.gainSignature xor (colorPipeline?.signature ?: 0L)
             val fusedExposure = Exposure(
@@ -1184,6 +1208,7 @@ internal class LiveViewDmaEngine {
                 deliver(frameBytes)
                 return true
             }
+            }
         }
 
         if (!exposeSensor(tick, width, height, sensor, lens, exposure)) return false
@@ -1194,7 +1219,7 @@ internal class LiveViewDmaEngine {
         val is16Bit = lastExposedIs16Bit
 
         val activeRaw = updateRawGeneration(sensor, rawBytes, exposedBytes, srcW, srcH, is16Bit)
-        val baseViewRect = resolveCropRect(srcW, srcH, width, height, CropZoom.FULL_FRAME)
+        val baseViewRect = resolveCropRect(srcW, srcH, width, height, baseCropSpec)
         maybeUpdateAeStats(activeRaw, srcW, srcH, is16Bit, statsConfig, baseViewRect)
         val cropRect = if (cropZoom.isZoomed) resolveCropRect(srcW, srcH, width, height, cropZoom) else baseViewRect
         val cropKey = cropRect.cacheKey
@@ -1759,9 +1784,15 @@ internal class LiveViewDmaEngine {
         }
 
         // GPU-Resident Optics -> CMOS -> ISP Demosaic [+ GPU ISP Stats Reduction] Fusion fast path (NV16/NV12)
+        val baseCropSpec = if (cropZoom.letterboxFitHeight > 0) {
+            CropZoom(letterboxFitHeight = cropZoom.letterboxFitHeight)
+        } else {
+            CropZoom.FULL_FRAME
+        }
         if (statsConfig == null || sensor.supportsFusedIspStats()) {
-            val baseViewRect = resolveCropRect(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, height, CropZoom.FULL_FRAME)
+            val baseViewRect = resolveCropRect(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, height, baseCropSpec)
             val cropRect = if (cropZoom.isZoomed) resolveCropRect(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, height, cropZoom) else baseViewRect
+            if (!(cropRect.zoomed && (cropRect.offY > 0 || cropRect.fitH < height))) {
             val cropKey = cropRect.cacheKey
             val gainSig = exposure.gainSignature xor (colorPipeline?.signature ?: 0L)
             val fusedExposure = Exposure(
@@ -1852,6 +1883,7 @@ internal class LiveViewDmaEngine {
                 writeStrided2D(memory, uvAddr, uvBytes, width, stride, uvHeight)
                 return true
             }
+            }
         }
 
         if (!exposeSensor(tick, width, height, sensor, lens, exposure)) return false
@@ -1862,7 +1894,7 @@ internal class LiveViewDmaEngine {
         val is16Bit = lastExposedIs16Bit
 
         val activeRaw = updateRawGeneration(sensor, rawBytes, exposedBytes, srcW, srcH, is16Bit)
-        val baseViewRect = resolveCropRect(srcW, srcH, width, height, CropZoom.FULL_FRAME)
+        val baseViewRect = resolveCropRect(srcW, srcH, width, height, baseCropSpec)
         maybeUpdateAeStats(activeRaw, srcW, srcH, is16Bit, statsConfig, baseViewRect)
         val cropRect = if (cropZoom.isZoomed) resolveCropRect(srcW, srcH, width, height, cropZoom) else baseViewRect
         val cropKey = cropRect.cacheKey
@@ -2028,7 +2060,7 @@ internal class LiveViewDmaEngine {
         yyuv422: Boolean = false,
     ): Int {
         if (!allowNativeSimd || !NativeIspSimdBridge.isAvailable) return NATIVE_ISP_NONE
-        val sameDims = !cropRect.zoomed && srcW == dstW && srcH == dstH
+        val sameDims = !cropRect.zoomed && cropRect.offX == 0 && cropRect.offY == 0 && srcW == dstW && srcH == dstH
         val fitW = cropRect.fitW
         val fitH = cropRect.fitH
         val offX = cropRect.offX
@@ -2139,7 +2171,7 @@ internal class LiveViewDmaEngine {
         val yuvMat = colorPipeline?.takeIf { it.hasYuvMatrix }?.yuv
         val yuvShift = colorPipeline?.yuvShift ?: 10
         val yuvHalf = 1 shl (yuvShift - 1)
-        val sameDims = !cropRect.zoomed && srcW == dstW && srcH == dstH
+        val sameDims = !cropRect.zoomed && cropRect.offX == 0 && cropRect.offY == 0 && srcW == dstW && srcH == dstH
         val fitW = cropRect.fitW
         val fitH = cropRect.fitH
         val offX = cropRect.offX
@@ -2301,7 +2333,7 @@ internal class LiveViewDmaEngine {
         val yuvMat = colorPipeline?.takeIf { it.hasYuvMatrix }?.yuv
         val yuvShift = colorPipeline?.yuvShift ?: 10
         val yuvHalf = 1 shl (yuvShift - 1)
-        val sameDims = !cropRect.zoomed && srcW == dstW && srcH == dstH
+        val sameDims = !cropRect.zoomed && cropRect.offX == 0 && cropRect.offY == 0 && srcW == dstW && srcH == dstH
         val fitW = cropRect.fitW
         val fitH = cropRect.fitH
         val offX = cropRect.offX

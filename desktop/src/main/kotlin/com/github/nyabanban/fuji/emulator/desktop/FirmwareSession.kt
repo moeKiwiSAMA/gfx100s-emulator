@@ -68,7 +68,6 @@ class FirmwareSession(
     }
     private var mainDisplay: DisplayPort? = null
     private var ispLiveViewDma: LiveViewDmaPort? = null
-    private var lastLcdcLiveViewPumpTick: Long = Long.MIN_VALUE
     private var stage2Ranges: LongArray = LongArray(0)
     private var stage3Ranges: LongArray = LongArray(0)
     private var stage4Ranges: LongArray = LongArray(0)
@@ -1620,6 +1619,11 @@ class FirmwareSession(
                                 dynCluster != null && fastMultiQuantumActive && dynCluster!!.anyOtherCoreWoken()
                             }
                             if (irqUnmasked || deadlineShortened || otherCoreWoken || powerHoldDeasserted) {
+                                if (profiling && deadlineShortened) {
+                                    telemetry.sliceDeadlineShortenedCount += 1L
+                                    val pg = physicalAddress and 0xFFFF_F000L
+                                    telemetry.sliceHaltMmioPages[pg] = (telemetry.sliceHaltMmioPages[pg] ?: 0L) + 1L
+                                }
                                 dyn.haltRun()
                             }
                         }
@@ -1798,17 +1802,19 @@ class FirmwareSession(
         val liveDma = ispLiveViewDma
         if (liveDma != null) {
             // In relaxed interactive mode, firmware issues multiple 0xFFFA9600 LCDC commits per display frame
-            // (200+ Hz); cap redundant LCDC-triggered re-pumps to 60 Hz (900,000 ticks @ 54 MHz) while leaving
-            // real-silicon IRQ 107/108 and +0xD4 DMA triggers + discovery/strict determinism untouched.
+            // (200+ Hz), AND real-silicon IRQ 107/108 already pumps LV0/LV1 at up to 59.94 Hz (900,900 ticks).
+            // Skip redundant LCDC-triggered re-pumps whenever either LCDC or IRQ 107/108 pumped within the
+            // last 59.94 Hz frame window (950,000 ticks @ 54 MHz), eliminating duplicate full-frame demosaics
+            // while preserving 60 Hz LCDC fallback when autoFrameIrqs is inactive and strict determinism.
+            val latestPump = liveDma.lastPumpTick()
             if (relaxedMode &&
-                lastLcdcLiveViewPumpTick != Long.MIN_VALUE &&
-                virtualTick >= lastLcdcLiveViewPumpTick &&
-                (virtualTick - lastLcdcLiveViewPumpTick) < 900_000L
+                latestPump != Long.MIN_VALUE &&
+                virtualTick >= latestPump &&
+                (virtualTick - latestPump) < 950_000L
             ) {
                 return
             }
             if (liveDma.pumpLiveViewDma(virtualTick)) {
-                lastLcdcLiveViewPumpTick = virtualTick
                 idleRouter?.invalidateSchedule()
             }
         } else {
@@ -2025,6 +2031,12 @@ class FirmwareSession(
             telemetry.currentPc = pc
             telemetry.currentCore = core
             telemetry.currentPhase = FirmwareTelemetry.PHASE_CPU_NATIVE
+            telemetry.sliceBudgetTotal += runBudget
+            if (useNativeBatch) telemetry.sliceNativeBatchCount += 1L else telemetry.sliceSingleStepCount += 1L
+            if (insnsBeforeDeadline < 8192L && effectiveDeadline != Long.MAX_VALUE) {
+                val devLabel = router.nextScheduledDeviceLabelExcluding(if (useInlineTimer) dynShadow.timerDevice else null)
+                telemetry.sliceDeadlineCapDevices[devLabel] = (telemetry.sliceDeadlineCapDevices[devLabel] ?: 0L) + 1L
+            }
             System.nanoTime()
         } else 0L
         if (useNativeBatch) {
@@ -2095,6 +2107,9 @@ class FirmwareSession(
             log.info("[BOOT-ROM] Handed off SPX4 shared SRAM 0xFFF10000..0xFFF12000 to soc-isp MMIO at pc=0x{}", pc.toString(16))
         }
         val stopCore = dc?.current ?: core
+        if (profiling && resStopReason in telemetry.sliceStopReasons.indices) {
+            telemetry.sliceStopReasons[resStopReason] += 1L
+        }
         if (!stopped && dyn.callbackFailure() == null) {
             when (resStopReason) {
                 Dynarmic.STOP_QUANTUM,
@@ -2381,7 +2396,6 @@ class FirmwareSession(
         budgetSelection = null
         mainDisplay = null
         ispLiveViewDma = null
-        lastLcdcLiveViewPumpTick = Long.MIN_VALUE
         stage2Ranges = LongArray(0)
         stage3Ranges = LongArray(0)
         stage4Ranges = LongArray(0)

@@ -63,12 +63,14 @@ class EmulatorAppStartupSmokeTest {
                     val scene = assertNotNull(stage.scene, "EmulatorApp.start() must attach Scene")
                     val tabPane = scene.root.lookup(".studio-sidebar") as? TabPane
                     assertNotNull(tabPane, "EmulatorApp.start() must create sidebar TabPane")
-                    assertEquals(8, tabPane.tabs.size, "Expected all 8 sidebar tabs initialized (Controls, Lens, Audio, Wi-Fi, Components, Evidence, Diagnostics, Dictionary)")
+                    assertEquals(8, tabPane.tabs.size, "Expected all 8 sidebar tabs initialized (Controls, Lens, Audio, Wi-Fi, Components, Evidence, Emulation Speed, Dictionary)")
 
-                    // Exercise selecting Wi-Fi, Components & Diagnostics tabs so wifiTab, configTab, configurationScroll, and diagnosticsTab are proven live
+                    // Exercise selecting Wi-Fi, Components & Emulation Speed tabs so wifiTab, configTab, configurationScroll, and speedTab are proven live
                     tabPane.selectionModel.select(3)
                     tabPane.selectionModel.select(4)
                     tabPane.selectionModel.select(6)
+                    assertNotNull(scene.root.lookup("#emulation-speed-panel"), "Emulation Speed panel must be mounted in sidebar tab 6")
+                    assertTrue(scene.root.lookup("#diagnostics-state-text") == null, "Legacy Diagnostics state TextArea must be removed")
                     tabPane.selectionModel.select(0)
                     assertTrue(stage.isShowing, "Main entry stage must be showing after start()")
 

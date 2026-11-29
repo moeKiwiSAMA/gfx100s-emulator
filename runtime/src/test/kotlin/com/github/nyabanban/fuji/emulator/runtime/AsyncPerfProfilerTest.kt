@@ -14,6 +14,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -281,5 +282,170 @@ class AsyncPerfProfilerTest {
                 assertFalse(telemetry.perfProfilingEnabled)
             }
         }
+    }
+
+    @Test
+    fun speedStatsComputesTrueMaxAchievableCeilingAcrossPacedThrottledOverclockedAndUncappedModes() {
+        val clock = AtomicLong(1_000_000_000L)
+        val telemetry = FirmwareTelemetry()
+        telemetry.markSessionStarted(clock.get())
+        val pacer = RealTimePacer(
+            ticksPerRealSecond = 54_000_000.0,
+            targetRatio = 1.0,
+            minSleepNanos = 1_000_000L,
+            spinTailNanos = 0L,
+            nanoClock = clock::get,
+            parker = { ns -> clock.addAndGet(ns) },
+            spinWaitEnabled = false,
+        )
+        AsyncPerfProfiler(
+            telemetry = telemetry,
+            clockNanos = clock::get,
+            pacerProvider = { pacer },
+        ).use { profiler ->
+            pacer.reanchor(0L)
+            profiler.resetSpeedWindow(clock.get())
+
+            // 1. Paced at 1.0x with 50% host CPU busy (500ms work + 500ms pacer sleep -> 1.00x actual, 2.00x max ceiling)
+            clock.addAndGet(500_000_000L)
+            telemetry.virtualTick = 54_000_000L
+            telemetry.attempts = 30_000_000L
+            assertEquals(500_000_000L, pacer.pace(telemetry.virtualTick))
+            val s1 = profiler.speedStats(clock.get())
+            assertEquals(1.0, (s1["actualSpeed"] as Number).toDouble(), 0.02)
+            assertEquals(2.0, (s1["maxAchievableSpeed"] as Number).toDouble(), 0.05)
+            assertEquals(50.0, (s1["headroomPercent"] as Number).toDouble(), 1.0)
+            assertEquals("REALTIME_LOCKED", s1["realtimeStatus"])
+
+            // 2. Paced at 0.5x with 75% sleep (250ms work + 750ms sleep for 27M ticks -> 0.50x actual, 2.00x max ceiling!)
+            pacer.configureSpeed(targetSpeed = 0.5, uncapped = false)
+            pacer.reanchor(telemetry.virtualTick)
+            profiler.resetSpeedWindow(clock.get())
+            clock.addAndGet(250_000_000L)
+            telemetry.virtualTick += 27_000_000L
+            telemetry.attempts += 15_000_000L
+            assertEquals(750_000_000L, pacer.pace(telemetry.virtualTick))
+            val sHalf = profiler.speedStats(clock.get())
+            assertEquals(0.5, (sHalf["actualSpeed"] as Number).toDouble(), 0.02)
+            assertEquals(2.0, (sHalf["maxAchievableSpeed"] as Number).toDouble(), 0.05)
+            assertEquals(75.0, (sHalf["headroomPercent"] as Number).toDouble(), 1.0)
+            assertEquals("REALTIME_LOCKED", sHalf["realtimeStatus"])
+
+            // 3. Throttled below 1.0x target (CPU bound at 0.50x, 0ms sleep -> actual=0.50x, maxAchievable=0.50x)
+            pacer.configureSpeed(targetSpeed = 1.0, uncapped = false)
+            pacer.reanchor(telemetry.virtualTick)
+            profiler.resetSpeedWindow(clock.get())
+            clock.addAndGet(1_000_000_000L)
+            telemetry.virtualTick += 27_000_000L
+            assertEquals(0L, pacer.pace(telemetry.virtualTick))
+            val sThrottled = profiler.speedStats(clock.get())
+            assertEquals(0.5, (sThrottled["actualSpeed"] as Number).toDouble(), 0.02)
+            assertEquals(0.5, (sThrottled["maxAchievableSpeed"] as Number).toDouble(), 0.02)
+            assertEquals("THROTTLED_BELOW_TARGET", sThrottled["realtimeStatus"])
+
+            // 4. Overclocked at 2.0x target with headroom (300ms work + 200ms sleep for 54M ticks -> 2.00x actual, 3.33x ceiling)
+            pacer.configureSpeed(targetSpeed = 2.0, uncapped = false)
+            pacer.reanchor(telemetry.virtualTick)
+            profiler.resetSpeedWindow(clock.get())
+            clock.addAndGet(300_000_000L)
+            telemetry.virtualTick += 54_000_000L
+            assertEquals(200_000_000L, pacer.pace(telemetry.virtualTick))
+            val sOver = profiler.speedStats(clock.get())
+            assertEquals(2.0, (sOver["actualSpeed"] as Number).toDouble(), 0.03)
+            assertEquals(3.333, (sOver["maxAchievableSpeed"] as Number).toDouble(), 0.08)
+            assertEquals("OVERCLOCKED", sOver["realtimeStatus"])
+
+            // 5. Uncapped full-speed mode running at 1.80x
+            pacer.configureSpeed(uncapped = true)
+            profiler.resetSpeedWindow(clock.get())
+            clock.addAndGet(1_000_000_000L)
+            telemetry.virtualTick += (54_000_000L * 1.8).toLong()
+            val sUncapped = profiler.speedStats(clock.get())
+            assertEquals(1.8, (sUncapped["actualSpeed"] as Number).toDouble(), 0.03)
+            assertEquals(1.8, (sUncapped["maxAchievableSpeed"] as Number).toDouble(), 0.03)
+            assertEquals("UNCAPPED", sUncapped["realtimeStatus"])
+            @Suppress("UNCHECKED_CAST")
+            val history = sUncapped["history"] as List<Map<String, Any?>>
+            assertTrue(history.isNotEmpty(), "Expected rolling speed history entries")
+        }
+        pacer.close()
+    }
+
+    @Test
+    fun controlServerExposesSpeedControlAndProfilerResetEndpoints() {
+        val telemetry = FirmwareTelemetry()
+        telemetry.markSessionStarted()
+        val pacer = RealTimePacer(ticksPerRealSecond = 54_000_000.0, targetRatio = 1.0)
+        AsyncPerfProfiler(
+            telemetry = telemetry,
+            defaultSampleIntervalMs = 10L,
+            pacerProvider = { pacer },
+        ).use { profiler ->
+            ControlServer(
+                StubControlClient(),
+                0,
+                profiler = profiler,
+                speedStatus = { profiler.speedStats() },
+                speedUpdate = { body ->
+                    if (body["reset"] == true) {
+                        pacer.configureSpeed(targetSpeed = 1.0, uncapped = false)
+                    } else {
+                        val spd = ((body["targetSpeed"] ?: body["speed"] ?: body["targetRatio"]) as? Number)?.toDouble()
+                        pacer.configureSpeed(targetSpeed = spd, uncapped = body["uncapped"] as? Boolean)
+                    }
+                    profiler.speedStats()
+                },
+            ).use { server ->
+                val base = "http://127.0.0.1:${server.address.port}"
+                val http = HttpClient.newHttpClient()
+
+                val getResp = http.send(
+                    HttpRequest.newBuilder(URI.create("$base/api/speed")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, getResp.statusCode(), getResp.body())
+                val initial = Formats.json.readValue(getResp.body(), Map::class.java)
+                assertEquals(1.0, (initial["targetSpeed"] as Number).toDouble(), 1e-6)
+                assertEquals(false, initial["uncapped"])
+
+                val postSpeed = http.send(
+                    HttpRequest.newBuilder(URI.create("$base/api/speed"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("""{"targetSpeed":1.5,"uncapped":false}"""))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, postSpeed.statusCode(), postSpeed.body())
+                val updated = Formats.json.readValue(postSpeed.body(), Map::class.java)
+                assertEquals(1.5, (updated["targetSpeed"] as Number).toDouble(), 1e-6)
+                assertEquals(false, updated["uncapped"])
+
+                val postUncapped = http.send(
+                    HttpRequest.newBuilder(URI.create("$base/api/speed"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("""{"uncapped":true}"""))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, postUncapped.statusCode(), postUncapped.body())
+                val uncappedBody = Formats.json.readValue(postUncapped.body(), Map::class.java)
+                assertEquals(true, uncappedBody["uncapped"])
+                assertEquals("UNCAPPED", uncappedBody["realtimeStatus"])
+
+                profiler.sampleOnce()
+                assertTrue((profiler.reportMap()["totalSamples"] as Number).toLong() >= 1L)
+                val resetResp = http.send(
+                    HttpRequest.newBuilder(URI.create("$base/api/profiler/reset"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, resetResp.statusCode(), resetResp.body())
+                val resetMap = Formats.json.readValue(resetResp.body(), Map::class.java)
+                assertEquals(0L, (resetMap["totalSamples"] as Number).toLong())
+            }
+        }
+        pacer.close()
     }
 }

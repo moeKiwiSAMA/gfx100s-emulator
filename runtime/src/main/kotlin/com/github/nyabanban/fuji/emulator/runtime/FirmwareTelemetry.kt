@@ -104,10 +104,30 @@ class FirmwareTelemetry {
     @Volatile var wfiSkippedTicks: Long = 0L
     @Volatile var sliceCount: Long = 0L
     @Volatile var sliceExecutedInstructions: Long = 0L
+    @Volatile var sliceBudgetTotal: Long = 0L
+    @Volatile var sliceNativeBatchCount: Long = 0L
+    @Volatile var sliceSingleStepCount: Long = 0L
+    @Volatile var sliceDeadlineShortenedCount: Long = 0L
     @Volatile var mmioCalls: Long = 0L
     @Volatile var mmioReadCalls: Long = 0L
     @Volatile var mmioWriteCalls: Long = 0L
     @Volatile var mmioPageOverflowHits: Long = 0L
+
+    // Fixed-size slice stop-reason histogram (indexed by Dynarmic STOP_* 0..15, owner-thread writer only).
+    val sliceStopReasons: LongArray = LongArray(16)
+    // Diagnostic top deadline-capping device labels (owner-thread writer only, active only under perfProfilingEnabled).
+    val sliceDeadlineCapDevices: HashMap<String, Long> = HashMap()
+    val sliceHaltMmioPages: HashMap<Long, Long> = HashMap()
+
+    fun resetSliceDiagnostics() {
+        sliceBudgetTotal = 0L
+        sliceNativeBatchCount = 0L
+        sliceSingleStepCount = 0L
+        sliceDeadlineShortenedCount = 0L
+        sliceStopReasons.fill(0L)
+        sliceDeadlineCapDevices.clear()
+        sliceHaltMmioPages.clear()
+    }
 
     // Fixed-size open-addressed 4 KiB MMIO page counter table (owner-thread writer only, zero allocation).
     private val mmioPageKeys = LongArray(MMIO_PAGE_TABLE_SIZE) { -1L }

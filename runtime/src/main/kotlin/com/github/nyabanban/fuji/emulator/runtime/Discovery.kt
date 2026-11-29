@@ -402,6 +402,21 @@ class DiscoveryBus(
     internal val known = known.sortedBy { it.base }
     private val knownStarts = this.known.map {it.base}.toLongArray()
     private val knownEnds = this.known.map {it.endExclusive}.toLongArray()
+    private val regionKnownFree = BooleanArray(this.regions.size) { i ->
+        !touchesKnown(this.regions[i].base, this.regions[i].endExclusive)
+    }
+    private val ackScalerF000Irq133: () -> Unit = {
+        checkNotNull(context.interruptSink()) { "ImageScalerF000 IRQ 133 requires InterruptSink" }
+            .setLine(ImageScalerF000.IRQ_LINE, false)
+    }
+    private val ackScalerE000Irq132: () -> Unit = {
+        checkNotNull(context.interruptSink()) { "ImageScalerE000 IRQ 132 requires InterruptSink" }
+            .setLine(ImageScalerE000.IRQ_LINE, false)
+    }
+    private val deassertFace7c000Irq130: () -> Unit = {
+        checkNotNull(context.interruptSink()) { "ImageFace7c000 IRQ 130 requires InterruptSink" }
+            .setLine(ImageFace7c000.IRQ_LINE, false)
+    }
     private fun touchesKnown(base:Long,end:Long):Boolean {
         var index=java.util.Arrays.binarySearch(knownStarts,base)
         if(index>=0)return true
@@ -760,8 +775,8 @@ class DiscoveryBus(
         val end=address+width
         val liveViewInterior = r.id == ImageLiveViewBanks.FFF72028_REGION && liveViewBanks != null && ImageLiveViewBanks.handlesInterior(address)
         val bank0ResultInterior = r.id == IMAGE_RESULT_SURFACE && hasBank1ResultStats && !write && address in 0xfff121a0L until 0xfff129a0L
-        if(!liveViewInterior && !bank0ResultInterior && r.prohibited.any { it.overlaps(address,end) })refuse(DiscoveryJournal.PROHIBITED)
-        if(touchesKnown(address,end))refuse(DiscoveryJournal.KNOWN)
+        if(!liveViewInterior && !bank0ResultInterior && r.prohibited.isNotEmpty() && r.prohibited.any { it.overlaps(address,end) })refuse(DiscoveryJournal.PROHIBITED)
+        if(!regionKnownFree[index] && touchesKnown(address,end))refuse(DiscoveryJournal.KNOWN)
         val mask=if(width==4)0xffffffffL else (1L shl (width*8))-1
         if(write && (value<0 || value and mask != value))refuse(DiscoveryJournal.VALUE)
         val offset=(address-r.base).toInt()
@@ -838,10 +853,8 @@ class DiscoveryBus(
                 after = next
             }
             DiscoveryStrategy.IMAGE_SCALER_F000 -> {
-                val (sample, prior, next) = checkNotNull(scalerF000).access(address, write, value, context.tick()) {
-                    checkNotNull(context.interruptSink()) { "ImageScalerF000 IRQ 133 requires InterruptSink" }
-                        .setLine(ImageScalerF000.IRQ_LINE, false)
-                } ?: refuse(DiscoveryJournal.PROHIBITED)
+                val (sample, prior, next) = checkNotNull(scalerF000).access(address, write, value, context.tick(), ackScalerF000Irq133)
+                    ?: refuse(DiscoveryJournal.PROHIBITED)
                 before = prior
                 result = sample
                 after = next
@@ -852,10 +865,7 @@ class DiscoveryBus(
                     write = write,
                     value = value,
                     tick = context.tick(),
-                    onDeassertIrq130 = {
-                        checkNotNull(context.interruptSink()) { "ImageFace7c000 IRQ 130 requires InterruptSink" }
-                            .setLine(ImageFace7c000.IRQ_LINE, false)
-                    },
+                    onDeassertIrq130 = deassertFace7c000Irq130,
                     onAssertIrq130 = assertFace7c000Irq,
                 ) ?: refuse(DiscoveryJournal.PROHIBITED)
                 before = prior
@@ -870,10 +880,8 @@ class DiscoveryBus(
                 after = next
             }
             DiscoveryStrategy.IMAGE_SCALER_E000 -> {
-                val (sample, prior, next) = checkNotNull(scalerE000).access(address, write, value, context.tick()) {
-                    checkNotNull(context.interruptSink()) { "ImageScalerE000 IRQ 132 requires InterruptSink" }
-                        .setLine(ImageScalerE000.IRQ_LINE, false)
-                } ?: refuse(DiscoveryJournal.PROHIBITED)
+                val (sample, prior, next) = checkNotNull(scalerE000).access(address, write, value, context.tick(), ackScalerE000Irq132)
+                    ?: refuse(DiscoveryJournal.PROHIBITED)
                 before = prior
                 result = sample
                 after = next

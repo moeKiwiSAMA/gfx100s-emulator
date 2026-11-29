@@ -42,6 +42,8 @@ object NativeIspSimdBridge {
     private val loadLock = Any()
     @Volatile private var lookup: SymbolLookup? = null
     @Volatile private var demosaicMtHandle: MethodHandle? = null
+    @Volatile private var mveSampleY0l2Handle: MethodHandle? = null
+    @Volatile private var mveEncodeH264Y0l2Handle: MethodHandle? = null
     @Volatile private var simdLevelHandle: MethodHandle? = null
     @Volatile private var defaultThreadsHandle: MethodHandle? = null
     @Volatile private var backendNameHandle: MethodHandle? = null
@@ -136,6 +138,54 @@ object NativeIspSimdBridge {
                     ),
                     critical,
                 )
+                val hMveSampleY0l2 = lib.find("fuji_mve_sample_macroblocks_y0l2").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // page_ptrs
+                            ValueLayout.JAVA_INT, // page_count
+                            ValueLayout.JAVA_INT, // va_base_off
+                            ValueLayout.JAVA_INT, // width
+                            ValueLayout.JAVA_INT, // height
+                            ValueLayout.JAVA_INT, // stride
+                            ValueLayout.ADDRESS, // out_y
+                            ValueLayout.ADDRESS, // out_cb
+                            ValueLayout.ADDRESS, // out_cr
+                            ValueLayout.ADDRESS, // out_detail
+                        ),
+                        critical,
+                    )
+                }
+                val hMveEncodeH264Y0l2 = lib.find("fuji_mve_encode_h264_slice_y0l2").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // cfg
+                            ValueLayout.ADDRESS, // mb_y
+                            ValueLayout.ADDRESS, // mb_cb
+                            ValueLayout.ADDRESS, // mb_cr
+                            ValueLayout.ADDRESS, // luma4x4
+                            ValueLayout.ADDRESS, // prev_y
+                            ValueLayout.ADDRESS, // prev_cb
+                            ValueLayout.ADDRESS, // prev_cr
+                            ValueLayout.ADDRESS, // prev_detail
+                            ValueLayout.ADDRESS, // prev_edges
+                            ValueLayout.ADDRESS, // prev_chroma_edges
+                            ValueLayout.ADDRESS, // prev_pcm_offsets
+                            ValueLayout.ADDRESS, // prev_pcm_slab
+                            ValueLayout.ADDRESS, // cur_edges
+                            ValueLayout.ADDRESS, // cur_chroma_edges
+                            ValueLayout.ADDRESS, // cur_pcm_offsets
+                            ValueLayout.ADDRESS, // cur_pcm_slab
+                            ValueLayout.ADDRESS, // out_cur_pcm_used
+                            ValueLayout.ADDRESS, // y0l2_page_ptrs
+                            ValueLayout.ADDRESS, // out_nal
+                        ),
+                        critical,
+                    )
+                }
                 val resolvedLevel = (hLevel.invokeExact() as Int)
                 val resolvedThreads = (hThreads.invokeExact() as Int)
                 val namePtr = hBackend.invokeExact() as MemorySegment
@@ -154,6 +204,8 @@ object NativeIspSimdBridge {
                 simdLevelHandle = hLevel
                 defaultThreadsHandle = hThreads
                 backendNameHandle = hBackend
+                mveSampleY0l2Handle = hMveSampleY0l2
+                mveEncodeH264Y0l2Handle = hMveEncodeH264Y0l2
                 demosaicMtHandle = hDemosaic
                 return !forceDisabled
             } catch (t: Throwable) {
@@ -282,6 +334,93 @@ object NativeIspSimdBridge {
                 if (histYrgb != null) MemorySegment.ofArray(histYrgb) else MemorySegment.NULL,
                 if (outAfContrast != null && outAfContrast.isNotEmpty()) MemorySegment.ofArray(outAfContrast) else MemorySegment.NULL,
                 MemorySegment.ofArray(cfg),
+            ) as Int
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    val isMveH264Available: Boolean
+        get() = !forceDisabled && mveSampleY0l2Handle != null && mveEncodeH264Y0l2Handle != null
+
+    fun mveSampleMacroblocksY0l2(
+        pagePtrs: LongArray,
+        pageCount: Int,
+        vaBaseOff: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        outY: ByteArray,
+        outCb: ByteArray,
+        outCr: ByteArray,
+        outDetail: ByteArray,
+    ): Boolean {
+        val h = mveSampleY0l2Handle
+        if (forceDisabled || h == null) return false
+        return try {
+            (h.invokeExact(
+                MemorySegment.ofArray(pagePtrs),
+                pageCount,
+                vaBaseOff,
+                width,
+                height,
+                stride,
+                MemorySegment.ofArray(outY),
+                MemorySegment.ofArray(outCb),
+                MemorySegment.ofArray(outCr),
+                MemorySegment.ofArray(outDetail),
+            ) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun mveEncodeH264SliceY0l2(
+        cfg: IntArray,
+        mbY: ByteArray?,
+        mbCb: ByteArray?,
+        mbCr: ByteArray?,
+        luma4x4: ByteArray?,
+        prevY: ByteArray?,
+        prevCb: ByteArray?,
+        prevCr: ByteArray?,
+        prevDetail: ByteArray?,
+        prevEdges: ByteArray?,
+        prevChromaEdges: ByteArray?,
+        prevPcmOffsets: IntArray?,
+        prevPcmSlab: ByteArray?,
+        curEdges: ByteArray?,
+        curChromaEdges: ByteArray?,
+        curPcmOffsets: IntArray?,
+        curPcmSlab: ByteArray?,
+        outCurPcmUsed: IntArray?,
+        y0l2PagePtrs: LongArray?,
+        outNal: ByteArray,
+    ): Int {
+        val h = mveEncodeH264Y0l2Handle
+        if (forceDisabled || h == null || cfg.size < 12) return -1
+        return try {
+            h.invokeExact(
+                MemorySegment.ofArray(cfg),
+                if (mbY != null) MemorySegment.ofArray(mbY) else MemorySegment.NULL,
+                if (mbCb != null) MemorySegment.ofArray(mbCb) else MemorySegment.NULL,
+                if (mbCr != null) MemorySegment.ofArray(mbCr) else MemorySegment.NULL,
+                if (luma4x4 != null) MemorySegment.ofArray(luma4x4) else MemorySegment.NULL,
+                if (prevY != null) MemorySegment.ofArray(prevY) else MemorySegment.NULL,
+                if (prevCb != null) MemorySegment.ofArray(prevCb) else MemorySegment.NULL,
+                if (prevCr != null) MemorySegment.ofArray(prevCr) else MemorySegment.NULL,
+                if (prevDetail != null) MemorySegment.ofArray(prevDetail) else MemorySegment.NULL,
+                if (prevEdges != null) MemorySegment.ofArray(prevEdges) else MemorySegment.NULL,
+                if (prevChromaEdges != null) MemorySegment.ofArray(prevChromaEdges) else MemorySegment.NULL,
+                if (prevPcmOffsets != null) MemorySegment.ofArray(prevPcmOffsets) else MemorySegment.NULL,
+                if (prevPcmSlab != null && prevPcmSlab.isNotEmpty()) MemorySegment.ofArray(prevPcmSlab) else MemorySegment.NULL,
+                if (curEdges != null && curEdges.isNotEmpty()) MemorySegment.ofArray(curEdges) else MemorySegment.NULL,
+                if (curChromaEdges != null && curChromaEdges.isNotEmpty()) MemorySegment.ofArray(curChromaEdges) else MemorySegment.NULL,
+                if (curPcmOffsets != null) MemorySegment.ofArray(curPcmOffsets) else MemorySegment.NULL,
+                if (curPcmSlab != null && curPcmSlab.isNotEmpty()) MemorySegment.ofArray(curPcmSlab) else MemorySegment.NULL,
+                if (outCurPcmUsed != null && outCurPcmUsed.isNotEmpty()) MemorySegment.ofArray(outCurPcmUsed) else MemorySegment.NULL,
+                if (y0l2PagePtrs != null) MemorySegment.ofArray(y0l2PagePtrs) else MemorySegment.NULL,
+                MemorySegment.ofArray(outNal),
             ) as Int
         } catch (_: Throwable) {
             -1

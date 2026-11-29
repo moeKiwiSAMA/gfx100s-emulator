@@ -231,11 +231,25 @@ class EmulatorRuntime @JvmOverloads constructor(
         telemetryPublisher = telemetryPublisher,
         onSubMcuColdReset = if (catalog.mode == RelaxedPeripheralFallback.MODE) ::performSubMcuColdResetOnOwner else null,
     )
+    val realTimePacer: RealTimePacer? = run {
+        if (catalog.mode != RelaxedPeripheralFallback.MODE) return@run null
+        val raw = config["realTimePacer"]
+        val enabled = when (raw) {
+            is Boolean -> raw
+            is Map<*, *> -> raw["enabled"] != false
+            else -> realTimePacerCliEnabled
+        }
+        val map = raw as? Map<*, *>
+        val ratio = (map?.get("targetRatio") as? Number)?.toDouble() ?: 1.0
+        val tps = (map?.get("ticksPerRealSecond") as? Number)?.toDouble() ?: RealTimePacer.DEFAULT_TICKS_PER_SECOND
+        RealTimePacer(ticksPerRealSecond = tps, targetRatio = ratio, uncapped = !enabled)
+    }
     val profiler = AsyncPerfProfiler(
         telemetry = telemetry,
         ownerThreadProvider = { owner.ownerThread },
         defaultSampleIntervalMs = profilerIntervalMs.coerceIn(AsyncPerfProfiler.MIN_SAMPLE_INTERVAL_MS, AsyncPerfProfiler.MAX_SAMPLE_INTERVAL_MS),
         pageNameResolver = { pageBase -> session.resolveMmioPageLabel(pageBase) },
+        pacerProvider = { realTimePacer },
     )
     val watchdog = FirmwareWatchdog(
         telemetry,
@@ -247,20 +261,6 @@ class EmulatorRuntime @JvmOverloads constructor(
         enabled = catalog.mode == RelaxedPeripheralFallback.MODE,
         telemetryPublisher = telemetryPublisher,
     )
-    val realTimePacer: RealTimePacer? = run {
-        if (catalog.mode != RelaxedPeripheralFallback.MODE) return@run null
-        val raw = config["realTimePacer"]
-        val enabled = when (raw) {
-            is Boolean -> raw
-            is Map<*, *> -> raw["enabled"] != false
-            else -> realTimePacerCliEnabled
-        }
-        if (!enabled) return@run null
-        val map = raw as? Map<*, *>
-        val ratio = (map?.get("targetRatio") as? Number)?.toDouble() ?: 1.0
-        val tps = (map?.get("ticksPerRealSecond") as? Number)?.toDouble() ?: RealTimePacer.DEFAULT_TICKS_PER_SECOND
-        RealTimePacer(ticksPerRealSecond = tps, targetRatio = ratio)
-    }
     private val buttonEventSub = host.events.subscribe { event ->
         if (event.kind == "configuration") {
             val changedKeys = (event.values["keys"] as? List<*>).orEmpty().mapNotNull { it?.toString() }
@@ -809,9 +809,42 @@ class EmulatorRuntime @JvmOverloads constructor(
             },
             batteryStatus = { powerRuntime.statusMap() },
             batteryAction = { body -> powerRuntime.reconfigure(body) },
+            speedStatus = { speedStatus() },
+            speedUpdate = { body ->
+                val reset = (body["reset"] as? Boolean) == true
+                val rawSpeed = (body["targetSpeed"] ?: body["speed"] ?: body["targetRatio"]) as? Number
+                val uncapped = body["uncapped"] as? Boolean
+                configureSpeed(
+                    targetSpeed = rawSpeed?.toDouble(),
+                    uncapped = uncapped,
+                    reset = reset,
+                )
+            },
         )
         log.info("Control API listening on {}", server!!.address)
     }
+
+    fun speedStatus(): Map<String, Any?> = profiler.speedStats()
+
+    fun configureSpeed(
+        targetSpeed: Double? = null,
+        uncapped: Boolean? = null,
+        reset: Boolean = false,
+    ): Map<String, Any?> {
+        val pacer = realTimePacer
+            ?: throw IllegalArgumentException("Live emulation speed control is only available in relaxed mode")
+        if (reset) {
+            pacer.configureSpeed(targetSpeed = 1.0, uncapped = false)
+        } else {
+            pacer.configureSpeed(targetSpeed = targetSpeed, uncapped = uncapped)
+        }
+        return speedStatus()
+    }
+
+    fun speedAndProfilerSnapshot(): Map<String, Any?> = linkedMapOf(
+        "speed" to speedStatus(),
+        "profiler" to profiler.reportMap(),
+    )
     private fun shouldAutoProfile(): Boolean {
         if (profilerAutoStart) return true
         val raw = config["profiler"] ?: return false
@@ -937,7 +970,12 @@ class EmulatorRuntime @JvmOverloads constructor(
         if (pacer != null) {
             pacer.reset()
             owner.onExternalSubmit = pacer::wake
-            log.info("Real-time clock pacing enabled (relaxed): targetRatio={}, ticksPerRealSecond={}", pacer.targetRatio, pacer.ticksPerRealSecond)
+            log.info(
+                "Real-time clock pacing initialized (relaxed): targetRatio={}, uncapped={}, ticksPerRealSecond={}",
+                pacer.targetRatio,
+                pacer.uncapped,
+                pacer.ticksPerRealSecond,
+            )
         }
         var finalStatus = "stopped"
         try {
@@ -946,17 +984,9 @@ class EmulatorRuntime @JvmOverloads constructor(
                 snapshot?.let { session.restoreEmulatorSnapshot(it) }
             }.join()
             pacer?.reanchor(telemetry.virtualTick)
+            profiler.resetSpeedWindow()
             var more = true
             var lastPaused = false
-            val sliceCapNanos = if (pacer != null) 4_000_000L else 12_000_000L
-            // Cap virtual-clock lead per paced slice (~8 ms virtual time) so WFI-heavy idle loops
-            // cannot leap multiple virtual seconds ahead before RealTimePacer sleeps, while busy
-            // slices (boot/LiveView) stay on full 65,536-attempt stepFast() quanta with zero overhead.
-            val maxSliceVirtualTicks = if (pacer != null) {
-                (pacer.ticksPerRealSecond * pacer.targetRatio * 0.008).toLong().coerceAtLeast(54_000L)
-            } else {
-                Long.MAX_VALUE
-            }
             var useFinePacedQuantum = false
             val displayPortNames = AsyncDisplayBridge.DEFAULT_PORTS
             var cachedDisplayPortsRef: com.github.nyabanban.fuji.emulator.api.Ports? = null
@@ -981,6 +1011,19 @@ class EmulatorRuntime @JvmOverloads constructor(
                     }
                     continue
                 }
+                val isPacedNow = pacer != null && !pacer.uncapped
+                val sliceCapNanos = if (isPacedNow) 4_000_000L else 12_000_000L
+                // Cap virtual-clock lead per paced slice (~8 ms virtual time scaled by live targetRatio)
+                // so WFI-heavy idle loops cannot leap multiple virtual seconds ahead before RealTimePacer
+                // sleeps, while high multipliers / uncapped mode expand slice throughput dynamically.
+                val maxSliceVirtualTicks = if (isPacedNow) {
+                    (pacer.ticksPerRealSecond * pacer.targetRatio * 0.008).toLong().coerceAtLeast(54_000L)
+                } else {
+                    Long.MAX_VALUE
+                }
+                if (!isPacedNow) {
+                    useFinePacedQuantum = false
+                }
                 val sliceStartTick = telemetry.virtualTick
                 var sliceEndedInWfi = false
                 more = owner.submitRunnerSlice {
@@ -993,7 +1036,7 @@ class EmulatorRuntime @JvmOverloads constructor(
                         keepGoing = if (useFinePacedQuantum) session.stepAtMost(2048L) else session.stepFast()
                         batch++
                         if (session.isSocPoweredOff) break
-                        if (pacer != null && session.lastStepAllCoresWfi) {
+                        if (isPacedNow && session.lastStepAllCoresWfi) {
                             if (pacer.leadNanos(telemetry.virtualTick) >= RealTimePacer.DEFAULT_MIN_IDLE_SLEEP_NANOS) {
                                 sliceEndedInWfi = true
                                 break
@@ -1001,7 +1044,7 @@ class EmulatorRuntime @JvmOverloads constructor(
                         } else {
                             sliceEndedInWfi = false
                         }
-                        if (pacer != null && (telemetry.virtualTick - sliceStartTick) >= maxSliceVirtualTicks) break
+                        if (isPacedNow && (telemetry.virtualTick - sliceStartTick) >= maxSliceVirtualTicks) break
                         if (System.nanoTime() - sliceStart >= sliceCapNanos) break
                     }
                     if (cachedDisplayPortsRef !== host.ports || cachedHostReloadGen != hostReloadGeneration) {
@@ -1046,9 +1089,11 @@ class EmulatorRuntime @JvmOverloads constructor(
                     }
                     keepGoing
                 }.join()
-                if (pacer != null) {
+                if (pacer != null && !pacer.uncapped) {
                     val sliceVirtualDelta = (telemetry.virtualTick - sliceStartTick).coerceAtLeast(0L)
                     useFinePacedQuantum = sliceVirtualDelta >= maxSliceVirtualTicks
+                } else {
+                    useFinePacedQuantum = false
                 }
                 if (more && session.isSocPoweredOff && !session.hasPendingSocWake && !stopRequested.get() && !paused.get() && owner.isRunning && !owner.hasPending()) {
                     try {
@@ -1056,7 +1101,7 @@ class EmulatorRuntime @JvmOverloads constructor(
                     } catch (_: InterruptedException) {
                         break
                     }
-                } else if (more && pacer != null && !stopRequested.get() && !paused.get() && owner.isRunning) {
+                } else if (more && pacer != null && !pacer.uncapped && !stopRequested.get() && !paused.get() && owner.isRunning) {
                     if (sliceEndedInWfi || session.lastStepAllCoresWfi) {
                         pacer.paceWfiIdle(telemetry.virtualTick) { stopRequested.get() || paused.get() || !owner.isRunning || owner.hasPending() }
                     } else {

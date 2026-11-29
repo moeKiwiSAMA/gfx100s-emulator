@@ -192,6 +192,7 @@ class I18nTest {
         val migratedRelativePaths = listOf(
             "panels/SourceSelectorPane.kt",
             "panels/AudioIoPanel.kt",
+            "panels/EmulationSpeedPanel.kt",
             "panels/OrientationIbisPane.kt",
             "panels/EvfViewfinderController.kt",
             "panels/LensProfilePanel.kt",

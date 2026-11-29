@@ -181,6 +181,125 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_optics_star_filter_f32(
     int32_t threads
 );
 
+/*
+ * Movie RESZ (0xFFF7E000, E008=0x131) YYUV422 [Y0,Y1,Cb,Cr] -> 10-bit packed Y0L2 tile packer.
+ * Operates directly on guest RAM pointers (src already offset by cropY * src_stride).
+ * 100% bit-exact match to ImageScalerE000.writeMovieTiles (both 1:1 AVX2/SSE2 and scaled paths).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_pack_movie_tiles_yyuv422_to_y0l2(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t src_stride,
+    int32_t dst_stride,
+    int32_t crop_x,
+    int32_t crop_w,
+    int32_t crop_h,
+    int32_t width,
+    int32_t height,
+    int32_t threads
+);
+
+/*
+ * Face/Eye-AF UniResz (0xFFF7F000) 1024x576 -> 640x360 rational-exact bilinear scaler
+ * with inline Milbeaut black-margin word normalization (non-mutating on src).
+ * 100% bit-exact match to normalizeMilbeautBlackMarginWords + ImageScalerF000.scaleFacePreview1024x576To640x360.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_scale_face_preview_1024x576_to_640x360(
+    const uint8_t* src,
+    int32_t src_stride,
+    uint8_t* dst,
+    int32_t yyuv422_out,
+    int32_t threads
+);
+
+/*
+ * Face Detection (0xFFF7C000) active letterbox detection + 4x4 integral table builder
+ * directly over YYUV422 [Y0,Y1,Cb,Cr] guest RAM.
+ * 100% bit-exact match to PixelFaceDetector.detectYyuv422 steps 1-2.
+ * out_active_bounds[0]=activeTop, [1]=activeBot.
+ * Returns 1 if active frame >= 48 rows (integral tables populated), 0 if blank/inactive, < 0 on error.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_face_integrals_yyuv422(
+    const uint8_t* frame,
+    int32_t frame_len,
+    int32_t width,
+    int32_t height,
+    int32_t stride_bytes,
+    const float* skin_norm_lut,
+    const float* skin_high_lut,
+    const float* luma_w_lut,
+    double* out_int_y,
+    double* out_int_y2,
+    double* out_int_skin,
+    int32_t* out_active_bounds
+);
+
+/*
+ * Mali-V61 MVE Y0L2 (0x121) macroblock + 4x4 luma detail sampler over direct translated page pointers.
+ * page_ptrs[i] holds host pointer (uintptr_t) to 4 KiB guest page i starting at (yPlaneVa & ~0xFFF).
+ * Returns 0 on success, < 0 if any accessed page is NULL or arguments invalid.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_sample_macroblocks_y0l2(
+    const uint64_t* page_ptrs,
+    int32_t page_count,
+    int32_t va_base_off,
+    int32_t width,
+    int32_t height,
+    int32_t stride,
+    uint8_t* out_y,
+    uint8_t* out_cb,
+    uint8_t* out_cr,
+    uint8_t* out_detail
+);
+
+/*
+ * Mali-V61 H.264 (AVC Baseline CAVLC + I_PCM + P_Skip) slice encoder directly over Y0L2 page pointers.
+ * 100% bit-exact match to MaliV61BitstreamEncoder.buildH264Slice + MvePcmTileSource + AvcReferenceFrame.
+ *
+ * cfg[0..11]:
+ *   [0] width
+ *   [1] height
+ *   [2] idr_pic_id
+ *   [3] frame_num
+ *   [4] predictive         (1 = P-slice with prev_* ref, 0 = IDR)
+ *   [5] target_bytes
+ *   [6] constant_rate      (1 = CBR, 0 = VBR)
+ *   [7] y0l2_page_count    (0 if PCM disabled)
+ *   [8] y0l2_va_base_off   (yPlaneVa & 0xFFF)
+ *   [9] y0l2_stride
+ *   [10] cur_pcm_slab_cap  (bytes; 0 if no cur PCM tracking)
+ *   [11] out_nal_cap       (bytes)
+ *
+ * Returns encoded NAL byte length (> 0) on success,
+ *         -2 if out_nal_cap too small,
+ *         -3 if cur_pcm_slab_cap too small,
+ *         -1 on invalid arguments / unmapped Y0L2 page.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_encode_h264_slice_y0l2(
+    const int32_t* cfg,
+    const uint8_t* mb_y,
+    const uint8_t* mb_cb,
+    const uint8_t* mb_cr,
+    const uint8_t* luma4x4,
+    const uint8_t* prev_y,
+    const uint8_t* prev_cb,
+    const uint8_t* prev_cr,
+    const uint8_t* prev_detail,
+    const uint8_t* prev_edges,
+    const uint8_t* prev_chroma_edges,
+    const int32_t* prev_pcm_offsets,
+    const uint8_t* prev_pcm_slab,
+    uint8_t* cur_edges,
+    uint8_t* cur_chroma_edges,
+    int32_t* cur_pcm_offsets,
+    uint8_t* cur_pcm_slab,
+    int32_t* out_cur_pcm_used,
+    const uint64_t* y0l2_page_ptrs,
+    uint8_t* out_nal
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -322,6 +322,82 @@ object ControlApiSpec {
                 ApiResponse(404, "Profiler not attached to this session.", example = errorExample("profiler unavailable")),
             ),
         ),
+        ControlApiEndpoint(
+            operationId = "resetProfiler",
+            method = ApiMethod.POST,
+            path = "/api/profiler/reset",
+            tag = "Profiler",
+            summary = "Clear accumulated profiler samples and reset baseline",
+            description = "Clears accumulated host stack, MMIO page, and guest PC samples, resets the counter baseline and rolling speed history, and returns the fresh report.",
+            requestContentType = "application/json",
+            requestBodyRequired = false,
+            requestExample = emptyMap<String, Any>(),
+            responses = listOf(
+                ApiResponse(
+                    status = 200,
+                    description = "Profiler counters and rolling speed window reset.",
+                    example = linkedMapOf("active" to false, "totalSamples" to 0),
+                ),
+                ApiResponse(400, "Non-empty JSON body or wrong Content-Type.", example = errorExample("profiler reset body must be empty or {}")),
+                ApiResponse(404, "Profiler not attached to this session.", example = errorExample("profiler unavailable")),
+            ),
+        ),
+        ControlApiEndpoint(
+            operationId = "getSpeed",
+            method = ApiMethod.GET,
+            path = "/api/speed",
+            tag = "Profiler",
+            summary = "Get live emulation speed, max achievable ceiling, and pipeline breakdown",
+            description = "Returns rolling real-time speed statistics (`actualSpeed`, `maxAchievableSpeed`, `targetSpeed`, `uncapped`, `headroomPercent`, `realtimeStatus`, `pipelineBreakdown`, and `history`).",
+            responses = listOf(
+                ApiResponse(
+                    status = 200,
+                    description = "Current rolling emulation speed and ceiling snapshot.",
+                    example = linkedMapOf(
+                        "actualSpeed" to 1.0,
+                        "maxAchievableSpeed" to 1.42,
+                        "targetSpeed" to 1.0,
+                        "uncapped" to false,
+                        "headroomPercent" to 29.6,
+                        "realtimeStatus" to "REALTIME_LOCKED",
+                    ),
+                ),
+                ApiResponse(404, "Speed controller unavailable.", example = errorExample("speed controller unavailable")),
+            ),
+        ),
+        ControlApiEndpoint(
+            operationId = "updateSpeed",
+            method = ApiMethod.POST,
+            path = "/api/speed",
+            tag = "Profiler",
+            summary = "Update live emulation speed multiplier or uncapped mode",
+            description = "Dynamically adjusts `RealTimePacer` target multiplier (`0.1`..`10.0`, or `0` for uncapped), toggles `uncapped` full-speed mode, or resets to `1.0x` real-time lock without rebooting.",
+            requestContentType = "application/json",
+            requestBodyRequired = true,
+            requestFields = listOf(
+                ApiField("targetSpeed", "number", description = "Target virtual-to-wall speed multiplier (`0.1`..`10.0`, or `0` for uncapped).", example = 1.5, minimum = 0.0, maximum = 10.0),
+                ApiField("speed", "number", description = "Alias for `targetSpeed`.", example = 1.0, minimum = 0.0, maximum = 10.0),
+                ApiField("targetRatio", "number", description = "Alias for `targetSpeed`.", example = 1.0, minimum = 0.0, maximum = 10.0),
+                ApiField("uncapped", "boolean", description = "When `true`, disables real-time pacer sleeps to run at maximum host speed.", example = false),
+                ApiField("reset", "boolean", description = "When `true`, resets speed control to `1.0x` real-time paced mode.", example = false),
+            ),
+            requestExample = linkedMapOf("targetSpeed" to 1.5, "uncapped" to false),
+            responses = listOf(
+                ApiResponse(
+                    status = 200,
+                    description = "Updated emulation speed status.",
+                    example = linkedMapOf(
+                        "actualSpeed" to 1.0,
+                        "maxAchievableSpeed" to 1.85,
+                        "targetSpeed" to 1.5,
+                        "uncapped" to false,
+                        "realtimeStatus" to "OVERCLOCKED",
+                    ),
+                ),
+                ApiResponse(400, "Invalid field or out-of-range speed multiplier.", example = errorExample("targetSpeed out of bounds (0.1..10.0, or 0 for uncapped)")),
+                ApiResponse(404, "Speed controller unavailable.", example = errorExample("speed controller unavailable")),
+            ),
+        ),
 
         // ==================== Touch & Controls ====================
         ControlApiEndpoint(

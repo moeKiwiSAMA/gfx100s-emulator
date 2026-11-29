@@ -791,6 +791,69 @@
     -fx-background-radius: 1.5;
 }
 
+/* Emulation Speed & Pipeline Profiler module */
+.speed-kpi-tile {
+    -fx-background-color: -fuji-bg-elevated;
+    -fx-border-color: -fuji-border;
+    -fx-border-width: 1;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-padding: 7 9 7 9;
+}
+.speed-kpi-tile-ceiling {
+    -fx-border-color: -fuji-border-strong;
+}
+.speed-kpi-value {
+    -fx-text-fill: -fuji-text-primary;
+    -fx-font-size: 20px;
+    -fx-font-weight: bold;
+}
+.speed-kpi-ceiling {
+    -fx-text-fill: -fuji-source-2d-fg;
+}
+.speed-trend-frame {
+    -fx-background-color: #111010;
+    -fx-border-color: -fuji-border;
+    -fx-border-width: 1;
+    -fx-background-radius: 3;
+    -fx-border-radius: 3;
+    -fx-padding: 1;
+}
+.speed-status-badge {
+    -fx-background-color: -fuji-badge-bg;
+    -fx-border-color: -fuji-border-strong;
+    -fx-border-width: 1;
+    -fx-border-radius: 2;
+    -fx-background-radius: 2;
+    -fx-padding: 1 6 1 6;
+    -fx-text-fill: -fuji-text-secondary;
+    -fx-font-size: 9.5px;
+    -fx-font-weight: bold;
+}
+.speed-status-locked {
+    -fx-border-color: -fuji-source-3d-border;
+    -fx-text-fill: -fuji-ok;
+}
+.speed-status-throttled {
+    -fx-border-color: -fuji-ring-active-border;
+    -fx-text-fill: -fuji-warn;
+}
+.speed-status-overclocked {
+    -fx-border-color: -fuji-source-2d-border;
+    -fx-text-fill: -fuji-source-2d-fg;
+}
+.speed-status-standby {
+    -fx-border-color: -fuji-border;
+    -fx-text-fill: -fuji-text-muted;
+}
+.studio-sidebar .progress-bar.speed-bar-cpu .bar { -fx-background-color: #6fd38a; }
+.studio-sidebar .progress-bar.speed-bar-isp .bar { -fx-background-color: #6bb5eb; }
+.studio-sidebar .progress-bar.speed-bar-vpu .bar { -fx-background-color: #b794f4; }
+.studio-sidebar .progress-bar.speed-bar-scaler .bar { -fx-background-color: #f6ad55; }
+.studio-sidebar .progress-bar.speed-bar-render .bar { -fx-background-color: #f08070; }
+.studio-sidebar .progress-bar.speed-bar-mmio .bar { -fx-background-color: #d6bc72; }
+.studio-sidebar .progress-bar.speed-bar-idle .bar { -fx-background-color: #6e7378; }
+
 /* Header quick theme selectors */
 .studio-header-combo {
     -fx-background-color: #1c1b1b;

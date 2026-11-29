@@ -1,0 +1,87 @@
+package com.github.nyabanban.fuji.emulator.desktop
+
+import com.github.nyabanban.fuji.emulator.desktop.i18n.I18n
+import com.github.nyabanban.fuji.emulator.desktop.panels.EmulationSpeedViewState
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class EmulationSpeedPanelTest {
+    @AfterEach
+    fun resetLocale() {
+        I18n.resetToDefault()
+    }
+
+    @Test
+    fun viewStateParsesSpeedCeilingBreakdownAndHotspotsCleanly() {
+        val snapshot = mapOf(
+            "speed" to mapOf(
+                "actualSpeed" to 1.0,
+                "maxAchievableSpeed" to 1.65,
+                "targetSpeed" to 1.0,
+                "uncapped" to false,
+                "pacerAvailable" to true,
+                "headroomPercent" to 39.4,
+                "busyPercent" to 60.6,
+                "effectiveMips" to 38.5,
+                "virtualTicksPerSec" to 54_000_000L,
+                "resyncCount" to 2L,
+                "realtimeStatus" to "REALTIME_LOCKED",
+                "paused" to false,
+                "sessionRunning" to true,
+                "pipelineBreakdown" to mapOf(
+                    "cpuPct" to 22.0,
+                    "ispPct" to 18.5,
+                    "vpuPct" to 8.0,
+                    "scalerPct" to 4.1,
+                    "renderPct" to 5.0,
+                    "mmioPct" to 3.0,
+                    "pacerSleepPct" to 39.4,
+                ),
+                "history" to listOf(
+                    mapOf("actualSpeed" to 0.99, "maxAchievableSpeed" to 1.62, "targetSpeed" to 1.0, "uncapped" to false),
+                    mapOf("actualSpeed" to 1.00, "maxAchievableSpeed" to 1.65, "targetSpeed" to 1.0, "uncapped" to false),
+                ),
+            ),
+            "profiler" to mapOf(
+                "active" to true,
+                "sampleIntervalMs" to 20L,
+                "totalSamples" to 140L,
+                "topHostSelfFrames" to listOf(
+                    mapOf("frame" to "isp.LiveViewDmaEngine.renderSlot", "samples" to 42L, "pct" to 30.0),
+                ),
+                "topMmioPages" to listOf(
+                    mapOf("pageBaseHex" to "0xFFF73000", "device" to "soc-isp", "totalHits" to 920L, "pctOfMmio" to 44.5),
+                ),
+            ),
+        )
+
+        val state = EmulationSpeedViewState.fromSnapshot(snapshot)
+        assertEquals(1.0, state.actualSpeed, 1e-6)
+        assertEquals(1.65, state.maxAchievableSpeed, 1e-6)
+        assertEquals("1.00x", EmulationSpeedViewState.formatMultiplier(state.actualSpeed))
+        assertEquals("1.65x", EmulationSpeedViewState.formatMultiplier(state.maxAchievableSpeed))
+        assertEquals("165%", EmulationSpeedViewState.formatPercent(state.maxAchievableSpeed))
+        assertEquals(2, EmulationSpeedViewState.matchPresetIndex(1.0, uncapped = false))
+        assertEquals(6, EmulationSpeedViewState.matchPresetIndex(1.0, uncapped = true))
+        assertEquals(-1, EmulationSpeedViewState.matchPresetIndex(1.35, uncapped = false))
+        assertTrue(state.profilerActive)
+        assertEquals(140L, state.totalSamples)
+        assertEquals(18.5, state.ispPct, 1e-6)
+        assertEquals(39.4, state.pacerSleepPct, 1e-6)
+        assertEquals(2, state.history.size)
+        assertEquals(2, state.hotspotLines.size)
+        assertTrue(state.hotspotLines[0].contains("isp.LiveViewDmaEngine.renderSlot"))
+        assertTrue(state.hotspotLines[1].contains("0xFFF73000"))
+
+        I18n.setLocale("zh_CN")
+        assertEquals("模拟调速", I18n.t("app.tab.speed"))
+        assertEquals("当前可达到的最大模拟速度", I18n.t("speed.kpi.max.title"))
+        I18n.setLocale("en")
+        assertEquals("Emulation Speed", I18n.t("app.tab.speed"))
+        assertEquals("Max Achievable Speed", I18n.t("speed.kpi.max.title"))
+        assertTrue(I18n.t("speed.trend.legend").contains("Max Achievable Ceiling"))
+    }
+}

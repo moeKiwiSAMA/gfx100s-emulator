@@ -254,6 +254,10 @@ internal class MaliV61VpuEngine(
     private val mvePageBuf = ByteArray(4096)
     private val mvePageView = ByteBuffer.wrap(mvePageBuf)
     private var pcmStrip = ByteBuffer.allocate(0)
+    private var nativePagePtrs = LongArray(0)
+    private var nativeNalScratch = ByteArray(0)
+    private val nativeH264Cfg = IntArray(12)
+    private val nativePcmUsedOut = IntArray(1)
     // Per-doorbell direct-mapped 256-entry MVE VA->PA + direct MemorySegment TLB (cleared per doorbell).
     private var tlbL1Base = -1L
     private var tlbGen = 1
@@ -894,6 +898,8 @@ internal class MaliV61VpuEngine(
                 session.hevcHeadersEmitted = isHevc
             }
 
+            var y0l2NativePageCount = 0
+            var y0l2NativeVaBaseOff = 0
             val samples = if (yPlaneVa != 0L) {
                 when (formatWord) {
                     0x201 -> if (fitsMvePlane(yPlaneVa, height, width, stride) && (uvPlaneVa == 0L ||
@@ -901,7 +907,20 @@ internal class MaliV61VpuEngine(
                         sampleMacroblocks(mem, l1Base, yPlaneVa, uvPlaneVa, width, height, stride, packed10 = false)
                     } else null
                     0x121 -> if (fitsMvePlane(yPlaneVa, (height + 1) / 2, ((width + 1) / 2) * 8, stride)) {
-                        sampleMacroblocks(mem, l1Base, yPlaneVa, 0L, width, height, stride, packed10 = true)
+                        val tileRows = (height + 1) / 2
+                        val tileRowBytes = ((width + 1) / 2) * 8
+                        val spanBytes = (tileRows - 1L) * stride.toLong() + tileRowBytes.toLong()
+                        val resolvedPages = if (NativeIspSimdBridge.isMveH264Available && mem is DirectGuestRamPort) {
+                            resolveMveNativePages(mem, l1Base, yPlaneVa, spanBytes)
+                        } else 0
+                        if (resolvedPages > 0) {
+                            y0l2NativePageCount = resolvedPages
+                            y0l2NativeVaBaseOff = (yPlaneVa and 0xFFFL).toInt()
+                            sampleMacroblocksY0l2Native(nativePagePtrs, resolvedPages, y0l2NativeVaBaseOff, width, height, stride)
+                                ?: sampleMacroblocks(mem, l1Base, yPlaneVa, 0L, width, height, stride, packed10 = true)
+                        } else {
+                            sampleMacroblocks(mem, l1Base, yPlaneVa, 0L, width, height, stride, packed10 = true)
+                        }
                     } else null
                     else -> null
                 }
@@ -918,7 +937,8 @@ internal class MaliV61VpuEngine(
             val frameBudget = if (session.rateControlMode == 0) 0L else session.targetBitrate * periodTicks / (8L * CLOCK_HZ)
             val budget = if (frameBudget > 0) frameBudget + session.rateCredit else Long.MAX_VALUE
             val targetBytes = if (frameBudget > 0) minOf(budget, frameBudget * 2, allocLen).toInt() else 0
-            val pcm = if (targetBytes > 0 && samples != null) {
+            val useNativeH264 = !isHevc && y0l2NativePageCount > 0 && samples != null && NativeIspSimdBridge.isMveH264Available
+            val pcm = if (!useNativeH264 && targetBytes > 0 && samples != null) {
                 val stripBytes = maxOf(((width + 1) / 2) * 8 * 8, width * 16 + ((width + 1) / 2) * 16)
                 if (pcmStrip.capacity() < stripBytes) pcmStrip = ByteBuffer.allocate(stripBytes)
                 MvePcmTileSource(width, height, stride, formatWord == 0x121, yPlaneVa, uvPlaneVa, pcmStrip) { address, bytes ->
@@ -927,6 +947,77 @@ internal class MaliV61VpuEngine(
             } else null
             var nextAvc: AvcReferenceFrame? = null
             var nextHevc: HevcReferenceFrame? = null
+            fun encodeNativeH264(detail: ByteArray?): ByteArray? {
+                val hasPcm = targetBytes > 0 && detail != null
+                val keepRef = session.pFrames > 0
+                val prev = previousAvc.takeUnless { keyframe }
+                val frame = if (keepRef || hasPcm) {
+                    AvcReferenceFrame(width, height, samples?.y, samples?.cb, samples?.cr, detail,
+                        keepReference = keepRef, trackChroma = hasPcm)
+                } else null
+                nextAvc = frame?.takeIf { keepRef }
+                val totalMbs = ((width + 15) / 16) * ((height + 15) / 16)
+                var pcmSlabCap = if (frame?.pcmOffsets != null) {
+                    val estBlocks = minOf(totalMbs, maxOf(64, targetBytes / 380 + 64))
+                    frame.ensurePcmSlabCapacity(estBlocks * AvcReferenceFrame.PCM_BLOCK_BYTES).size
+                } else 0
+                var nalCap = maxOf(
+                    nativeNalScratch.size,
+                    maxOf(targetBytes + 8192, totalMbs * 64 + 4096),
+                )
+                if (nativeNalScratch.size < nalCap) nativeNalScratch = ByteArray(nalCap)
+                val cfg = nativeH264Cfg
+                cfg[0] = width
+                cfg[1] = height
+                cfg[2] = session.encodedFrames
+                cfg[3] = pictureOrder
+                cfg[4] = if (prev != null) 1 else 0
+                cfg[5] = if (hasPcm) targetBytes else 0
+                cfg[6] = if (session.rateControlMode == 3) 1 else 0
+                cfg[7] = if (hasPcm) y0l2NativePageCount else 0
+                cfg[8] = y0l2NativeVaBaseOff
+                cfg[9] = stride
+                repeat(3) {
+                    cfg[10] = pcmSlabCap
+                    cfg[11] = nativeNalScratch.size
+                    nativePcmUsedOut[0] = 0
+                    val rc = NativeIspSimdBridge.mveEncodeH264SliceY0l2(
+                        cfg = cfg,
+                        mbY = samples?.y,
+                        mbCb = samples?.cb,
+                        mbCr = samples?.cr,
+                        luma4x4 = detail,
+                        prevY = prev?.y,
+                        prevCb = prev?.cb,
+                        prevCr = prev?.cr,
+                        prevDetail = prev?.detail,
+                        prevEdges = prev?.edges,
+                        prevChromaEdges = prev?.chromaEdges,
+                        prevPcmOffsets = prev?.pcmOffsets,
+                        prevPcmSlab = prev?.pcmSlab,
+                        curEdges = frame?.edges,
+                        curChromaEdges = frame?.chromaEdges,
+                        curPcmOffsets = frame?.pcmOffsets,
+                        curPcmSlab = frame?.pcmSlab,
+                        outCurPcmUsed = nativePcmUsedOut,
+                        y0l2PagePtrs = if (hasPcm) nativePagePtrs else null,
+                        outNal = nativeNalScratch,
+                    )
+                    if (rc > 0) {
+                        frame?.pcmSlabUsed = nativePcmUsedOut[0]
+                        return nativeNalScratch.copyOf(rc)
+                    } else if (rc == -2) {
+                        nalCap = maxOf(nativeNalScratch.size * 2, totalMbs * 580 + 4096)
+                        nativeNalScratch = ByteArray(nalCap)
+                    } else if (rc == -3 && frame?.pcmOffsets != null) {
+                        pcmSlabCap = totalMbs * AvcReferenceFrame.PCM_BLOCK_BYTES
+                        frame.ensurePcmSlabCapacity(pcmSlabCap)
+                    } else {
+                        return null
+                    }
+                }
+                return null
+            }
             fun encode(detail: ByteArray?): ByteArray {
                 if (isHevc) {
                     val frame = HevcReferenceFrame(width, height, samples?.y, samples?.cb, samples?.cr, detail,
@@ -937,13 +1028,23 @@ internal class MaliV61VpuEngine(
                     return MaliV61BitstreamEncoder.buildH265Picture(frame, previousHevc.takeUnless { keyframe }, pictureOrder,
                         availablePcm, targetBytes, constantRate = session.rateControlMode == 3)
                 }
-                if (session.pFrames == 0 && pcm == null) return MaliV61BitstreamEncoder.buildH264IdrSlice(width, height, session.encodedFrames,
+                if (useNativeH264) {
+                    encodeNativeH264(detail)?.let { return it }
+                }
+                val fallbackPcm = pcm ?: if (targetBytes > 0 && samples != null) {
+                    val stripBytes = maxOf(((width + 1) / 2) * 8 * 8, width * 16 + ((width + 1) / 2) * 16)
+                    if (pcmStrip.capacity() < stripBytes) pcmStrip = ByteBuffer.allocate(stripBytes)
+                    MvePcmTileSource(width, height, stride, formatWord == 0x121, yPlaneVa, uvPlaneVa, pcmStrip) { address, bytes ->
+                        readMveSpan(mem, l1Base, address, bytes)
+                    }
+                } else null
+                if (session.pFrames == 0 && fallbackPcm == null) return MaliV61BitstreamEncoder.buildH264IdrSlice(width, height, session.encodedFrames,
                     samples?.y, samples?.cb, samples?.cr, detail)
                 val frame = AvcReferenceFrame(width, height, samples?.y, samples?.cb, samples?.cr, detail,
-                    keepReference = session.pFrames > 0, trackChroma = pcm != null && detail != null)
+                    keepReference = session.pFrames > 0, trackChroma = fallbackPcm != null && detail != null)
                 nextAvc = frame.takeIf { session.pFrames > 0 }
                 return MaliV61BitstreamEncoder.buildH264Picture(frame, previousAvc.takeUnless { keyframe }, session.encodedFrames,
-                    pictureOrder, pcm.takeIf { detail != null }, targetBytes, session.rateControlMode == 3)
+                    pictureOrder, fallbackPcm.takeIf { detail != null }, targetBytes, session.rateControlMode == 3)
             }
             val detailed = if (headersValid && allocLen > 0 && samples != null) encode(samples.luma4x4) else null
             val exceedsRate = detailed != null && frameBudget > 0 && detailed.size > budget + maxOf(512, frameBudget / 50)
@@ -1093,6 +1194,105 @@ internal class MaliV61VpuEngine(
     private fun fitsMvePlane(base: Long, rows: Int, rowBytes: Int, stride: Int): Boolean {
         // 4K uses 0x5600 bytes per tile row. Padding is valid up to the end of the 32-bit MVE VA.
         return stride >= rowBytes && base + (rows - 1L) * stride + rowBytes <= 0x1_0000_0000L
+    }
+
+    private fun resolveMveNativePages(mem: DmaMemory, l1Base: Long, baseVa: Long, spanBytes: Long): Int {
+        val direct = mem as? DirectGuestRamPort ?: return 0
+        if (spanBytes <= 0L || baseVa < 0L || baseVa + spanBytes > 0x1_0000_0000L) return 0
+        val startPage = baseVa and 0xFFFF_F000L
+        val endPage = (baseVa + spanBytes - 1L) and 0xFFFF_F000L
+        val count = (((endPage - startPage) ushr 12) + 1L).toInt()
+        if (count <= 0 || count > 32768) return 0
+        if (nativePagePtrs.size < count) nativePagePtrs = LongArray(count)
+        val ptrs = nativePagePtrs
+
+        // Fast path: slice the 4KB L1 table once, each 4KB L2 table once, and coalesce contiguous physical runs
+        // into a single sliceDirect() call (eliminates ~3,000 sliceDirect / SharedSession calls per 1080p frame!).
+        val l1Seg = direct.sliceDirect(l1Base, 4096L, write = false)
+        if (l1Seg != null) {
+            var curL1Idx = -1L
+            var l2Seg: MemorySegment? = null
+            var runStartIdx = 0
+            var runStartPa = -1L
+            var runLen = 0
+
+            fun flushRun(): Boolean {
+                if (runLen <= 0) return true
+                val seg = direct.sliceDirect(runStartPa, runLen.toLong() shl 12, write = false) ?: return false
+                if (!seg.isNative) return false
+                val baseAddr = seg.address()
+                for (k in 0 until runLen) {
+                    ptrs[runStartIdx + k] = baseAddr + (k.toLong() shl 12)
+                }
+                runLen = 0
+                runStartPa = -1L
+                return true
+            }
+
+            var va = startPage
+            for (i in 0 until count) {
+                val l1Idx = (va ushr 22) and 0x3FFL
+                if (l1Idx != curL1Idx) {
+                    curL1Idx = l1Idx
+                    val l1Entry = l1Seg.get(LITTLE_INT, l1Idx shl 2).toLong() and 0xFFFF_FFFFL
+                    if ((l1Entry and 3L) == 0L) return 0
+                    val l2Base = (l1Entry and 0x3FFF_FFFCL) shl 10
+                    l2Seg = direct.sliceDirect(l2Base, 4096L, write = false) ?: return 0
+                }
+                val l2Idx = (va ushr 12) and 0x3FFL
+                val l2Entry = l2Seg!!.get(LITTLE_INT, l2Idx shl 2).toLong() and 0xFFFF_FFFFL
+                if ((l2Entry and 3L) == 0L) return 0
+                val pagePa = (l2Entry and 0x3FFF_FFFCL) shl 10
+                if (runLen == 0) {
+                    runStartIdx = i
+                    runStartPa = pagePa
+                    runLen = 1
+                } else if (pagePa == runStartPa + (runLen.toLong() shl 12)) {
+                    runLen++
+                } else {
+                    if (!flushRun()) return 0
+                    runStartIdx = i
+                    runStartPa = pagePa
+                    runLen = 1
+                }
+                va += 4096L
+            }
+            return if (flushRun()) count else 0
+        }
+
+        var va = startPage
+        for (i in 0 until count) {
+            val seg = lookupMvePageSegment(mem, l1Base, va, write = false)
+            if (seg == null || !seg.isNative) return 0
+            ptrs[i] = seg.address()
+            va += 4096L
+        }
+        return count
+    }
+
+    private fun sampleMacroblocksY0l2Native(
+        pagePtrs: LongArray,
+        pageCount: Int,
+        vaBaseOff: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+    ): BlockSamples? {
+        val mbW = (width + 15) / 16
+        val mbH = (height + 15) / 16
+        val total = mbW * mbH
+        val yArr = ByteArray(total)
+        val cbArr = ByteArray(total)
+        val crArr = ByteArray(total)
+        val detail = ByteArray(mbW * 4 * mbH * 4)
+        return if (NativeIspSimdBridge.mveSampleMacroblocksY0l2(
+                pagePtrs, pageCount, vaBaseOff, width, height, stride, yArr, cbArr, crArr, detail,
+            )
+        ) {
+            BlockSamples(yArr, cbArr, crArr, detail)
+        } else {
+            null
+        }
     }
 
     private fun sampleMacroblocks(

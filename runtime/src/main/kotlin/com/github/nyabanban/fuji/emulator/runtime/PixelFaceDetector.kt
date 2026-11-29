@@ -1,5 +1,7 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
@@ -83,6 +85,8 @@ internal object PixelFaceDetector {
         var intY = DoubleArray(0)
         var intY2 = DoubleArray(0)
         var intSkin = DoubleArray(0)
+        val activeBounds = IntArray(2)
+        var refineCopy = ByteArray(0)
         fun ensure(size: Int) {
             if (intY.size < size) {
                 intY = DoubleArray(size)
@@ -101,23 +105,50 @@ internal object PixelFaceDetector {
         strideBytes: Int,
         scaleEnableMask: Int = 0x03FF,
         maxFaces: Int = MAX_FACES,
+    ): List<DetectedFace> = detectYyuv422Impl(
+        frameSeg = null,
+        frameArr = frame,
+        frameLen = frame.size,
+        width = width,
+        height = height,
+        strideBytes = strideBytes,
+        scaleEnableMask = scaleEnableMask,
+        maxFaces = maxFaces,
+    )
+
+    fun detectYyuv422Direct(
+        frame: MemorySegment,
+        frameLen: Int,
+        width: Int,
+        height: Int,
+        strideBytes: Int,
+        scaleEnableMask: Int = 0x03FF,
+        maxFaces: Int = MAX_FACES,
+    ): List<DetectedFace> = detectYyuv422Impl(
+        frameSeg = frame,
+        frameArr = null,
+        frameLen = frameLen,
+        width = width,
+        height = height,
+        strideBytes = strideBytes,
+        scaleEnableMask = scaleEnableMask,
+        maxFaces = maxFaces,
+    )
+
+    private fun detectYyuv422Impl(
+        frameSeg: MemorySegment?,
+        frameArr: ByteArray?,
+        frameLen: Int,
+        width: Int,
+        height: Int,
+        strideBytes: Int,
+        scaleEnableMask: Int = 0x03FF,
+        maxFaces: Int = MAX_FACES,
     ): List<DetectedFace> {
         if (width < 64 || height < 64 || strideBytes < width * 2) return emptyList()
-        val maxRows = min(height, frame.size / strideBytes)
+        val maxRows = min(height, frameLen / strideBytes)
         if (maxRows < 64) return emptyList()
 
-        // 1. Detect active non-letterbox vertical bounds (skip uniform 0x00 or 0x80 letterbox rows).
-        var activeTop = 0
-        while (activeTop < maxRows - 32 && isUniformLetterboxRow(frame, activeTop * strideBytes, width)) {
-            activeTop++
-        }
-        var activeBot = maxRows
-        while (activeBot > activeTop + 32 && isUniformLetterboxRow(frame, (activeBot - 1) * strideBytes, width)) {
-            activeBot--
-        }
-        if (activeBot - activeTop < 48) return emptyList()
-
-        // 2. Downsample 4x4 into reusable integral tables for O(1) window feature queries.
         val dw = width / CELL
         val dh = maxRows / CELL
         if (dw < 16 || dh < 16) return emptyList()
@@ -128,76 +159,121 @@ internal object PixelFaceDetector {
         val intY = scratch.intY
         val intY2 = scratch.intY2
         val intSkin = scratch.intSkin
-        java.util.Arrays.fill(intY, 0, iw, 0.0)
-        java.util.Arrays.fill(intY2, 0, iw, 0.0)
-        java.util.Arrays.fill(intSkin, 0, iw, 0.0)
 
-        val activeTopCell = activeTop / CELL
-        val activeBotCell = activeBot / CELL
-        val chromaNorm = SKIN_CHROMA_NORM
-        val chromaHigh = SKIN_CHROMA_HIGH
-        val lumaW = SKIN_LUMA_WEIGHT
+        var activeTop: Int
+        var activeBot: Int
+        var materializedArr: ByteArray? = frameArr
+        val nativeSeg = frameSeg ?: MemorySegment.ofArray(checkNotNull(frameArr))
+        val nativeRc = NativeRuntimeSimdBridge.faceIntegralsYyuv422(
+            frame = nativeSeg,
+            frameLen = frameLen,
+            width = width,
+            height = height,
+            strideBytes = strideBytes,
+            skinNormLut = SKIN_CHROMA_NORM,
+            skinHighLut = SKIN_CHROMA_HIGH,
+            lumaWLut = SKIN_LUMA_WEIGHT,
+            outIntY = intY,
+            outIntY2 = intY2,
+            outIntSkin = intSkin,
+            outActiveBounds = scratch.activeBounds,
+        )
+        if (nativeRc == 0) {
+            return emptyList()
+        } else if (nativeRc > 0) {
+            activeTop = scratch.activeBounds[0]
+            activeBot = scratch.activeBounds[1]
+        } else {
+            val frame = materializedArr ?: run {
+                if (scratch.refineCopy.size < frameLen) scratch.refineCopy = ByteArray(frameLen)
+                MemorySegment.copy(checkNotNull(frameSeg), ValueLayout.JAVA_BYTE, 0L, scratch.refineCopy, 0, frameLen)
+                scratch.refineCopy.also { materializedArr = it }
+            }
+            // 1. Detect active non-letterbox vertical bounds (skip uniform 0x00 or 0x80 letterbox rows).
+            activeTop = 0
+            while (activeTop < maxRows - 32 && isUniformLetterboxRow(frame, activeTop * strideBytes, width)) {
+                activeTop++
+            }
+            activeBot = maxRows
+            while (activeBot > activeTop + 32 && isUniformLetterboxRow(frame, (activeBot - 1) * strideBytes, width)) {
+                activeBot--
+            }
+            if (activeBot - activeTop < 48) return emptyList()
 
-        for (cy in 0 until dh) {
-            val inActive = cy in activeTopCell until activeBotCell
-            var rowSumY = 0.0
-            var rowSumY2 = 0.0
-            var rowSumSkin = 0.0
-            val dstRow = (cy + 1) * iw
-            val prevRow = cy * iw
-            intY[dstRow] = 0.0
-            intY2[dstRow] = 0.0
-            intSkin[dstRow] = 0.0
-            val py0 = cy * CELL
-            for (cx in 0 until dw) {
-                var cellY = 0.0
-                var cellY2 = 0.0
-                var cellSkin = 0.0
-                if (inActive) {
-                    val px0 = cx * CELL
-                    var sumY = 0
-                    var sumY2 = 0
-                    var sumSkin = 0f
-                    var samples = 0
-                    for (dy in 0 until CELL) {
-                        val rowBase = (py0 + dy) * strideBytes
-                        var pairOff = rowBase + (px0 ushr 1) * 4
-                        val endOff = pairOff + (CELL ushr 1) * 4
-                        while (pairOff < endOff && pairOff + 3 < frame.size) {
-                            val y0 = frame[pairOff].toInt() and 0xFF
-                            val y1 = frame[pairOff + 1].toInt() and 0xFF
-                            val cb = frame[pairOff + 2].toInt() and 0xFF
-                            val cr = frame[pairOff + 3].toInt() and 0xFF
-                            sumY += y0 + y1
-                            sumY2 += y0 * y0 + y1 * y1
-                            val cc = (cb shl 8) or cr
-                            val lw0 = lumaW[y0]
-                            if (lw0 > 0f) {
-                                sumSkin += (if (y0 >= 228) chromaHigh[cc] else chromaNorm[cc]) * lw0
+            // 2. Downsample 4x4 into reusable integral tables for O(1) window feature queries.
+            java.util.Arrays.fill(intY, 0, iw, 0.0)
+            java.util.Arrays.fill(intY2, 0, iw, 0.0)
+            java.util.Arrays.fill(intSkin, 0, iw, 0.0)
+
+            val activeTopCell = activeTop / CELL
+            val activeBotCell = activeBot / CELL
+            val chromaNorm = SKIN_CHROMA_NORM
+            val chromaHigh = SKIN_CHROMA_HIGH
+            val lumaW = SKIN_LUMA_WEIGHT
+
+            for (cy in 0 until dh) {
+                val inActive = cy in activeTopCell until activeBotCell
+                var rowSumY = 0.0
+                var rowSumY2 = 0.0
+                var rowSumSkin = 0.0
+                val dstRow = (cy + 1) * iw
+                val prevRow = cy * iw
+                intY[dstRow] = 0.0
+                intY2[dstRow] = 0.0
+                intSkin[dstRow] = 0.0
+                val py0 = cy * CELL
+                for (cx in 0 until dw) {
+                    var cellY = 0.0
+                    var cellY2 = 0.0
+                    var cellSkin = 0.0
+                    if (inActive) {
+                        val px0 = cx * CELL
+                        var sumY = 0
+                        var sumY2 = 0
+                        var sumSkin = 0f
+                        var samples = 0
+                        for (dy in 0 until CELL) {
+                            val rowBase = (py0 + dy) * strideBytes
+                            var pairOff = rowBase + (px0 ushr 1) * 4
+                            val endOff = pairOff + (CELL ushr 1) * 4
+                            while (pairOff < endOff && pairOff + 3 < frameLen) {
+                                val y0 = frame[pairOff].toInt() and 0xFF
+                                val y1 = frame[pairOff + 1].toInt() and 0xFF
+                                val cb = frame[pairOff + 2].toInt() and 0xFF
+                                val cr = frame[pairOff + 3].toInt() and 0xFF
+                                sumY += y0 + y1
+                                sumY2 += y0 * y0 + y1 * y1
+                                val cc = (cb shl 8) or cr
+                                val lw0 = lumaW[y0]
+                                if (lw0 > 0f) {
+                                    sumSkin += (if (y0 >= 228) chromaHigh[cc] else chromaNorm[cc]) * lw0
+                                }
+                                val lw1 = lumaW[y1]
+                                if (lw1 > 0f) {
+                                    sumSkin += (if (y1 >= 228) chromaHigh[cc] else chromaNorm[cc]) * lw1
+                                }
+                                samples += 2
+                                pairOff += 4
                             }
-                            val lw1 = lumaW[y1]
-                            if (lw1 > 0f) {
-                                sumSkin += (if (y1 >= 228) chromaHigh[cc] else chromaNorm[cc]) * lw1
-                            }
-                            samples += 2
-                            pairOff += 4
+                        }
+                        if (samples > 0) {
+                            val inv = 1.0 / samples
+                            cellY = sumY * inv
+                            cellY2 = sumY2 * inv
+                            cellSkin = sumSkin * inv
                         }
                     }
-                    if (samples > 0) {
-                        val inv = 1.0 / samples
-                        cellY = sumY * inv
-                        cellY2 = sumY2 * inv
-                        cellSkin = sumSkin * inv
-                    }
+                    rowSumY += cellY
+                    rowSumY2 += cellY2
+                    rowSumSkin += cellSkin
+                    intY[dstRow + cx + 1] = intY[prevRow + cx + 1] + rowSumY
+                    intY2[dstRow + cx + 1] = intY2[prevRow + cx + 1] + rowSumY2
+                    intSkin[dstRow + cx + 1] = intSkin[prevRow + cx + 1] + rowSumSkin
                 }
-                rowSumY += cellY
-                rowSumY2 += cellY2
-                rowSumSkin += cellSkin
-                intY[dstRow + cx + 1] = intY[prevRow + cx + 1] + rowSumY
-                intY2[dstRow + cx + 1] = intY2[prevRow + cx + 1] + rowSumY2
-                intSkin[dstRow + cx + 1] = intSkin[prevRow + cx + 1] + rowSumSkin
             }
         }
+        val activeTopCell = activeTop / CELL
+        val activeBotCell = activeBot / CELL
 
         fun boxMean(table: DoubleArray, x0: Int, y0: Int, x1: Int, y1: Int): Double {
             val ax = x0.coerceIn(0, dw)
@@ -515,9 +591,14 @@ internal object PixelFaceDetector {
 
         // 5. Refine each face box using full-resolution YYUV422 luma around the twin eye sockets so
         //    both face tracking box and firmware CPU Eye-AF (0x025a3c68) lock accurately onto the eyes.
+        val refineFrame = materializedArr ?: run {
+            if (scratch.refineCopy.size < frameLen) scratch.refineCopy = ByteArray(frameLen)
+            MemorySegment.copy(checkNotNull(frameSeg), ValueLayout.JAVA_BYTE, 0L, scratch.refineCopy, 0, frameLen)
+            scratch.refineCopy
+        }
         val refined = kept.map { cand ->
             refineWithIrisPair(
-                frame, width, maxRows, strideBytes, activeTop, activeBot,
+                refineFrame, width, maxRows, strideBytes, activeTop, activeBot,
                 cand.cx, cand.cy, cand.side, cand.scaleIdx, cand.orientRollIdx, cand.score, scaleEnableMask,
             )
         }.sortedByDescending { it.score }

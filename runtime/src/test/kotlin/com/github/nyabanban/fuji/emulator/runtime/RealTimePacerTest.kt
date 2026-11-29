@@ -236,4 +236,52 @@ class RealTimePacerTest {
             }
         }
     }
+
+    @Test
+    fun configureSpeedRetargetsLiveWithoutVirtualClockJumpAndSupportsUncappedMode() {
+        val clock = AtomicLong(1_000_000_000L)
+        val pacer = RealTimePacer(
+            ticksPerRealSecond = 54_000_000.0,
+            targetRatio = 1.0,
+            minSleepNanos = 1_000_000L,
+            spinTailNanos = 0L,
+            nanoClock = clock::get,
+            parker = { ns -> clock.addAndGet(ns) },
+            spinWaitEnabled = false,
+        )
+        pacer.use {
+            it.reanchor(0L)
+            // 1.0x: 54M ticks (1.0s virtual) in 400ms host work -> sleeps 600ms
+            clock.addAndGet(400_000_000L)
+            val slept1x = it.pace(54_000_000L)
+            assertEquals(600_000_000L, slept1x)
+
+            // Switch live to 2.0x: re-anchors cleanly; first pace at tick=54M anchors, next +54M ticks = 500ms budget
+            val stats2x = it.configureSpeed(targetSpeed = 2.0)
+            assertEquals(2.0, stats2x["targetSpeed"])
+            assertEquals(false, stats2x["uncapped"])
+            assertEquals(0L, it.pace(54_000_000L))
+            clock.addAndGet(200_000_000L)
+            val slept2x = it.pace(108_000_000L)
+            assertEquals(300_000_000L, slept2x)
+
+            // Switch live to uncapped (via targetSpeed = 0.0): zero sleep even when virtual ticks jump far ahead
+            val statsUncapped = it.configureSpeed(targetSpeed = 0.0)
+            assertEquals(true, statsUncapped["uncapped"])
+            assertEquals(2.0, statsUncapped["targetSpeed"])
+            assertEquals(0L, it.leadNanos(500_000_000L))
+            assertEquals(0L, it.pace(500_000_000L))
+            assertEquals(0L, it.paceWfiIdle(900_000_000L))
+
+            // Switch back to 0.5x paced: zero virtual-clock catch-up stall from the 900M tick jump!
+            val statsHalf = it.configureSpeed(targetSpeed = 0.5, uncapped = false)
+            assertEquals(0.5, statsHalf["targetSpeed"])
+            assertEquals(false, statsHalf["uncapped"])
+            assertEquals(0L, it.pace(900_000_000L)) // clean re-anchor at 900M
+            // +27M ticks at 0.5x = 1.0s wall budget; 250ms work -> sleeps 750ms
+            clock.addAndGet(250_000_000L)
+            assertEquals(750_000_000L, it.pace(927_000_000L))
+            assertEquals(0L, it.resyncCount)
+        }
+    }
 }

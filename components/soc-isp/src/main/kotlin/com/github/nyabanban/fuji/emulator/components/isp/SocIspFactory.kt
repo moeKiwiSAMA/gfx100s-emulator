@@ -74,6 +74,43 @@ class SocIspFactory : ComponentFactory {
         private val AUTO_EDGE_IRQS = intArrayOf(IRQ_100, IRQ_102, IRQ_107, IRQ_108, IRQ_109)
         private val AUTO_EDGE_IRQS_V3 = intArrayOf(IRQ_100, IRQ_101, IRQ_102, IRQ_107, IRQ_108, IRQ_109)
 
+        private val IDX_68000_108 = IspCoreOffsets.BANK_68000_INDEX.getValue(0x108)
+        private val IDX_68000_10C = IspCoreOffsets.BANK_68000_INDEX.getValue(0x10c)
+        private val IDX_50000_034 = IspCoreOffsets.BANK_50000_INDEX.getValue(0x034)
+        private val IDX_50000_038 = IspCoreOffsets.BANK_50000_INDEX.getValue(0x038)
+        private val IDX_6E000_004 = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x004)
+        private val IDX_6E000_00C = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x00c)
+        private val IDX_6E000_010 = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x010)
+        private val IDX_6E000_014 = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x014)
+        private val IDX_6E000_018 = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x018)
+        private val IDX_70000_05C = IspCoreOffsets.CORE_70000_INDEX.getValue(0x05c)
+        private val IDX_70000_060 = IspCoreOffsets.CORE_70000_INDEX.getValue(0x060)
+        private val IDX_70000_068 = IspCoreOffsets.CORE_70000_INDEX.getValue(0x068)
+        private val IDX_70000_06C = IspCoreOffsets.CORE_70000_INDEX.getValue(0x06c)
+        private val IDX_70000_124 = IspCoreOffsets.CORE_70000_INDEX.getValue(0x124)
+        private val IDX_70000_128 = IspCoreOffsets.CORE_70000_INDEX.getValue(0x128)
+        private val IDX_70000_12C = IspCoreOffsets.CORE_70000_INDEX.getValue(0x12c)
+        private val IDX_70000_134 = IspCoreOffsets.CORE_70000_INDEX.getValue(0x134)
+        private val IDX_70000_138 = IspCoreOffsets.CORE_70000_INDEX.getValue(0x138)
+        private val IDX_70000_13C = IspCoreOffsets.CORE_70000_INDEX.getValue(0x13c)
+        private val IDX_70000_1FC = IspCoreOffsets.CORE_70000_INDEX.getValue(0x1fc)
+        private val IDX_70000_BLACK_X = IntArray(IspStatsSramEngine.BLACK_REFERENCE_WINDOWS) { w ->
+            IspCoreOffsets.CORE_70000_INDEX.getValue(0x1AC + w * 8)
+        }
+        private val IDX_70000_BLACK_Y = IntArray(IspStatsSramEngine.BLACK_REFERENCE_WINDOWS) { w ->
+            IspCoreOffsets.CORE_70000_INDEX.getValue(0x1B0 + w * 8)
+        }
+        private val IDX_LV_00C = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x00c)
+        private val IDX_LV_018 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x018)
+        private val IDX_LV_01C = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x01c)
+        private val IDX_LV_020 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x020)
+        private val IDX_LV_0C0 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0c0)
+        private val IDX_LV_0C4 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0c4)
+        private val IDX_LV_0C8 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0c8)
+        private val IDX_LV_0CC = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0cc)
+        private val IDX_LV_0D0 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0d0)
+        private val IDX_LV_0D4 = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0d4)
+
         const val PORT_CORE = "soc-isp.core"
         const val PORT_BANK_50000 = "soc-isp.bank-50000"
         const val PORT_LUT_51000 = "soc-isp.lut-51000"
@@ -381,6 +418,17 @@ class SocIspFactory : ComponentFactory {
         private var lastBank6e000Tick = Long.MIN_VALUE
         private var stillReadouts = StillReadoutLatch()
         private var lastLiveViewPumpTick = Long.MIN_VALUE
+        private var lastLv0Plane0Addr = -1L
+        private var lastLv0SizeWord = -1L
+        private var lastLv0PumpTick = Long.MIN_VALUE
+        private var lastLv1Plane0Addr = -1L
+        private var lastLv1SizeWord = -1L
+        private var lastLv1PumpTick = Long.MIN_VALUE
+        private var widescreenLv1OutW = 0
+        private var widescreenLv1OutH = 0
+        private var widescreenLv1Stride = 0L
+        private val widescreenLv1Addrs = LongArray(4)
+        private var widescreenLv1Count = 0
         private val liveView0Words = if (active) LongArray(IspCoreOffsets.LIVE_VIEW_CH_OFFSETS.size) else LongArray(0)
         private val liveView1Words = if (active) LongArray(IspCoreOffsets.LIVE_VIEW_CH_OFFSETS.size) else LongArray(0)
         private val liveView2Words = if (active) LongArray(IspCoreOffsets.LIVE_VIEW_2_OFFSETS.size) else LongArray(0)
@@ -502,8 +550,8 @@ class SocIspFactory : ComponentFactory {
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(PORT_CORE, offset, size, CORE_SIZE)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.CORE_70000_INDEX[off]
-                        ?: error("$PORT_CORE unmodeled offset 0x${off.toString(16)}")
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.CORE_70000_WORD_LUT, off)
+                    if (idx < 0) error("$PORT_CORE unmodeled offset 0x${off.toString(16)}")
                     return when (off) {
                         0x000 -> coreWords[idx] or 1L
                         0x00c -> irq106Mask
@@ -516,8 +564,8 @@ class SocIspFactory : ComponentFactory {
                     requireWordAccess(PORT_CORE, offset, size, CORE_SIZE)
                     requireU32(PORT_CORE, value)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.CORE_70000_INDEX[off]
-                        ?: error("$PORT_CORE unmodeled offset 0x${off.toString(16)}")
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.CORE_70000_WORD_LUT, off)
+                    if (idx < 0) error("$PORT_CORE unmodeled offset 0x${off.toString(16)}")
                     when (off) {
                         0x2e8 -> error("$PORT_CORE offset 0x2e8 is read-only")
                         0x004, 0x008 -> {
@@ -548,10 +596,10 @@ class SocIspFactory : ComponentFactory {
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(PORT_BANK_50000, offset, size, BANK_50000_SIZE)
                     val off = offset.toInt()
-                    require(off in IspCoreOffsets.BANK_50000_READ_OFFSETS) {
+                    require(IspCoreOffsets.hasWord(IspCoreOffsets.BANK_50000_READ_BITS, off)) {
                         "$PORT_BANK_50000 read refused at offset 0x${off.toString(16)}"
                     }
-                    val idx = IspCoreOffsets.BANK_50000_INDEX.getValue(off)
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
                     return if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
                 }
 
@@ -559,8 +607,8 @@ class SocIspFactory : ComponentFactory {
                     requireWordAccess(PORT_BANK_50000, offset, size, BANK_50000_SIZE)
                     requireU32(PORT_BANK_50000, value)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.BANK_50000_INDEX[off]
-                        ?: error("$PORT_BANK_50000 unmodeled offset 0x${off.toString(16)}")
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
+                    if (idx < 0) error("$PORT_BANK_50000 unmodeled offset 0x${off.toString(16)}")
                     bank50000Words[idx] = value
                 }
             })
@@ -618,8 +666,8 @@ class SocIspFactory : ComponentFactory {
                     requireWordAccess(PORT_BANK_68000, offset, size, BANK_68000_SIZE)
                     requireU32(PORT_BANK_68000, value)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.BANK_68000_INDEX[off]
-                        ?: error("$PORT_BANK_68000 unmodeled offset 0x${off.toString(16)}")
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_68000_WORD_LUT, off)
+                    if (idx < 0) error("$PORT_BANK_68000 unmodeled offset 0x${off.toString(16)}")
                     bank68000Words[idx] = value
                 }
             })
@@ -1145,6 +1193,29 @@ class SocIspFactory : ComponentFactory {
             // Live-view DMA pump port
             context.ports.register(id, PORT_LIVE_VIEW_DMA, LiveViewDmaPort::class.java, object : LiveViewDmaPort {
                 override fun pumpLiveViewDma(tick: Long): Boolean = this@IspController.pumpLiveViewDma(tick)
+                override fun lastPumpTick(): Long {
+                    val ch0 = this@IspController.channelLastPumpTick(
+                        this@IspController.liveView0Words,
+                        this@IspController.lastLv0Plane0Addr,
+                        this@IspController.lastLv0SizeWord,
+                        this@IspController.lastLv0PumpTick,
+                    )
+                    val ch1 = this@IspController.channelLastPumpTick(
+                        this@IspController.liveView1Words,
+                        this@IspController.lastLv1Plane0Addr,
+                        this@IspController.lastLv1SizeWord,
+                        this@IspController.lastLv1PumpTick,
+                    )
+                    if (ch0 == null && ch1 == null) return this@IspController.lastLiveViewPumpTick
+                    if (ch0 == Long.MIN_VALUE || ch1 == Long.MIN_VALUE) return Long.MIN_VALUE
+                    val earliestActive = when {
+                        ch0 != null && ch1 != null -> minOf(ch0, ch1)
+                        ch0 != null -> ch0
+                        else -> ch1!!
+                    }
+                    val cur = this@IspController.computeLiveExposureParams(recordLast = false)
+                    return if (cur == this@IspController.lastExposureParams) earliestActive else Long.MIN_VALUE
+                }
             })
 
             // Interrupt injection/observation port
@@ -1384,7 +1455,7 @@ class SocIspFactory : ComponentFactory {
                 imx461ExposurePort = it
             }
 
-        private fun computeLiveExposureParams(): LiveViewDmaEngine.ExposureParams {
+        private fun computeLiveExposureParams(recordLast: Boolean = true): LiveViewDmaEngine.ExposureParams {
             val port = sensorExposurePort()
             val eff = Imx461ExposurePort.computeEffectiveExposure(
                 port = port,
@@ -1398,8 +1469,8 @@ class SocIspFactory : ComponentFactory {
             // Real IMX461 CFA daylight WB ratio in GFX100S 2.13 is (R:G:B) ~= (919:512:972) at unity exposure;
             // since synthetic CMOS already outputs white-balanced linear RGB, divide out the CFA baseline
             // so neutral daylight WB renders color-neutral while WB shifts and exposure-sim scaling apply cleanly.
-            val lvGain0 = bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x108)]
-            val lvGain1 = bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x10c)]
+            val lvGain0 = bank68000Words[IDX_68000_108]
+            val lvGain1 = bank68000Words[IDX_68000_10C]
             val rawR = (lvGain0 and 0x7FFFL).toInt()
             val rawG = ((lvGain0 ushr 16) and 0x7FFFL).toInt()
             val rawB = (lvGain1 and 0x7FFFL).toInt()
@@ -1417,7 +1488,7 @@ class SocIspFactory : ComponentFactory {
                 gainR1024 = gainR1024,
                 gainG1024 = gainG1024,
                 gainB1024 = gainB1024,
-            ).also { lastExposureParams = it }
+            ).also { if (recordLast) lastExposureParams = it }
         }
 
         private fun buildStatsConfig(): LiveViewDmaEngine.StatsConfig? {
@@ -1425,31 +1496,30 @@ class SocIspFactory : ComponentFactory {
             val optics = context.ports.find("lens", LensPort::class.java) as? OpticalSceneFilter
             val blackLevel16 = optics?.sensorBlackLevelAdu(16) ?: 0
             for (window in 0 until IspStatsSramEngine.BLACK_REFERENCE_WINDOWS) {
-                val xOffset = 0x1AC + window * 8
-                val x = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(xOffset)]
-                val y = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(xOffset + 4)]
+                val x = coreWords[IDX_70000_BLACK_X[window]]
+                val y = coreWords[IDX_70000_BLACK_Y[window]]
                 engine.updateBlackReferenceWindow(window, x, y, blackLevel16)
             }
-            val reg5c = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x05c)]
-            val reg60 = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x060)]
-            val reg68 = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x068)]
-            val reg6c = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x06c)]
-            val reg124 = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x124)]
-            val reg128 = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x128)]
-            val reg12c = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x12c)]
-            val reg134 = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x134)]
-            val reg138 = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x138)]
-            val reg13c = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x13c)]
-            val reg1fc = coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x1fc)]
-            val crop6e0c = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x00c)]
-            val crop6e10 = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x010)]
-            val crop6e14 = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x014)]
-            val crop6e18 = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x018)]
+            val reg5c = coreWords[IDX_70000_05C]
+            val reg60 = coreWords[IDX_70000_060]
+            val reg68 = coreWords[IDX_70000_068]
+            val reg6c = coreWords[IDX_70000_06C]
+            val reg124 = coreWords[IDX_70000_124]
+            val reg128 = coreWords[IDX_70000_128]
+            val reg12c = coreWords[IDX_70000_12C]
+            val reg134 = coreWords[IDX_70000_134]
+            val reg138 = coreWords[IDX_70000_138]
+            val reg13c = coreWords[IDX_70000_13C]
+            val reg1fc = coreWords[IDX_70000_1FC]
+            val crop6e0c = bank6e000Words[IDX_6E000_00C]
+            val crop6e10 = bank6e000Words[IDX_6E000_010]
+            val crop6e14 = bank6e000Words[IDX_6E000_014]
+            val crop6e18 = bank6e000Words[IDX_6E000_018]
             // Front-end OB registers 0xFFF50034/38: 4x 11-bit signed OB offsets.
             // Verified live on GXUP0004.DAT (S5 0x024B9364): when 0xFFF50034/38 == 0, firmware
             // subtracts OB=0 (net-linear stats expected), so never inject a synthetic +1024 pedestal!
-            val obWord0 = bank50000Words[IspCoreOffsets.BANK_50000_INDEX.getValue(0x034)]
-            val obWord1 = bank50000Words[IspCoreOffsets.BANK_50000_INDEX.getValue(0x038)]
+            val obWord0 = bank50000Words[IDX_50000_034]
+            val obWord1 = bank50000Words[IDX_50000_038]
             fun parseOb(raw11: Int): Int {
                 val signed = if ((raw11 and 0x400) != 0) raw11 - 0x800 else raw11
                 return kotlin.math.abs(signed)
@@ -1482,19 +1552,42 @@ class SocIspFactory : ComponentFactory {
             )
         }
 
+        private fun channelLastPumpTick(
+            words: LongArray,
+            lastAddr: Long,
+            lastSize: Long,
+            lastTick: Long,
+        ): Long? {
+            if (words.isEmpty()) return null
+            val ctrl = words[IDX_LV_0D4]
+            if ((ctrl and LiveViewDmaEngine.ENABLE_BIT_28) == 0L) return null
+            val plane0Addr = ((words[IDX_LV_0C0] and 0x3L) shl 32) or (words[IDX_LV_0C4] and 0xFFFF_FFFFL)
+            if (plane0Addr == 0L) return null
+            val sizeWord = words[IDX_LV_018]
+            val width = ((sizeWord and 0xffffL) + 1L).toInt()
+            val height = (((sizeWord ushr 16) and 0xffffL) + 1L).toInt()
+            if (width !in 2..2048 || width % 2 != 0 || height !in 1..2048) return null
+            if (lastTick == Long.MIN_VALUE || plane0Addr != lastAddr || sizeWord != lastSize) {
+                return Long.MIN_VALUE
+            }
+            return lastTick
+        }
+
         private fun pumpLiveViewChannel(tick: Long, words: LongArray): Boolean {
-            if (!active || closed) return false
+            if (!active || closed || words.isEmpty()) return false
+            val yAddr = words[IDX_LV_0C4]
+            val yHigh = words[IDX_LV_0C0]
+            val sizeWord = words[IDX_LV_018]
+            val ctrl = words[IDX_LV_0D4]
+            val plane0Addr = ((yHigh and 0x3L) shl 32) or (yAddr and 0xFFFF_FFFFL)
+            if (plane0Addr == 0L || (ctrl and LiveViewDmaEngine.ENABLE_BIT_28) == 0L) return false
             val sensor = context.ports.find("cmos", SensorPort::class.java)
             val memory = dmaMemory ?: context.ports.find("cpu.memory", DmaMemory::class.java)?.also { dmaMemory = it }
             val lens = context.ports.find("mount", MountPort::class.java)?.attachedLens()
                 ?: context.ports.find("lens", LensPort::class.java)?.parameters()
-            val yAddr = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0c4)]
-            val yHigh = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0c0)]
-            val uvAddr = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0cc)]
-            val uvHigh = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0c8)]
-            val stride = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0d0)]
-            val sizeWord = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x018)]
-            val ctrl = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0d4)]
+            val uvAddr = words[IDX_LV_0CC]
+            val uvHigh = words[IDX_LV_0C8]
+            val stride = words[IDX_LV_0D0]
             val peaking = MfAssistPeakingFilter.fromBank68000(bank68000Words)
             val exposure = computeLiveExposureParams()
             val statsConfig = buildStatsConfig()
@@ -1504,7 +1597,7 @@ class SocIspFactory : ComponentFactory {
             // Playback buffers) use packed YYUV422 [Y0, Y1, Cb, Cr] (LE u32 0xCr_Cb_Y1_Y0; black = 0x80800000).
             // Semi-planar Y+UV modes (plane1Addr != 0) are handled separately by pumpSemiPlanarYuv.
             val isYyuv422 = true
-            val cropZoom = computeLiveViewCropZoom(words)
+            val cropZoom = computeLiveViewCropZoom(words, yAddr, stride)
             val readout = (sensor as? LiveSensorReadout)?.beginLiveReadout(tick)
             val pumped = try {
                 dmaEngine.pumpLiveViewDma(
@@ -1531,6 +1624,15 @@ class SocIspFactory : ComponentFactory {
             }
             if (pumped) {
                 lastLiveViewPumpTick = tick
+                if (words === liveView0Words) {
+                    lastLv0Plane0Addr = plane0Addr
+                    lastLv0SizeWord = sizeWord
+                    lastLv0PumpTick = tick
+                } else if (words === liveView1Words) {
+                    lastLv1Plane0Addr = plane0Addr
+                    lastLv1SizeWord = sizeWord
+                    lastLv1PumpTick = tick
+                }
                 stillReadouts.observeIntegration(sensorExposurePort()?.mdsel8, exposure)
             }
             return pumped
@@ -1548,11 +1650,86 @@ class SocIspFactory : ComponentFactory {
          *   - Z3 (`6E004=1, 6E014=0x02ee`, `inW=750`, `hStep=0x0b5e`): `0.193 * 0.970 ~= 0.187` (`5.35x`).
          *   - Z2 (`6E004=1, 6E014=0x02ee`, `inW=750`, `hStep=0x0791`): `0.193 * 0.645 ~= 0.124` (`8.04x`).
          */
-        private fun computeLiveViewCropZoom(words: LongArray): LiveViewDmaEngine.CropZoom {
-            val inSizeWord = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x00c)]
-            val outSizeWord = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x018)]
-            val hScaleWord = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x01c)]
-            val vScaleWord = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x020)]
+        private fun resolveMovieAfLetterboxFitHeight(
+            words: LongArray,
+            yAddr: Long,
+            stride: Long,
+            outW: Int,
+            outH: Int,
+            hDecim: Int,
+        ): Int {
+            if (words !== liveView1Words || yAddr <= 0L || stride < outW.toLong() * 2L) return 0
+            // Stock GFX100S 2.13 Movie Preview (16:9 1024x576 / 1280x720 or DCI 17:9 1024x540) writes
+            // LV1 into the centered vertical sub-window (+96/+120/+114 rows) of a 3-slot 4:3 DMA ring.
+            // Pressing AF-ON temporarily switches IMX461 to 4:3 PDAF readout (mdsel=0xB1, hDecim=3)
+            // and expands LV1 to the full 4:3 slot base (yAddr = slot_center - ((outH - prevH) / 2) * stride)
+            // while LCDC1/LCDC0 keeps displaying ONLY the centered widescreen window. Preserve that
+            // centered widescreen fit height so horizontal/vertical FoV does not jump 1.333x during AF-ON.
+            if (outW > outH && outW.toDouble() / outH.toDouble() > 1.45) {
+                if (widescreenLv1OutW != outW || widescreenLv1OutH != outH || widescreenLv1Stride != stride) {
+                    widescreenLv1OutW = outW
+                    widescreenLv1OutH = outH
+                    widescreenLv1Stride = stride
+                    widescreenLv1Count = 0
+                }
+                var seen = false
+                for (i in 0 until widescreenLv1Count) {
+                    if (widescreenLv1Addrs[i] == yAddr) {
+                        seen = true
+                        break
+                    }
+                }
+                if (!seen) {
+                    if (widescreenLv1Count < widescreenLv1Addrs.size) {
+                        widescreenLv1Addrs[widescreenLv1Count++] = yAddr
+                    } else {
+                        for (i in 0 until widescreenLv1Addrs.size - 1) {
+                            widescreenLv1Addrs[i] = widescreenLv1Addrs[i + 1]
+                        }
+                        widescreenLv1Addrs[widescreenLv1Addrs.size - 1] = yAddr
+                    }
+                }
+                return 0
+            }
+            if (widescreenLv1Count > 0 &&
+                outW == widescreenLv1OutW &&
+                outH > widescreenLv1OutH &&
+                stride == widescreenLv1Stride &&
+                hDecim >= 2
+            ) {
+                val expectedOffset = ((outH - widescreenLv1OutH) / 2).toLong() * stride
+                val shifted = yAddr + expectedOffset
+                for (i in 0 until widescreenLv1Count) {
+                    if (widescreenLv1Addrs[i] == shifted) {
+                        return widescreenLv1OutH
+                    }
+                }
+                // Handle slot 0 before all 3 widescreen ring slots have been pumped: check common ring pitch.
+                if (widescreenLv1Count >= 2) {
+                    var slotPitch = Long.MAX_VALUE
+                    for (i in 0 until widescreenLv1Count) {
+                        for (j in i + 1 until widescreenLv1Count) {
+                            val d = kotlin.math.abs(widescreenLv1Addrs[i] - widescreenLv1Addrs[j])
+                            if (d > 0L && d < slotPitch) slotPitch = d
+                        }
+                    }
+                    if (slotPitch in stride..(16L * 1024L * 1024L)) {
+                        val delta = kotlin.math.abs(shifted - widescreenLv1Addrs[0])
+                        if (delta % slotPitch == 0L && delta <= slotPitch * 4L) {
+                            return widescreenLv1OutH
+                        }
+                    }
+                }
+            }
+            widescreenLv1Count = 0
+            return 0
+        }
+
+        private fun computeLiveViewCropZoom(words: LongArray, yAddr: Long, stride: Long): LiveViewDmaEngine.CropZoom {
+            val inSizeWord = words[IDX_LV_00C]
+            val outSizeWord = words[IDX_LV_018]
+            val hScaleWord = words[IDX_LV_01C]
+            val vScaleWord = words[IDX_LV_020]
             if (inSizeWord == 0L || outSizeWord == 0L || hScaleWord == 0L || vScaleWord == 0L) {
                 return LiveViewDmaEngine.CropZoom.FULL_FRAME
             }
@@ -1565,12 +1742,13 @@ class SocIspFactory : ComponentFactory {
             if (inW < 64 || inH < 64 || outW < 2 || outH < 2 || hStepQ12 <= 0) {
                 return LiveViewDmaEngine.CropZoom.FULL_FRAME
             }
+            val letterboxFitH = resolveMovieAfLetterboxFitHeight(words, yAddr, stride, outW, outH, hDecim)
             val covInW = outW.toDouble() * hDecim.toDouble() * (hStepQ12.toDouble() / 4096.0)
             val resizerFracW = (covInW / inW.toDouble()).coerceIn(0.05, 1.0)
 
-            val reg04 = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x004)]
-            val reg14 = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x014)]
-            val reg18 = bank6e000Words[IspCoreOffsets.BANK_6E000_INDEX.getValue(0x018)]
+            val reg04 = bank6e000Words[IDX_6E000_004]
+            val reg14 = bank6e000Words[IDX_6E000_014]
+            val reg18 = bank6e000Words[IDX_6E000_018]
             val c1StartX = ((reg14 ushr 16) and 0xFFFFL).toInt()
             val c1W = (reg14 and 0xFFFFL).toInt()
             val c1H = (reg18 and 0xFFFFL).toInt()
@@ -1583,9 +1761,10 @@ class SocIspFactory : ComponentFactory {
 
             val totalFracW = (sensorFracW * resizerFracW).coerceIn(0.08, 1.0)
             return if (totalFracW >= LiveViewDmaEngine.CropZoom.ZOOM_DEADBAND_MAX) {
-                LiveViewDmaEngine.CropZoom.FULL_FRAME
+                if (letterboxFitH > 0) LiveViewDmaEngine.CropZoom(letterboxFitHeight = letterboxFitH)
+                else LiveViewDmaEngine.CropZoom.FULL_FRAME
             } else {
-                LiveViewDmaEngine.CropZoom(fracW = totalFracW)
+                LiveViewDmaEngine.CropZoom(fracW = totalFracW, letterboxFitHeight = letterboxFitH)
             }
         }
 
@@ -2255,6 +2434,13 @@ class SocIspFactory : ComponentFactory {
                 liveStatsEngine?.clear()
                 if (nextStatsSram != null) liveStatsEngine?.completedBanks?.restore(nextStatsSram)
                 colorPipeline.reset()
+                lastLiveViewPumpTick = Long.MIN_VALUE
+                lastLv0Plane0Addr = -1L
+                lastLv0SizeWord = -1L
+                lastLv0PumpTick = Long.MIN_VALUE
+                lastLv1Plane0Addr = -1L
+                lastLv1SizeWord = -1L
+                lastLv1PumpTick = Long.MIN_VALUE
                 lastFrameSyncTick = Long.MIN_VALUE
                 nextAutoIrqTick = context.clock.ticks() + activeFrameIrqPeriod()
                 irq106ArmedAt = null

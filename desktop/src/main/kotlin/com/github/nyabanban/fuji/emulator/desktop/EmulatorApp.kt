@@ -8,6 +8,8 @@ import com.github.nyabanban.fuji.emulator.desktop.panels.AudioIoPanel
 import com.github.nyabanban.fuji.emulator.desktop.panels.CameraStudio
 import com.github.nyabanban.fuji.emulator.desktop.panels.CoalescingButtonDispatcher
 import com.github.nyabanban.fuji.emulator.desktop.panels.DiagnosticsRefreshController
+import com.github.nyabanban.fuji.emulator.desktop.panels.EmulationSpeedPanel
+import com.github.nyabanban.fuji.emulator.desktop.panels.EmulationSpeedViewState
 import com.github.nyabanban.fuji.emulator.desktop.panels.HostAudioRuntimeAdapter
 import com.github.nyabanban.fuji.emulator.desktop.panels.LensProfilePanel
 import com.github.nyabanban.fuji.emulator.desktop.panels.LensProfileWindow
@@ -78,19 +80,20 @@ class EmulatorApp : Application() {
     private val configPane = VBox(8.0)
     private lateinit var configurationScroll: ScrollPane
     private val detailsText = TextArea().apply { isEditable = false; isWrapText = true }
-    private val stateText = TextArea().apply { id = "diagnostics-state-text"; isEditable = false }
     private val diagnosticsController = DiagnosticsRefreshController()
     private val uiBackgroundExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "fuji-ui-bg").apply { isDaemon = true }
     }
+    private lateinit var emulationSpeedPanel: EmulationSpeedPanel
     private lateinit var lensTab: Tab
     private lateinit var configTab: Tab
     private lateinit var audioTab: Tab
     private lateinit var wifiTab: Tab
-    private lateinit var diagnosticsTab: Tab
+    private lateinit var speedTab: Tab
+    private var lastBackgroundSpeedSampleNanos = 0L
     private data class RefreshPayload(
         val snapshot: Map<String, Any?>,
-        val formattedDiagnostics: String?,
+        val speedSnapshot: Map<String, Any?>?,
         val audioStatus: Map<String, Any?>?,
         val wifiStatus: Map<String, Any?>?,
         val powerStatus: Map<String, Any?>?,
@@ -757,39 +760,76 @@ class EmulatorApp : Application() {
             content = ScrollPane(wifiNetworkPanel.root).apply { isFitToWidth = true }
             isClosable = false
         }
-        val autoRefreshDiagnostics = CheckBox().apply {
-            id = "diagnostics-auto-refresh"
-            textProperty().bind(I18n.bind("app.diag.auto_refresh"))
-            isSelected = diagnosticsController.autoRefreshEnabled
-            tooltip = Tooltip().apply { textProperty().bind(I18n.bind("app.diag.auto_refresh.tooltip")) }
-            selectedProperty().addListener { _, _, enabled ->
-                diagnosticsController.autoRefreshEnabled = enabled
-                if (enabled) refresh()
+        emulationSpeedPanel = EmulationSpeedPanel(
+            onApplySpeed = { targetSpeed, uncapped, reset ->
+                CompletableFuture.runAsync({
+                    val updatedSpeed = runtime.configureSpeed(
+                        targetSpeed = targetSpeed,
+                        uncapped = uncapped,
+                        reset = reset,
+                    )
+                    val snap = runtime.speedAndProfilerSnapshot()
+                    Platform.runLater {
+                        emulationSpeedPanel.observeSnapshot(snap)
+                        val isUncapped = updatedSpeed["uncapped"] == true
+                        val tgt = (updatedSpeed["targetSpeed"] as? Number)?.toDouble() ?: 1.0
+                        lastProblem = null
+                        status.text = if (isUncapped) {
+                            I18n.t("speed.status.applied_uncapped")
+                        } else {
+                            I18n.t("speed.status.applied_paced", EmulationSpeedViewState.formatMultiplier(tgt))
+                        }
+                    }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+            onProfilerStart = { intervalMs ->
+                CompletableFuture.runAsync({
+                    runtime.profiler.start(intervalMs)
+                    val snap = runtime.speedAndProfilerSnapshot()
+                    Platform.runLater {
+                        emulationSpeedPanel.observeSnapshot(snap)
+                        lastProblem = null
+                        status.text = I18n.t("speed.status.profiler_started", intervalMs.toString())
+                    }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+            onProfilerStop = {
+                CompletableFuture.runAsync({
+                    runtime.profiler.stop()
+                    val snap = runtime.speedAndProfilerSnapshot()
+                    Platform.runLater {
+                        emulationSpeedPanel.observeSnapshot(snap)
+                        lastProblem = null
+                        status.text = I18n.t("speed.status.profiler_stopped")
+                    }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+            onProfilerReset = {
+                CompletableFuture.runAsync({
+                    runtime.profiler.reset()
+                    val snap = runtime.speedAndProfilerSnapshot()
+                    Platform.runLater {
+                        emulationSpeedPanel.observeSnapshot(snap)
+                        lastProblem = null
+                        status.text = I18n.t("speed.status.profiler_reset")
+                    }
+                }, uiBackgroundExecutor).whenComplete { _, err ->
+                    if (err != null) Platform.runLater { error(err) }
+                }
+            },
+        )
+        speedTab = Tab().apply {
+            textProperty().bind(I18n.bind("app.tab.speed"))
+            content = ScrollPane(emulationSpeedPanel.root).apply {
+                isFitToWidth = true
+                hbarPolicy = ScrollPane.ScrollBarPolicy.NEVER
             }
-        }
-        val refreshDiagnosticsNow = Button().apply {
-            id = "diagnostics-refresh-now"
-            styleClass += "studio-header-btn-secondary"
-            textProperty().bind(I18n.bind("app.diag.refresh_now"))
-            tooltip = Tooltip().apply { textProperty().bind(I18n.bind("app.diag.refresh_now.tooltip")) }
-            setOnAction {
-                diagnosticsController.requestManualRefresh()
-                refresh()
-            }
-        }
-        val diagnosticsToolbar = HBox(
-            8.0,
-            autoRefreshDiagnostics,
-            Region().apply { HBox.setHgrow(this, Priority.ALWAYS) },
-            refreshDiagnosticsNow,
-        ).apply {
-            alignment = javafx.geometry.Pos.CENTER_LEFT
-            padding = Insets(6.0, 8.0, 6.0, 8.0)
-        }
-        val diagnosticsPane = BorderPane(stateText, diagnosticsToolbar, null, null, null)
-        diagnosticsTab = Tab().apply {
-            textProperty().bind(I18n.bind("app.tab.diagnostics"))
-            content = diagnosticsPane
             isClosable = false
         }
         configTab = Tab().apply {
@@ -823,9 +863,9 @@ class EmulatorApp : Application() {
                 wifiTab,
                 configTab,
                 evidenceTab,
-                diagnosticsTab)
+                speedTab)
             selectionModel.selectedItemProperty().addListener { _, _, selected ->
-                if (selected === lensTab || selected === wifiTab || (selected === diagnosticsTab && !diagnosticsController.hasRenderedDiagnostics)) {
+                if (selected === lensTab || selected === wifiTab || selected === speedTab) {
                     refresh()
                 }
             }
@@ -1176,20 +1216,16 @@ class EmulatorApp : Application() {
         if (uiBackgroundExecutor.isShutdown || !::studio.isInitialized || !::uiStateComponentIdSets.isInitialized || !busy.compareAndSet(false, true)) return
         val selectedTab = side.selectionModel.selectedItem
         val showLensOpticsTab = entryStage.isShowing && selectedTab === lensTab
-        val showDiagnosticsTab = entryStage.isShowing && selectedTab === diagnosticsTab
+        val showSpeedTab = entryStage.isShowing && selectedTab === speedTab
         val showAudioTab = entryStage.isShowing && selectedTab === audioTab
         val showWifiTab = entryStage.isShowing && selectedTab === wifiTab
         val configChanged = runtime.host.configRevision != lastObservedConfigRevision
         val needLensState = configChanged || showLensOpticsTab || lensProfileWindow.isShowing
         val needOrientationIbisState = configChanged || showLensOpticsTab
         val nowNanos = System.nanoTime()
-        val fetchDiagnostics = diagnosticsController.shouldFetchDiagnostics(
-            tabVisible = showDiagnosticsTab,
-            paused = interactiveStarted && paused.get(),
-            nowNanos = nowNanos,
-        )
-        if (fetchDiagnostics) {
-            diagnosticsController.markDiagnosticsFetchDispatched(nowNanos)
+        val sampleBackgroundSpeed = interactiveStarted && !paused.get() && (nowNanos - lastBackgroundSpeedSampleNanos) >= 1_000_000_000L
+        if (showSpeedTab || sampleBackgroundSpeed) {
+            lastBackgroundSpeedSampleNanos = nowNanos
         }
         val fetchAudio = diagnosticsController.shouldFetchAudio(
             audioTabVisible = showAudioTab,
@@ -1207,8 +1243,7 @@ class EmulatorApp : Application() {
         }
         val mainSeq = runtime.displayBridge.stats("display.main")?.lastPublishedSequence ?: 0L
         val evfSeq = runtime.displayBridge.stats("display.evf")?.lastPublishedSequence ?: 0L
-        val needVglibState = fetchDiagnostics ||
-            configChanged ||
+        val needVglibState = configChanged ||
             mainSeq != lastVglibRefreshMainSeq ||
             evfSeq != lastVglibRefreshEvfSeq ||
             (nowNanos - lastVglibPollNanos) >= 2_000_000_000L
@@ -1217,23 +1252,22 @@ class EmulatorApp : Application() {
             (if (needOrientationIbisState) 1 else 0)
         val publishDisplaysHere = !interactiveStarted || paused.get()
         runtime.owner.submit {
-            val machine = if (fetchDiagnostics) runtime.session.state() else runtime.session.displayStatus()
+            val machine = runtime.session.displayStatus()
             if (publishDisplaysHere) {
                 runtime.displayBridge.publishAll(runtime.host.ports)
             }
-            val hostSnap = if (fetchDiagnostics) {
-                runtime.host.snapshot().join()
-            } else {
-                runtime.host.uiSnapshotDirect(
-                    stateComponentIds = uiStateComponentIdSets[stateMask],
-                    includeAllConfigs = configChanged,
-                )
-            }
+            val hostSnap = runtime.host.uiSnapshotDirect(
+                stateComponentIds = uiStateComponentIdSets[stateMask],
+                includeAllConfigs = configChanged,
+            )
             hostSnap + mapOf("machine" to machine, "switchingToStill" to runtime.session.studioSwitchingToStill())
         }.thenApplyAsync({ snapshot ->
-            val formattedDiagnostics = if (fetchDiagnostics) {
-                diagnosticsController.formatDiagnosticsJson(snapshot)
+            val speedSnapshot = if (showSpeedTab) {
+                runCatching { runtime.speedAndProfilerSnapshot() }.getOrNull()
             } else {
+                if (sampleBackgroundSpeed) {
+                    runCatching { runtime.speedStatus() }
+                }
                 null
             }
             val audioStatus = if (fetchAudio) {
@@ -1251,7 +1285,7 @@ class EmulatorApp : Application() {
             } else {
                 null
             }
-            RefreshPayload(snapshot, formattedDiagnostics, audioStatus, wifiStatus, powerStatus)
+            RefreshPayload(snapshot, speedSnapshot, audioStatus, wifiStatus, powerStatus)
         }, uiBackgroundExecutor).whenComplete { payload, problem -> Platform.runLater {
             try {
                 if (problem != null) {
@@ -1301,6 +1335,7 @@ class EmulatorApp : Application() {
                     orientationIbisPane.observeSnapshot(snapshot)
                 }
                 if (configChanged || lensProfileWindow.isShowing) lensProfileWindow.observeSnapshot(snapshot)
+                payload.speedSnapshot?.let { emulationSpeedPanel.observeSnapshot(it) }
                 studio.paintFromBridge(runtime.displayBridge)
                 @Suppress("UNCHECKED_CAST") val machine = snapshot["machine"] as Map<String, Any?>
                 val labelStatus = if (interactiveStarted && paused.get()) "paused" else machine["status"].toString()
@@ -1308,14 +1343,6 @@ class EmulatorApp : Application() {
                     I18n.t("studio.mode.switching_to_still")
                 } else labelStatus + " · " + machine["attempts"] + " attempts"
                 if (status.text != nextStatus) status.text = nextStatus
-                val formatted = payload.formattedDiagnostics
-                if (formatted != null && diagnosticsController.acceptFormattedIfChanged(formatted)) {
-                    val prevScrollTop = stateText.scrollTop
-                    val prevScrollLeft = stateText.scrollLeft
-                    stateText.text = formatted
-                    stateText.scrollTop = prevScrollTop
-                    stateText.scrollLeft = prevScrollLeft
-                }
             } finally { busy.set(false) }
         } }
     }
@@ -1420,6 +1447,7 @@ class EmulatorApp : Application() {
         triggerBootFromUi = null
         appLocaleListener?.let { I18n.localeProperty.removeListener(it) }
         appLocaleListener = null
+        if (::emulationSpeedPanel.isInitialized) emulationSpeedPanel.dispose()
         runCatching { themeListenerHandle?.close() }
         themeListenerHandle = null
         LaunchContext.bootTrigger = null

@@ -118,7 +118,13 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
         }
         val completed = prior ?: programmed
         previousReadout = null
-        if (completed == null || !Imx461ExposurePort.isMovieShutterMode(next.mdsel8) || next.vmax12 !in 0..63) return
+        if (completed == null ||
+            completed.mdsel8 != next.mdsel8 ||
+            completed.modeFlags04 != next.modeFlags04 ||
+            (completed.movieFrameRows > 0 && next.movieFrameRows in 1 until completed.movieFrameRows) ||
+            !Imx461ExposurePort.isMovieShutterMode(next.mdsel8) ||
+            next.vmax12 !in 0..63
+        ) return
         val frameRows = Imx461ExposurePort.movieBaseFramePeriodUnits(next.mdsel8, next.modeFlags04, next.movieFrameRows)
         val integration = ((next.svr12 + 1L) * frameRows - next.shr15).coerceAtLeast(1L)
         // MMIO can request an LV0 image immediately after a shutter write, even within a frame.

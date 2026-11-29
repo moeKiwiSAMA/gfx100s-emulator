@@ -1,6 +1,6 @@
 # FUJIFILM GFX100S Emulator HTTP Control API
 
-> **Auto-generated** from `ControlApiSpec.kt` (`OpenAPI 3.1.0`, `43` endpoints). Do not hand-edit; regenerate with `./gradlew :generateHttpApiDocs`.
+> **Auto-generated** from `ControlApiSpec.kt` (`OpenAPI 3.1.0`, `46` endpoints). Do not hand-edit; regenerate with `./gradlew :generateHttpApiDocs`.
 
 ## Overview
 
@@ -30,6 +30,9 @@
 | Profiler | `POST` | `/api/profiler/start` | Start asynchronous performance profiler |
 | Profiler | `POST` | `/api/profiler/stop` | Stop profiler and fetch report |
 | Profiler | `GET` | `/api/profiler/report` | Read latest profiler report |
+| Profiler | `POST` | `/api/profiler/reset` | Clear accumulated profiler samples and reset baseline |
+| Profiler | `GET` | `/api/speed` | Get live emulation speed, max achievable ceiling, and pipeline breakdown |
+| Profiler | `POST` | `/api/speed` | Update live emulation speed multiplier or uncapped mode |
 | Touch & Controls | `POST` | `/api/touch` | Send a rear-LCD touch event |
 | Touch & Controls | `POST` | `/api/touch/swipe` | Send a multi-step rear-LCD touch swipe/flick |
 | Touch & Controls | `GET` | `/api/eye-sensor` | Get EVF eye proximity sensor state |
@@ -70,7 +73,7 @@
 ## Categories
 
 - [Core & Catalog](#core-catalog) (4) — Live emulator state snapshots, component patching, memory dumps, and hardware address dictionary queries.
-- [Profiler](#profiler) (3) — Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text reports.
+- [Profiler](#profiler) (6) — Asynchronous CPU/instruction profiler start, stop, and JSON or plain-text reports.
 - [Touch & Controls](#touch-controls) (11) — Rear LCD touch taps/swipes, EVF eye sensor, ADC buttons/dials, focus mode, shooting mode, and VIEW MODE.
 - [Optics & Filters](#optics-filters) (6) — Mounted lens control, multi-slot optical filter rack (UV, ND, Bokeh Mask, Star, Mist, GND), and ND shorthand.
 - [Audio](#audio) (3) — Host audio output/input mixer, device enumeration, headphone/mic jack simulation, and loopback monitoring.
@@ -372,6 +375,122 @@ curl -s -X POST "http://127.0.0.1:18080/api/profiler/stop"
 
 ```bash
 curl -s "http://127.0.0.1:18080/api/profiler/report?format=json"
+```
+
+### `POST /api/profiler/reset`
+
+**Clear accumulated profiler samples and reset baseline** — Clears accumulated host stack, MMIO page, and guest PC samples, resets the counter baseline and rolling speed history, and returns the fresh report.
+
+**Request Example**
+
+```json
+{ }
+```
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Profiler counters and rolling speed window reset. |
+| `400` | `application/json` | Non-empty JSON body or wrong Content-Type. |
+| `404` | `application/json` | Profiler not attached to this session. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "active" : false,
+  "totalSamples" : 0
+}
+```
+
+**curl Example**
+
+```bash
+curl -s -X POST "http://127.0.0.1:18080/api/profiler/reset" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+### `GET /api/speed`
+
+**Get live emulation speed, max achievable ceiling, and pipeline breakdown** — Returns rolling real-time speed statistics (`actualSpeed`, `maxAchievableSpeed`, `targetSpeed`, `uncapped`, `headroomPercent`, `realtimeStatus`, `pipelineBreakdown`, and `history`).
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Current rolling emulation speed and ceiling snapshot. |
+| `404` | `application/json` | Speed controller unavailable. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "actualSpeed" : 1.0,
+  "maxAchievableSpeed" : 1.42,
+  "targetSpeed" : 1.0,
+  "uncapped" : false,
+  "headroomPercent" : 29.6,
+  "realtimeStatus" : "REALTIME_LOCKED"
+}
+```
+
+**curl Example**
+
+```bash
+curl -s "http://127.0.0.1:18080/api/speed"
+```
+
+### `POST /api/speed`
+
+**Update live emulation speed multiplier or uncapped mode** — Dynamically adjusts `RealTimePacer` target multiplier (`0.1`..`10.0`, or `0` for uncapped), toggles `uncapped` full-speed mode, or resets to `1.0x` real-time lock without rebooting.
+
+**Request Body (`application/json`)**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `targetSpeed` | `number` | no | Target virtual-to-wall speed multiplier (`0.1`..`10.0`, or `0` for uncapped). (range: `0.0..10.0`) |
+| `speed` | `number` | no | Alias for `targetSpeed`. (range: `0.0..10.0`) |
+| `targetRatio` | `number` | no | Alias for `targetSpeed`. (range: `0.0..10.0`) |
+| `uncapped` | `boolean` | no | When `true`, disables real-time pacer sleeps to run at maximum host speed. |
+| `reset` | `boolean` | no | When `true`, resets speed control to `1.0x` real-time paced mode. |
+
+**Request Example**
+
+```json
+{
+  "targetSpeed" : 1.5,
+  "uncapped" : false
+}
+```
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Updated emulation speed status. |
+| `400` | `application/json` | Invalid field or out-of-range speed multiplier. |
+| `404` | `application/json` | Speed controller unavailable. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "actualSpeed" : 1.0,
+  "maxAchievableSpeed" : 1.85,
+  "targetSpeed" : 1.5,
+  "uncapped" : false,
+  "realtimeStatus" : "OVERCLOCKED"
+}
+```
+
+**curl Example**
+
+```bash
+curl -s -X POST "http://127.0.0.1:18080/api/speed" \
+  -H "Content-Type: application/json" \
+  -d '{"targetSpeed":1.5,"uncapped":false}'
 ```
 
 ## Touch & Controls

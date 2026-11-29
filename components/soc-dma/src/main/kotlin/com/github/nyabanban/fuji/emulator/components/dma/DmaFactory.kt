@@ -563,8 +563,15 @@ class DmaFactory : ComponentFactory {
                         val d = c.deadline
                         if (d != null) {
                             if (d < min) min = d
-                        } else if (c.spi0 != null || c.spi2 != null || ((c.fromFlash || c.toPeer || c.audioRxPeer != null) && c.submittedAt != null)) {
-                            return 0L
+                        } else if (c.spi0 != null) {
+                            val remaining = ((c.registers[4] + 1L) - c.spi0Offset).toInt()
+                            if (c.spi0!!.ready(spi0Fifo(), remaining)) return 0L
+                        } else if (c.spi2 != null) {
+                            if (c.spi2!!.ready(spi2Fifo())) return 0L
+                        } else if (c.submittedAt != null) {
+                            if (c.fromFlash && peer()?.acceptedAt() != null) return 0L
+                            if (c.toPeer && c.destinationBinding?.peer?.acceptedAt() != null) return 0L
+                            if (c.audioRxPeer != null && c.audioRxPeer?.acceptedAt() != null) return 0L
                         }
                     }
                     if (ch14TimerEnabled && ch14Running) {

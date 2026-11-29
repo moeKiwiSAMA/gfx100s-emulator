@@ -429,4 +429,25 @@ class Imx461ExposureLatchTest {
         assertEquals(980, latch.latchedState?.shr15)
         assertEquals(0L, latch.heldOutOfFrameCount)
     }
+
+    @Test
+    fun movieAfSweepReturnFrom0xB1DoesNotFreezeCrossModeWhiteFlash() {
+        var tick = 10_000_000L
+        val latch = Imx461ExposureLatch(EmulationClock { tick })
+
+        // 1. Movie Preview 4:3 PDAF AF-S sweep (MDSEL=0xB1, 905 rows); firmware writes Movie SHR1=450 first
+        latch.observe(shr15 = 830, svr12 = 0, vmax12 = 0, pgc12 = 2200, hcgEnabled = true, mdsel8 = 0xB1)
+        tick += 5_000L
+        latch.observe(shr15 = 450, svr12 = 0, vmax12 = 0, pgc12 = 2200, hcgEnabled = true, mdsel8 = 0xB1)
+        // 2. Microseconds later firmware commits MDSEL=0x92 (first with stale 905 CCDTG rows, then shrunk to 644 rows)
+        tick += 200L
+        latch.observe(shr15 = 450, svr12 = 0, vmax12 = 0, pgc12 = 2200, hcgEnabled = true, mdsel8 = 0x92, modeFlags04 = 0x07, movieShr15 = 641, movieFrameRows = 905)
+        val afterMdselSwitch = latch.resolveState(450, 0, 0, 2200, true, false, 0x92, 0x07, 641, 905)
+        assertEquals(0x92, afterMdselSwitch.mdsel8, "Cross-mode 0xB1 -> 0x92 reload must not freeze stale 0xB1 readout")
+
+        tick += 200L
+        latch.observe(shr15 = 450, svr12 = 0, vmax12 = 0, pgc12 = 2200, hcgEnabled = true, mdsel8 = 0x92, modeFlags04 = 0x07, movieShr15 = 641, movieFrameRows = 644)
+        val afterCcdtgShrink = latch.resolveState(450, 0, 0, 2200, true, false, 0x92, 0x07, 641, 644)
+        assertEquals(644, afterCcdtgShrink.movieFrameRows, "Shrinking CCDTG rows 905 -> 644 must apply immediately without 16.6ms white flash")
+    }
 }

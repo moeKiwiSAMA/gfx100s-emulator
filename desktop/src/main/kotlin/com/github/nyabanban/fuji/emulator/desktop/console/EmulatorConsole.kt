@@ -29,6 +29,7 @@ import com.github.nyabanban.fuji.emulator.runtime.FirmwareStage
 import com.github.nyabanban.fuji.emulator.runtime.FirmwareTelemetry
 import com.github.nyabanban.fuji.emulator.runtime.Formats
 import com.github.nyabanban.fuji.emulator.runtime.LogArchiver
+import com.github.nyabanban.fuji.emulator.runtime.RealTimePacer
 import java.awt.image.BufferedImage
 import java.io.BufferedReader
 import java.io.InputStream
@@ -133,6 +134,13 @@ interface ConsoleBackend {
 
     /** Persists user-selected optics backend / Vulkan GPU device into `profile.yaml`. */
     fun persistGraphicsPreferences(opticsBackend: String? = null, vulkanDevice: String? = null) {}
+
+    /** Returns rolling live emulation speed & max achievable speed status map. */
+    fun speedStatus(): Map<String, Any?> = profiler.speedStats()
+
+    /** Dynamically configures target emulation speed multiplier or uncapped mode. */
+    fun configureSpeed(targetSpeed: Double? = null, uncapped: Boolean? = null, reset: Boolean = false): Map<String, Any?> =
+        error("Live emulation speed control is unavailable")
 
     data class CapturedFrame(
         val width: Int,
@@ -258,6 +266,11 @@ class RuntimeConsoleBackend(
 
     override fun exportNorFlash(outputPath: Path): Map<String, Any?> =
         runtime.exportNorFlashLive(outputPath).toMap()
+
+    override fun speedStatus(): Map<String, Any?> = runtime.speedStatus()
+
+    override fun configureSpeed(targetSpeed: Double?, uncapped: Boolean?, reset: Boolean): Map<String, Any?> =
+        runtime.configureSpeed(targetSpeed = targetSpeed, uncapped = uncapped, reset = reset)
 
     override fun importNorFlash(inputPath: Path): Map<String, Any?> =
         runtime.importNorFlashLive(inputPath).toMap()
@@ -537,11 +550,21 @@ class EmulatorConsole(
         )
         registry.register(
             ConsoleCommand(
+                name = "speed",
+                owner = ConsoleCommandRegistry.CORE_OWNER,
+                aliases = listOf("pace", "timescale"),
+                description = "Inspect live emulation speed & max achievable ceiling, or tune target multiplier / uncapped mode",
+                usage = "/speed [status | <0.1..10.0> | max | uncapped | paced | reset]",
+                executor = ::execSpeed,
+            ),
+        )
+        registry.register(
+            ConsoleCommand(
                 name = "profiler",
                 owner = ConsoleCommandRegistry.CORE_OWNER,
                 aliases = listOf("prof", "timings"),
                 description = "Control the asynchronous sampling performance profiler and view reports",
-                usage = "/profiler <start [--interval <ms>] | stop [--save <path.json>] | info | report [--save <path.json>] | health>",
+                usage = "/profiler <start [--interval <ms>] | stop [--save <path.json>] | reset | info | report [--save <path.json>] | health>",
                 executor = ::execProfiler,
             ),
         )
@@ -1088,6 +1111,73 @@ class EmulatorConsole(
         return CommandResult.Ok
     }
 
+    private fun execSpeed(ctx: ConsoleCommandContext): CommandResult {
+        if (ctx.args.isEmpty() || ctx.args[0].equals("status", ignoreCase = true)) {
+            if (ctx.args.size > 1) {
+                return CommandResult.UsageError("Unexpected arguments for speed status.")
+            }
+            emitSpeedStatus(ctx, backend.speedStatus())
+            return CommandResult.Ok
+        }
+        if (ctx.args.size > 1) {
+            return CommandResult.UsageError("Expected single argument: status, <multiplier>, max, uncapped, paced, or reset.")
+        }
+        val raw = ctx.args[0].trim().lowercase(Locale.ROOT)
+        return try {
+            val updated = when (raw) {
+                "max", "uncapped", "full", "unthrottled", "0", "0x", "0.0", "0.0x" ->
+                    backend.configureSpeed(uncapped = true)
+                "paced", "lock", "locked" ->
+                    backend.configureSpeed(uncapped = false)
+                "reset", "default", "normal" ->
+                    backend.configureSpeed(reset = true)
+                else -> {
+                    val numeric = raw.removeSuffix("x").toDoubleOrNull()
+                        ?: return CommandResult.UsageError("Invalid speed value \"${ctx.args[0]}\". Expected 0.1..10.0, max, paced, or reset.")
+                    if (!numeric.isFinite() || numeric !in RealTimePacer.MIN_TARGET_RATIO..RealTimePacer.MAX_TARGET_RATIO) {
+                        return CommandResult.UsageError(
+                            "Speed multiplier out of range (${RealTimePacer.MIN_TARGET_RATIO}x..${RealTimePacer.MAX_TARGET_RATIO}x).",
+                        )
+                    }
+                    backend.configureSpeed(targetSpeed = numeric, uncapped = false)
+                }
+            }
+            emitSpeedStatus(ctx, updated)
+            CommandResult.Ok
+        } catch (err: IllegalArgumentException) {
+            CommandResult.Error(err.message ?: "Speed update rejected")
+        } catch (err: IllegalStateException) {
+            CommandResult.Error(err.message ?: "Live speed control is unavailable")
+        }
+    }
+
+    private fun emitSpeedStatus(ctx: ConsoleCommandContext, s: Map<String, Any?>) {
+        val actual = (s["actualSpeed"] as? Number)?.toDouble() ?: 0.0
+        val maxAch = (s["maxAchievableSpeed"] as? Number)?.toDouble() ?: 0.0
+        val target = (s["targetSpeed"] as? Number)?.toDouble() ?: 1.0
+        val uncapped = s["uncapped"] == true
+        val headroom = (s["headroomPercent"] as? Number)?.toDouble() ?: 0.0
+        val effMips = (s["effectiveMips"] as? Number)?.toDouble() ?: 0.0
+        val resyncs = (s["resyncCount"] as? Number)?.toLong() ?: 0L
+        val status = s["realtimeStatus"]?.toString() ?: "UNKNOWN"
+        val modeLabel = if (uncapped) "UNCAPPED (MAX)" else String.format(Locale.ROOT, "%.2fx PACED", target)
+        ctx.info(
+            String.format(
+                Locale.ROOT,
+                "[Speed] Actual=%.2fx (%.0f%%) | MaxAchievable=%.2fx (%.0f%%) | Target=%s | Headroom=%.1f%% | Status=%s | Eff=%.2f MIPS | Resyncs=%d",
+                actual,
+                actual * 100.0,
+                maxAch,
+                maxAch * 100.0,
+                modeLabel,
+                headroom,
+                status,
+                effMips,
+                resyncs,
+            ),
+        )
+    }
+
     private fun execProfiler(ctx: ConsoleCommandContext): CommandResult {
         if (ctx.args.isEmpty()) {
             return CommandResult.UsageError()
@@ -1097,6 +1187,7 @@ class EmulatorConsole(
             "off" -> "stop"
             "status" -> "info"
             "paste" -> "report"
+            "clear" -> "reset"
             else -> raw
         }
         val rest = ctx.args.drop(1)
@@ -1108,6 +1199,14 @@ class EmulatorConsole(
                     )
                 val started = backend.profiler.start(intervalMs)
                 ctx.info("[Profiler] Started (interval=${started["sampleIntervalMs"]}ms). Run \"profiler stop\" to view the report.")
+                CommandResult.Ok
+            }
+            "reset" -> {
+                if (rest.isNotEmpty()) {
+                    return CommandResult.UsageError("Unexpected arguments for profiler reset.")
+                }
+                backend.profiler.reset()
+                ctx.info("[Profiler] Cleared accumulated samples and reset baseline.")
                 CommandResult.Ok
             }
             "stop" -> {

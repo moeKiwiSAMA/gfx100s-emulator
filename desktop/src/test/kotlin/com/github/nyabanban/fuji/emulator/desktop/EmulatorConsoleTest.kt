@@ -22,7 +22,7 @@ import kotlin.test.*
 
 class EmulatorConsoleTest {
 
-    private class FakeConsoleBackend(
+    private open class FakeConsoleBackend(
         override val home: Path,
         override val telemetry: FirmwareTelemetry = FirmwareTelemetry(),
         override val profiler: AsyncPerfProfiler = AsyncPerfProfiler(telemetry),
@@ -900,5 +900,56 @@ class EmulatorConsoleTest {
             adcPatches,
         )
         console.close()
+    }
+
+    @Test
+    fun speedAndProfilerResetCommandsControlLiveMultiplierAndMaxMode(@TempDir dir: Path) {
+        val pacer = com.github.nyabanban.fuji.emulator.runtime.RealTimePacer(
+            ticksPerRealSecond = 54_000_000.0,
+            targetRatio = 1.0,
+        )
+        val telemetry = FirmwareTelemetry().also { it.markSessionStarted() }
+        val profiler = AsyncPerfProfiler(telemetry = telemetry, pacerProvider = { pacer })
+        val backend = object : FakeConsoleBackend(dir, telemetry = telemetry, profiler = profiler) {
+            override fun speedStatus(): Map<String, Any?> = profiler.speedStats()
+            override fun configureSpeed(targetSpeed: Double?, uncapped: Boolean?, reset: Boolean): Map<String, Any?> {
+                if (reset) {
+                    pacer.configureSpeed(targetSpeed = 1.0, uncapped = false)
+                } else {
+                    pacer.configureSpeed(targetSpeed = targetSpeed, uncapped = uncapped)
+                }
+                return profiler.speedStats()
+            }
+        }
+        val out = ByteArrayOutputStream()
+        val console = newConsole(backend, out)
+
+        assertTrue(console.executeLine("/speed"))
+        assertTrue(console.executeLine("/speed 2.0x"))
+        assertEquals(2.0, pacer.targetRatio, 1e-6)
+        assertFalse(pacer.uncapped)
+
+        assertTrue(console.executeLine("/speed max"))
+        assertTrue(pacer.uncapped)
+
+        assertTrue(console.executeLine("/speed reset"))
+        assertEquals(1.0, pacer.targetRatio, 1e-6)
+        assertFalse(pacer.uncapped)
+
+        profiler.sampleOnce()
+        assertTrue((profiler.reportMap()["totalSamples"] as Number).toLong() >= 1L)
+        assertTrue(console.executeLine("/profiler reset"))
+        assertEquals(0L, (profiler.reportMap()["totalSamples"] as Number).toLong())
+
+        val text = out.toString(StandardCharsets.UTF_8)
+        assertTrue(text.contains("[Speed] Actual="), text)
+        assertTrue(text.contains("MaxAchievable="), text)
+        assertTrue(text.contains("2.00x PACED"), text)
+        assertTrue(text.contains("UNCAPPED (MAX)"), text)
+        assertTrue(text.contains("[Profiler] Cleared accumulated samples"), text)
+
+        console.close()
+        profiler.close()
+        pacer.close()
     }
 }

@@ -108,6 +108,21 @@ class AsyncPerfProfilerDesktopTest {
                 assertEquals(200, stopResp.statusCode())
                 assertFalse(runtime.profiler.isRunning())
                 assertFalse(runtime.telemetry.perfProfilingEnabled)
+
+                val resetResp = http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/profiler/reset"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, resetResp.statusCode(), resetResp.body())
+
+                val speedGetResp = http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/speed")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, speedGetResp.statusCode(), speedGetResp.body())
             }
             val aliveProfilers = Thread.getAllStackTraces().keys.filter { it.name == "fuji-profiler" && it.isAlive }
             assertTrue(aliveProfilers.isEmpty(), "Expected zero leaked fuji-profiler threads")

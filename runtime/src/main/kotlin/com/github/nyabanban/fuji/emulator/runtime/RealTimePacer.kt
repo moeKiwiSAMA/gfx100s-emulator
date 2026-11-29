@@ -17,7 +17,7 @@ import java.util.concurrent.locks.LockSupport
  */
 class RealTimePacer(
     val ticksPerRealSecond: Double = DEFAULT_TICKS_PER_SECOND,
-    val targetRatio: Double = 1.0,
+    targetRatio: Double = 1.0,
     val minSleepNanos: Long = DEFAULT_MIN_SLEEP_NANOS,
     val spinTailNanos: Long = DEFAULT_SPIN_TAIL_NANOS,
     val maxLagResyncNanos: Long = DEFAULT_MAX_LAG_RESYNC_NANOS,
@@ -25,6 +25,7 @@ class RealTimePacer(
     private val nanoClock: () -> Long = System::nanoTime,
     private val parker: ((Long) -> Unit)? = null,
     private val spinWaitEnabled: Boolean = true,
+    uncapped: Boolean = false,
 ) : AutoCloseable {
     companion object {
         const val DEFAULT_TICKS_PER_SECOND = 54_000_000.0
@@ -37,6 +38,19 @@ class RealTimePacer(
         const val MIN_TARGET_RATIO = 0.1
         const val MAX_TARGET_RATIO = 10.0
     }
+
+    private val speedLock = Any()
+
+    @Volatile
+    var targetRatio: Double = targetRatio
+        private set
+
+    val targetSpeed: Double
+        get() = targetRatio
+
+    @Volatile
+    var uncapped: Boolean = uncapped
+        private set
 
     init {
         require(ticksPerRealSecond.isFinite() && ticksPerRealSecond > 0.0) { "ticksPerRealSecond must be positive" }
@@ -51,7 +65,9 @@ class RealTimePacer(
     val usesNativeHighResTimer: Boolean
         get() = nativeWaiter != null
 
-    private val nanosPerVirtualTick: Double = 1_000_000_000.0 / (ticksPerRealSecond * targetRatio)
+    @Volatile
+    private var nanosPerVirtualTick: Double = 1_000_000_000.0 / (ticksPerRealSecond * targetRatio)
+    @Volatile
     private var anchored = false
     private var wallAnchorNanos = 0L
     private var virtualAnchorTick = 0L
@@ -111,12 +127,59 @@ class RealTimePacer(
     }
 
     /**
+     * Dynamically updates [targetRatio] and/or [uncapped] at runtime without restarting the emulator.
+     * Passing `targetSpeed == 0.0` enables [uncapped] mode while retaining the last finite multiplier.
+     * Re-anchors the wall/virtual clock baseline cleanly so speed transitions cause zero virtual jumps.
+     */
+    fun configureSpeed(targetSpeed: Double? = null, uncapped: Boolean? = null): Map<String, Any> {
+        var shouldWake = false
+        synchronized(speedLock) {
+            var nextRatio = this.targetRatio
+            var nextUncapped = uncapped ?: this.uncapped
+            if (targetSpeed != null) {
+                require(targetSpeed.isFinite()) { "targetSpeed must be finite" }
+                if (targetSpeed == 0.0) {
+                    nextUncapped = true
+                } else {
+                    require(targetSpeed in MIN_TARGET_RATIO..MAX_TARGET_RATIO) {
+                        "targetRatio must be in $MIN_TARGET_RATIO..$MAX_TARGET_RATIO"
+                    }
+                    nextRatio = targetSpeed
+                    if (uncapped == null) {
+                        nextUncapped = false
+                    }
+                }
+            }
+            val changed = (nextRatio != this.targetRatio) || (nextUncapped != this.uncapped)
+            this.targetRatio = nextRatio
+            this.uncapped = nextUncapped
+            this.nanosPerVirtualTick = 1_000_000_000.0 / (ticksPerRealSecond * nextRatio)
+            if (changed) {
+                anchored = false
+                shouldWake = true
+            }
+        }
+        if (shouldWake) {
+            wake()
+        }
+        return stats()
+    }
+
+    /**
      * Sleeps if the emulated virtual clock leads host wall-clock time beyond [minSleepNanos].
      * Re-anchors smoothly if virtual time falls behind host wall-clock by more than [maxLagResyncNanos].
      *
-     * @return nanoseconds spent waiting in this call (0 if behind or within tolerance).
+     * @return nanoseconds spent waiting in this call (0 if behind, uncapped, or within tolerance).
      */
     fun pace(virtualTick: Long, shouldAbort: () -> Boolean = { false }): Long {
+        if (uncapped) {
+            anchored = false
+            if (wakeRequested) {
+                wakeRequested = false
+                nativeWaiter?.reset()
+            }
+            return 0L
+        }
         val now = nanoClock()
         if (!anchored || virtualTick < virtualAnchorTick) {
             wallAnchorNanos = now
@@ -160,7 +223,7 @@ class RealTimePacer(
         parkedThread = currentThread
         try {
             while (true) {
-                if (shouldAbort()) break
+                if (uncapped || !anchored || shouldAbort()) break
                 if (wakeRequested) {
                     wakeCount++
                     break
@@ -191,10 +254,10 @@ class RealTimePacer(
 
     /**
      * Returns how many nanoseconds the emulated virtual clock currently leads host wall-clock time
-     * (positive when virtual time is ahead of real time, `<= 0` when behind or unanchored).
+     * (positive when virtual time is ahead of real time, `<= 0` when behind, uncapped, or unanchored).
      */
     fun leadNanos(virtualTick: Long): Long {
-        if (!anchored || virtualTick < virtualAnchorTick) return 0L
+        if (uncapped || !anchored || virtualTick < virtualAnchorTick) return 0L
         val expectedElapsedNanos = ((virtualTick - virtualAnchorTick).toDouble() * nanosPerVirtualTick).toLong()
         return (wallAnchorNanos + expectedElapsedNanos) - nanoClock()
     }
@@ -210,6 +273,14 @@ class RealTimePacer(
      * - Wakes immediately on [wake] (UI input, button press, HTTP control, IRQ/event) or [shouldAbort].
      */
     fun paceWfiIdle(virtualTick: Long, shouldAbort: () -> Boolean = { false }): Long {
+        if (uncapped) {
+            anchored = false
+            if (wakeRequested) {
+                wakeRequested = false
+                nativeWaiter?.reset()
+            }
+            return 0L
+        }
         val now = nanoClock()
         if (!anchored || virtualTick < virtualAnchorTick) {
             wallAnchorNanos = now
@@ -255,7 +326,7 @@ class RealTimePacer(
         parkedThread = currentThread
         try {
             while (true) {
-                if (shouldAbort()) break
+                if (uncapped || !anchored || shouldAbort()) break
                 if (wakeRequested) {
                     wakeCount++
                     break
@@ -286,7 +357,10 @@ class RealTimePacer(
     fun stats(): Map<String, Any> = linkedMapOf(
         "ticksPerRealSecond" to ticksPerRealSecond,
         "targetRatio" to targetRatio,
+        "targetSpeed" to targetRatio,
+        "uncapped" to uncapped,
         "nativeHighResTimer" to usesNativeHighResTimer,
+        "totalSleptNanos" to totalSleptNanos,
         "totalSleptMs" to (totalSleptNanos / 1_000_000.0),
         "sleepCount" to sleepCount,
         "wfiIdleSleptMs" to (wfiIdleSleptNanos / 1_000_000.0),

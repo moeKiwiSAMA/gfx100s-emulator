@@ -55,8 +55,14 @@ internal class ImageScalerF000 private constructor(
         tick: Long = 0L,
         onAckIrq133: (() -> Unit)? = null,
     ): Triple<Long, Long, Long>? {
-        val slot = Arrays.binarySearch(REGISTER_ADDRESSES, address)
-        if (slot < 0) return null
+        val rel = address - BASE
+        if (rel < 0L || rel >= SIZE.toLong() || (rel and 3L) != 0L) return null
+        val slot = when {
+            rel <= 0xe8L -> (rel ushr 2).toInt()
+            rel == 0x100L -> 59
+            rel == 0x104L -> 60
+            else -> return null
+        }
         val prior = observableWord(address, slot)
         if (write) {
             if (profile == IRQ133_PROFILE) {
@@ -210,11 +216,28 @@ internal class ImageScalerF000 private constructor(
             }
         }
 
+        val directMem = memory as? DirectGuestRamPort
+        val directSrc = directMem?.sliceDirect(srcAddr, srcSpan, write = false)
+        val stepX = 1 shl hDecim
+        val stepY = 1 shl vDecim
+        val rowBytes = dstW * 2
+        val packedOutput = dstStrideBytes == rowBytes
+        if (srcW == 1024 && srcH == 576 && cropX == 0 && cropY == 0 && cropW == 1024 && cropH == 576 &&
+            dstW == 640 && dstH == 360 && stepX == 1 && stepY == 1 && packedOutput && directSrc != null
+        ) {
+            val directDst = directMem.sliceDirect(dstAddr, dstSpan, write = true)
+            val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
+            if (directDst != null && disjoint &&
+                NativeRuntimeSimdBridge.scaleFacePreviewDirect(directSrc, srcStrideBytes, directDst, yyuv422Out)
+            ) {
+                directMem.notifyDirectWrite(dstAddr, dstSpan)
+                return
+            }
+        }
+
         val srcSize = srcSpan.toInt()
         if (sourceScratch.capacity() < srcSize) sourceScratch = ByteBuffer.allocate(srcSize)
         val src = sourceScratch.array()
-        val directMem = memory as? DirectGuestRamPort
-        val directSrc = directMem?.sliceDirect(srcAddr, srcSpan, write = false)
         if (directSrc != null) {
             java.lang.foreign.MemorySegment.copy(directSrc, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, src, 0, srcSize)
         } else {
@@ -224,10 +247,6 @@ internal class ImageScalerF000 private constructor(
         }
         normalizeMilbeautBlackMarginWords(src, srcSize)
 
-        val stepX = 1 shl hDecim
-        val stepY = 1 shl vDecim
-        val rowBytes = dstW * 2
-        val packedOutput = dstStrideBytes == rowBytes
         val dstSize = if (packedOutput) dstSpan.toInt() else rowBytes
         if (destinationScratch.capacity() < dstSize) destinationScratch = ByteBuffer.allocate(dstSize)
         val output = destinationScratch.array()

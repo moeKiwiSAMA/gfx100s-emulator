@@ -1,6 +1,9 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.min
@@ -190,27 +193,48 @@ internal class ImageFace7c000 private constructor(
                 }
                 if (mapped) {
                     val byteLen = totalBytes.toInt()
-                    if (inputScratch.size < byteLen) {
-                        inputScratch = ByteArray(byteLen)
-                    }
-                    val buf = ByteBuffer.wrap(inputScratch, 0, byteLen)
-                    dmaMemory.read(inputAddr, buf)
                     val metaKey = (width.toLong() shl 48) xor (height.toLong() shl 32) xor
                         (strideBytes.toLong() shl 16) xor scaleMask.toLong()
-                    val frameHash = fastSampledHash64(inputScratch, byteLen)
-                    if (lastInputHashValid && lastInputMetaKey == metaKey && lastInputHash == frameHash) {
-                        lastDetectedFaces
+                    val directSrc = (dmaMemory as? DirectGuestRamPort)?.sliceDirect(inputAddr, totalBytes, write = false)
+                    if (directSrc != null) {
+                        val frameHash = fastSampledHash64Direct(directSrc, byteLen)
+                        if (lastInputHashValid && lastInputMetaKey == metaKey && lastInputHash == frameHash) {
+                            lastDetectedFaces
+                        } else {
+                            PixelFaceDetector.detectYyuv422Direct(
+                                frame = directSrc,
+                                frameLen = byteLen,
+                                width = width,
+                                height = height,
+                                strideBytes = strideBytes,
+                                scaleEnableMask = scaleMask,
+                            ).also {
+                                lastInputMetaKey = metaKey
+                                lastInputHash = frameHash
+                                lastInputHashValid = true
+                            }
+                        }
                     } else {
-                        PixelFaceDetector.detectYyuv422(
-                            frame = inputScratch,
-                            width = width,
-                            height = height,
-                            strideBytes = strideBytes,
-                            scaleEnableMask = scaleMask,
-                        ).also {
-                            lastInputMetaKey = metaKey
-                            lastInputHash = frameHash
-                            lastInputHashValid = true
+                        if (inputScratch.size < byteLen) {
+                            inputScratch = ByteArray(byteLen)
+                        }
+                        val buf = ByteBuffer.wrap(inputScratch, 0, byteLen)
+                        dmaMemory.read(inputAddr, buf)
+                        val frameHash = fastSampledHash64(inputScratch, byteLen)
+                        if (lastInputHashValid && lastInputMetaKey == metaKey && lastInputHash == frameHash) {
+                            lastDetectedFaces
+                        } else {
+                            PixelFaceDetector.detectYyuv422(
+                                frame = inputScratch,
+                                width = width,
+                                height = height,
+                                strideBytes = strideBytes,
+                                scaleEnableMask = scaleMask,
+                            ).also {
+                                lastInputMetaKey = metaKey
+                                lastInputHash = frameHash
+                                lastInputHashValid = true
+                            }
                         }
                     }
                 } else {
@@ -330,6 +354,20 @@ internal class ImageFace7c000 private constructor(
         dmaMemory.write(dstAddr, out)
     }
 
+    private fun fastSampledHash64Direct(seg: MemorySegment, length: Int): Long {
+        if (length <= 0) return 0L
+        var h = -3750763034362895579L // FNV-1a 64-bit offset basis
+        val step = maxOf(4, (length / 1024) and 3.inv())
+        var i = 0
+        while (i + 3 < length) {
+            val w = seg.get(LITTLE_INT, i.toLong())
+            h = (h xor w.toLong()) * 1099511628211L
+            i += step
+        }
+        h = (h xor length.toLong()) * 1099511628211L
+        return h
+    }
+
     private fun fastSampledHash64(buf: ByteArray, length: Int): Long {
         if (length <= 0) return 0L
         var h = -3750763034362895579L // FNV-1a 64-bit offset basis
@@ -393,6 +431,7 @@ internal class ImageFace7c000 private constructor(
     }
 
     companion object {
+        private val LITTLE_INT: ValueLayout.OfInt = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
         const val KEY = "imageFace7c000"
         const val RETAINED_PROFILE = "retained-words-zero-v1"
         const val STATUS_READY_PROFILE = "face-status-ready-v1"

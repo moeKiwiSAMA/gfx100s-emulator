@@ -763,6 +763,13 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         }
         override fun read(offset: Long, size: Int): Long {
             checkRead(offset, size)
+            if (uhsPhy) {
+                val due = deadline
+                if (due != null) {
+                    val t = now()
+                    if (t >= due) beforeInstruction(t)
+                }
+            }
             return when (offset.toInt()) {
                 0x00 -> dmaAddress
                 0x04 -> blockSizeWord.toLong()
@@ -789,6 +796,13 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         }
         override fun write(offset: Long, size: Int, value: Long) {
             checkWrite(offset, size, value)
+            if (uhsPhy) {
+                val due = deadline
+                if (due != null) {
+                    val t = now()
+                    if (t >= due) beforeInstruction(t)
+                }
+            }
             val v = value.toInt()
             when (offset.toInt()) {
                 0x00 -> {
@@ -897,21 +911,41 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             plan.accept()
             command = word; pending = accepted; deadline = next; commandCount++
         }
-        override fun nextDeadline(): Long? {
+        private fun coalescedDataDeadline(): Long? {
             var earliest = deadline
+            if (uhsPhy && earliest != null) {
+                val p = pending
+                if (p != null && p.phase == 1 && p.dma && !p.ready && p.cursor == 0 && p.plan.mediaOffset != null && p.blockSize > 0) {
+                    val boundary = 4096L shl ((blockSizeWord ushr 12) and 7)
+                    val bytesToBoundary = boundary - (dmaAddress % boundary)
+                    val remainingBytes = p.plan.dataBytes - p.done
+                    val maxBlocksByBoundary = (bytesToBoundary / p.blockSize).toInt()
+                    val maxBlocksByRemaining = (remainingBytes / p.blockSize).toInt()
+                    val maxBulkBlocks = (256 * 1024) / p.blockSize
+                    val bulkBlocks = minOf(maxBlocksByBoundary, maxBlocksByRemaining, maxBulkBlocks)
+                    if (bulkBlocks > 1) {
+                        earliest = after(earliest, (bulkBlocks - 1L) * blockTicks)
+                    }
+                }
+            }
             val c = clockDeadline
             if (c != null && (earliest == null || c < earliest)) earliest = c
             val r = resetDeadline
             if (r != null && (earliest == null || r < earliest)) earliest = r
             return earliest
         }
-        override fun nextInterestedTick(): Long = nextDeadline() ?: Long.MAX_VALUE
+        override fun nextDeadline(): Long? = coalescedDataDeadline()
+        override fun nextInterestedTick(): Long = coalescedDataDeadline() ?: Long.MAX_VALUE
         override fun beforeInstruction(tick: Long) {
             usable(); require(tick >= 0)
             var events = 0
             while (true) {
-                val at = nextDeadline() ?: break
-                if (at > tick) break
+                var at = deadline
+                val c = clockDeadline
+                if (c != null && (at == null || c < at)) at = c
+                val r = resetDeadline
+                if (r != null && (at == null || r < at)) at = r
+                if (at == null || at > tick) break
                 check(++events <= 131_074) { "SD event budget exceeded" }
                 if (clockDeadline == at) { clockDeadline = null; if (clockControl and 1 != 0) clockControl = clockControl or 2 }
                 if (resetDeadline == at) { finishReset(); continue }

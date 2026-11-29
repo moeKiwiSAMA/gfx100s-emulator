@@ -53,8 +53,9 @@ internal class ImageScalerE000 private constructor(
         tick: Long = 0L,
         onAckIrq132: (() -> Unit)? = null,
     ): Triple<Long, Long, Long>? {
-        val slot = Arrays.binarySearch(REGISTER_ADDRESSES, address)
-        if (slot < 0) return null
+        val rel = address - BASE
+        if (rel < 0L || rel >= SIZE.toLong() || (rel and 3L) != 0L) return null
+        val slot = (rel ushr 2).toInt()
         val prior = observableWord(address, slot)
         if (write) {
             if (profile == IRQ132_PROFILE) {
@@ -641,6 +642,23 @@ internal class ImageScalerE000 private constructor(
         val direct = memory as? DirectGuestRamPort
         val directSrc = direct?.sliceDirect(srcBase, srcSpan, write = false)
         val directDst = direct?.sliceDirect(dstAddr, dstSpan, write = true)
+        val disjoint = srcBase + srcSpan <= dstAddr || dstAddr + dstSpan <= srcBase
+        if (directSrc != null && directDst != null && disjoint &&
+            NativeRuntimeSimdBridge.packMovieTilesDirect(
+                src = directSrc,
+                dst = directDst,
+                srcStride = srcStride,
+                dstStride = dstStride,
+                cropX = cropX,
+                cropW = cropW,
+                cropH = cropH,
+                width = width,
+                height = height,
+            )
+        ) {
+            direct.notifyDirectWrite(dstAddr, dstSpan)
+            return
+        }
         val src: ByteArray
         if (directSrc != null) {
             if (movieSource.size < srcSpan) movieSource = ByteArray(srcSpan.toInt())

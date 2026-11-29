@@ -42,6 +42,8 @@ class ControlServer(
     private val flashAction: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
     private val batteryStatus: (() -> Map<String, Any?>)? = null,
     private val batteryAction: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
+    private val speedStatus: (() -> Map<String, Any?>)? = null,
+    private val speedUpdate: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
 ) : AutoCloseable {
     @Volatile
     private var fallbackLanguage: String = "en"
@@ -127,6 +129,43 @@ class ControlServer(
                 val query = parseQueryParams(request.requestURI.rawQuery)
                 if (wantsText(request, query)) respondText(request, 200, activeProfiler.formatTextReport())
                 else respond(request, 200, activeProfiler.reportMap())
+            }
+            path == "/api/profiler/reset" && request.requestMethod == "POST" -> {
+                val activeProfiler = profiler ?: return respond(request, 404, mapOf("error" to "profiler unavailable"))
+                val rawBody = readBody(request)
+                if (rawBody.isNotEmpty() && String(rawBody, Charsets.UTF_8).trim().isNotEmpty()) {
+                    requireJson(request)
+                    val body = readJsonObject(rawBody)
+                    require(body.isEmpty()) { "profiler reset body must be empty or {}" }
+                }
+                respond(request, 200, activeProfiler.reset())
+            }
+            path == "/api/speed" && request.requestMethod == "GET" -> {
+                val result = speedStatus?.invoke() ?: profiler?.speedStats()
+                    ?: return respond(request, 404, mapOf("error" to "speed controller unavailable"))
+                respond(request, 200, result)
+            }
+            path == "/api/speed" && request.requestMethod == "POST" -> {
+                val handler = speedUpdate ?: return respond(request, 404, mapOf("error" to "speed controller unavailable"))
+                requireJson(request)
+                val body = readJsonObject(readBody(request))
+                val allowed = setOf("targetSpeed", "speed", "targetRatio", "uncapped", "reset")
+                require(body.isNotEmpty() && body.keys.all { it in allowed }) {
+                    "speed update requires non-empty subset of $allowed"
+                }
+                val speedFieldCount = listOf("targetSpeed", "speed", "targetRatio").count { it in body }
+                require(speedFieldCount <= 1) { "specify at most one of targetSpeed, speed, targetRatio" }
+                val rawSpeed = body["targetSpeed"] ?: body["speed"] ?: body["targetRatio"]
+                if (rawSpeed != null) {
+                    require(rawSpeed is Number && rawSpeed.toDouble().isFinite()) { "targetSpeed must be a finite number" }
+                    val d = rawSpeed.toDouble()
+                    require(d == 0.0 || d in RealTimePacer.MIN_TARGET_RATIO..RealTimePacer.MAX_TARGET_RATIO) {
+                        "targetSpeed out of bounds (${RealTimePacer.MIN_TARGET_RATIO}..${RealTimePacer.MAX_TARGET_RATIO}, or 0 for uncapped)"
+                    }
+                }
+                body["uncapped"]?.let { require(it is Boolean) { "uncapped must be boolean" } }
+                body["reset"]?.let { require(it is Boolean) { "reset must be boolean" } }
+                respond(request, 200, handler(body))
             }
             path == "/api/touch" && request.requestMethod == "POST" -> {
                 requireJson(request)

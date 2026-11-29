@@ -502,6 +502,206 @@
         }
       }
     },
+    "/api/profiler/reset" : {
+      "post" : {
+        "operationId" : "resetProfiler",
+        "tags" : [ "Profiler" ],
+        "summary" : "Clear accumulated profiler samples and reset baseline",
+        "description" : "Clears accumulated host stack, MMIO page, and guest PC samples, resets the counter baseline and rolling speed history, and returns the fresh report.",
+        "requestBody" : {
+          "required" : false,
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "type" : "object"
+              },
+              "example" : { }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "description" : "Profiler counters and rolling speed window reset.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "active" : false,
+                  "totalSamples" : 0
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Non-empty JSON body or wrong Content-Type.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "profiler reset body must be empty or {}"
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Profiler not attached to this session.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "profiler unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/speed" : {
+      "get" : {
+        "operationId" : "getSpeed",
+        "tags" : [ "Profiler" ],
+        "summary" : "Get live emulation speed, max achievable ceiling, and pipeline breakdown",
+        "description" : "Returns rolling real-time speed statistics (`actualSpeed`, `maxAchievableSpeed`, `targetSpeed`, `uncapped`, `headroomPercent`, `realtimeStatus`, `pipelineBreakdown`, and `history`).",
+        "responses" : {
+          "200" : {
+            "description" : "Current rolling emulation speed and ceiling snapshot.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "actualSpeed" : 1.0,
+                  "maxAchievableSpeed" : 1.42,
+                  "targetSpeed" : 1.0,
+                  "uncapped" : false,
+                  "headroomPercent" : 29.6,
+                  "realtimeStatus" : "REALTIME_LOCKED"
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Speed controller unavailable.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "speed controller unavailable"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post" : {
+        "operationId" : "updateSpeed",
+        "tags" : [ "Profiler" ],
+        "summary" : "Update live emulation speed multiplier or uncapped mode",
+        "description" : "Dynamically adjusts `RealTimePacer` target multiplier (`0.1`..`10.0`, or `0` for uncapped), toggles `uncapped` full-speed mode, or resets to `1.0x` real-time lock without rebooting.",
+        "requestBody" : {
+          "required" : true,
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "type" : "object",
+                "properties" : {
+                  "targetSpeed" : {
+                    "type" : "number",
+                    "description" : "Target virtual-to-wall speed multiplier (`0.1`..`10.0`, or `0` for uncapped).",
+                    "minimum" : 0.0,
+                    "maximum" : 10.0,
+                    "example" : 1.5
+                  },
+                  "speed" : {
+                    "type" : "number",
+                    "description" : "Alias for `targetSpeed`.",
+                    "minimum" : 0.0,
+                    "maximum" : 10.0,
+                    "example" : 1.0
+                  },
+                  "targetRatio" : {
+                    "type" : "number",
+                    "description" : "Alias for `targetSpeed`.",
+                    "minimum" : 0.0,
+                    "maximum" : 10.0,
+                    "example" : 1.0
+                  },
+                  "uncapped" : {
+                    "type" : "boolean",
+                    "description" : "When `true`, disables real-time pacer sleeps to run at maximum host speed.",
+                    "example" : false
+                  },
+                  "reset" : {
+                    "type" : "boolean",
+                    "description" : "When `true`, resets speed control to `1.0x` real-time paced mode.",
+                    "example" : false
+                  }
+                }
+              },
+              "example" : {
+                "targetSpeed" : 1.5,
+                "uncapped" : false
+              }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "description" : "Updated emulation speed status.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "actualSpeed" : 1.0,
+                  "maxAchievableSpeed" : 1.85,
+                  "targetSpeed" : 1.5,
+                  "uncapped" : false,
+                  "realtimeStatus" : "OVERCLOCKED"
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Invalid field or out-of-range speed multiplier.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "targetSpeed out of bounds (0.1..10.0, or 0 for uncapped)"
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Speed controller unavailable.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "speed controller unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/touch" : {
       "post" : {
         "operationId" : "postTouch",

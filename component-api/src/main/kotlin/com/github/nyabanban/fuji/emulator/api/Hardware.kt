@@ -239,7 +239,10 @@ interface SensorPort {
     ): Boolean = tryExposeFusedIspYuv(request, outUyvy, null)
 }
 /** Live-view ISP DMA pump triggered on frame sync/arming. */
-interface LiveViewDmaPort { fun pumpLiveViewDma(tick: Long): Boolean }
+interface LiveViewDmaPort {
+    fun pumpLiveViewDma(tick: Long): Boolean
+    fun lastPumpTick(): Long = Long.MIN_VALUE
+}
 /** ISP interrupt injection/observation port for hardware-owned ISP lines (106, 296). */
 interface IspInterruptPort {
     fun signalInterrupt(line: Int, withStatus: Boolean, statusMask: Long = 1L)

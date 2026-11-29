@@ -17,9 +17,16 @@ internal class AvcReferenceFrame(
     val edges = ByteArray(if (keepReference) totalMacroblocks * 10 else 0)
     val chromaEdges = if (keepReference && trackChroma) ByteArray(totalMacroblocks * 32) else null
     // Flat slab storing 384-byte 8-bit I_PCM macroblocks without per-MB ByteArray allocations.
-    private val pcmOffsets = if (keepReference && trackChroma) IntArray(totalMacroblocks) { -1 } else null
-    private var pcmSlab = ByteArray(0)
-    private var pcmSlabUsed = 0
+    internal val pcmOffsets = if (keepReference && trackChroma) IntArray(totalMacroblocks) { -1 } else null
+    internal var pcmSlab = ByteArray(0)
+    internal var pcmSlabUsed = 0
+
+    internal fun ensurePcmSlabCapacity(bytes: Int): ByteArray {
+        if (pcmSlab.size < bytes) {
+            pcmSlab = ByteArray(bytes)
+        }
+        return pcmSlab
+    }
 
     fun hasPcmBlock(block: Int): Boolean = pcmOffsets?.get(block)?.let { it >= 0 } == true
 

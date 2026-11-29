@@ -133,6 +133,8 @@ class MmioRouter(
     private val awareImpactMaskHi: LongArray
     private val awareImpactFull: BooleanArray
     private val asyncPollDeviceIndices: IntArray
+    private val singleAsyncPollIdx: Int
+    private val singleAsyncPollDev: TickAwareMmioDevice?
     private val windowScheduleMode = ByteArray(this.windows.size)
     private val windowDirtyMaskLo = LongArray(this.windows.size)
     private val windowDirtyMaskHi = LongArray(this.windows.size)
@@ -294,6 +296,17 @@ class MmioRouter(
     }
 
     private fun pollAsyncDevices() {
+        val single = singleAsyncPollDev
+        if (single != null) {
+            val t = single.nextInterestedTick()
+            val idx = singleAsyncPollIdx
+            if (t != deviceNextTicks[idx]) {
+                updateDeviceTick(idx, t)
+                val heapMin = deviceNextTicks[heapDevice[0]]
+                nextScheduledTick = if (discoveryNextTick < heapMin) discoveryNextTick else heapMin
+            }
+            return
+        }
         val indices = asyncPollDeviceIndices
         if (indices.isEmpty()) return
         val aware = tickAwareDevices
@@ -326,7 +339,6 @@ class MmioRouter(
     fun nextScheduledTickExcluding(excluded: TickAwareMmioDevice?): Long {
         if (excluded == null) return refreshNextScheduledTick()
         if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) flushDirtySchedule()
-        pollAsyncDevices()
         var best = discoveryNextTick
         val n = awareCount
         if (n > 0) {
@@ -346,6 +358,42 @@ class MmioRouter(
             }
         }
         return best
+    }
+
+    fun nextScheduledDeviceLabelExcluding(excluded: TickAwareMmioDevice?): String {
+        if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) flushDirtySchedule()
+        pollAsyncDevices()
+        var best = discoveryNextTick
+        var label = if (best != Long.MAX_VALUE) "discovery" else "none"
+        val n = awareCount
+        if (n > 0) {
+            val root = heapDevice[0]
+            if (tickAwareDevices[root] !== excluded) {
+                val t = deviceNextTicks[root]
+                if (t < best) {
+                    best = t
+                    label = tickAwareDevices[root].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+                }
+            } else {
+                if (n > 1) {
+                    val leftDev = heapDevice[1]
+                    val left = deviceNextTicks[leftDev]
+                    if (left < best) {
+                        best = left
+                        label = tickAwareDevices[leftDev].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+                    }
+                }
+                if (n > 2) {
+                    val rightDev = heapDevice[2]
+                    val right = deviceNextTicks[rightDev]
+                    if (right < best) {
+                        best = right
+                        label = tickAwareDevices[rightDev].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+                    }
+                }
+            }
+        }
+        return label
     }
 
     init {
@@ -406,6 +454,13 @@ class MmioRouter(
         awareImpactMaskHi = impactHi
         awareImpactFull = impactFull
         asyncPollDeviceIndices = asyncIndices.toIntArray()
+        if (asyncPollDeviceIndices.size == 1) {
+            singleAsyncPollIdx = asyncPollDeviceIndices[0]
+            singleAsyncPollDev = tickAwareDevices[singleAsyncPollIdx]
+        } else {
+            singleAsyncPollIdx = -1
+            singleAsyncPollDev = null
+        }
         val maliIdx = this.windows.firstOrNull { it.id == "soc-isp" && it.base == 0xFFE0_0000L }
             ?.let { awareIndexByPort[it.port] }
         val maliBitLo = if (maliIdx != null && maliIdx < 64) (1L shl maliIdx) else 0L
@@ -665,7 +720,6 @@ class MmioRouter(
         private const val SCHEDULE_ALL: Byte = 2
         private val PURE_NON_SCHEDULING_DEVICES = setOf(
             "soc-gic", "soc-selection", "soc-system-control", "soc-keyed-io", "soc-hdmi", "soc-uart",
-            "soc-isp-setup",
         )
         private val PURE_READ_NON_SCHEDULING_DEVICES = setOf("soc-isp", "soc-gpio")
         private val ASYNC_POLL_DEVICES = setOf("soc-sdio")
@@ -678,7 +732,7 @@ class MmioRouter(
             "soc-sdio",
         )
         private val DMA_FAMILY_DEVICES = setOf(
-            "soc-dma", "soc-spi", "soc-flash", "soc-sd-host", "soc-serial-engine",
+            "soc-dma", "soc-spi", "soc-flash", "soc-sd-host", "soc-serial-engine", "soc-isp-setup",
         )
         private val SHUTTER_FAMILY_DEVICES = setOf(
             "soc-gpio", "soc-isp-cmd",

@@ -126,6 +126,43 @@ internal object IspCoreOffsets {
     val LIVE_VIEW_2_OFFSETS: IntArray = rangeSteps(0x00, 0x2c).toIntArray()
     val LIVE_VIEW_2_INDEX: Map<Int, Int> = LIVE_VIEW_2_OFFSETS.withIndex().associate { (i, o) -> o to i }
 
+    private fun buildWordLut(offsets: IntArray): IntArray {
+        val maxWord = (offsets.maxOrNull() ?: 0) ushr 2
+        return IntArray(maxWord + 1) { -1 }.also { lut ->
+            for (i in offsets.indices) lut[offsets[i] ushr 2] = i
+        }
+    }
+
+    private fun buildWordBitset(offsets: Set<Int>): BooleanArray {
+        val maxWord = (offsets.maxOrNull() ?: 0) ushr 2
+        return BooleanArray(maxWord + 1).also { bits ->
+            for (o in offsets) bits[o ushr 2] = true
+        }
+    }
+
+    val CORE_70000_WORD_LUT: IntArray = buildWordLut(CORE_70000_OFFSETS)
+    val BANK_50000_WORD_LUT: IntArray = buildWordLut(BANK_50000_OFFSETS)
+    val BANK_50000_READ_BITS: BooleanArray = buildWordBitset(BANK_50000_READ_OFFSETS)
+    val BANK_68000_WORD_LUT: IntArray = buildWordLut(BANK_68000_OFFSETS)
+    val CONFIG_69000_WORD_LUT: IntArray = buildWordLut(CONFIG_69000_OFFSETS)
+    val CONFIG_69100_WORD_LUT: IntArray = buildWordLut(CONFIG_69100_OFFSETS)
+    val CONFIG_69100_WRITE_BITS: BooleanArray = buildWordBitset(CONFIG_69100_WRITE_OFFSETS)
+    val CONFIG_6B000_WORD_LUT: IntArray = buildWordLut(CONFIG_6B000_OFFSETS)
+    val BANK_6E000_WORD_LUT: IntArray = buildWordLut(BANK_6E000_OFFSETS)
+    val LIVE_VIEW_CH_WORD_LUT: IntArray = buildWordLut(LIVE_VIEW_CH_OFFSETS)
+    val LIVE_VIEW_CH_READ_BITS: BooleanArray = buildWordBitset(LIVE_VIEW_CH_READ_OFFSETS)
+    val LIVE_VIEW_2_WORD_LUT: IntArray = buildWordLut(LIVE_VIEW_2_OFFSETS)
+
+    fun lookupWord(lut: IntArray, offset: Int): Int {
+        val w = offset ushr 2
+        return if (w in lut.indices) lut[w] else -1
+    }
+
+    fun hasWord(bits: BooleanArray, offset: Int): Boolean {
+        val w = offset ushr 2
+        return w in bits.indices && bits[w]
+    }
+
     fun validResultSurfaceOffset(offset: Int): Boolean =
         offset % 4 == 0 && (offset in 0x0000..0x113c || offset in 0x1940..0x197c)
 

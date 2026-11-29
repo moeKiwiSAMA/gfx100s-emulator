@@ -8,21 +8,23 @@ import java.nio.file.Path
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Spark / Paper-style asynchronous sampling performance profiler (`fuji-profiler`).
+ * Asynchronous sampling performance profiler and live emulation speed telemetry tracker (`fuji-profiler`).
  *
  * Design invariants:
  * - Zero locks shared with the emulation owner thread: the owner thread is the sole writer of
  *   primitive `@Volatile` slice counters and the fixed-size 4 KiB MMIO page table in
- *   [FirmwareTelemetry], while `AsyncPerfProfiler` captures monotonic baseline snapshots on
- *   [start] and computes deltas passively.
- * - Default OFF (`telemetry.perfProfilingEnabled == false`), adding zero allocations and zero
- *   determinism impact in `discovery` and `strict` modes.
- * - Periodically samples `ownerThread.stackTrace` (host Kotlin/JVM self & inclusive hotspots)
- *   alongside lock-free guest `currentPc`, `currentCore`, `currentPhase`, and `stageMask`.
+ *   [FirmwareTelemetry], while `AsyncPerfProfiler` captures monotonic baseline snapshots and
+ *   computes rolling speed/ceiling/stage breakdowns passively.
+ * - Deep stack/MMIO sampling defaults OFF (`telemetry.perfProfilingEnabled == false`), adding zero
+ *   allocations and zero determinism impact in `discovery` and `strict` modes.
+ * - Lightweight emulation speed tracking (`actualSpeed`, `maxAchievableSpeed`, `pacerIdleRatio`,
+ *   `realtimeStatus`, and rolling trend history) reads `@Volatile` telemetry & [RealTimePacer]
+ *   counters with near-zero overhead even while deep stack sampling is stopped.
  */
 class AsyncPerfProfiler(
     private val telemetry: FirmwareTelemetry,
@@ -34,12 +36,24 @@ class AsyncPerfProfiler(
     private val pageNameResolver: ((Long) -> String?)? = null,
     private val logger: Logger = LoggerFactory.getLogger(AsyncPerfProfiler::class.java),
     private val infoSink: ((String) -> Unit)? = null,
+    private val pacerProvider: () -> RealTimePacer? = { null },
 ) : AutoCloseable {
+    enum class RealtimeStatus {
+        REALTIME_LOCKED,
+        THROTTLED_BELOW_TARGET,
+        OVERCLOCKED,
+        UNCAPPED,
+    }
+
     companion object {
         const val DEFAULT_SAMPLE_INTERVAL_MS: Long = 20L
         const val MIN_SAMPLE_INTERVAL_MS: Long = 5L
         const val MAX_SAMPLE_INTERVAL_MS: Long = 1000L
         const val DEFAULT_TOP_N: Int = 15
+        const val MAX_SPEED_HISTORY_POINTS: Int = 64
+        private const val SPEED_BUCKET_INTERVAL_NANOS: Long = 100_000_000L // 100 ms sub-buckets
+        private const val SPEED_TARGET_WINDOW_NANOS: Long = 1_000_000_000L // 1.0 s rolling window
+        private const val MAX_PHYSICAL_CEILING_MULTIPLIER: Double = 100.0
 
         /**
          * Calibrated from GFX100S 2.13 `GXUP0004.DAT` `kernel.bin` `0x5A920..0x5A9FC`:
@@ -70,7 +84,35 @@ class AsyncPerfProfiler(
         val pageTable: FirmwareTelemetry.MmioPageTableSnapshot,
     )
 
+    private data class SpeedCheckpoint(
+        val wallNanos: Long,
+        val virtualTick: Long,
+        val attempts: Long,
+        val sleptNanos: Long,
+        val resyncCount: Long,
+        val publishedFrames: Long,
+    )
+
+    private data class SpeedHistoryEntry(
+        val timestampMs: Long,
+        val actualSpeed: Double,
+        val maxAchievableSpeed: Double,
+        val targetSpeed: Double,
+        val uncapped: Boolean,
+    )
+
+    private enum class HostSubsystem {
+        CPU,
+        ISP,
+        VPU,
+        SCALER,
+        RENDER,
+        MMIO,
+        PACER_SLEEP,
+    }
+
     private val profilerLock = Any()
+    private val speedLock = Any()
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     @Volatile private var worker: Thread? = null
@@ -87,7 +129,415 @@ class AsyncPerfProfiler(
     private val hostInclusiveFrames = HashMap<String, Long>()
     private val guestPcSamples = HashMap<Long, Long>()
 
+    private val speedCheckpoints = ArrayDeque<SpeedCheckpoint>(20)
+    private val speedHistory = ArrayDeque<SpeedHistoryEntry>(MAX_SPEED_HISTORY_POINTS + 2)
+    private var lastHistoryPushNanos: Long = Long.MIN_VALUE
+    private var lastObservedTargetSpeed: Double = Double.NaN
+    private var lastObservedUncapped: Boolean? = null
+
+    init {
+        resetSpeedWindow(clockNanos())
+    }
+
     fun isRunning(): Boolean = running.get()
+
+    /** Resets the rolling emulation-speed window and trend history to [nowNanos]. */
+    fun resetSpeedWindow(nowNanos: Long = clockNanos()) {
+        val pacer = pacerProvider()
+        synchronized(speedLock) {
+            speedCheckpoints.clear()
+            speedHistory.clear()
+            speedCheckpoints.addLast(captureSpeedCheckpoint(nowNanos, pacer))
+            lastHistoryPushNanos = Long.MIN_VALUE
+            lastObservedTargetSpeed = pacer?.targetRatio ?: 1.0
+            lastObservedUncapped = pacer == null || pacer.uncapped
+        }
+    }
+
+    /**
+     * Clears accumulated deep-profiler stack/MMIO/PC samples and resets the counter baseline
+     * (keeping the sampling daemon running if currently active) plus resets rolling speed history.
+     */
+    @Synchronized
+    fun reset(): Map<String, Any?> {
+        val now = clockNanos()
+        synchronized(profilerLock) {
+            totalSamples = 0L
+            activeOwnerSamples = 0L
+            phaseSamples.fill(0L)
+            stageSamples.fill(0L)
+            coreSamples.fill(0L)
+            hostSelfFrames.clear()
+            hostInclusiveFrames.clear()
+            guestPcSamples.clear()
+            frozenEnd = null
+            baseline = if (running.get()) captureCounters(now) else null
+        }
+        resetSpeedWindow(now)
+        return reportMap()
+    }
+
+    /**
+     * Computes live rolling emulation-speed telemetry (`actualSpeed`, `maxAchievableSpeed`,
+     * `pacerIdleRatio`, `realtimeStatus`, pipeline breakdown, and recent history points)
+     * with zero owner-thread locks.
+     */
+    fun speedStats(nowNanos: Long = clockNanos()): Map<String, Any?> {
+        val pacer = pacerProvider()
+        val effectiveTps = pacer?.ticksPerRealSecond ?: ticksPerRealSecond
+        val targetSpeed = pacer?.targetRatio ?: 1.0
+        val isUncapped = pacer == null || pacer.uncapped
+        val current = captureSpeedCheckpoint(nowNanos, pacer)
+
+        val ref: SpeedCheckpoint
+        val historySnapshot: List<Map<String, Any>>
+        synchronized(speedLock) {
+            if (speedCheckpoints.isEmpty() || current.wallNanos < speedCheckpoints.peekLast().wallNanos || current.virtualTick < speedCheckpoints.peekLast().virtualTick) {
+                speedCheckpoints.clear()
+                speedCheckpoints.addLast(current)
+            } else {
+                val modeChanged = (lastObservedUncapped != null && lastObservedUncapped != isUncapped) ||
+                    (lastObservedTargetSpeed.isFinite() && kotlin.math.abs(lastObservedTargetSpeed - targetSpeed) > 1e-6)
+                if (modeChanged) {
+                    val mostRecent = speedCheckpoints.peekLast()
+                    speedCheckpoints.clear()
+                    speedCheckpoints.addLast(mostRecent)
+                }
+                lastObservedTargetSpeed = targetSpeed
+                lastObservedUncapped = isUncapped
+
+                var candidate = speedCheckpoints.peekFirst()
+                for (cp in speedCheckpoints) {
+                    if (current.wallNanos - cp.wallNanos >= SPEED_TARGET_WINDOW_NANOS) {
+                        candidate = cp
+                    } else {
+                        break
+                    }
+                }
+                ref = candidate
+
+                val tail = speedCheckpoints.peekLast()
+                if (current.wallNanos - tail.wallNanos >= SPEED_BUCKET_INTERVAL_NANOS) {
+                    speedCheckpoints.addLast(current)
+                    while (speedCheckpoints.size > 16 && current.wallNanos - speedCheckpoints.peekFirst().wallNanos > SPEED_TARGET_WINDOW_NANOS * 2) {
+                        speedCheckpoints.removeFirst()
+                    }
+                }
+                val metrics = computeWindowMetrics(ref, current, effectiveTps, targetSpeed, isUncapped)
+                if (current.wallNanos - ref.wallNanos > 1_000L &&
+                    (lastHistoryPushNanos == Long.MIN_VALUE || current.wallNanos - lastHistoryPushNanos >= SPEED_BUCKET_INTERVAL_NANOS)
+                ) {
+                    speedHistory.addLast(
+                        SpeedHistoryEntry(
+                            timestampMs = current.wallNanos / 1_000_000L,
+                            actualSpeed = round3(metrics.actualSpeed),
+                            maxAchievableSpeed = round3(metrics.maxAchievableSpeed),
+                            targetSpeed = round3(targetSpeed),
+                            uncapped = isUncapped,
+                        ),
+                    )
+                    while (speedHistory.size > MAX_SPEED_HISTORY_POINTS) {
+                        speedHistory.removeFirst()
+                    }
+                    lastHistoryPushNanos = current.wallNanos
+                }
+                historySnapshot = speedHistory.map { h ->
+                    linkedMapOf(
+                        "tMs" to h.timestampMs,
+                        "actualSpeed" to h.actualSpeed,
+                        "maxAchievableSpeed" to h.maxAchievableSpeed,
+                        "targetSpeed" to h.targetSpeed,
+                        "uncapped" to h.uncapped,
+                    )
+                }
+                val breakdown = computePipelineBreakdown(metrics.pacerIdleRatio)
+                return buildSpeedStatsMap(
+                    metrics = metrics,
+                    targetSpeed = targetSpeed,
+                    isUncapped = isUncapped,
+                    pacer = pacer,
+                    effectiveTps = effectiveTps,
+                    breakdown = breakdown,
+                    history = historySnapshot,
+                )
+            }
+            ref = speedCheckpoints.peekFirst()
+            historySnapshot = emptyList()
+        }
+        val metrics = computeWindowMetrics(ref, current, effectiveTps, targetSpeed, isUncapped)
+        val breakdown = computePipelineBreakdown(metrics.pacerIdleRatio)
+        return buildSpeedStatsMap(
+            metrics = metrics,
+            targetSpeed = targetSpeed,
+            isUncapped = isUncapped,
+            pacer = pacer,
+            effectiveTps = effectiveTps,
+            breakdown = breakdown,
+            history = historySnapshot,
+        )
+    }
+
+    private data class WindowSpeedMetrics(
+        val windowSeconds: Double,
+        val actualSpeed: Double,
+        val maxAchievableSpeed: Double,
+        val pacerIdleRatio: Double,
+        val busyRatio: Double,
+        val effectiveMips: Double,
+        val virtualTicksPerSec: Double,
+        val windowResyncs: Long,
+        val realtimeStatus: RealtimeStatus,
+    )
+
+    private fun computeWindowMetrics(
+        ref: SpeedCheckpoint,
+        current: SpeedCheckpoint,
+        effectiveTps: Double,
+        targetSpeed: Double,
+        isUncapped: Boolean,
+    ): WindowSpeedMetrics {
+        val deltaWallNanos = (current.wallNanos - ref.wallNanos).coerceAtLeast(0L)
+        val deltaVirtualTicks = (current.virtualTick - ref.virtualTick).coerceAtLeast(0L)
+        val deltaAttempts = (current.attempts - ref.attempts).coerceAtLeast(0L)
+        val deltaSleptNanos = if (isUncapped) 0L else (current.sleptNanos - ref.sleptNanos).coerceIn(0L, deltaWallNanos)
+        val deltaResyncs = (current.resyncCount - ref.resyncCount).coerceAtLeast(0L)
+
+        val deltaWallSec = deltaWallNanos / 1_000_000_000.0
+        val deltaSleptSec = deltaSleptNanos / 1_000_000_000.0
+        val deltaVirtualSec = if (effectiveTps > 0.0) deltaVirtualTicks / effectiveTps else 0.0
+        val isPausedIdle = telemetry.paused && deltaVirtualTicks == 0L
+
+        val actualSpeed = if (deltaWallSec > 1e-6 && !isPausedIdle) {
+            deltaVirtualSec / deltaWallSec
+        } else {
+            0.0
+        }
+        val idleRatio = if (deltaWallSec > 1e-6 && !isUncapped && !isPausedIdle) {
+            (deltaSleptSec / deltaWallSec).coerceIn(0.0, 1.0)
+        } else {
+            0.0
+        }
+        val busyRatio = (1.0 - idleRatio).coerceIn(0.0, 1.0)
+        val maxAchievableSpeed = when {
+            deltaWallSec <= 1e-6 || deltaVirtualTicks <= 0L || isPausedIdle -> 0.0
+            deltaSleptNanos <= 0L || isUncapped -> actualSpeed
+            else -> {
+                val minBusyFloorSec = maxOf(deltaWallSec / MAX_PHYSICAL_CEILING_MULTIPLIER, 1e-6)
+                val busyWallSec = maxOf(deltaWallSec - deltaSleptSec, minBusyFloorSec)
+                maxOf(actualSpeed, deltaVirtualSec / busyWallSec)
+            }
+        }
+        val effectiveMips = if (deltaWallSec > 1e-6 && !isPausedIdle) {
+            (deltaAttempts / deltaWallSec) / 1_000_000.0
+        } else {
+            0.0
+        }
+        val virtualTicksPerSec = if (deltaWallSec > 1e-6 && !isPausedIdle) {
+            deltaVirtualTicks / deltaWallSec
+        } else {
+            0.0
+        }
+        val status = when {
+            isUncapped -> RealtimeStatus.UNCAPPED
+            deltaWallSec > 1e-6 && (telemetry.running || deltaVirtualTicks > 0L) && !telemetry.paused && actualSpeed < targetSpeed * 0.90 ->
+                RealtimeStatus.THROTTLED_BELOW_TARGET
+            targetSpeed > 1.05 -> RealtimeStatus.OVERCLOCKED
+            else -> RealtimeStatus.REALTIME_LOCKED
+        }
+        return WindowSpeedMetrics(
+            windowSeconds = deltaWallSec,
+            actualSpeed = actualSpeed,
+            maxAchievableSpeed = maxAchievableSpeed,
+            pacerIdleRatio = idleRatio,
+            busyRatio = busyRatio,
+            effectiveMips = effectiveMips,
+            virtualTicksPerSec = virtualTicksPerSec,
+            windowResyncs = deltaResyncs,
+            realtimeStatus = status,
+        )
+    }
+
+    private fun buildSpeedStatsMap(
+        metrics: WindowSpeedMetrics,
+        targetSpeed: Double,
+        isUncapped: Boolean,
+        pacer: RealTimePacer?,
+        effectiveTps: Double,
+        breakdown: Map<String, Any>,
+        history: List<Map<String, Any>>,
+    ): Map<String, Any?> = linkedMapOf(
+        "actualSpeed" to round3(metrics.actualSpeed),
+        "actualPercent" to round1(metrics.actualSpeed * 100.0),
+        "maxAchievableSpeed" to round3(metrics.maxAchievableSpeed),
+        "maxAchievablePercent" to round1(metrics.maxAchievableSpeed * 100.0),
+        "targetSpeed" to round3(targetSpeed),
+        "uncapped" to isUncapped,
+        "pacerAvailable" to (pacer != null),
+        "pacerIdleRatio" to round4(metrics.pacerIdleRatio),
+        "headroomPercent" to round1(metrics.pacerIdleRatio * 100.0),
+        "busyRatio" to round4(metrics.busyRatio),
+        "busyPercent" to round1(metrics.busyRatio * 100.0),
+        "effectiveMips" to round2(metrics.effectiveMips),
+        "virtualTicksPerSec" to kotlin.math.round(metrics.virtualTicksPerSec).toLong(),
+        "ticksPerRealSecond" to effectiveTps,
+        "resyncCount" to (pacer?.resyncCount ?: 0L),
+        "windowResyncCount" to metrics.windowResyncs,
+        "windowSeconds" to round3(metrics.windowSeconds),
+        "realtimeStatus" to metrics.realtimeStatus.name,
+        "paused" to telemetry.paused,
+        "sessionRunning" to telemetry.running,
+        "profilerActive" to running.get(),
+        "pipelineBreakdown" to breakdown,
+        "history" to history,
+    )
+
+    private fun captureSpeedCheckpoint(nowNanos: Long, pacer: RealTimePacer?): SpeedCheckpoint = SpeedCheckpoint(
+        wallNanos = nowNanos,
+        virtualTick = telemetry.virtualTick,
+        attempts = telemetry.attempts,
+        sleptNanos = pacer?.totalSleptNanos ?: 0L,
+        resyncCount = pacer?.resyncCount ?: 0L,
+        publishedFrames = telemetry.publishedFrames,
+    )
+
+    private fun computePipelineBreakdown(pacerIdleRatio: Double): Map<String, Any> {
+        val sleepPct = (pacerIdleRatio * 100.0).coerceIn(0.0, 100.0)
+        val activePct = (100.0 - sleepPct).coerceIn(0.0, 100.0)
+
+        val selfEntries: List<Map.Entry<String, Long>>
+        val baseSnap: CounterSnapshot?
+        val endSnap: CounterSnapshot?
+        val isProfActive = running.get()
+        synchronized(profilerLock) {
+            selfEntries = ArrayList(hostSelfFrames.entries)
+            baseSnap = baseline
+            endSnap = if (baseSnap != null) {
+                if (isProfActive) captureCounters(clockNanos()) else frozenEnd
+            } else {
+                null
+            }
+        }
+
+        var cpuW = 0.0
+        var ispW = 0.0
+        var vpuW = 0.0
+        var scalerW = 0.0
+        var renderW = 0.0
+        var mmioW = 0.0
+        for ((frame, count) in selfEntries) {
+            if (count <= 0L) continue
+            when (classifyHostFrame(frame)) {
+                HostSubsystem.CPU -> cpuW += count
+                HostSubsystem.ISP -> ispW += count
+                HostSubsystem.VPU -> vpuW += count
+                HostSubsystem.SCALER -> scalerW += count
+                HostSubsystem.RENDER -> renderW += count
+                HostSubsystem.MMIO -> mmioW += count
+                HostSubsystem.PACER_SLEEP -> Unit
+            }
+        }
+
+        val activeFrameTotal = cpuW + ispW + vpuW + scalerW + renderW + mmioW
+        val sourceMode: String
+        if (activeFrameTotal > 0.0) {
+            sourceMode = "stack_samples"
+            val scale = activePct / activeFrameTotal
+            cpuW *= scale
+            ispW *= scale
+            vpuW *= scale
+            scalerW *= scale
+            renderW *= scale
+            mmioW *= scale
+        } else if (baseSnap != null && endSnap != null) {
+            val cpuNs = (endSnap.cpuNativeNanos - baseSnap.cpuNativeNanos).coerceAtLeast(0L).toDouble()
+            val mmioNs = (endSnap.mmioUpcallNanos - baseSnap.mmioUpcallNanos).coerceAtLeast(0L).toDouble()
+            val pageDeltas = computeMmioPageDeltas(
+                baseSnap.pageTable,
+                endSnap.pageTable,
+                (endSnap.mmioCalls - baseSnap.mmioCalls).coerceAtLeast(0L),
+            )
+            var pIsp = 0.0
+            var pVpu = 0.0
+            var pScaler = 0.0
+            var pRender = 0.0
+            var pOther = 0.0
+            for (row in pageDeltas) {
+                val us = (row["totalMicros"] as? Number)?.toDouble() ?: 0.0
+                val dev = (row["device"] as? String).orEmpty()
+                when (classifyDeviceName(dev)) {
+                    HostSubsystem.ISP -> pIsp += us
+                    HostSubsystem.VPU -> pVpu += us
+                    HostSubsystem.SCALER -> pScaler += us
+                    HostSubsystem.RENDER -> pRender += us
+                    else -> pOther += us
+                }
+            }
+            val pageUsTotal = pIsp + pVpu + pScaler + pRender + pOther
+            val totalBusyNs = cpuNs + mmioNs
+            if (totalBusyNs > 0.0) {
+                sourceMode = "slice_counters"
+                val cpuShare = (cpuNs / totalBusyNs) * activePct
+                val mmioShare = (mmioNs / totalBusyNs) * activePct
+                cpuW = cpuShare
+                if (pageUsTotal > 0.0) {
+                    ispW = mmioShare * (pIsp / pageUsTotal)
+                    vpuW = mmioShare * (pVpu / pageUsTotal)
+                    scalerW = mmioShare * (pScaler / pageUsTotal)
+                    renderW = mmioShare * (pRender / pageUsTotal)
+                    mmioW = mmioShare * (pOther / pageUsTotal)
+                } else {
+                    mmioW = mmioShare
+                }
+            } else {
+                sourceMode = "coarse_pacer"
+                cpuW = activePct
+            }
+        } else {
+            sourceMode = "coarse_pacer"
+            cpuW = activePct
+        }
+
+        return linkedMapOf(
+            "source" to sourceMode,
+            "cpuPct" to round1(cpuW),
+            "ispPct" to round1(ispW),
+            "vpuPct" to round1(vpuW),
+            "scalerPct" to round1(scalerW),
+            "renderPct" to round1(renderW),
+            "mmioPct" to round1(mmioW),
+            "pacerSleepPct" to round1(sleepPct),
+        )
+    }
+
+    private fun classifyHostFrame(frame: String): HostSubsystem {
+        val lower = frame.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("realtimepacer") || lower.contains("nativeosscheduler") || lower.contains("locksupport.park") || lower.contains("thread.sleep") ->
+                HostSubsystem.PACER_SLEEP
+            lower.contains("isp") || lower.contains("liveviewdma") || lower.contains("cmos") || lower.contains("lens") || lower.contains("optical") || lower.contains("vulkan") || lower.contains("bayer") ->
+                HostSubsystem.ISP
+            lower.contains("vpu") || lower.contains("maliv61") || lower.contains("jpeg") || lower.contains("codec") || lower.contains("h264") || lower.contains("hevc") ->
+                HostSubsystem.VPU
+            lower.contains("scaler") || lower.contains("uniresz") || lower.contains("movdc") ->
+                HostSubsystem.SCALER
+            lower.contains("vglib") || lower.contains("lcdc") || lower.contains("displaybridge") || lower.contains("nativerender") || lower.contains("display.") ->
+                HostSubsystem.RENDER
+            lower.contains("dynarmic") || lower.contains("cpu.") || lower.contains("armcpu") || lower.contains("fastram") || lower.contains("mmu") ->
+                HostSubsystem.CPU
+            else -> HostSubsystem.MMIO
+        }
+    }
+
+    private fun classifyDeviceName(device: String): HostSubsystem {
+        val lower = device.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("isp") || lower.contains("cmos") || lower.contains("lens") || lower.contains("optical") -> HostSubsystem.ISP
+            lower.contains("vpu") || lower.contains("mali") || lower.contains("jpeg") || lower.contains("codec") -> HostSubsystem.VPU
+            lower.contains("scaler") || lower.contains("uniresz") || lower.contains("movdc") -> HostSubsystem.SCALER
+            lower.contains("vglib") || lower.contains("lcdc") || lower.contains("display") -> HostSubsystem.RENDER
+            else -> HostSubsystem.MMIO
+        }
+    }
 
     /**
      * Starts (or restarts) asynchronous profiling without touching or locking the owner thread.
@@ -206,6 +656,7 @@ class AsyncPerfProfiler(
 
     /** Produces the structured JSON-serializable profiling report (safe while running or stopped). */
     fun reportMap(): Map<String, Any?> {
+        val now = clockNanos()
         val isActive = running.get()
         val endSnap: CounterSnapshot
         val startSnap: CounterSnapshot
@@ -223,12 +674,12 @@ class AsyncPerfProfiler(
             intervalMs = activeSampleIntervalMs
             val base = baseline
             if (base == null) {
-                val empty = captureCounters(clockNanos())
+                val empty = captureCounters(now)
                 startSnap = empty
                 endSnap = empty
             } else {
                 startSnap = base
-                endSnap = if (isActive) captureCounters(clockNanos()) else frozenEnd ?: captureCounters(clockNanos())
+                endSnap = if (isActive) captureCounters(now) else frozenEnd ?: captureCounters(now)
             }
             samples = totalSamples
             activeSamples = activeOwnerSamples
@@ -319,6 +770,10 @@ class AsyncPerfProfiler(
             )
         }
 
+        val liveSpeed = speedStats(now)
+        @Suppress("UNCHECKED_CAST")
+        val pipelineBreakdown = liveSpeed["pipelineBreakdown"] as Map<String, Any>
+
         return linkedMapOf(
             "schema" to 1,
             "active" to isActive,
@@ -335,6 +790,8 @@ class AsyncPerfProfiler(
             "publishedFramesDelta" to framesDelta,
             "avgMips" to round3(avgMips),
             "effectiveVirtualMips" to round3(effectiveVirtualMips),
+            "speedStats" to liveSpeed,
+            "pipelineBreakdown" to pipelineBreakdown,
             "sliceMetrics" to linkedMapOf(
                 "sliceCount" to sliceCount,
                 "avgNativeSliceInstructions" to round2(avgSliceInsns),
@@ -380,6 +837,8 @@ class AsyncPerfProfiler(
         val data = reportMap()
         val slice = data["sliceMetrics"] as Map<String, Any?>
         val mmio = data["mmioMetrics"] as Map<String, Any?>
+        val speed = data["speedStats"] as Map<String, Any?>
+        val pipeline = data["pipelineBreakdown"] as Map<String, Any?>
         val selfFrames = data["topHostSelfFrames"] as List<Map<String, Any?>>
         val inclFrames = data["topHostInclusiveFrames"] as List<Map<String, Any?>>
         val mmioPages = data["topMmioPages"] as List<Map<String, Any?>>
@@ -402,6 +861,17 @@ class AsyncPerfProfiler(
         sb.appendLine(
             String.format(
                 Locale.ROOT,
+                "Live Speed: Actual=%.3fx | Max Achievable=%.3fx | Target=%s | Headroom=%.1f%% | Status=%s",
+                (speed["actualSpeed"] as Number).toDouble(),
+                (speed["maxAchievableSpeed"] as Number).toDouble(),
+                if (speed["uncapped"] == true) "UNCAPPED" else String.format(Locale.ROOT, "%.2fx", (speed["targetSpeed"] as Number).toDouble()),
+                (speed["headroomPercent"] as Number).toDouble(),
+                speed["realtimeStatus"],
+            ),
+        )
+        sb.appendLine(
+            String.format(
+                Locale.ROOT,
                 "Wall Time: %.4fs | Virtual Time: %.4fs (%.0f ticks/s) | Real-Time Ratio (RTR): %.4fx",
                 (data["wallSeconds"] as Number).toDouble(),
                 (data["virtualSeconds"] as Number).toDouble(),
@@ -418,6 +888,19 @@ class AsyncPerfProfiler(
                 (data["avgMips"] as Number).toDouble(),
                 (data["effectiveVirtualMips"] as Number).toDouble(),
                 (data["publishedFramesDelta"] as Number).toLong(),
+            ),
+        )
+        sb.appendLine(
+            String.format(
+                Locale.ROOT,
+                "Pipeline Share: CPU=%.1f%% | ISP=%.1f%% | VPU=%.1f%% | Scaler=%.1f%% | Render=%.1f%% | MMIO=%.1f%% | Idle=%.1f%%",
+                (pipeline["cpuPct"] as Number).toDouble(),
+                (pipeline["ispPct"] as Number).toDouble(),
+                (pipeline["vpuPct"] as Number).toDouble(),
+                (pipeline["scalerPct"] as Number).toDouble(),
+                (pipeline["renderPct"] as Number).toDouble(),
+                (pipeline["mmioPct"] as Number).toDouble(),
+                (pipeline["pacerSleepPct"] as Number).toDouble(),
             ),
         )
         sb.appendLine(
@@ -528,7 +1011,7 @@ class AsyncPerfProfiler(
     }
 
     /**
-     * Emits the Spark-style report to SLF4J (`logs/latest.log`) and optionally writes a standalone
+     * Emits the profiler report to SLF4J (`logs/latest.log`) and optionally writes a standalone
      * `logs/profiler-<utc-timestamp>.txt` file when [logsDir] is provided.
      */
     fun exportReport(logsDir: Path? = null): Path? {

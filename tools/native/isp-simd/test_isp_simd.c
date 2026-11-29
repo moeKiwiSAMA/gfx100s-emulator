@@ -398,6 +398,128 @@ static void run_bench_res(int w, int h, int iters) {
     free(r); free(g); free(b); free(sr); free(sg); free(sb); free(ar); free(ag); free(ab);
 }
 
+static int test_movie_pipeline_kernels(void) {
+    /* 1. Test Y0L2 movie tile packer: 1:1 (1920x1080) & scaled (1024x576 -> 640x360) */
+    const int32_t w = 1920, h = 1080, src_stride = 1920 * 2, dst_stride = (1920 / 2) * 8;
+    uint8_t* src = (uint8_t*)malloc((size_t)h * (size_t)src_stride);
+    uint8_t* dst = (uint8_t*)malloc((size_t)(h / 2) * (size_t)dst_stride);
+    uint8_t* ref = (uint8_t*)malloc((size_t)(h / 2) * (size_t)dst_stride);
+    if (!src || !dst || !ref) return 1;
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < (size_t)h * (size_t)src_stride; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        src[i] = (uint8_t)(rng >> 24);
+    }
+    for (int32_t ry = 0; ry < h / 2; ++ry) {
+        const uint8_t* st = src + (size_t)(ry * 2) * (size_t)src_stride;
+        const uint8_t* sb = src + (size_t)(ry * 2 + 1) * (size_t)src_stride;
+        uint8_t* dr = ref + (size_t)ry * (size_t)dst_stride;
+        for (int32_t p = 0; p < w / 2; ++p) {
+            uint32_t y0t = st[p * 4], y1t = st[p * 4 + 1], cbt = st[p * 4 + 2], crt = st[p * 4 + 3];
+            uint32_t y0b = sb[p * 4], y1b = sb[p * 4 + 1], cbb = sb[p * 4 + 2], crb = sb[p * 4 + 3];
+            uint32_t cb = (cbt + cbb + 1u) >> 1;
+            uint32_t cr = (crt + crb + 1u) >> 1;
+            uint32_t w0 = (y0t << 2) | (cb << 12) | (y1t << 22);
+            uint32_t w1 = (y0b << 2) | (cr << 12) | (y1b << 22);
+            memcpy(dr + p * 8, &w0, 4);
+            memcpy(dr + p * 8 + 4, &w1, 4);
+        }
+    }
+    int32_t rc = fuji_isp_pack_movie_tiles_yyuv422_to_y0l2(src, dst, src_stride, dst_stride, 0, w, h, w, h, 0);
+    if (rc != 0 || memcmp(dst, ref, (size_t)(h / 2) * (size_t)dst_stride) != 0) {
+        fprintf(stderr, "FAIL: fuji_isp_pack_movie_tiles_yyuv422_to_y0l2 mismatch (rc=%d)\n", rc);
+        free(src); free(dst); free(ref);
+        return 1;
+    }
+
+    /* 2. Test face preview scaler 1024x576 -> 640x360 with black margin words */
+    uint8_t* fsrc = (uint8_t*)malloc(576u * 2560u);
+    uint8_t* fdst = (uint8_t*)malloc(360u * 1280u);
+    if (!fsrc || !fdst) return 1;
+    for (size_t i = 0; i < 576u * 2560u; i += 4) {
+        if ((i % 64) == 0) {
+            fsrc[i] = 0; fsrc[i+1] = 0; fsrc[i+2] = 0; fsrc[i+3] = 0;
+        } else if ((i % 64) == 4) {
+            fsrc[i] = 0x80; fsrc[i+1] = 0x80; fsrc[i+2] = 0; fsrc[i+3] = 0;
+        } else {
+            rng = rng * 1664525u + 1013904223u;
+            fsrc[i] = (uint8_t)(rng >> 24);
+            fsrc[i+1] = (uint8_t)(rng >> 16);
+            fsrc[i+2] = (uint8_t)(rng >> 8);
+            fsrc[i+3] = (uint8_t)rng;
+        }
+    }
+    rc = fuji_isp_scale_face_preview_1024x576_to_640x360(fsrc, 2560, fdst, 1, 0);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: fuji_isp_scale_face_preview_1024x576_to_640x360 rc=%d\n", rc);
+        return 1;
+    }
+    /* Verify pixel (0,0) normalized from 0x00000000 to [Y=0, Cb=128, Cr=128] */
+    if (fdst[0] != 0 || fdst[2] != 128 || fdst[3] != 128) {
+        fprintf(stderr, "FAIL: face preview margin normalization got [%u,%u,%u,%u]\n", fdst[0], fdst[1], fdst[2], fdst[3]);
+        return 1;
+    }
+
+    /* 3. Test MVE Y0L2 sampler + H.264 IDR + P slice encoder over 4 KiB page pointers */
+    size_t y0l2_bytes = (size_t)(h / 2) * (size_t)dst_stride;
+    int32_t page_count = (int32_t)((y0l2_bytes + 4095u) / 4096u);
+    uint64_t* page_ptrs = (uint64_t*)malloc((size_t)page_count * sizeof(uint64_t));
+    for (int32_t p = 0; p < page_count; ++p) {
+        page_ptrs[p] = (uint64_t)(uintptr_t)(dst + (size_t)p * 4096u);
+    }
+    int32_t mb_w = (w + 15) / 16, mb_h = (h + 15) / 16, total_mbs = mb_w * mb_h;
+    uint8_t* mb_y = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* mb_cb = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* mb_cr = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* detail = (uint8_t*)malloc((size_t)(mb_w * 4 * mb_h * 4));
+    rc = fuji_mve_sample_macroblocks_y0l2(page_ptrs, page_count, 0, w, h, dst_stride, mb_y, mb_cb, mb_cr, detail);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: fuji_mve_sample_macroblocks_y0l2 rc=%d\n", rc);
+        return 1;
+    }
+    uint8_t* edges0 = (uint8_t*)calloc((size_t)total_mbs * 10u, 1u);
+    uint8_t* cedges0 = (uint8_t*)calloc((size_t)total_mbs * 32u, 1u);
+    int32_t* poff0 = (int32_t*)malloc((size_t)total_mbs * sizeof(int32_t));
+    int32_t pcm_cap = total_mbs * 384;
+    uint8_t* pslab0 = (uint8_t*)malloc((size_t)pcm_cap);
+    uint8_t* nal_buf = (uint8_t*)malloc(2u * 1024u * 1024u);
+    int32_t pcm_used0 = 0;
+    int32_t cfg_idr[12] = { w, h, 0, 0, 0, 416666, 0, page_count, 0, dst_stride, pcm_cap, 2 * 1024 * 1024 };
+    int32_t idr_len = fuji_mve_encode_h264_slice_y0l2(
+        cfg_idr, mb_y, mb_cb, mb_cr, detail,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        edges0, cedges0, poff0, pslab0, &pcm_used0, page_ptrs, nal_buf
+    );
+    if (idr_len <= 16 || nal_buf[0] != 0 || nal_buf[3] != 1 || nal_buf[4] != 0x65) {
+        fprintf(stderr, "FAIL: fuji_mve_encode_h264_slice_y0l2 IDR failed (len=%d)\n", idr_len);
+        return 1;
+    }
+    /* Encode identical P-frame in CBR mode -> must collapse to tiny all-P_Skip slice */
+    uint8_t* edges1 = (uint8_t*)calloc((size_t)total_mbs * 10u, 1u);
+    uint8_t* cedges1 = (uint8_t*)calloc((size_t)total_mbs * 32u, 1u);
+    int32_t* poff1 = (int32_t*)malloc((size_t)total_mbs * sizeof(int32_t));
+    uint8_t* pslab1 = (uint8_t*)malloc((size_t)pcm_cap);
+    int32_t pcm_used1 = 0;
+    int32_t cfg_p[12] = { w, h, 0, 1, 1, 416666, 1, page_count, 0, dst_stride, pcm_cap, 2 * 1024 * 1024 };
+    int32_t p_len = fuji_mve_encode_h264_slice_y0l2(
+        cfg_p, mb_y, mb_cb, mb_cr, detail,
+        mb_y, mb_cb, mb_cr, detail, edges0, cedges0, poff0, pslab0,
+        edges1, cedges1, poff1, pslab1, &pcm_used1, page_ptrs, nal_buf
+    );
+    if (p_len <= 6 || p_len >= 64 || nal_buf[4] != 0x41) {
+        fprintf(stderr, "FAIL: fuji_mve_encode_h264_slice_y0l2 identical CBR P-slice expected tiny skip slice, got len=%d hdr=0x%02x\n", p_len, nal_buf[4]);
+        return 1;
+    }
+    printf("PASS: movie pipeline kernels (1080p Y0L2 pack + face preview 640x360 + H.264 IDR=%dB / P_Skip=%dB, pcm_used=%dB)\n",
+           idr_len, p_len, pcm_used0);
+
+    free(src); free(dst); free(ref); free(fsrc); free(fdst); free(page_ptrs);
+    free(mb_y); free(mb_cb); free(mb_cr); free(detail);
+    free(edges0); free(cedges0); free(poff0); free(pslab0);
+    free(edges1); free(cedges1); free(poff1); free(pslab1); free(nal_buf);
+    return 0;
+}
+
 int main(void) {
     printf("fuji_isp_simd ABI v%d | backend=%s | level=%d | default_threads=%d\n",
            fuji_isp_simd_abi_version(),
@@ -406,6 +528,7 @@ int main(void) {
            fuji_isp_simd_default_threads());
     if (test_isp_parity() != 0) return 1;
     if (test_optics_parity() != 0) return 1;
+    if (test_movie_pipeline_kernels() != 0) return 1;
     run_bench_res(1024, 576, 30);
     run_bench_res(2048, 1536, 10);
     return 0;

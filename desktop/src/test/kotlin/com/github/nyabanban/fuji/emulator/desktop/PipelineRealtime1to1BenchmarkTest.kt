@@ -142,6 +142,7 @@ class PipelineRealtime1to1BenchmarkTest {
         val localPacer = if (paced) RealTimePacer(ticksPerRealSecond = 54_000_000.0, targetRatio = 1.0) else null
         try {
             localPacer?.reanchor(rt.telemetry.virtualTick)
+            rt.owner.submit { rt.telemetry.resetSliceDiagnostics() }.join()
             rt.profiler.start(intervalMs = 5L)
             val startNs = System.nanoTime()
             val deadlineNs = startNs + (wallSeconds * 1_000_000_000.0).toLong()
@@ -195,6 +196,25 @@ class PipelineRealtime1to1BenchmarkTest {
                     "vpuDec=$decodedDelta$pacerInfo",
             )
             println(rt.profiler.formatTextReport())
+            val diagSummary = rt.owner.submit {
+                val t = rt.telemetry
+                val totalSlices = t.sliceNativeBatchCount + t.sliceSingleStepCount
+                val avgBudget = if (totalSlices > 0) t.sliceBudgetTotal.toDouble() / totalSlices else 0.0
+                val names = arrayOf("QUANTUM", "WFI", "WFE", "SEV", "MMIO_HALT", "SVC", "IRQ", "DABT", "PABT", "UNDEF", "HALT", "TRACE", "ALL_WAIT")
+                val reasons = names.indices.mapNotNull { i ->
+                    val c = t.sliceStopReasons[i]
+                    if (c > 0) "${names[i]}=$c" else null
+                }.joinToString(" ")
+                val topCap = t.sliceDeadlineCapDevices.entries.sortedByDescending { it.value }.take(8)
+                    .joinToString(", ") { "${it.key}=${it.value}" }
+                val topHalt = t.sliceHaltMmioPages.entries.sortedByDescending { it.value }.take(8)
+                    .joinToString(", ") { "0x${it.key.toString(16)}=${it.value}" }
+                "[SLICE-DIAG][$label] batch=${t.sliceNativeBatchCount} single=${t.sliceSingleStepCount} avgBudget=${"%.1f".format(avgBudget)} " +
+                    "deadlineShortened=${t.sliceDeadlineShortenedCount} | reasons: $reasons\n" +
+                    "  topDeadlineCap(<8192): $topCap\n" +
+                    "  topHaltMmioPages: $topHalt"
+            }.join()
+            println(diagSummary)
             return report
         } finally {
             localPacer?.close()
@@ -329,6 +349,78 @@ class PipelineRealtime1to1BenchmarkTest {
             assertTrue(rtr(rStillLcd) > 0.0)
             assertTrue(rtr(rMovieRec) > 0.0)
             assertTrue(rtr(rPaced) > 0.0, "Paced Still LCD must stay running without session stop")
+        }
+    }
+
+    @Test
+    @Tag("perf")
+    fun diagnoseMovieSmpMtAndSliceExits(@TempDir tempRoot: Path) {
+        assumeTrue(
+            System.getenv("FUJI_RUN_MOVIE_DIAG") == "1",
+            "Set FUJI_RUN_MOVIE_DIAG=1 to run focused Movie Standby/Rec SMP-MT A/B & slice-exit diagnostics",
+        )
+        val repo = Path.of(System.getProperty("componentProjectRoot"))
+        val stagedRoot = (System.getProperty("fuji.releaseStageDir") ?: System.getenv("FUJI_RELEASE_STAGE_DIR"))
+            ?.takeIf { it.isNotBlank() }?.let(Path::of)
+            ?: listOf(
+                repo.resolve("build/release-stage/linux-x86_64"),
+                repo.parent.resolve("fuji-emulator-gfx100s/build/release-stage/linux-x86_64"),
+            ).firstOrNull { Files.isRegularFile(it.resolve("configs/emulator.yaml")) }
+            ?: repo.resolve("build/release-stage/linux-x86_64")
+        assumeTrue(Files.isRegularFile(stagedRoot.resolve("configs/emulator.yaml")))
+
+        for (smpMt in listOf(true, false)) {
+            val tag = if (smpMt) "MT_ON" else "MT_OFF"
+            val workRoot = tempRoot.resolve("movie-diag-$tag")
+            copyDirectory(stagedRoot, workRoot)
+            overlayWorktreeStage(repo, workRoot)
+            val rawConfig = Formats.read(workRoot.resolve("configs/emulator.yaml"))
+            val config = rawConfig + ("smpHostThreads" to smpMt)
+            EmulatorRuntime(workRoot, config, telemetryDisabled = true).use { rt ->
+                rt.owner.submit { rt.session.initialize() }.join()
+                for (i in 0 until 80) {
+                    stepVirtualMs(rt, 200L)
+                    if (readU32(rt, 0x01CC6424L) == 0x0421) break
+                }
+                stepVirtualMs(rt, 400L)
+                for (attempt in 0 until 3) {
+                    if (readU32(rt, 0x01CC6424L) != 0x0421) break
+                    tapButton(rt, "menu", 95L, 550L)
+                }
+                tapButton(rt, "down", 95L, 350L)
+                tapButton(rt, "down", 95L, 350L)
+                tapButton(rt, "menu", 95L, 550L)
+                tapButton(rt, "up", 85L, 250L)
+                tapButton(rt, "menu", 95L, 550L)
+                tapButton(rt, "menu", 95L, 550L)
+                for (i in 0 until 40) {
+                    stepVirtualMs(rt, 250L)
+                    if (readU32(rt, 0x01CC6424L) == 0x0100) break
+                }
+                patchComp(rt, "cmos", mapOf("sourceKind" to "optical-scene", "sourceFile" to "scene://milk-frog?motion=on&audio=on", "loop" to true))
+                rt.audioPlayback.applyPatch(mapOf("inputMode" to "SCENE_AUDIO", "inputGainDb" to 0.0))
+                patchComp(rt, "buttons", mapOf("movieMode" to true))
+                stepVirtualMs(rt, 2_500L)
+
+                if (smpMt) {
+                    for (pcBase in listOf(0x01402320L, 0x012086F0L, 0x0126AAF0L)) {
+                        val words = (0 until 16).joinToString(" ") { idx ->
+                            val a = pcBase + idx * 4L
+                            "%08x".format(readU32(rt, a))
+                        }
+                        println("[GUEST-CODE][0x${pcBase.toString(16)}] $words")
+                    }
+                }
+                profileWindow(rt, "${tag}_B1_MOVIE_STBY", wallSeconds = 4.0, paced = false)
+
+                patchComp(rt, "buttons", mapOf("shutterHalf" to true))
+                stepVirtualMs(rt, 220L)
+                patchComp(rt, "buttons", mapOf("shutterFull" to true))
+                stepVirtualMs(rt, 180L)
+                patchComp(rt, "buttons", mapOf("shutterFull" to false, "shutterHalf" to false))
+                stepVirtualMs(rt, 1_000L)
+                profileWindow(rt, "${tag}_B2_MOVIE_REC", wallSeconds = 5.0, paced = false)
+            }
         }
     }
 }

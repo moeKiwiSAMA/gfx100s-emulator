@@ -295,4 +295,115 @@ class MfDualDisplayAndFocusCheckZoomTest {
         )
         assertEquals(dstJvm.toList(), dstSimd.toList(), "Zoomed CropZoom must have 0-bit parity between Native SIMD and JVM fallback")
     }
+
+    @Test
+    fun moviePreviewAfOnPreservesHorizontalFovWithoutSpuriousZoomAndStill4x3RemainsCoverCropped(@TempDir tmp: Path) {
+        val base = 0x8996_0000L
+        val ram = ByteArray(16 * 1024 * 1024)
+        val mem = ArrayDmaMemory(base, ram)
+        val (ports, ctx) = newTestHost(tmp, mem, 300_000L)
+
+        val isp = SocIspFactory().create(ctx, v3Config())
+        isp.start()
+        try {
+            val lv1 = ports.find(SocIspFactory.PORT_LIVE_VIEW_1, MmioDevice::class.java)!!
+            val b6e = ports.find(SocIspFactory.PORT_BANK_6E000, MmioDevice::class.java)!!
+            val stride = 2560
+
+            // 1. Movie Preview standby (16:9 1024x576) pumping centered sub-window slots +96*stride (0x3C000)
+            val slot0Base = base // 0x8996_0000
+            val slot0Crop = slot0Base + 96L * stride // 0x8999_C000
+            val slot1Base = base + 0x25_8000L // 0x89BB_8000
+            val slot1Crop = slot1Base + 96L * stride // 0x89BF_4000
+            b6e.write(0x004L, 4, 0L)
+            b6e.write(0x014L, 4, 0x0010_0f30L) // 3888
+            b6e.write(0x018L, 4, 0x009a_0468L) // 1128
+            lv1.write(0x00cL, 4, 0x0450_0f2fL) // 3888x1105
+            lv1.write(0x018L, 4, 0x023f_03ffL) // 1024x576
+            lv1.write(0x01cL, 4, 0x0003_1421L) // hDecim=3
+            lv1.write(0x020L, 4, 0x0001_1421L)
+            lv1.write(0x0d0L, 4, stride.toLong())
+            lv1.write(0x0c4L, 4, slot0Crop)
+            lv1.write(0x0d4L, 4, 0x1005_0000L)
+            lv1.write(0x0c4L, 4, slot1Crop)
+            lv1.write(0x0d4L, 4, 0x1005_0000L)
+
+            val standbyFrame = ram.copyOfRange((slot1Crop - base).toInt(), (slot1Crop - base).toInt() + 576 * stride)
+            val standbyWidth = countBrightUyvyWidthAtMidRow(standbyFrame, 1024, 576, stride)
+            assertTrue(standbyWidth in 92..100, "Movie 16:9 standby 96px square expected ~96px, got $standbyWidth")
+
+            // 2. Movie AF-ON sweep (stock 2.13 mdsel=0xB1): LV1 temporarily expands to 4:3 1024x768 at slot0Base
+            //    (-96 rows) while LCDC1 continues displaying rows [96..671] starting at slot0Crop!
+            b6e.write(0x014L, 4, 0x0010_0f42L) // 3906
+            b6e.write(0x018L, 4, 0x01ec_03eeL) // 1006
+            lv1.write(0x00cL, 4, 0x03d6_0f41L) // 3906x983
+            lv1.write(0x018L, 4, 0x02ff_03ffL) // 1024x768
+            lv1.write(0x01cL, 4, 0x0003_1421L) // hDecim=3
+            lv1.write(0x020L, 4, 0x0000_1421L)
+            lv1.write(0x0c4L, 4, slot0Base)
+            lv1.write(0x0d4L, 4, 0x1005_0000L)
+
+            // LCDC1 reads the centered 576 rows at slot0Crop (= slot0Base + 96 * stride): width must stay ~96px (NOT 128px!)
+            val afCropWindow = ram.copyOfRange((slot0Crop - base).toInt(), (slot0Crop - base).toInt() + 576 * stride)
+            val afWidth = countBrightUyvyWidthAtMidRow(afCropWindow, 1024, 576, stride)
+            assertEquals(
+                standbyWidth,
+                afWidth,
+                "Movie Preview AF-ON must preserve exact 1.000x horizontal FoV inside LCDC1's 1024x576 crop window (standby=$standbyWidth, af=$afWidth)",
+            )
+
+            // 3. Switching to STILL 4:3 (hDecim=1, 1302x983 -> 1024x768) restores full 4:3 cover-crop (~128px, zero bars)
+            val stillAddr = base + 0x0080_0000L
+            b6e.write(0x014L, 4, 0x0010_0516L) // 1302
+            b6e.write(0x018L, 4, 0x0010_03eeL) // 1006
+            lv1.write(0x00cL, 4, 0x03d6_0515L) // 1302x983
+            lv1.write(0x018L, 4, 0x02ff_03ffL) // 1024x768
+            lv1.write(0x01cL, 4, 0x0000_1421L) // hDecim=1
+            lv1.write(0x020L, 4, 0x0000_1421L)
+            lv1.write(0x0c4L, 4, stillAddr)
+            lv1.write(0x0d4L, 4, 0x1005_0000L)
+
+            val stillFrame = ram.copyOfRange((stillAddr - base).toInt(), (stillAddr - base).toInt() + 768 * stride)
+            val stillWidth = countBrightUyvyWidthAtMidRow(stillFrame, 1024, 768, stride)
+            assertTrue(stillWidth in 118..138, "STILL 4:3 must preserve BUG-V3-2-2 4:3 cover-crop (~128px, got $stillWidth)")
+        } finally {
+            isp.close()
+        }
+
+        // Native SIMD vs JVM bit-exact parity for letterboxFitHeight=576 on 1024x768 YYUV422
+        val engineSimd = LiveViewDmaEngine().apply { allowNativeSimd = true }
+        val engineJvm = LiveViewDmaEngine().apply { allowNativeSimd = false }
+        val dstSimd = ByteArray(768 * 2560)
+        val dstJvm = ByteArray(768 * 2560)
+        val letterbox = LiveViewDmaEngine.CropZoom(letterboxFitHeight = 576)
+        assertTrue(
+            engineSimd.pumpLiveViewDma(
+                tick = 2L,
+                addr = base,
+                strideLong = 2560L,
+                sizeWord = 0x02ff_03ffL,
+                ctrl = LiveViewDmaEngine.ENABLE_BIT_28 or 0x50000L,
+                sensor = centerSquareSensor,
+                memory = ArrayDmaMemory(base, dstSimd),
+                lens = null,
+                yyuv422 = true,
+                cropZoom = letterbox,
+            ),
+        )
+        assertTrue(
+            engineJvm.pumpLiveViewDma(
+                tick = 2L,
+                addr = base,
+                strideLong = 2560L,
+                sizeWord = 0x02ff_03ffL,
+                ctrl = LiveViewDmaEngine.ENABLE_BIT_28 or 0x50000L,
+                sensor = centerSquareSensor,
+                memory = ArrayDmaMemory(base, dstJvm),
+                lens = null,
+                yyuv422 = true,
+                cropZoom = letterbox,
+            ),
+        )
+        assertEquals(dstJvm.toList(), dstSimd.toList(), "Letterboxed Movie AF-ON YYUV422 must have 0-bit parity between Native SIMD and JVM fallback")
+    }
 }

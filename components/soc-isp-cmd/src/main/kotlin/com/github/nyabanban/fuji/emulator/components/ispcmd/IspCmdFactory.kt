@@ -328,10 +328,12 @@ class IspCmdFactory : ComponentFactory {
             if (commitFrameRows || exposureLatch.latchedState == null) {
                 committedMovieFrameRows = if (Imx461ExposurePort.isMovieShutterMode(mode)) rawRows else 0
             } else {
-                // On a bare CCDTG 0x194 frame-period write, do not pair the new movieFrameRows with
-                // a stale SHR1 (which would fabricate a bright white flash when 0x194 increases
-                // before firmware commits the matching SHR1 burst). Only adopt rawRows immediately
-                // if the already-written SHR1 was out-of-frame for the old period and now fits.
+                // On a bare CCDTG 0x194 frame-period write, do not pair an increased movieFrameRows
+                // with a stale SHR1 (which would fabricate a bright white flash when 0x194 increases
+                // before firmware commits the matching SHR1 burst). Adopt rawRows immediately when:
+                //   (a) the already-written SHR1 was out-of-frame for the old period and now fits, or
+                //   (b) 0x194 decreased (e.g. returning from 4:3 PDAF 0xB1's 905 rows to FHD 60p 0x92's
+                //       644 rows after SPI MDSEL=0x92 ran first) and SHR1 already fits inside rawRows.
                 if (!Imx461ExposurePort.isMovieShutterMode(mode)) return
                 val wasOutOfFrame = !Imx461ExposurePort.isShutterWithinFrame(
                     shr, svr, vmax, mode, flags04, mShr, committedMovieFrameRows,
@@ -339,7 +341,8 @@ class IspCmdFactory : ComponentFactory {
                 val nowInFrame = Imx461ExposurePort.isShutterWithinFrame(
                     shr, svr, vmax, mode, flags04, mShr, rawRows,
                 )
-                if (!wasOutOfFrame || !nowInFrame) return
+                val shrunkInFrame = rawRows > 0 && committedMovieFrameRows > rawRows && nowInFrame
+                if ((!wasOutOfFrame && !shrunkInFrame) || !nowInFrame) return
                 committedMovieFrameRows = rawRows
             }
             exposureLatch.observe(
