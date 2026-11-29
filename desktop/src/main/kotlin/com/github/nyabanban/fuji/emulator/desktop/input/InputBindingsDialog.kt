@@ -239,6 +239,7 @@ class InputBindingsDialog(
             style = "-fx-font-family: '${StudioTypography.family}';"
         }
         stage.scene = Scene(shell, 640.0, 720.0).also { scene ->
+            com.github.nyabanban.fuji.emulator.desktop.panels.SliderDragGuard.install(scene)
             UiThemeRegistry.applyToScene(scene, initialTheme)
             // While capturing, every key goes to the capture (so Space / Enter / Esc never trigger dialog buttons).
             scene.addEventFilter(KeyEvent.ANY) { event ->

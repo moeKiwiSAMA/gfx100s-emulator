@@ -399,6 +399,7 @@ object UiThemeRegistry {
 
     /** Applies [theme] cleanly to a single JavaFX [scene] (stylesheets + backdrop fill, forcing refresh on reload). */
     fun applyToScene(scene: Scene, theme: UiTheme) {
+        com.github.nyabanban.fuji.emulator.desktop.panels.SliderDragGuard.install(scene)
         scene.stylesheets.clear()
         scene.stylesheets.setAll(theme.stylesheetUrls)
         runCatching { Color.web(theme.backdropHex) }.onSuccess { scene.fill = it }

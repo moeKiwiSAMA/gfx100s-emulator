@@ -18,6 +18,7 @@ import com.github.nyabanban.fuji.emulator.desktop.panels.OrientationIbisPane
 import com.github.nyabanban.fuji.emulator.desktop.panels.MomentaryHoldPolicy
 import com.github.nyabanban.fuji.emulator.desktop.panels.PanelCatalog
 import com.github.nyabanban.fuji.emulator.desktop.panels.PanelControl
+import com.github.nyabanban.fuji.emulator.desktop.panels.SliderDragGuard
 import com.github.nyabanban.fuji.emulator.desktop.panels.StudioTypography
 import com.github.nyabanban.fuji.emulator.desktop.panels.WifiNetworkPanel
 import com.github.nyabanban.fuji.emulator.desktop.theme.BodyTheme
@@ -287,6 +288,7 @@ class EmulatorApp : Application() {
         I18n.setLocale(themeController.profile.language)
         status.text = I18n.t("app.status.waiting_firmware")
         stage.scene = Scene(root, stage.minWidth, stage.minHeight)
+        SliderDragGuard.install(stage.scene)
         UiThemeRegistry.applyToScene(stage.scene, themeController.uiTheme)
         stage.title = I18n.t("app.title.main", themeController.bodyTheme.modelLabel)
         var bootStateKey = if (LaunchContext.snapshot == null) "app.boot.load" else "app.boot.resume_snapshot"

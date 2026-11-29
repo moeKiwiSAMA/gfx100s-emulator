@@ -193,6 +193,7 @@ class I18nTest {
             "panels/SourceSelectorPane.kt",
             "panels/AudioIoPanel.kt",
             "panels/EmulationSpeedPanel.kt",
+            "panels/SliderDragGuard.kt",
             "panels/OrientationIbisPane.kt",
             "panels/EvfViewfinderController.kt",
             "panels/LensProfilePanel.kt",

@@ -205,6 +205,11 @@ class PipelineStageProbeTest {
         assertTrue(html.contains("evil<\\/script>"))
         assertTrue(html.contains("fuji-profiler-data"))
         assertTrue(html.contains("VULKAN_GPU"))
+        assertTrue(html.contains("/api/profiler/report"), "HTML report must include live JSON polling endpoint")
+        assertTrue(html.contains("/api/profiler/start"), "HTML report must include live profiler start control")
+        assertTrue(html.contains("/api/profiler/stop"), "HTML report must include live profiler stop control")
+        assertTrue(html.contains("/api/profiler/reset"), "HTML report must include live profiler reset control")
+        assertTrue(html.contains("Offline Snapshot"), "HTML report must support offline file: snapshot mode")
 
         val exported = profiler.exportHtmlReport(tmp)
         assertNotNull(exported)

@@ -6,8 +6,13 @@ import java.time.Instant
  * Generates a 100% self-contained single-file HTML/CSS/JS interactive performance report
  * with zero external CDN or network dependencies.
  *
- * Designed to work identically both live via `GET /api/profiler/report.html` and offline
- * when exported as `fuji-profiler-<timestamp>.html`.
+ * Supports two automatic runtime modes:
+ * 1. **Live HTTP Mode** (`window.location.protocol === 'http:' || 'https:'` when opened via
+ *    `GET /api/profiler/report.html`): enables live auto-refresh polling (`GET /api/profiler/report`
+ *    at `1s / 2s / 5s`), Pause/Resume, and live remote Start / Stop / Reset Profiler controls while
+ *    preserving filter text, sort column, Call Tree expansion, and Flame Graph zoom path in-place.
+ * 2. **Offline Snapshot Mode** (`file:` when opened from an exported `fuji-profiler-<ts>.html` file):
+ *    displays an `Offline Snapshot` badge and disables polling/remote buttons with zero network calls.
  */
 object ProfilerHtmlReport {
     fun render(report: Map<String, Any?>, generatedAt: Instant = Instant.now()): String {
@@ -42,7 +47,7 @@ object ProfilerHtmlReport {
 body{margin:0;padding:18px 22px 44px;background:var(--bg);color:var(--text);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-size:13px;line-height:1.45}
 code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .wrap{max-width:1360px;margin:0 auto}
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--border);margin-bottom:16px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--border);margin-bottom:12px}
 h1{margin:0;font-size:19px;font-weight:650;letter-spacing:.2px}
 .sub{color:var(--muted);font-size:12px;margin-top:2px}
 .badges{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -51,6 +56,16 @@ h1{margin:0;font-size:19px;font-weight:650;letter-spacing:.2px}
 .badge.sky{border-color:#254d70;background:#122335;color:var(--sky)}
 .badge.amber{border-color:#6b460a;background:#2b1e08;color:var(--amber)}
 .badge.red{border-color:#6f1d1d;background:#2b1212;color:var(--red)}
+.live-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:9px 14px;margin-bottom:16px}
+.live-grp{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.live-sep{width:1px;height:18px;background:var(--border);margin:0 2px}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--gray)}
+.live-dot.on{background:var(--green);box-shadow:0 0 8px rgba(111,211,138,.7)}
+.live-dot.warn{background:var(--amber)}
+label.chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text);cursor:pointer;user-select:none}
+label.chk input{accent-color:var(--sky);cursor:pointer}
+select.sel{background:#0e0d0d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}
+select.sel:disabled,button.btn:disabled,label.chk.disabled{opacity:.45;cursor:not-allowed}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;margin-bottom:16px}
 .kpi{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
 .kpi.ceiling{border-color:#254d70;background:linear-gradient(180deg,#16202a 0%,var(--panel) 100%)}
@@ -80,8 +95,10 @@ td.num,th.num{text-align:right}
 input[type=search]{background:#0e0d0d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 9px;font-size:12px;min-width:210px}
 input[type=search]:focus{outline:1px solid var(--sky);border-color:var(--sky)}
 button.btn{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer}
-button.btn:hover{border-color:#57534e;background:#292727}
+button.btn:hover:not(:disabled){border-color:#57534e;background:#292727}
 button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
+button.btn.primary{border-color:#265b37;background:#132a1b;color:var(--green)}
+button.btn.warn{border-color:#6b460a;background:#2b1e08;color:var(--amber)}
 .tree-row{display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:5px;font-size:12px;border-bottom:1px solid #1d1c1c}
 .tree-row:hover{background:#232121}
 .tree-row.match{background:#2c2512}
@@ -108,6 +125,27 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
     </div>
     <div class="badges" id="headerBadges"></div>
   </header>
+
+  <section class="live-bar" id="liveControlBar">
+    <div class="live-grp">
+      <span class="badge" id="liveModeBadge"><span class="live-dot" id="liveDot"></span><span id="liveModeText">Checking mode…</span></span>
+      <label class="chk" id="lblAutoRefresh"><input type="checkbox" id="chkAutoRefresh"> Auto-Refresh</label>
+      <select class="sel" id="selRefreshInterval" title="Live polling interval">
+        <option value="1000">1s</option>
+        <option value="2000" selected>2s</option>
+        <option value="5000">5s</option>
+      </select>
+      <button class="btn" id="btnPauseLive">Pause</button>
+      <button class="btn" id="btnRefreshNow">Refresh Now</button>
+      <span class="muted" id="livePollStatus" style="font-size:11.5px"></span>
+    </div>
+    <div class="live-grp">
+      <label class="chk" id="lblSampleStacks" title="Capture JVM call stacks for Tier 2 Flame Graph &amp; Call Tree"><input type="checkbox" id="chkSampleStacks" checked> Tier 2 Stacks</label>
+      <button class="btn primary" id="btnProfStart">Start Profiler</button>
+      <button class="btn warn" id="btnProfStop">Stop Profiler</button>
+      <button class="btn" id="btnProfReset">Reset</button>
+    </div>
+  </section>
 
   <section class="kpis" id="kpiCards"></section>
 
@@ -210,13 +248,20 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
 <script id="fuji-profiler-data" type="application/json">__FUJI_PROFILER_JSON__</script>
 <script>
 (function(){
-  const raw = JSON.parse(document.getElementById('fuji-profiler-data').textContent);
-  const R = raw.report || {};
-  const S = R.speedStats || {};
-  const SL = R.sliceMetrics || {};
-  const MM = R.mmioMetrics || {};
-  const SD = R.sliceDiagnostics || {};
+  const initialPayload = JSON.parse(document.getElementById('fuji-profiler-data').textContent);
+  let R = initialPayload.report || {};
+  let generatedAtLabel = initialPayload.generatedAtUtc || '';
+  let hist = [];
+  let mmioRows = [];
+  let mmioSort = {k:'totalHits', dir:-1};
+  let rootTree = {name:'root', totalSamples:0, selfSamples:0, children:[]};
+  let zoomPath = [];
+  let zoomNode = rootTree;
+  let searchQuery = '';
+  let hoverTimelineIdx = null;
+  const expanded = new Set(['root']);
   const tip = document.getElementById('tip');
+  const canvas = document.getElementById('speedChart');
 
   const STAGE_COLORS = {
     CPU_JIT:'#6fd38a', ISP_CMOS:'#7ab8eb', SCALER:'#4fd1c5', VPU:'#b794f4',
@@ -238,41 +283,18 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
     return '#fca5a5';
   }
 
-  // Header & Badges
-  const ispBackend = R.ispBackend || (S.pipelineBreakdown && S.pipelineBreakdown.ispBackend) || 'NONE';
-  document.getElementById('metaLine').textContent =
-    'Generated ' + (raw.generatedAtUtc||'') + ' • Window ' + fmt(R.wallSeconds,2) + 's • Samples ' + (R.totalSamples||0) +
-    ' (interval ' + (R.sampleIntervalMs||20) + 'ms) • SMP-MT ' + (R.smpHostThreads?'ON':'OFF');
-  const badges = [];
-  const st = S.realtimeStatus || 'REALTIME_LOCKED';
-  const stCls = st==='REALTIME_LOCKED'?'green':(st==='THROTTLED_BELOW_TARGET'?'amber':'sky');
-  badges.push('<span class="badge '+stCls+'">'+esc(st)+'</span>');
-  badges.push('<span class="badge '+(ispBackend==='VULKAN_GPU'?'green':'sky')+'">ISP: '+esc(ispBackend)+'</span>');
-  badges.push('<span class="badge '+(R.active?'amber':'')+'">Tier 1: '+(R.active?'ACTIVE':'STOPPED')+'</span>');
-  badges.push('<span class="badge">Tier 2 Stacks: '+(R.sampleStacks===false?'OFF (0 safepoints)':'ON')+'</span>');
-  document.getElementById('headerBadges').innerHTML = badges.join('');
+  function resolveZoomPath(root, pathNames){
+    if(!pathNames || !pathNames.length) return root;
+    let cur = root;
+    for(let i=1; i<pathNames.length; i++){
+      const target = pathNames[i];
+      const next = (cur.children||[]).find(c => String(c.name||'') === target);
+      if(!next) return root;
+      cur = next;
+    }
+    return cur;
+  }
 
-  // KPI Cards
-  const actual = Number(S.actualSpeed||R.realTimeRatio||0);
-  const maxSpd = Number(S.maxAchievableSpeed||actual);
-  const headroom = Number(S.headroomPercent||0);
-  const mips = Number(S.effectiveMips||R.avgMips||0);
-  const tgt = S.uncapped ? 'UNCAPPED (Max)' : fmt(S.targetSpeed||1,2)+'x';
-  const kpis = [
-    {lbl:'Actual Speed', val:fmt(actual,2)+'x', hint:fmt(actual*100,0)+'% • Target '+tgt},
-    {lbl:'Max Achievable Speed', val:fmt(maxSpd,2)+'x', hint:headroom>=2?('Headroom '+fmt(headroom,1)+'%'):'CPU / Host Bound', cls:'ceiling'},
-    {lbl:'Effective MIPS', val:fmt(mips,1), hint:fmt((S.virtualTicksPerSec||0)/1e6,2)+'M vticks/s'},
-    {lbl:'Avg Slice Length', val:fmt(SL.avgNativeSliceInstructions||0,0)+' insns', hint:(SL.sliceCount||0).toLocaleString()+' slices • WFI '+fmt(SL.wfiRatioPct||0,1)+'%'},
-    {lbl:'MMIO Upcall Rate', val:fmt((MM.callsPerSec||0)/1000,1)+'k / s', hint:(MM.totalCalls||0).toLocaleString()+' calls (R '+((MM.reads||0).toLocaleString())+' / W '+((MM.writes||0).toLocaleString())+')'},
-    {lbl:'Pacer Resyncs', val:String(S.resyncCount||0), hint:'Frames +'+String(R.publishedFramesDelta||0)}
-  ];
-  document.getElementById('kpiCards').innerHTML = kpis.map(k =>
-    '<div class="kpi '+(k.cls||'')+'"><div class="lbl">'+esc(k.lbl)+'</div><div class="val">'+esc(k.val)+'</div><div class="hint">'+esc(k.hint)+'</div></div>'
-  ).join('');
-
-  // Interactive Speed Timeline Canvas
-  const hist = Array.isArray(S.history) ? S.history : [];
-  const canvas = document.getElementById('speedChart');
   function drawTimeline(hoverIdx){
     const rect = canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
@@ -296,7 +318,6 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
       ctx.fillStyle = '#8b8680'; ctx.font = '10px ui-monospace,monospace';
       ctx.fillText(gv.toFixed(1)+'x', 4, y+3);
     });
-    // 1.0x dashed reference
     ctx.save(); ctx.strokeStyle='#57534e'; ctx.setLineDash([5,4]);
     const y1 = yOf(1.0); ctx.beginPath(); ctx.moveTo(padL,y1); ctx.lineTo(padL+pw,y1); ctx.stroke(); ctx.restore();
 
@@ -306,12 +327,11 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
       return;
     }
     const xOf = i => padL + (i / (hist.length - 1)) * pw;
-    // Max achievable ceiling dashed sky line
     ctx.save(); ctx.strokeStyle='#7ab8eb'; ctx.lineWidth=1.6; ctx.setLineDash([4,3]);
     ctx.beginPath();
     hist.forEach((p,i)=>{ const x=xOf(i), y=yOf(Number(p.maxAchievableSpeed||0)); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
     ctx.stroke(); ctx.restore();
-    // Actual solid green line
+
     ctx.strokeStyle='#6fd38a'; ctx.lineWidth=2.2;
     ctx.beginPath();
     hist.forEach((p,i)=>{ const x=xOf(i), y=yOf(Number(p.actualSpeed||0)); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
@@ -324,44 +344,7 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
       ctx.fillStyle='#7ab8eb'; ctx.beginPath(); ctx.arc(x,yOf(Number(p.maxAchievableSpeed||0)),3.5,0,Math.PI*2); ctx.fill();
     }
   }
-  drawTimeline(null);
-  window.addEventListener('resize',()=>drawTimeline(null));
-  canvas.addEventListener('mousemove',ev=>{
-    if(hist.length<2) return;
-    const rect=canvas.getBoundingClientRect(), padL=44, padR=14, pw=rect.width-padL-padR;
-    const frac=Math.max(0,Math.min(1,(ev.clientX-rect.left-padL)/Math.max(1,pw)));
-    const idx=Math.round(frac*(hist.length-1));
-    drawTimeline(idx);
-    const p=hist[idx];
-    showTip(ev, '<b>t='+(p.tMs||0)+' ms</b><br>Actual: <b>'+fmt(p.actualSpeed,3)+'x</b><br>Max Achievable: <b>'+fmt(p.maxAchievableSpeed,3)+'x</b><br>Target: '+(p.uncapped?'UNCAPPED':fmt(p.targetSpeed,2)+'x'));
-  });
-  canvas.addEventListener('mouseleave',()=>{drawTimeline(null);hideTip();});
 
-  // Tier 0 Pipeline Stage Table
-  const pb = R.pipelineBreakdown || S.pipelineBreakdown || {};
-  const stages = Array.isArray(pb.stages) ? pb.stages : [];
-  document.getElementById('stageMeta').textContent = 'Source: ' + (pb.source||'tier0_probes') + ' • ISP Backend: ' + ispBackend;
-  const stBody = document.querySelector('#stageTable tbody');
-  if(!stages.length){
-    stBody.innerHTML = '<tr><td colspan="8" class="empty">No Tier 0 stage samples recorded yet.</td></tr>';
-  } else {
-    stBody.innerHTML = stages.map(s=>{
-      const col = STAGE_COLORS[s.id] || '#7ab8eb';
-      const pct = Math.max(0, Math.min(100, Number(s.pct||0)));
-      return '<tr><td><span class="pill-dot" style="background:'+col+'"></span><b>'+esc(s.id)+'</b></td>'+
-        '<td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+pct.toFixed(1)+'%;background:'+col+'"></div></div></td>'+
-        '<td class="num">'+fmt(pct,1)+'%</td>'+
-        '<td class="num">'+fmt(s.msPerSec||0,1)+'</td>'+
-        '<td class="num">'+fmt(s.callsPerSec||0,1)+'</td>'+
-        '<td class="num">'+fmt(s.avgMicros||0,1)+'</td>'+
-        '<td class="num">'+fmt(s.maxMicros||0,1)+'</td>'+
-        '<td class="num">'+Number(s.calls||0).toLocaleString()+'</td></tr>';
-    }).join('');
-  }
-
-  // Tier 1 MMIO Table (sortable & filterable)
-  const mmioRows = Array.isArray(R.topMmioPages) ? R.topMmioPages.slice() : [];
-  let mmioSort = {k:'totalHits', dir:-1};
   function renderMmio(){
     const q = (document.getElementById('mmioSearch').value||'').trim().toLowerCase();
     const filtered = mmioRows.filter(r => !q || String(r.pageBaseHex||'').toLowerCase().includes(q) || String(r.device||'').toLowerCase().includes(q));
@@ -381,36 +364,6 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
       '<td class="num">'+fmt(r.avgNanos||0,0)+'</td></tr>'
     ).join('');
   }
-  document.querySelectorAll('#mmioTable th.sort').forEach(th=>th.addEventListener('click',()=>{
-    const k=th.dataset.k;
-    if(mmioSort.k===k) mmioSort.dir=-mmioSort.dir; else mmioSort={k,dir:-1};
-    renderMmio();
-  }));
-  document.getElementById('mmioSearch').addEventListener('input', renderMmio);
-  renderMmio();
-
-  // Tier 1 Slice Exit Reasons & Cap Devices
-  document.getElementById('sliceMeta').textContent =
-    'Avg budget ' + fmt(SD.avgBudget||0,0) + ' • Shortened ' + Number(SD.deadlineShortenedCount||0).toLocaleString();
-  const exits = Array.isArray(SD.exitReasons) ? SD.exitReasons : [];
-  const exBody = document.querySelector('#exitTable tbody');
-  exBody.innerHTML = exits.length ? exits.map(e=>
-    '<tr><td class="mono">'+esc(e.reason)+'</td><td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+Math.min(100,Number(e.pct||0))+'%;background:var(--sky)"></div></div></td>'+
-    '<td class="num">'+Number(e.count||0).toLocaleString()+'</td><td class="num">'+fmt(e.pct,1)+'%</td></tr>'
-  ).join('') : '<tr><td colspan="4" class="empty">No Tier 1 slice-exit data recorded.</td></tr>';
-
-  const caps = Array.isArray(SD.topCapDevices) ? SD.topCapDevices : [];
-  const capBody = document.querySelector('#capTable tbody');
-  capBody.innerHTML = caps.length ? caps.map(c=>
-    '<tr><td class="mono">'+esc(c.device)+'</td><td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+Math.min(100,Number(c.pct||0))+'%;background:var(--amber)"></div></div></td>'+
-    '<td class="num">'+Number(c.count||0).toLocaleString()+'</td><td class="num">'+fmt(c.pct,1)+'%</td></tr>'
-  ).join('') : '<tr><td colspan="4" class="empty">No slice-capping device hotspots (&lt;8192 insns).</td></tr>';
-
-  // Tier 2 Interactive Call Tree & Zoomable Flame Graph
-  const rootTree = R.callTree || {name:'root', totalSamples:0, selfSamples:0, children:[]};
-  let zoomNode = rootTree;
-  let searchQuery = '';
-  const expanded = new Set(['0']);
 
   function matchScore(node, q){
     if(!q) return 0;
@@ -436,19 +389,20 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
     else { mb.style.display='none'; }
 
     const rows = [];
-    function layout(node, depth, xPct, wPct){
+    const basePrefix = zoomPath.length ? zoomPath.slice() : [String(rootTree.name||'root')];
+    function layout(node, depth, xPct, wPct, pathArr){
       if(wPct < 0.15) return;
       if(!rows[depth]) rows[depth] = [];
-      rows[depth].push({node, xPct, wPct});
+      rows[depth].push({node, xPct, wPct, pathArr});
       let cursor = xPct;
       const kids = (node.children||[]).slice().sort((a,b)=>(b.totalSamples||0)-(a.totalSamples||0));
       for(const c of kids){
         const cw = (Number(c.totalSamples||0) / total) * 100;
-        layout(c, depth + 1, cursor, cw);
+        layout(c, depth + 1, cursor, cw, pathArr.concat([String(c.name||'')]));
         cursor += cw;
       }
     }
-    layout(zoomNode, 0, 0, 100);
+    layout(zoomNode, 0, 0, 100, basePrefix);
     el.innerHTML = '';
     document.getElementById('flameBreadcrumb').textContent =
       'Zoom: ' + (zoomNode.name||'root') + ' (' + total + ' samples, ' + fmt((total/Math.max(1,rootTree.totalSamples||total))*100,1) + '% of root) — click any bar to zoom';
@@ -465,7 +419,11 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
         div.style.background = frameColor(nd.name);
         const pct = (Number(nd.totalSamples||0) / total) * 100;
         div.textContent = nd.name + ' (' + pct.toFixed(1) + '%)';
-        div.addEventListener('click', ()=>{ zoomNode = nd; renderFlame(); });
+        div.addEventListener('click', ()=>{
+          zoomPath = item.pathArr;
+          zoomNode = nd;
+          renderFlame();
+        });
         div.addEventListener('mousemove', ev=>{
           const selfPct = (Number(nd.selfSamples||0)/total)*100;
           showTip(ev, '<div class="mono"><b>'+esc(nd.name)+'</b></div>Total: <b>'+fmt(pct,2)+'%</b> ('+(nd.totalSamples||0)+')<br>Self: <b>'+fmt(selfPct,2)+'%</b> ('+(nd.selfSamples||0)+')');
@@ -486,15 +444,15 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
     }
     const q = searchQuery.trim().toLowerCase();
     const out = [];
-    function walk(node, path, depth){
+    function walk(node, pathKey, depth){
       const kids = (node.children||[]).slice().sort((a,b)=>(b.totalSamples||0)-(a.totalSamples||0));
       const hasKids = kids.length > 0;
-      const isOpen = expanded.has(path) || (q && matchScore(node, q) > 0 && depth < 12);
+      const isOpen = expanded.has(pathKey) || (q && matchScore(node, q) > 0 && depth < 12);
       const totPct = (Number(node.totalSamples||0)/rootTotal)*100;
       const selfPct = (Number(node.selfSamples||0)/rootTotal)*100;
       const hit = q && String(node.name||'').toLowerCase().includes(q);
       const col = frameColor(node.name);
-      out.push('<div class="tree-row'+(hit?' match':'')+'" style="padding-left:'+(depth*16+6)+'px" data-p="'+esc(path)+'">'+
+      out.push('<div class="tree-row'+(hit?' match':'')+'" style="padding-left:'+(depth*16+6)+'px" data-p="'+esc(pathKey)+'">'+
         '<span class="twisty">'+(hasKids?(isOpen?'▾':'▸'):'·')+'</span>'+
         '<span class="pill-dot" style="background:'+col+'"></span>'+
         '<span class="tree-name mono" title="'+esc(node.name)+'">'+esc(node.name)+'</span>'+
@@ -502,10 +460,10 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
         '<span class="tree-pct">'+fmt(totPct,1)+'% <span class="muted">(self '+fmt(selfPct,1)+'%)</span></span>'+
       '</div>');
       if(hasKids && isOpen){
-        kids.forEach((c, idx)=>walk(c, path+'.'+idx, depth+1));
+        kids.forEach(c=>walk(c, pathKey + '>' + String(c.name||''), depth+1));
       }
     }
-    walk(rootTree, '0', 0);
+    walk(rootTree, 'root', 0);
     el.innerHTML = out.join('');
     el.querySelectorAll('.tree-row').forEach(row=>row.addEventListener('click',()=>{
       const p = row.dataset.p;
@@ -514,8 +472,119 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
     }));
   }
 
+  function applyReport(nextReport, tsLabel){
+    R = nextReport || {};
+    if(tsLabel) generatedAtLabel = tsLabel;
+    const S = R.speedStats || {};
+    const SL = R.sliceMetrics || {};
+    const MM = R.mmioMetrics || {};
+    const SD = R.sliceDiagnostics || {};
+    hist = Array.isArray(S.history) ? S.history : [];
+    mmioRows = Array.isArray(R.topMmioPages) ? R.topMmioPages.slice() : [];
+    rootTree = R.callTree || {name:'root', totalSamples:0, selfSamples:0, children:[]};
+    zoomNode = resolveZoomPath(rootTree, zoomPath);
+    if(zoomNode === rootTree) zoomPath = [];
+
+    const ispBackend = R.ispBackend || (S.pipelineBreakdown && S.pipelineBreakdown.ispBackend) || 'NONE';
+    document.getElementById('metaLine').textContent =
+      'Updated ' + (generatedAtLabel||'') + ' • Window ' + fmt(R.wallSeconds,2) + 's • Samples ' + (R.totalSamples||0) +
+      ' (interval ' + (R.sampleIntervalMs||20) + 'ms) • SMP-MT ' + (R.smpHostThreads?'ON':'OFF');
+    const badges = [];
+    const st = S.realtimeStatus || 'REALTIME_LOCKED';
+    const stCls = st==='REALTIME_LOCKED'?'green':(st==='THROTTLED_BELOW_TARGET'?'amber':'sky');
+    badges.push('<span class="badge '+stCls+'">'+esc(st)+'</span>');
+    badges.push('<span class="badge '+(ispBackend==='VULKAN_GPU'?'green':'sky')+'">ISP: '+esc(ispBackend)+'</span>');
+    badges.push('<span class="badge '+(R.active?'amber':'')+'">Tier 1: '+(R.active?'ACTIVE':'STOPPED')+'</span>');
+    badges.push('<span class="badge">Tier 2 Stacks: '+(R.sampleStacks===false?'OFF (0 safepoints)':'ON')+'</span>');
+    document.getElementById('headerBadges').innerHTML = badges.join('');
+
+    const actual = Number(S.actualSpeed||R.realTimeRatio||0);
+    const maxSpd = Number(S.maxAchievableSpeed||actual);
+    const headroom = Number(S.headroomPercent||0);
+    const mips = Number(S.effectiveMips||R.avgMips||0);
+    const tgt = S.uncapped ? 'UNCAPPED (Max)' : fmt(S.targetSpeed||1,2)+'x';
+    const kpis = [
+      {lbl:'Actual Speed', val:fmt(actual,2)+'x', hint:fmt(actual*100,0)+'% • Target '+tgt},
+      {lbl:'Max Achievable Speed', val:fmt(maxSpd,2)+'x', hint:headroom>=2?('Headroom '+fmt(headroom,1)+'%'):'CPU / Host Bound', cls:'ceiling'},
+      {lbl:'Effective MIPS', val:fmt(mips,1), hint:fmt((S.virtualTicksPerSec||0)/1e6,2)+'M vticks/s'},
+      {lbl:'Avg Slice Length', val:fmt(SL.avgNativeSliceInstructions||0,0)+' insns', hint:(SL.sliceCount||0).toLocaleString()+' slices • WFI '+fmt(SL.wfiRatioPct||0,1)+'%'},
+      {lbl:'MMIO Upcall Rate', val:fmt((MM.callsPerSec||0)/1000,1)+'k / s', hint:(MM.totalCalls||0).toLocaleString()+' calls (R '+((MM.reads||0).toLocaleString())+' / W '+((MM.writes||0).toLocaleString())+')'},
+      {lbl:'Pacer Resyncs', val:String(S.resyncCount||0), hint:'Frames +'+String(R.publishedFramesDelta||0)}
+    ];
+    document.getElementById('kpiCards').innerHTML = kpis.map(k =>
+      '<div class="kpi '+(k.cls||'')+'"><div class="lbl">'+esc(k.lbl)+'</div><div class="val">'+esc(k.val)+'</div><div class="hint">'+esc(k.hint)+'</div></div>'
+    ).join('');
+
+    const pb = R.pipelineBreakdown || S.pipelineBreakdown || {};
+    const stages = Array.isArray(pb.stages) ? pb.stages : [];
+    document.getElementById('stageMeta').textContent = 'Source: ' + (pb.source||'tier0_probes') + ' • ISP Backend: ' + ispBackend;
+    const stBody = document.querySelector('#stageTable tbody');
+    if(!stages.length){
+      stBody.innerHTML = '<tr><td colspan="8" class="empty">No Tier 0 stage samples recorded yet.</td></tr>';
+    } else {
+      stBody.innerHTML = stages.map(s=>{
+        const col = STAGE_COLORS[s.id] || '#7ab8eb';
+        const pct = Math.max(0, Math.min(100, Number(s.pct||0)));
+        return '<tr><td><span class="pill-dot" style="background:'+col+'"></span><b>'+esc(s.id)+'</b></td>'+
+          '<td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+pct.toFixed(1)+'%;background:'+col+'"></div></div></td>'+
+          '<td class="num">'+fmt(pct,1)+'%</td>'+
+          '<td class="num">'+fmt(s.msPerSec||0,1)+'</td>'+
+          '<td class="num">'+fmt(s.callsPerSec||0,1)+'</td>'+
+          '<td class="num">'+fmt(s.avgMicros||0,1)+'</td>'+
+          '<td class="num">'+fmt(s.maxMicros||0,1)+'</td>'+
+          '<td class="num">'+Number(s.calls||0).toLocaleString()+'</td></tr>';
+      }).join('');
+    }
+
+    document.getElementById('sliceMeta').textContent =
+      'Avg budget ' + fmt(SD.avgBudget||0,0) + ' • Shortened ' + Number(SD.deadlineShortenedCount||0).toLocaleString();
+    const exits = Array.isArray(SD.exitReasons) ? SD.exitReasons : [];
+    const exBody = document.querySelector('#exitTable tbody');
+    exBody.innerHTML = exits.length ? exits.map(e=>
+      '<tr><td class="mono">'+esc(e.reason)+'</td><td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+Math.min(100,Number(e.pct||0))+'%;background:var(--sky)"></div></div></td>'+
+      '<td class="num">'+Number(e.count||0).toLocaleString()+'</td><td class="num">'+fmt(e.pct,1)+'%</td></tr>'
+    ).join('') : '<tr><td colspan="4" class="empty">No Tier 1 slice-exit data recorded.</td></tr>';
+
+    const caps = Array.isArray(SD.topCapDevices) ? SD.topCapDevices : [];
+    const capBody = document.querySelector('#capTable tbody');
+    capBody.innerHTML = caps.length ? caps.map(c=>
+      '<tr><td class="mono">'+esc(c.device)+'</td><td class="bar-cell"><div class="bar-bg"><div class="bar-fill" style="width:'+Math.min(100,Number(c.pct||0))+'%;background:var(--amber)"></div></div></td>'+
+      '<td class="num">'+Number(c.count||0).toLocaleString()+'</td><td class="num">'+fmt(c.pct,1)+'%</td></tr>'
+    ).join('') : '<tr><td colspan="4" class="empty">No slice-capping device hotspots (&lt;8192 insns).</td></tr>';
+
+    if(isHttpLive){
+      document.getElementById('btnProfStart').disabled = !!R.active;
+      document.getElementById('btnProfStop').disabled = !R.active;
+    }
+
+    drawTimeline(hoverTimelineIdx);
+    renderMmio();
+    renderFlame();
+    renderTree();
+  }
+
+  // Event listeners for interactive widgets
+  window.addEventListener('resize',()=>drawTimeline(hoverTimelineIdx));
+  canvas.addEventListener('mousemove',ev=>{
+    if(hist.length<2) return;
+    const rect=canvas.getBoundingClientRect(), padL=44, padR=14, pw=rect.width-padL-padR;
+    const frac=Math.max(0,Math.min(1,(ev.clientX-rect.left-padL)/Math.max(1,pw)));
+    const idx=Math.round(frac*(hist.length-1));
+    hoverTimelineIdx = idx;
+    drawTimeline(idx);
+    const p=hist[idx];
+    showTip(ev, '<b>t='+(p.tMs||0)+' ms</b><br>Actual: <b>'+fmt(p.actualSpeed,3)+'x</b><br>Max Achievable: <b>'+fmt(p.maxAchievableSpeed,3)+'x</b><br>Target: '+(p.uncapped?'UNCAPPED':fmt(p.targetSpeed,2)+'x'));
+  });
+  canvas.addEventListener('mouseleave',()=>{hoverTimelineIdx=null;drawTimeline(null);hideTip();});
+
+  document.querySelectorAll('#mmioTable th.sort').forEach(th=>th.addEventListener('click',()=>{
+    const k=th.dataset.k;
+    if(mmioSort.k===k) mmioSort.dir=-mmioSort.dir; else mmioSort={k,dir:-1};
+    renderMmio();
+  }));
+  document.getElementById('mmioSearch').addEventListener('input', renderMmio);
   document.getElementById('stackSearch').addEventListener('input', e=>{ searchQuery = e.target.value||''; renderFlame(); renderTree(); });
-  document.getElementById('btnResetZoom').addEventListener('click', ()=>{ zoomNode = rootTree; renderFlame(); });
+  document.getElementById('btnResetZoom').addEventListener('click', ()=>{ zoomPath = []; zoomNode = rootTree; renderFlame(); });
   function setMode(m){
     document.getElementById('flameSection').style.display = (m==='tree')?'none':'block';
     document.getElementById('treeSection').style.display = (m==='flame')?'none':'block';
@@ -525,8 +594,130 @@ button.btn.active{border-color:var(--sky);background:#162637;color:var(--sky)}
   document.getElementById('btnBoth').addEventListener('click',()=>setMode('both'));
   document.getElementById('btnFlame').addEventListener('click',()=>setMode('flame'));
   document.getElementById('btnTree').addEventListener('click',()=>setMode('tree'));
-  renderFlame();
-  renderTree();
+
+  // Live Auto-Refresh & Remote Control Wiring
+  const proto = window.location.protocol;
+  const isHttpLive = (proto === 'http:' || proto === 'https:');
+  const chkAuto = document.getElementById('chkAutoRefresh');
+  const selInt = document.getElementById('selRefreshInterval');
+  const btnPause = document.getElementById('btnPauseLive');
+  const btnRefreshNow = document.getElementById('btnRefreshNow');
+  const chkStacks = document.getElementById('chkSampleStacks');
+  const btnStart = document.getElementById('btnProfStart');
+  const btnStop = document.getElementById('btnProfStop');
+  const btnReset = document.getElementById('btnProfReset');
+  const liveBadge = document.getElementById('liveModeBadge');
+  const liveDot = document.getElementById('liveDot');
+  const liveText = document.getElementById('liveModeText');
+  const liveStatus = document.getElementById('livePollStatus');
+
+  let livePaused = false;
+  let pollTimer = null;
+  let pollInFlight = false;
+  let pollCount = 0;
+  let lastPollErr = false;
+
+  function updateLiveChrome(){
+    if(!isHttpLive){
+      liveBadge.className = 'badge';
+      liveDot.className = 'live-dot';
+      liveText.textContent = 'Offline Snapshot';
+      liveStatus.textContent = 'Saved HTML file — live polling disabled';
+      [chkAuto, selInt, btnPause, btnRefreshNow, chkStacks, btnStart, btnStop, btnReset].forEach(el=>{ el.disabled = true; });
+      document.getElementById('lblAutoRefresh').classList.add('disabled');
+      document.getElementById('lblSampleStacks').classList.add('disabled');
+      return;
+    }
+    const activeAuto = chkAuto.checked && !livePaused;
+    if(lastPollErr){
+      liveBadge.className = 'badge amber';
+      liveDot.className = 'live-dot warn';
+      liveText.textContent = 'RECONNECTING…';
+    } else if(activeAuto){
+      liveBadge.className = 'badge green';
+      liveDot.className = 'live-dot on';
+      liveText.textContent = 'LIVE AUTO-REFRESH';
+    } else {
+      liveBadge.className = 'badge sky';
+      liveDot.className = 'live-dot';
+      liveText.textContent = livePaused ? 'LIVE PAUSED' : 'MANUAL MODE';
+    }
+    btnPause.textContent = livePaused ? 'Resume' : 'Pause';
+  }
+
+  async function pollReportOnce(){
+    if(!isHttpLive || pollInFlight) return;
+    pollInFlight = true;
+    try{
+      const resp = await fetch('/api/profiler/report', {cache:'no-store', headers:{'Accept':'application/json'}});
+      if(!resp.ok) throw new Error('HTTP '+resp.status);
+      const next = await resp.json();
+      pollCount++;
+      lastPollErr = false;
+      const nowStr = new Date().toLocaleTimeString();
+      liveStatus.textContent = 'Last sync ' + nowStr + ' (#' + pollCount + ')';
+      applyReport(next, new Date().toISOString());
+    }catch(err){
+      lastPollErr = true;
+      liveStatus.textContent = 'Sync failed (' + (err && err.message ? err.message : 'offline') + ')';
+    }finally{
+      pollInFlight = false;
+      updateLiveChrome();
+    }
+  }
+
+  function rescheduleTimer(){
+    if(pollTimer){ clearInterval(pollTimer); pollTimer = null; }
+    updateLiveChrome();
+    if(isHttpLive && chkAuto.checked && !livePaused){
+      const ms = Math.max(500, Number(selInt.value)||2000);
+      pollTimer = setInterval(()=>{ if(!document.hidden) pollReportOnce(); }, ms);
+    }
+  }
+
+  async function sendControlPost(url, bodyObj){
+    if(!isHttpLive) return;
+    try{
+      const opts = {method:'POST', headers:{'Accept':'application/json'}};
+      if(bodyObj !== undefined){
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const resp = await fetch(url, opts);
+      if(!resp.ok) throw new Error('HTTP '+resp.status);
+      const data = await resp.json();
+      if(data && typeof data === 'object' && ('speedStats' in data || 'sliceMetrics' in data)){
+        applyReport(data, new Date().toISOString());
+      } else {
+        await pollReportOnce();
+      }
+    }catch(err){
+      liveStatus.textContent = 'Command failed: ' + (err && err.message ? err.message : 'error');
+    }
+  }
+
+  if(isHttpLive){
+    chkAuto.checked = true;
+    chkStacks.checked = (R.sampleStacks !== false);
+    chkAuto.addEventListener('change', rescheduleTimer);
+    selInt.addEventListener('change', rescheduleTimer);
+    btnPause.addEventListener('click', ()=>{
+      livePaused = !livePaused;
+      rescheduleTimer();
+      if(!livePaused && chkAuto.checked) pollReportOnce();
+    });
+    btnRefreshNow.addEventListener('click', ()=>pollReportOnce());
+    btnStart.addEventListener('click', ()=>{
+      const iv = Math.max(5, Number(R.sampleIntervalMs)||20);
+      sendControlPost('/api/profiler/start', {intervalMs: iv, sampleStacks: !!chkStacks.checked});
+    });
+    btnStop.addEventListener('click', ()=>sendControlPost('/api/profiler/stop'));
+    btnReset.addEventListener('click', ()=>sendControlPost('/api/profiler/reset', {}));
+    document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && chkAuto.checked && !livePaused) pollReportOnce(); });
+  }
+
+  applyReport(R, generatedAtLabel);
+  rescheduleTimer();
 })();
 </script>
 </body>

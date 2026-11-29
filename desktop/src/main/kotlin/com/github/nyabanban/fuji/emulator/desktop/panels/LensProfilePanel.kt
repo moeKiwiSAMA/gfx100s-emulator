@@ -2175,6 +2175,7 @@ internal class LensProfileWindow(
             style = "-fx-font-family: '${StudioTypography.family}';"
         }
         stage.scene = Scene(shell, 420.0, 680.0).also { scene ->
+            SliderDragGuard.install(scene)
             com.github.nyabanban.fuji.emulator.desktop.theme.UiThemeRegistry.applyToScene(
                 scene,
                 com.github.nyabanban.fuji.emulator.desktop.theme.UiThemeRegistry.origin(),

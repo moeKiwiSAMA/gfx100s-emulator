@@ -642,14 +642,16 @@ class EmulationSpeedPanel(
             maxPresetButton.isSelected = state.uncapped
             maxPresetButton.isDisable = !state.pacerAvailable
 
-            if (!speedSlider.isValueChanging) {
+            if (!speedSlider.isValueChanging && !speedSlider.isPressed) {
                 val clamped = state.targetSpeed.coerceIn(
                     EmulationSpeedViewState.SLIDER_MIN,
                     EmulationSpeedViewState.SLIDER_MAX,
                 )
                 speedSlider.value = clamped
             }
-            speedSlider.isDisable = !state.pacerAvailable || state.uncapped
+            if (!speedSlider.isPressed && !speedSlider.isValueChanging) {
+                speedSlider.isDisable = !state.pacerAvailable
+            }
             uncappedCheck.isSelected = state.uncapped
             uncappedCheck.isDisable = !state.pacerAvailable
             resetSpeedButton.isDisable = !state.pacerAvailable
