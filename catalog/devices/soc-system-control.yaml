@@ -7030,6 +7030,150 @@
       ]
     },
     {
+      "id": "definition.soc-system-control.usb-xhci",
+      "size": 16384,
+      "kind": "MMIO",
+      "byteOrder": "little",
+      "backing": {
+        "source": "Opt-in Synopsys DWC3 xHCI 1.10 Host controller & simulated USB HID keyboard (retained-banks-usb-dwc3-experimental-v2 HYPOTHESIS)",
+        "permissions": "per register; stateful checks remain"
+      },
+      "registers": [
+        {
+          "id": "reg.soc-system-control.usb-xhci.capbase",
+          "offset": 0,
+          "size": 4,
+          "count": 1,
+          "stride": 4,
+          "alignment": 4,
+          "readWidths": [1, 2, 4],
+          "writeWidths": [],
+          "status": "IMPLEMENTED_PARTIAL",
+          "behaviorId": "kotlin:soc-system-control",
+          "name": "capbase",
+          "namingBasis": "Synopsys DWC3 xHCI Host Capability Base (0xFFB00000: CAPLENGTH=0x20, HCIVERSION=0x0110)",
+          "initial": {
+            "value": 17825824,
+            "source": "HYPOTHESIS xHCI 1.10 capability header; physical host-mode reset UNKNOWN"
+          },
+          "masks": {
+            "writable": 0,
+            "preserve": 0,
+            "unknown": 4294967295,
+            "prohibited": 0
+          },
+          "unknownBitPolicy": "known-device-validation; never fallback",
+          "sideEffects": {
+            "read": "component behaviorId",
+            "write": "component behaviorId",
+            "w1c": "UNKNOWN",
+            "readClear": "UNKNOWN",
+            "selfClear": "UNKNOWN"
+          },
+          "timing": "component behaviorId",
+          "stateTransitions": "component behaviorId",
+          "irq": "no additional route implied",
+          "dma": "reads/writes guest xHCI command/transfer/event rings via cpu.memory",
+          "connections": [],
+          "producerPcs": [],
+          "consumerPcs": [],
+          "evidence": [
+            "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+          ],
+          "tests": [
+            "components/soc-system-control/src/test/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbDwc3ControllerTest.kt"
+          ],
+          "provenance": {
+            "address": {
+              "confidence": "DAT",
+              "evidence": [
+                "firmware-data/gfx100s/2.13/decoded/section5.bin"
+              ]
+            },
+            "width": {
+              "confidence": "HYPOTHESIS",
+              "evidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ]
+            },
+            "name": {
+              "confidence": "HYPOTHESIS",
+              "evidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ]
+            },
+            "initial": {
+              "confidence": "HYPOTHESIS",
+              "evidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ]
+            },
+            "behavior": {
+              "confidence": "HYPOTHESIS",
+              "evidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ]
+            }
+          },
+          "fields": [
+            {
+              "id": "reg.soc-system-control.usb-xhci.capbase.raw",
+              "bitOffset": 0,
+              "bitWidth": 32,
+              "type": "unsigned",
+              "signed": false,
+              "unit": "raw bits",
+              "enums": {},
+              "access": "inherits-register",
+              "sideEffects": "behaviorId",
+              "definition": "xHCI CAPLENGTH[7:0] and HCIVERSION[31:16]",
+              "initial": {
+                "value": 17825824,
+                "source": "HYPOTHESIS"
+              },
+              "provenance": {
+                "definition": {
+                  "confidence": "HYPOTHESIS",
+                  "evidence": [
+                    "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+                  ]
+                },
+                "initial": {
+                  "confidence": "HYPOTHESIS",
+                  "evidence": [
+                    "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+                  ]
+                },
+                "behavior": {
+                  "confidence": "HYPOTHESIS",
+                  "evidence": [
+                    "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+                  ]
+                }
+              },
+              "supportingEvidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ],
+              "refutingEvidence": [],
+              "unknowns": [
+                "Physical host-mode xHCI reset values remain HYPOTHESIS."
+              ],
+              "nextValidation": "Compare against real GFX100S host-mode xHCI captures."
+            }
+          ],
+          "unknowns": [
+            "Full xHCI extended capability registers remain unmodeled."
+          ],
+          "nextValidation": "Verify against host-mode xHCI enumeration."
+        }
+      ],
+      "unknownCoverage": "Functional xHCI 1.10 Capability, Operational, Runtime, Port 1, and Doorbell registers within [0, 0x4000) are handled by UsbXhciHostController.",
+      "implementationSources": [
+        "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt",
+        "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/SystemControlFactory.kt"
+      ]
+    },
+    {
       "id": "definition.soc-system-control.coldstart-8180",
       "size": 4,
       "kind": "MMIO",

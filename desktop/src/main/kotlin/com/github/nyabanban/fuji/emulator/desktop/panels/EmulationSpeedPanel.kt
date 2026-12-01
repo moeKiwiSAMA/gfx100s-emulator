@@ -387,6 +387,14 @@ class EmulationSpeedPanel(
         isSelected = false // Tier 2 JVM stack sampling OFF by default to avoid safepoint jitter
         textProperty().bind(I18n.bind("speed.profiler.stacks_toggle"))
         tooltip = Tooltip().apply { textProperty().bind(I18n.bind("speed.profiler.stacks_toggle.tooltip")) }
+        selectedProperty().addListener { _, _, selected ->
+            if (!syncingUi && latestState?.profilerActive == true) {
+                val interval = intervalCombo.value
+                    ?: latestState?.sampleIntervalMs
+                    ?: AsyncPerfProfiler.DEFAULT_SAMPLE_INTERVAL_MS
+                onProfilerStart(interval, selected)
+            }
+        }
     }
     private val profilerStartStopBtn = Button().apply {
         id = "speed-profiler-start-stop-btn"
@@ -724,7 +732,11 @@ class EmulationSpeedPanel(
                 intervalCombo.value = state.sampleIntervalMs
             }
             intervalCombo.isDisable = state.profilerActive
-            sampleStacksCheck.isDisable = state.profilerActive
+            // Keep Tier 2 JVM Call Tree toggle live-switchable while profiler is running (matches Web UI)
+            if (state.profilerActive) {
+                sampleStacksCheck.isSelected = state.sampleStacks
+            }
+            sampleStacksCheck.isDisable = false
 
             val shares = doubleArrayOf(
                 state.cpuPct,

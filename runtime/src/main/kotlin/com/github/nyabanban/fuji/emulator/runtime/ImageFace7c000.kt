@@ -255,7 +255,6 @@ internal class ImageFace7c000 private constructor(
                     pendingMode = 0
                     rawIrqStatus = 0L
                     dmaReadyBits = FACE_7C000_READY_BITS
-                    lastInputHashValid = false
                     words[OFF_START ushr 2] = words[OFF_START ushr 2] and 1L.inv()
                     if (irqAsserted) {
                         irqAsserted = false

@@ -206,11 +206,18 @@ internal class IspColorPipeline {
     /**
      * Configures the Still / In-Camera RAW Conversion (`RECC_S` `0xFFF82000`) color pipeline from
      * real-silicon Still ISP banks (`DAT S4 0x017d017c`, `0x017c03f8`, `0x017d04dc`, `0x017d0098`):
-     * - `0xFFF86204..0xFFF86218`: 6 words = 3×3 13-bit signed Q10 linear RGB CCM (identical packing
-     *   to LiveView `0xFFF68300..0xFFF68314`, verified live: STD `[1051,-72,45; -59,1136,-53; 73,-202,1153]`,
-     *   MONOCHROME/ACROS `[1228,-230,26; 251,1182,-409; -75,-217,1316]`).
-     * - `0xFFF98000[0]` + `0xFFF87200[10]` + `0xFFF88000[0]`: Monochrome/ACROS mode select
-     *   (`isp98000[0] == 1` and chroma block disabled in `0xFFF87200[10] == 0` / `0xFFF88000[0] == 0`).
+     * - `0xFFF86008..0xFFF86054`: 20 words = 40-knot 14-bit Q9 (`0x200 = 1.0x`) Still Tone/DR Gain curve.
+     * - `0xFFF86204..0xFFF86218`: 6 words = 3×3 13-bit signed Q10 linear RGB CCM.
+     * - `0xFFF8621C..0xFFF862E0`: 50 words = 2 spacing words + 3 × 31-knot 14-bit Still RGB Gamma/Film LUT.
+     * - `0xFFF87200`: Still Chroma Control (`bit 10 / 0x400 = 1` for color Film Sims incl. ETERNA BLEACH BYPASS
+     *   `0x12115515` & Nostalgic Neg. `0x10115515`; `bit 10 = 0` for Monochrome/ACROS/SEPIA `0x10111115`).
+     * - `0xFFF87204..0xFFF87214`: 6 words = 3×3 13-bit signed RGB -> YCbCr matrix.
+     * - `0xFFF87238..0xFFF8723C`: 2 words = 2×2 13-bit signed Q10 Chroma Gain / Hue Matrix
+     *   (bit-identical to LiveView `0xFFF68534..0xFFF68538`: PROVIA, Velvia, Classic Chrome, Nostalgic Neg.,
+     *   ETERNA, ETERNA BLEACH BYPASS, etc.).
+     * - Monochrome Toning (`SEPIA` & `MONOCHROMATIC COLOR WC/MG`): when Still monochrome base is active
+     *   (`bit 10 == 0`) and live `fallbackBank68000` is also in monochrome base with `0xFFF68C00` bit 0 +
+     *   non-neutral `0xFFF68CA0`, folds authentic luma-proportional toning into `yuv[3..8]`.
      * Falls back to [updateFromBank68000] when `0xFFF86204..0xFFF86218` has not been programmed.
      */
     fun updateFromStillIspBanks(
@@ -239,21 +246,57 @@ internal class IspColorPipeline {
         val ctrl87200 = if (isp87000Words.size > 0x200 / 4) isp87000Words[0x200 / 4] else 0L
         val ctrl88000 = if (isp88000Words.isNotEmpty()) isp88000Words[0] else 0L
         val ctrl98000 = if (isp98000Words.isNotEmpty()) isp98000Words[0] else 0L
-        var sig = FNV_OFFSET xor 0x5354_494C_4C01L
+        val has86DrSlice = isp86000Words.size >= (0x008 / 4) + 20
+        val has86ToneSlice = isp86000Words.size >= (0x21c / 4) + 50
+        val has87YuvSlice = isp87000Words.size >= (0x204 / 4) + 6
+        val has87ChromaSlice = isp87000Words.size >= (0x238 / 4) + 2
+
+        var sig = FNV_OFFSET xor 0x5354_494C_4C02L
         for (i in 0 until 6) sig = mix64(sig, isp86000Words[ccmBase + i])
+        if (has86DrSlice) {
+            val drBase = 0x008 / 4
+            for (i in 0 until 20) sig = mix64(sig, isp86000Words[drBase + i])
+        }
+        if (has86ToneSlice) {
+            val toneBase = 0x21c / 4
+            for (i in 0 until 50) sig = mix64(sig, isp86000Words[toneBase + i])
+        }
         sig = mix64(sig, ctrl87200)
         sig = mix64(sig, ctrl88000)
         sig = mix64(sig, ctrl98000)
+        if (has87YuvSlice) {
+            val yuvBase = 0x204 / 4
+            for (i in 0 until 6) sig = mix64(sig, isp87000Words[yuvBase + i])
+        }
+        if (has87ChromaSlice) {
+            sig = mix64(sig, isp87000Words[0x238 / 4])
+            sig = mix64(sig, isp87000Words[0x23c / 4])
+        }
         if (fallbackBank68000.isNotEmpty()) {
+            sig = mix64(sig, fallbackBank68000[MONO_CTRL_INDEX])
+            sig = mix64(sig, fallbackBank68000[MONO_TONE_CTRL_INDEX])
+            sig = mix64(sig, fallbackBank68000[MONO_TONE_TARGET_INDEX])
+            sig = mix64(sig, fallbackBank68000[CHROMA_534_INDEX])
+            sig = mix64(sig, fallbackBank68000[CHROMA_538_INDEX])
             for (i in DR_GAIN_204_INDICES) sig = mix64(sig, fallbackBank68000[i])
             for (i in TONE_400_INDICES) sig = mix64(sig, fallbackBank68000[i])
         }
         if (sig == signature && signature != 0L) return
         signature = sig
 
-        monochromeMode = (ctrl98000 and 1L) != 0L ||
-            (ctrl87200 != 0L && (ctrl87200 and 0x400L) == 0L && ctrl88000 == 0L)
+        // 0. True Still ISP monochrome-base detection:
+        //    isp87000[0x200] bit 10 (0x400) enables the color chroma pipeline (set for all color Film Sims
+        //    including ETERNA BLEACH BYPASS=0x12115515 & Nostalgic Neg.=0x10115515 where isp98000[0]==1!).
+        //    Monochrome / ACROS / SEPIA clear bit 10 (0x10111115) while setting isp98000[0]==1.
+        val stillMonoBase = if (ctrl87200 != 0L) {
+            (ctrl87200 and 0x400L) == 0L
+        } else {
+            (ctrl98000 and 1L) != 0L
+        }
+        monoToneDeltaCb = 0
+        monoToneDeltaCr = 0
 
+        // 1. 0xFFF86204..0xFFF86218: 3x3 13-bit signed Q10 linear RGB CCM
         for (row in 0 until 3) {
             val w0 = isp86000Words[ccmBase + row * 2]
             val w1 = isp86000Words[ccmBase + row * 2 + 1]
@@ -266,33 +309,189 @@ internal class IspColorPipeline {
             ccm[6] == 0 && ccm[7] == 0 && ccm[8] == 1024
         hasCcm = !ccmIdentity
 
-        if (fallbackBank68000.isNotEmpty()) {
+        // 2. 40-knot 14-bit Q9 Tone/DR Gain curve: prefer Still 0xFFF86008..0xFFF86054, fallback to bank68000 0x204..0x250
+        var stillDrValid = false
+        if (has86DrSlice) {
+            val drBase = 0x008 / 4
+            for (i in 0 until 20) {
+                val w = isp86000Words[drBase + i]
+                drGainKnots[i * 2] = (w and 0x3FFFL).toInt()
+                drGainKnots[i * 2 + 1] = ((w ushr 16) and 0x3FFFL).toInt()
+            }
+            stillDrValid = drGainKnots[DR_GAIN_KNOTS - 1] > 0
+        }
+        if (stillDrValid) {
+            hasDrGainCurve = drGainKnots.any { it != 0 && it != 512 }
+        } else if (fallbackBank68000.isNotEmpty()) {
             for (i in 0 until 20) {
                 val w = fallbackBank68000[DR_GAIN_204_INDICES[i]]
                 drGainKnots[i * 2] = (w and 0x3FFFL).toInt()
                 drGainKnots[i * 2 + 1] = ((w ushr 16) and 0x3FFFL).toInt()
             }
             hasDrGainCurve = drGainKnots[DR_GAIN_KNOTS - 1] > 0 && drGainKnots.any { it != 0 && it != 512 }
+        } else {
+            drGainKnots.fill(0)
+            hasDrGainCurve = false
+        }
+
+        // 3. 3x31-knot 14-bit RGB Gamma / Film LUT: prefer Still 0xFFF8621C..0xFFF862E0, fallback to bank68000 0x400..0x4C4
+        var stillToneValid = false
+        if (has86ToneSlice) {
+            val toneBase = 0x21c / 4
+            toneSpacing0 = isp86000Words[toneBase]
+            toneSpacing1 = isp86000Words[toneBase + 1]
+            decodeContiguousToneKnots(isp86000Words, toneBase + 2, knotsR)
+            decodeContiguousToneKnots(isp86000Words, toneBase + 18, knotsG)
+            decodeContiguousToneKnots(isp86000Words, toneBase + 34, knotsB)
+            stillToneValid = knotsR[TONE_KNOTS - 1] > 0 && knotsG[TONE_KNOTS - 1] > 0 && knotsB[TONE_KNOTS - 1] > 0
+        }
+        if (!stillToneValid && fallbackBank68000.isNotEmpty()) {
             toneSpacing0 = fallbackBank68000[TONE_400_INDICES[0]]
             toneSpacing1 = fallbackBank68000[TONE_400_INDICES[1]]
             decodeToneKnots(fallbackBank68000, TONE_R_INDICES, knotsR)
             decodeToneKnots(fallbackBank68000, TONE_G_INDICES, knotsG)
             decodeToneKnots(fallbackBank68000, TONE_B_INDICES, knotsB)
-            val validTone = knotsR[TONE_KNOTS - 1] > 0 && knotsG[TONE_KNOTS - 1] > 0 && knotsB[TONE_KNOTS - 1] > 0
-            if (validTone) {
-                buildComposedToneLut(knotsR, toneSpacing0, toneSpacing1, hasDrGainCurve, drGainKnots, gammaScratch, toneLutR)
-                buildComposedToneLut(knotsG, toneSpacing0, toneSpacing1, hasDrGainCurve, drGainKnots, gammaScratch, toneLutG)
-                buildComposedToneLut(knotsB, toneSpacing0, toneSpacing1, hasDrGainCurve, drGainKnots, gammaScratch, toneLutB)
-                hasToneLut = true
-            } else {
-                hasToneLut = false
-            }
+            stillToneValid = knotsR[TONE_KNOTS - 1] > 0 && knotsG[TONE_KNOTS - 1] > 0 && knotsB[TONE_KNOTS - 1] > 0
+        }
+        if (stillToneValid) {
+            buildComposedToneLut(knotsR, toneSpacing0, toneSpacing1, hasDrGainCurve, drGainKnots, gammaScratch, toneLutR)
+            buildComposedToneLut(knotsG, toneSpacing0, toneSpacing1, hasDrGainCurve, drGainKnots, gammaScratch, toneLutG)
+            buildComposedToneLut(knotsB, toneSpacing0, toneSpacing1, hasDrGainCurve, drGainKnots, gammaScratch, toneLutB)
+            hasToneLut = true
         } else {
-            hasDrGainCurve = false
             hasToneLut = false
         }
+
+        // 4. 3x3 13-bit signed RGB -> YCbCr matrix from Still 0xFFF87204..0xFFF87214 (packed 2x13b per word, 5 words + 1)
+        //    Verified live: 0x204=0x0259_0132 (306, 601), 0x208=0x1f53_0075 (117, -173),
+        //    0x20c=0x0200_1ead (-339, 512), 0x210=0x1e53_0200 (512, -429), 0x214=0x1fad (-83).
         hasYuvMatrix = false
         yuvShift = 10
+        if (has87YuvSlice) {
+            val yBase = 0x204 / 4
+            val w0 = isp87000Words[yBase + 0]
+            val w1 = isp87000Words[yBase + 1]
+            val w2 = isp87000Words[yBase + 2]
+            val w3 = isp87000Words[yBase + 3]
+            val w4 = isp87000Words[yBase + 4]
+            yuv[0] = signExtend13(w0)
+            yuv[1] = signExtend13(w0 ushr 16)
+            yuv[2] = signExtend13(w1)
+            yuv[3] = signExtend13(w1 ushr 16)
+            yuv[4] = signExtend13(w2)
+            yuv[5] = signExtend13(w2 ushr 16)
+            yuv[6] = signExtend13(w3)
+            yuv[7] = signExtend13(w3 ushr 16)
+            yuv[8] = signExtend13(w4)
+            val yRowSum = yuv[0] + yuv[1] + yuv[2]
+            if (yRowSum > 64) {
+                yuvShift = when {
+                    yRowSum >= 1536 -> 11
+                    yRowSum >= 768 -> 10
+                    yRowSum >= 384 -> 9
+                    else -> 8
+                }
+                hasYuvMatrix = true
+            }
+        }
+        if (!hasYuvMatrix && fallbackBank68000.isNotEmpty()) {
+            decodeMatrix3x3(fallbackBank68000, YUV_500_INDICES, yuv)
+            val yRowSum = yuv[0] + yuv[1] + yuv[2]
+            if (yRowSum > 64) {
+                yuvShift = when {
+                    yRowSum >= 1536 -> 11
+                    yRowSum >= 768 -> 10
+                    yRowSum >= 384 -> 9
+                    else -> 8
+                }
+                hasYuvMatrix = true
+            }
+        }
+
+        // 5. 2x2 13-bit signed Q10 Chroma Gain / Hue Matrix from Still 0xFFF87238..0xFFF8723C
+        val wChroma0 = if (has87ChromaSlice) isp87000Words[0x238 / 4] else 0L
+        val wChroma1 = if (has87ChromaSlice) isp87000Words[0x23c / 4] else 0L
+        val effChroma0: Long
+        val effChroma1: Long
+        if (wChroma0 != 0L || wChroma1 != 0L) {
+            effChroma0 = wChroma0
+            effChroma1 = wChroma1
+        } else if (!stillMonoBase && fallbackBank68000.isNotEmpty()) {
+            effChroma0 = fallbackBank68000[CHROMA_534_INDEX]
+            effChroma1 = fallbackBank68000[CHROMA_538_INDEX]
+        } else {
+            effChroma0 = 0L
+            effChroma1 = 0L
+        }
+        val cBb = signExtend13(effChroma0)
+        val cBr = signExtend13(effChroma0 ushr 16)
+        val cRr = signExtend13(effChroma1)
+        val cRb = signExtend13(effChroma1 ushr 16)
+        chromaMatrix[0] = cBb
+        chromaMatrix[1] = cBr
+        chromaMatrix[2] = cRb
+        chromaMatrix[3] = cRr
+
+        if (!stillMonoBase) {
+            monochromeMode = false
+            if (!hasYuvMatrix && (effChroma0 != 0L || effChroma1 != 0L)) {
+                yuv[0] = 306; yuv[1] = 601; yuv[2] = 117
+                yuv[3] = -173; yuv[4] = -339; yuv[5] = 512
+                yuv[6] = 512; yuv[7] = -429; yuv[8] = -83
+                yuvShift = 10
+                hasYuvMatrix = true
+            }
+            if (hasYuvMatrix && (effChroma0 != 0L || effChroma1 != 0L)) {
+                for (col in 0 until 3) {
+                    val cb = yuv[3 + col]
+                    val cr = yuv[6 + col]
+                    val newCb = cBb * cb + cBr * cr
+                    val newCr = cRb * cb + cRr * cr
+                    yuv[3 + col] = (newCb + if (newCb >= 0) 512 else -512) / 1024
+                    yuv[6 + col] = (newCr + if (newCr >= 0) 512 else -512) / 1024
+                }
+            }
+        } else {
+            // 6. Monochrome Toning (SEPIA & MONOCHROMATIC COLOR WC/MG):
+            //    Apply LiveView 0xFFF68C00/0xCA0 toning only when LiveView is also in monochrome base
+            //    (prevents stale color LiveView registers from bleeding into offline RAW conversion).
+            val lvMonoBase = fallbackBank68000.isNotEmpty() && (fallbackBank68000[MONO_CTRL_INDEX] and 0x10L) != 0L
+            val toneEnabled = lvMonoBase && (fallbackBank68000[MONO_TONE_CTRL_INDEX] and 1L) != 0L
+            val wCa0 = if (toneEnabled) fallbackBank68000[MONO_TONE_TARGET_INDEX] else 0L
+            val rawCb10 = ((wCa0 ushr 16) and 0x3FFL).toInt()
+            val rawCr10 = (wCa0 and 0x3FFL).toInt()
+            val dCb10: Int
+            val dCr10: Int
+            if (toneEnabled && wCa0 != 0L && !(rawCb10 == 0x200 && rawCr10 == 0x200)) {
+                val center = if (rawCb10 >= 0x300 && rawCr10 >= 0x300) 0x400 else 0x200
+                dCb10 = rawCb10 - center
+                dCr10 = rawCr10 - center
+            } else {
+                dCb10 = 0
+                dCr10 = 0
+            }
+            monoToneDeltaCb = dCb10
+            monoToneDeltaCr = dCr10
+            if (dCb10 != 0 || dCr10 != 0) {
+                monochromeMode = false
+                if (!hasYuvMatrix) {
+                    yuv[0] = 306; yuv[1] = 601; yuv[2] = 117
+                    yuvShift = 10
+                    hasYuvMatrix = true
+                }
+                val kCb = dCb10 * 2
+                val kCr = dCr10 * 2
+                for (col in 0 until 3) {
+                    val yCoeff = yuv[col]
+                    val prodCb = kCb * yCoeff
+                    val prodCr = kCr * yCoeff
+                    yuv[3 + col] = (prodCb + if (prodCb >= 0) 512 else -512) / 1024
+                    yuv[6 + col] = (prodCr + if (prodCr >= 0) 512 else -512) / 1024
+                }
+            } else {
+                monochromeMode = true
+            }
+        }
     }
 
     fun reset() {
@@ -402,6 +601,15 @@ internal class IspColorPipeline {
                 dst[i * 2 + 1] = ((w ushr 16) and 0x3FFFL).toInt()
             }
             dst[30] = (words[indices[15]] and 0x3FFFL).toInt()
+        }
+
+        private fun decodeContiguousToneKnots(words: LongArray, baseIndex: Int, dst: IntArray) {
+            for (i in 0 until 15) {
+                val w = words[baseIndex + i]
+                dst[i * 2] = (w and 0x3FFFL).toInt()
+                dst[i * 2 + 1] = ((w ushr 16) and 0x3FFFL).toInt()
+            }
+            dst[30] = (words[baseIndex + 15] and 0x3FFFL).toInt()
         }
 
         /**

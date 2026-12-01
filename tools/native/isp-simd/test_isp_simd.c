@@ -781,6 +781,237 @@ static int test_movie_pipeline_kernels(void) {
     return 0;
 }
 
+static uint64_t ref_load_u64_le(const uint8_t* p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void ref_scale_y0l2_to_y0l2(
+    const uint8_t* src, uint8_t* dst, int32_t src_stride, int32_t dst_stride,
+    int32_t crop_x, int32_t crop_y, int32_t crop_w, int32_t crop_h,
+    int32_t width, int32_t height
+) {
+    const int32_t first_tx = crop_x / 2;
+    const int32_t first_ty = crop_y / 2;
+    const int32_t x_len = (width + 1) & ~1;
+    int32_t* xs = (int32_t*)malloc((size_t)x_len * sizeof(int32_t));
+    for (int32_t x = 0; x < x_len; ++x) {
+        int32_t cx = (x < width - 1) ? x : (width - 1);
+        xs[x] = crop_x + (int32_t)(((int64_t)cx * crop_w) / width);
+    }
+    for (int32_t dy = 0; dy < height; dy += 2) {
+        int32_t sy0 = crop_y + (int32_t)(((int64_t)dy * crop_h) / height);
+        int32_t dy1 = (dy + 1 < height) ? (dy + 1) : (height - 1);
+        int32_t sy1 = crop_y + (int32_t)(((int64_t)dy1 * crop_h) / height);
+        const uint8_t* top = src + (size_t)(sy0 / 2 - first_ty) * (size_t)src_stride;
+        const uint8_t* bot = src + (size_t)(sy1 / 2 - first_ty) * (size_t)src_stride;
+        uint8_t* drow = dst + (size_t)(dy / 2) * (size_t)dst_stride;
+        for (int32_t dx = 0; dx < x_len; dx += 2) {
+            int32_t x0 = xs[dx], x1 = xs[dx + 1];
+            size_t a = (size_t)(x0 / 2 - first_tx) * 8u;
+            size_t b = (size_t)(x1 / 2 - first_tx) * 8u;
+            uint64_t t00 = ref_load_u64_le(top + a);
+            uint64_t t01 = ref_load_u64_le(top + b);
+            uint64_t t10 = ref_load_u64_le(bot + a);
+            uint64_t t11 = ref_load_u64_le(bot + b);
+            uint32_t y00 = (uint32_t)((t00 >> ((sy0 & 1) * 32 + (x0 & 1) * 20)) & 1023u);
+            uint32_t y01 = (uint32_t)((t01 >> ((sy0 & 1) * 32 + (x1 & 1) * 20)) & 1023u);
+            uint32_t y10 = (uint32_t)((t10 >> ((sy1 & 1) * 32 + (x0 & 1) * 20)) & 1023u);
+            uint32_t y11 = (uint32_t)((t11 >> ((sy1 & 1) * 32 + (x1 & 1) * 20)) & 1023u);
+            uint32_t cb = (uint32_t)((((t00 >> 10) & 1023u) + ((t01 >> 10) & 1023u) +
+                                      ((t10 >> 10) & 1023u) + ((t11 >> 10) & 1023u) + 2u) / 4u);
+            uint32_t cr = (uint32_t)((((t00 >> 42) & 1023u) + ((t01 >> 42) & 1023u) +
+                                      ((t10 >> 42) & 1023u) + ((t11 >> 42) & 1023u) + 2u) / 4u);
+            uint32_t w0 = y00 | (cb << 10) | (y01 << 20);
+            uint32_t w1 = y10 | (cr << 10) | (y11 << 20);
+            memcpy(drow + (size_t)(dx / 2) * 8u, &w0, 4);
+            memcpy(drow + (size_t)(dx / 2) * 8u + 4u, &w1, 4);
+        }
+    }
+    free(xs);
+}
+
+static int test_p0_y0l2_scale_and_bayer_ae_cdaf(void) {
+    /* 1. Y0L2 -> Y0L2 Tile Resampler bit-exact parity across all modes + odd crops + padding */
+    const int32_t sw = 384, sh = 216;
+    const int32_t s_stride = (sw / 2) * 8 + 64;
+    uint8_t* y0l2_src = (uint8_t*)malloc((size_t)(sh / 2) * (size_t)s_stride);
+    uint32_t rng = 0xCAFEBABEu;
+    for (size_t i = 0; i < (size_t)(sh / 2) * (size_t)s_stride; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        y0l2_src[i] = (uint8_t)(rng >> 24);
+    }
+
+    struct { int cx, cy, cw, ch, dw, dh; const char* tag; } cases[] = {
+        { 0, 0, 384, 216, 384, 216, "1:1-identity" },
+        { 0, 0, 384, 216, 192, 108, "2:1-downscale" },
+        { 0, 0, 384, 216, 384, 144, "1:1x-vscale" },
+        { 0, 0, 384, 216, 204, 108, "general-204x108" },
+        { 0, 0, 384, 216, 103,  77, "general-odd-103x77" },
+        { 1, 1, 380, 212, 191, 105, "odd-crop-odd-dst" },
+        { 4, 2, 160,  90, 320, 180, "2x-upscale" },
+    };
+    const char* tiers[] = { "scalar", "sse2", "avx2", "avx512" };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const int32_t d_stride = ((cases[ci].dw + 1) / 2) * 8 + 48;
+        const size_t d_bytes = (size_t)((cases[ci].dh + 1) / 2) * (size_t)d_stride;
+        uint8_t* ref = (uint8_t*)malloc(d_bytes);
+        uint8_t* got = (uint8_t*)malloc(d_bytes);
+        memset(ref, 0x5A, d_bytes);
+        const uint8_t* src_start = y0l2_src + (size_t)(cases[ci].cy / 2) * (size_t)s_stride + (size_t)(cases[ci].cx / 2) * 8u;
+        ref_scale_y0l2_to_y0l2(src_start, ref, s_stride, d_stride,
+            cases[ci].cx, cases[ci].cy, cases[ci].cw, cases[ci].ch, cases[ci].dw, cases[ci].dh);
+        for (int ti = 0; ti < 4; ++ti) {
+            setenv("FUJI_ISP_SIMD_MAX", tiers[ti], 1);
+            memset(got, 0x5A, d_bytes);
+            int32_t rc = fuji_isp_scale_movie_tiles_y0l2_to_y0l2(
+                src_start, got, s_stride, d_stride,
+                cases[ci].cx, cases[ci].cy, cases[ci].cw, cases[ci].ch, cases[ci].dw, cases[ci].dh, 4);
+            if (rc != 0 || memcmp(ref, got, d_bytes) != 0) {
+                fprintf(stderr, "FAIL: Y0L2->Y0L2 parity mismatch case=%s tier=%s rc=%d\n", cases[ci].tag, tiers[ti], rc);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                free(ref); free(got); free(y0l2_src);
+                return 1;
+            }
+        }
+        free(ref); free(got);
+    }
+    unsetenv("FUJI_ISP_SIMD_MAX");
+    free(y0l2_src);
+    printf("PASS: Algorithm A fuji_isp_scale_movie_tiles_y0l2_to_y0l2 (all 7 modes x 4 SIMD tiers bit-exact 0-LSB)\n");
+
+    /* 2. Bayer 16x16 AE + 4-bank Hist + 13x9 CDAF cross-ISA parity (16-bit & 8-bit, step=2 & step=4) */
+    const int32_t bdims[2][2] = { { 1026, 578 }, { 256, 192 } }; /* tests both step=4 + non-mult-of-4 width AND step=2 */
+    for (int di = 0; di < 2; ++di) {
+        const int32_t bw = bdims[di][0], bh = bdims[di][1];
+        for (int is16 = 0; is16 <= 1; ++is16) {
+            const size_t blen = (size_t)bw * (size_t)bh * (is16 ? 2u : 1u);
+            uint8_t* raw = (uint8_t*)malloc(blen);
+            for (size_t i = 0; i < blen; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                raw[i] = (uint8_t)(rng >> 24);
+            }
+            const int32_t ae_cfg[8] = { bw, bh, is16, 0, 0, bw, bh, 4 };
+            const int32_t af_rows = 9, af_cols = 13;
+            const int32_t af_step = (di == 0) ? 4 : 2;
+            const int32_t af_cfg[4] = { af_rows, af_cols, af_step, 1024 };
+            int32_t af_rects[117 * 4];
+            for (int r = 0; r < af_rows; ++r) {
+                int py0 = ((r * bh) / af_rows) & ~1;
+                int py1 = (((r + 1) * bh) / af_rows);
+                if (py1 < py0 + 2) py1 = py0 + 2;
+                if (py1 > bh) py1 = bh;
+                for (int c = 0; c < af_cols; ++c) {
+                    int px0 = (((c * bw) / af_cols) & ~1) + 1;
+                    int px1 = (((c + 1) * bw) / af_cols);
+                    if (px1 < px0 + 1) px1 = px0 + 1;
+                    if (px1 > bw) px1 = bw;
+                    int idx = r * af_cols + c;
+                    af_rects[idx * 4 + 0] = py0;
+                    af_rects[idx * 4 + 1] = py1;
+                    af_rects[idx * 4 + 2] = px0;
+                    af_rects[idx * 4 + 3] = px1;
+                }
+            }
+            int64_t r0[256], g10[256], g20[256], b0[256], af_sum0[117], af_edge0[117], af_bands0[117 * 8];
+            int32_t cnt0[256], hist0[1024], af_max0[117], af_cnt0[117];
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            int32_t ae_cfg_1t[8] = { bw, bh, is16, 0, 0, bw, bh, 1 };
+            int rc0 = fuji_isp_bayer_ae_cdaf_hist_mt(raw, ae_cfg_1t, r0, g10, g20, b0, cnt0, hist0,
+                af_cfg, af_rects, af_max0, af_sum0, af_cnt0, af_edge0, af_bands0);
+            if (rc0 != 0) { fprintf(stderr, "FAIL: bayer ae scalar rc=%d\n", rc0); free(raw); return 1; }
+
+            for (int ti = 1; ti < 4; ++ti) {
+                int64_t r1[256], g11[256], g21[256], b1[256], af_sum1[117], af_edge1[117], af_bands1[117 * 8];
+                int32_t cnt1[256], hist1[1024], af_max1[117], af_cnt1[117];
+                setenv("FUJI_ISP_SIMD_MAX", tiers[ti], 1);
+                int rc1 = fuji_isp_bayer_ae_cdaf_hist_mt(raw, ae_cfg, r1, g11, g21, b1, cnt1, hist1,
+                    af_cfg, af_rects, af_max1, af_sum1, af_cnt1, af_edge1, af_bands1);
+                if (rc1 != 0 ||
+                    memcmp(r0, r1, sizeof(r0)) != 0 || memcmp(g10, g11, sizeof(g10)) != 0 ||
+                    memcmp(g20, g21, sizeof(g20)) != 0 || memcmp(b0, b1, sizeof(b0)) != 0 ||
+                    memcmp(cnt0, cnt1, sizeof(cnt0)) != 0 || memcmp(hist0, hist1, sizeof(hist0)) != 0 ||
+                    memcmp(af_max0, af_max1, sizeof(af_max0)) != 0 || memcmp(af_sum0, af_sum1, sizeof(af_sum0)) != 0 ||
+                    memcmp(af_cnt0, af_cnt1, sizeof(af_cnt0)) != 0 || memcmp(af_edge0, af_edge1, sizeof(af_edge0)) != 0 ||
+                    memcmp(af_bands0, af_bands1, sizeof(af_bands0)) != 0) {
+                    fprintf(stderr, "FAIL: Bayer AE+CDAF+Hist parity mismatch %dx%d is16=%d tier=%s\n", bw, bh, is16, tiers[ti]);
+                    unsetenv("FUJI_ISP_SIMD_MAX");
+                    free(raw);
+                    return 1;
+                }
+            }
+            free(raw);
+        }
+    }
+    unsetenv("FUJI_ISP_SIMD_MAX");
+    printf("PASS: Algorithm B fuji_isp_bayer_ae_cdaf_hist_mt (16-bit+8-bit, step2+step4, AE+4bankHist+13x9CDAF x 4 SIMD tiers 0-LSB exact)\n");
+
+    /* 3. C-level performance microbenchmarks for Algorithm A (4K Y0L2->Y0L2) & Algorithm B (2K/4K Bayer AE+CDAF) */
+    {
+        const int32_t w4 = 3840, h4 = 2160, st4 = 36864; /* real GFX100S 4K recording ring stride 0x9000 */
+        uint8_t* src4 = (uint8_t*)malloc((size_t)(h4 / 2) * (size_t)st4);
+        uint8_t* dst4 = (uint8_t*)malloc((size_t)(h4 / 2) * (size_t)st4);
+        memset(src4, 0x3C, (size_t)(h4 / 2) * (size_t)st4);
+        struct { int dw, dh; const char* lbl; } bcases[] = {
+            { 3840, 2160, "4K->4K" },
+            { 1920, 1080, "4K->1080p" },
+            { 2048, 1080, "4K->2048x1080" },
+            { 1024,  768, "4K->1024x768" },
+        };
+        for (size_t i = 0; i < 4; ++i) {
+            int32_t dst_st = ((bcases[i].dw + 1) / 2) * 8;
+            fuji_isp_scale_movie_tiles_y0l2_to_y0l2(src4, dst4, st4, dst_st, 0, 0, w4, h4, bcases[i].dw, bcases[i].dh, 0);
+            double t0 = now_ms();
+            for (int it = 0; it < 20; ++it) {
+                fuji_isp_scale_movie_tiles_y0l2_to_y0l2(src4, dst4, st4, dst_st, 0, 0, w4, h4, bcases[i].dw, bcases[i].dh, 0);
+            }
+            double ms = (now_ms() - t0) / 20.0;
+            double mpix = ((double)bcases[i].dw * (double)bcases[i].dh) / (ms * 1000.0);
+            printf("[BENCH Y0L2->Y0L2 | %s | %s] %.3f ms/frame (%.0f MPix/s)\n",
+                bcases[i].lbl, fuji_isp_simd_backend_name(), ms, mpix);
+        }
+        free(src4); free(dst4);
+    }
+    {
+        const int32_t bres[2][2] = { { 2048, 1536 }, { 4096, 3072 } };
+        for (int bi = 0; bi < 2; ++bi) {
+            int32_t bw = bres[bi][0], bh = bres[bi][1];
+            uint8_t* raw = (uint8_t*)malloc((size_t)bw * (size_t)bh * 2u);
+            memset(raw, 0x55, (size_t)bw * (size_t)bh * 2u);
+            int32_t ae_cfg[8] = { bw, bh, 1, 0, 0, bw, bh, 0 };
+            int32_t af_cfg[4] = { 9, 13, 4, 1024 };
+            int32_t af_rects[117 * 4];
+            for (int r = 0; r < 9; ++r) {
+                for (int c = 0; c < 13; ++c) {
+                    int idx = r * 13 + c;
+                    af_rects[idx * 4 + 0] = ((r * bh) / 9) & ~1;
+                    af_rects[idx * 4 + 1] = ((r + 1) * bh) / 9;
+                    af_rects[idx * 4 + 2] = (((c * bw) / 13) & ~1) + 1;
+                    af_rects[idx * 4 + 3] = ((c + 1) * bw) / 13;
+                }
+            }
+            int64_t r[256], g1[256], g2[256], b[256], af_sum[117], af_edge[117], af_bands[117 * 8];
+            int32_t cnt[256], hist[1024], af_max[117], af_cnt[117];
+            fuji_isp_bayer_ae_cdaf_hist_mt(raw, ae_cfg, r, g1, g2, b, cnt, hist, af_cfg, af_rects, af_max, af_sum, af_cnt, af_edge, af_bands);
+            double t0 = now_ms();
+            for (int it = 0; it < 20; ++it) {
+                fuji_isp_bayer_ae_cdaf_hist_mt(raw, ae_cfg, r, g1, g2, b, cnt, NULL, af_cfg, af_rects, af_max, af_sum, af_cnt, af_edge, af_bands);
+            }
+            double ms_ae_cdaf = (now_ms() - t0) / 20.0;
+            double t1 = now_ms();
+            for (int it = 0; it < 20; ++it) {
+                fuji_isp_bayer_ae_cdaf_hist_mt(raw, ae_cfg, r, g1, g2, b, cnt, hist, af_cfg, af_rects, af_max, af_sum, af_cnt, af_edge, af_bands);
+            }
+            double ms_all = (now_ms() - t1) / 20.0;
+            printf("[BENCH Bayer AE+CDAF | %dx%d | %s] AE+CDAF=%.3f ms | AE+CDAF+4BankHist=%.3f ms\n",
+                bw, bh, fuji_isp_simd_backend_name(), ms_ae_cdaf, ms_all);
+            free(raw);
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     printf("fuji_isp_simd ABI v%d | backend=%s | level=%d | default_threads=%d\n",
            fuji_isp_simd_abi_version(),
@@ -790,6 +1021,7 @@ int main(void) {
     if (test_isp_parity() != 0) return 1;
     if (test_optics_parity() != 0) return 1;
     if (test_movie_pipeline_kernels() != 0) return 1;
+    if (test_p0_y0l2_scale_and_bayer_ae_cdaf() != 0) return 1;
     run_bench_res(1024, 576, 30);
     run_bench_res(2048, 1536, 10);
     return 0;

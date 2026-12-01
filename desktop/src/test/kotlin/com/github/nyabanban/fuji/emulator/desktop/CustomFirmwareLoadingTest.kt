@@ -2,6 +2,7 @@ package com.github.nyabanban.fuji.emulator.desktop
 
 import com.github.nyabanban.fuji.emulator.firmware.FirmwareImage
 import com.github.nyabanban.fuji.emulator.runtime.Formats
+import com.github.nyabanban.fuji.emulator.runtime.NorFlashTool
 import com.github.nyabanban.fuji.emulator.runtime.RelaxedPeripheralFallback
 import org.junit.jupiter.api.Test
 import java.nio.ByteBuffer
@@ -362,6 +363,100 @@ class CustomFirmwareLoadingTest {
                         assertContentEquals(initrdBytes, session.memory(0x1200_0000L, initrdBytes.size))
                     }
                 }.join()
+            }
+        } finally {
+            home.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun customFirmwareOverrideOverUnifiedNorCreatesNonDestructiveOverlayAndPreservesCalibration() {
+        val lib = nativeLibrary()
+        val home = Files.createTempDirectory("custom-fw-unified-nor-overlay-")
+        try {
+            stageComponents(home)
+            Formats.atomicYaml(home.resolve("compoments/system-memory/system-memory.yaml"), mapOf("profile" to "loader-low128-experimental-v1"))
+            Formats.atomicYaml(home.resolve("compoments/soc-flash/soc-flash.yaml"), mapOf("profile" to "dat-readonly-experimental-v1", "imagePort" to "flash.image"))
+            Formats.atomicYaml(
+                home.resolve("compoments/flash-image/flash-image.yaml"),
+                mapOf(
+                    "imageProfile" to "raw-nor-image-v1",
+                    "imageFile" to "nor-flash.bin",
+                    "writable" to true,
+                ),
+            )
+
+            // Seed a 64 MiB unified NOR Flash image with stock sentinel at 0x20000 and preserved BKUP word at 0x03D40000
+            val liveNor = home.resolve("flash/nor-flash.bin")
+            Files.createDirectories(liveNor.parent)
+            val baseNor = ByteArray(NorFlashTool.NOR_SIZE_BYTES.toInt()) { 0xff.toByte() }
+            words(0xdead_beefL).copyInto(baseNor, 0x20000)
+            words(0xcafe_babeL).copyInto(baseNor, 0x03d4_0000)
+            Files.write(liveNor, baseNor)
+            val liveNorShaBefore = NorFlashTool.sha256File(liveNor)
+
+            val firstInsn = 0xe59f_7014L
+            val bootCode = words(
+                firstInsn,      // 0x00: LDR R7, [PC, #0x14] (0x1337C0DE)
+                0xe59f_0014L,   // 0x04: LDR R0, [PC, #0x14] (0xF0020000)
+                0xe590_8000L,   // 0x08: LDR R8, [R0]
+                0xe59f_1010L,   // 0x0C: LDR R1, [PC, #0x10] (0xF3D40000)
+                0xe591_9000L,   // 0x10: LDR R9, [R1]
+                0xeaff_fffeL,   // 0x14: B .
+                0xe1a0_0000L,   // 0x18: NOP
+                0x1337_c0deL,   // 0x1C
+                0xf002_0000L,   // 0x20
+                0xf3d4_0000L,   // 0x24
+            )
+            Files.write(home.resolve("GXUP0004_CUSTOM.DAT"), buildPatchedType6Dat(bootCode))
+
+            val baseConfig = mapOf<String, Any>(
+                "schema" to 1,
+                "executionMode" to RelaxedPeripheralFallback.MODE,
+                "components" to "compoments",
+                "httpPort" to 0,
+                "audio" to false,
+                "firmwareMetadata" to "gfx100s-213.yaml",
+                "norFlashFile" to "flash/nor-flash.bin",
+                "firmwareFile" to "GXUP0004_CUSTOM.DAT",
+                "nativeLibrary" to lib.toAbsolutePath().toString(),
+                "instructionBudget" to 32,
+                "enabledDevices" to listOf("soc-flash", "soc-gic"),
+            )
+
+            // 1. Without allowCustomFirmware=true, unified-NOR + custom --firmware MUST still refuse unverified DAT
+            assertFailsWith<InvalidFirmwareArgumentException> {
+                EmulatorRuntime(home, baseConfig, telemetryDisabled = true).use { }
+            }
+
+            // 2. With allowCustomFirmware=true, unified-NOR + --firmware builds a non-destructive overlay,
+            //    serves custom boot.bin & QSPI seg0, preserves calibration/BKUP, and cleans up overlay on close.
+            val customConfig = baseConfig + ("allowCustomFirmware" to true)
+            validateLaunchConfiguration(customConfig)
+            var overlayPathSeen: Path? = null
+            EmulatorRuntime(home, customConfig, telemetryDisabled = true).use { rt ->
+                val status = rt.norFlashStatus()
+                assertEquals("dat-nor-overlay", status["bootPath"])
+                rt.owner.submit {
+                    val flashState = rt.host.components().single { it.descriptor.id == "flash-image" }.component.state()
+                    val backingPath = (flashState["unifiedNor"] as? Map<*, *>)?.get("path")?.toString()
+                    if (backingPath != null) overlayPathSeen = Path.of(backingPath)
+                    rt.session.initialize()
+                    while (rt.session.step()) {
+                        // Execute to budget.
+                    }
+                    val st = rt.session.state()
+                    assertNull(st["frontier"], "Unexpected frontier: $st")
+                    val regs = checkNotNull(rt.session.registerSnapshot())
+                    assertEquals(0x14L, regs["pc"], "CPU must reach halt loop")
+                    assertEquals(0x1337_c0deL, regs["r7"], "Custom boot instructions must execute")
+                    assertEquals(firstInsn, regs["r8"], "Unified NOR overlay 0xF0020000 must reflect custom DAT seg0")
+                    assertEquals(0xcafe_babeL, regs["r9"], "Unified NOR overlay 0xF3D40000 must preserve live NOR BKUP")
+                }.join()
+            }
+            assertEquals(liveNorShaBefore, NorFlashTool.sha256File(liveNor), "Persistent flash/nor-flash.bin must remain untouched")
+            overlayPathSeen?.let { overlay ->
+                assertFalse(Files.exists(overlay), "Temporary DAT NOR overlay must be deleted on close: $overlay")
             }
         } finally {
             home.toFile().deleteRecursively()

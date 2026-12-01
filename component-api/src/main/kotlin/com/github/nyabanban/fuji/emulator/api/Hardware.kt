@@ -242,6 +242,7 @@ interface SensorPort {
 interface LiveViewDmaPort {
     fun pumpLiveViewDma(tick: Long): Boolean
     fun lastPumpTick(): Long = Long.MIN_VALUE
+    fun minCommitPumpIntervalTicks(): Long = 950_000L
 }
 /** ISP interrupt injection/observation port for hardware-owned ISP lines (106, 296). */
 interface IspInterruptPort {
@@ -375,4 +376,13 @@ data class TransferCapture(val sequence: Long, val size: Int, val sha256: String
 interface TransferCapturePort {
     fun capture(): TransferCapture?
     fun read(sequence: Long, offset: Long, destination: ByteBuffer)
+}
+
+/** Simulated USB HID Boot Keyboard attached to the SPX4 xHCI root hub port (no host keyboard grab). */
+interface UsbHidKeyboardPort {
+    fun isConnected(): Boolean
+    fun setConnected(connected: Boolean)
+    fun enqueueHidKey(usageCode: Int, modifier: Int = 0)
+    fun enqueueAsciiText(text: String)
+    fun pendingReportCount(): Int
 }

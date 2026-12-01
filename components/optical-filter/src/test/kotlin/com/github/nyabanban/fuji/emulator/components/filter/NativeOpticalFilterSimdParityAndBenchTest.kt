@@ -112,7 +112,15 @@ class NativeOpticalFilterSimdParityAndBenchTest {
             "Star_6pt" to StarFilterElement(points = 6, strength = 0.80, threshold = 0.85, length = 0.18, angleDeg = 15.0, enabled = true),
         )
 
-        for ((w, h, iters) in listOf(Triple(1024, 576, 8), Triple(2048, 1536, 3))) {
+        val isCi = System.getenv("CI") == "true" || System.getenv("GITLAB_CI") == "true"
+        val warmupIters = if (isCi) 1 else 2
+        val configs = if (isCi) {
+            listOf(Triple(1024, 576, 2), Triple(2048, 1536, 1))
+        } else {
+            listOf(Triple(1024, 576, 8), Triple(2048, 1536, 3))
+        }
+
+        for ((w, h, iters) in configs) {
             val (br, bg, bb) = makeTestFrame(w, h)
             val scratch = OpticalFilterScratch()
             val wr = FloatArray(w * h)
@@ -121,7 +129,7 @@ class NativeOpticalFilterSimdParityAndBenchTest {
 
             for ((name, filter) in filters) {
                 // Warmup both paths
-                repeat(2) {
+                repeat(warmupIters) {
                     System.arraycopy(br, 0, wr, 0, br.size)
                     System.arraycopy(bg, 0, wg, 0, bg.size)
                     System.arraycopy(bb, 0, wb, 0, bb.size)

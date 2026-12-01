@@ -400,4 +400,96 @@ class DiscoveryTest {
             Files.list(root).use { assertEquals(listOf("exact.json"),it.map{file->file.fileName.toString()}.toList()) }
         } finally { root.toFile().deleteRecursively() }
     }
+    @Test fun playDspFa00PassiveRwMirrorExcludesControlWordAndSyncsMixedWidthsAndSnapshots() {
+        val dspInitial = ByteArray(0x1000).apply {
+            repeat(4) { n -> this[n] = (PLAY_DSP_FA00_READY_BIT ushr (n * 8)).toByte() }
+        }
+        val region = DiscoveryRegion(
+            id = PLAY_DSP_FA00_REGION,
+            deviceId = "test-play-dsp",
+            base = 0xfa000000L,
+            length = 0x1000,
+            strategy = DiscoveryStrategy.RETAINED,
+            widths = setOf(1, 2, 4),
+            alignment = 1,
+            littleEndian = true,
+            initial = dspInitial,
+            dspFa00StatusReady = true,
+            evidence = listOf("test"),
+        )
+        val dspCtx = object : DiscoveryContext {
+            override fun core() = 0
+            override fun pc() = 0x5af98L
+            override fun lr() = 0x11e3024L
+            override fun tick() = 1_000L
+        }
+        val bus = DiscoveryBus(
+            listOf(region),
+            emptyList(),
+            DiscoveryJournal("run-test", "1", "a".repeat(64), "b".repeat(64), "c".repeat(64), capacity = 4),
+            dspCtx,
+            relaxedContinuous = true,
+        )
+        val entry = bus.nativeMmioMirrorPorts().single { it.first == 0xfa000000L }
+        val specs = entry.second.describeMmioMirrorWindows()
+        assertEquals(16, specs.size)
+        assertEquals(63, specs[0].slots.size, "Window 0 must omit control/status trigger at +0x00")
+        assertEquals(0x04L, specs[0].slots.first().offset)
+        assertEquals(1023, specs.sumOf { it.slots.size })
+
+        java.lang.foreign.Arena.ofConfined().use { arena ->
+            val handles = ArrayList<com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle>(16)
+            for (spec in specs) {
+                val seg = arena.allocate(com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
+                val rw = arena.allocate(com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle.RW_CONTROL_BYTES, 8L)
+                val h = com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle(spec, seg, rw)
+                entry.second.attachMmioMirror(spec.portName, h)
+                handles.add(h)
+            }
+            // Simulate native passive 32-bit write to 0xFA000040 (window 0, slot 15 = (0x40/4)-1) and 0xFA000EFC (window 14, slot 63)
+            handles[0].writeSlotRaw(15, 0x1122_3344)
+            handles[0].rwControlSegment!!.set(
+                java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED,
+                com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle.RW_OFF_DIRTY_MASK,
+                1L shl 15,
+            )
+            handles[14].writeSlotRaw(63, 0xAABB_CCDDu.toInt())
+            handles[14].rwControlSegment!!.set(
+                java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED,
+                com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle.RW_OFF_DIRTY_MASK,
+                1L shl 63,
+            )
+
+            // Byte write through Java must merge coherently with the dirty native 32-bit word and update the mirror slot
+            assertEquals(0x44L, bus.access(1L, 0xfa000040L, 1, false))
+            bus.access(2L, 0xfa000041L, 1, true, 0x99L)
+            assertEquals(0x1122_9944, handles[0].readSlot(15))
+            assertEquals(0x1122_9944L, bus.access(3L, 0xfa000040L, 4, false))
+
+            // Snapshot pulls dirty 0xFA000EFC and restores back into a fresh bus's attached mirror slots
+            val snap = bus.saveSnapshot()
+            entry.second.detachMmioMirrors()
+
+            val restored = DiscoveryBus(
+                listOf(region),
+                emptyList(),
+                DiscoveryJournal("run-test", "1", "a".repeat(64), "b".repeat(64), "c".repeat(64), capacity = 4),
+                dspCtx,
+                relaxedContinuous = true,
+            )
+            val restoredEntry = restored.nativeMmioMirrorPorts().single { it.first == 0xfa000000L }
+            val restoredHandles = ArrayList<com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle>(16)
+            for (spec in restoredEntry.second.describeMmioMirrorWindows()) {
+                val seg = arena.allocate(com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
+                val rw = arena.allocate(com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle.RW_CONTROL_BYTES, 8L)
+                val h = com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle(spec, seg, rw)
+                restoredEntry.second.attachMmioMirror(spec.portName, h)
+                restoredHandles.add(h)
+            }
+            restored.restoreSnapshot(snap)
+            assertEquals(0x1122_9944, restoredHandles[0].readSlot(15))
+            assertEquals(0xAABB_CCDDu.toInt(), restoredHandles[14].readSlot(63))
+            restoredEntry.second.detachMmioMirrors()
+        }
+    }
 }

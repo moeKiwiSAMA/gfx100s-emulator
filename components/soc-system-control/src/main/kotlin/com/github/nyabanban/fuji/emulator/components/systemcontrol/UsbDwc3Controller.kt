@@ -50,6 +50,8 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
     private var phyReadCount = 0L
     private var phyWriteCount = 0L
 
+    fun isHostMode(): Boolean = ((gctl ushr 12) and 3L) == 1L
+
     private fun dstsWord(): Long {
         val runStop = (dctl and DCTL_RUN_STOP) != 0L
         val haltedBit = if (runStop) 0L else DSTS_DEVCTRLHLT

@@ -567,6 +567,110 @@ class DiscoveryBus(
             !r.faceStatusReady
     }.let { idx -> if (idx >= 0 && regionKnownFree[idx]) idx else -1 }
     private val playDspFastBytes: ByteArray? = if (playDspFastIndex >= 0) bytes[playDspFastIndex] else null
+    private val playDspMirrors = arrayOfNulls<com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle>(16)
+    private fun pullPlayDspMirrorWord(alignedOff: Int) {
+        if (alignedOff < 4 || alignedOff > 0xFFC) return
+        val dspBytes = playDspFastBytes ?: return
+        val w = alignedOff ushr 8
+        val h = playDspMirrors[w] ?: return
+        val slot = if (w == 0) (alignedOff ushr 2) - 1 else (alignedOff ushr 2) and 63
+        if (h.consumeDirtyMask(1L shl slot) != 0L) {
+            val v = h.readSlot(slot)
+            dspBytes[alignedOff] = v.toByte()
+            dspBytes[alignedOff + 1] = (v ushr 8).toByte()
+            dspBytes[alignedOff + 2] = (v ushr 16).toByte()
+            dspBytes[alignedOff + 3] = (v ushr 24).toByte()
+        }
+    }
+    private fun syncPlayDspMirrorWord(alignedOff: Int) {
+        if (alignedOff < 4 || alignedOff > 0xFFC) return
+        val dspBytes = playDspFastBytes ?: return
+        val w = alignedOff ushr 8
+        val h = playDspMirrors[w] ?: return
+        val slot = if (w == 0) (alignedOff ushr 2) - 1 else (alignedOff ushr 2) and 63
+        h.consumeDirtyMask(1L shl slot)
+        val word = (dspBytes[alignedOff].toInt() and 0xff) or
+            ((dspBytes[alignedOff + 1].toInt() and 0xff) shl 8) or
+            ((dspBytes[alignedOff + 2].toInt() and 0xff) shl 16) or
+            ((dspBytes[alignedOff + 3].toInt() and 0xff) shl 24)
+        h.writeSlot(slot, word)
+    }
+    private fun pullAllDirtyPlayDspMirrors() {
+        val dspBytes = playDspFastBytes ?: return
+        for (w in playDspMirrors.indices) {
+            val h = playDspMirrors[w] ?: continue
+            var dirty = h.consumeDirtyMask()
+            if (dirty == 0L) continue
+            val baseOff = w shl 8
+            while (dirty != 0L) {
+                val slot = java.lang.Long.numberOfTrailingZeros(dirty)
+                dirty = dirty and (dirty - 1L)
+                val off = baseOff + ((if (w == 0) slot + 1 else slot) shl 2)
+                val v = h.readSlot(slot)
+                dspBytes[off] = v.toByte()
+                dspBytes[off + 1] = (v ushr 8).toByte()
+                dspBytes[off + 2] = (v ushr 16).toByte()
+                dspBytes[off + 3] = (v ushr 24).toByte()
+            }
+        }
+    }
+    private fun syncPlayDspWindowMirror(w: Int) {
+        val dspBytes = playDspFastBytes ?: return
+        val h = playDspMirrors[w] ?: return
+        h.consumeDirtyMask()
+        val baseOff = w shl 8
+        val startWord = if (w == 0) 1 else 0
+        val count = if (w == 0) 63 else 64
+        for (local in 0 until count) {
+            val off = baseOff + ((startWord + local) shl 2)
+            val word = (dspBytes[off].toInt() and 0xff) or
+                ((dspBytes[off + 1].toInt() and 0xff) shl 8) or
+                ((dspBytes[off + 2].toInt() and 0xff) shl 16) or
+                ((dspBytes[off + 3].toInt() and 0xff) shl 24)
+            h.writeSlotRaw(local, word)
+        }
+        if (h.hasRwControl) {
+            h.setWritableMask(h.allSlotsMask)
+        }
+        h.setValidMask(h.allSlotsMask)
+    }
+    private fun syncAllPlayDspMirrors() {
+        for (w in playDspMirrors.indices) syncPlayDspWindowMirror(w)
+    }
+    private val playDspMirrorDelegate = object : com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort {
+        override fun describeMmioMirrorWindows(): List<com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec> =
+            List(16) { w ->
+                val slots = if (w == 0) {
+                    List(63) { i -> com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec(((i + 1) shl 2).toLong(), 4) }
+                } else {
+                    List(64) { i -> com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec((i shl 2).toLong(), 4) }
+                }
+                val mask = if (w == 0) (1L shl 63) - 1L else -1L
+                com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec(
+                    portName = "$PLAY_DSP_FA00_REGION.$w",
+                    windowSize = 0x100L,
+                    slots = slots,
+                    addressOffset = (w shl 8).toLong(),
+                    writableMask = mask,
+                )
+            }
+        override fun attachMmioMirror(portName: String, handle: com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle) {
+            val prefix = "$PLAY_DSP_FA00_REGION."
+            if (!portName.startsWith(prefix)) return
+            val w = portName.substring(prefix.length).toIntOrNull() ?: return
+            if (w in playDspMirrors.indices) {
+                playDspMirrors[w] = handle
+                syncPlayDspWindowMirror(w)
+            }
+        }
+        override fun detachMmioMirrors() {
+            pullAllDirtyPlayDspMirrors()
+            for (w in playDspMirrors.indices) {
+                playDspMirrors[w]?.invalidateAll()
+                playDspMirrors[w] = null
+            }
+        }
+    }
     private val face7c000FastIndex: Int = this.regions.indexOfFirst { r ->
         r.strategy == DiscoveryStrategy.IMAGE_FACE_7C000 &&
             r.base == ImageFace7c000.BASE &&
@@ -661,6 +765,9 @@ class DiscoveryBus(
             }
             if (scalerE000FastIndex >= 0 && scalerE000 != null) {
                 add(ImageScalerE000.BASE to scalerE000MirrorDelegate)
+            }
+            if (playDspFastIndex >= 0 && playDspFastBytes != null) {
+                add(0xfa000000L to playDspMirrorDelegate)
             }
         }
     }
@@ -883,6 +990,8 @@ class DiscoveryBus(
             val dspBytes = playDspFastBytes
             if (dspBytes != null && address >= 0xfa000000L && address <= 0xfa001000L - width) {
                 val off = (address - 0xfa000000L).toInt()
+                val alignedOff = off and 3.inv()
+                if (alignedOff >= 4) pullPlayDspMirrorWord(alignedOff)
                 if (width == 4 && (off and 3) == 0) {
                     if (!write) {
                         accessAttempts[playDspFastIndex]++
@@ -908,6 +1017,7 @@ class DiscoveryBus(
                             dspBytes[off + 1] = (value ushr 8).toByte()
                             dspBytes[off + 2] = (value ushr 16).toByte()
                             dspBytes[off + 3] = (value ushr 24).toByte()
+                            syncPlayDspMirrorWord(alignedOff)
                         }
                         return value
                     }
@@ -921,6 +1031,7 @@ class DiscoveryBus(
                         journal.bumpAttemptFast()
                         dspBytes[off] = value.toByte()
                         dspBytes[off + 1] = (value ushr 8).toByte()
+                        if (alignedOff >= 4) syncPlayDspMirrorWord(alignedOff)
                         return value
                     }
                 } else if (width == 1) {
@@ -932,6 +1043,7 @@ class DiscoveryBus(
                         accessAttempts[playDspFastIndex]++
                         journal.bumpAttemptFast()
                         dspBytes[off] = value.toByte()
+                        if (alignedOff >= 4) syncPlayDspMirrorWord(alignedOff)
                         return value
                     }
                 }
@@ -1333,6 +1445,7 @@ class DiscoveryBus(
                     refuse(DiscoveryJournal.READ_BEFORE_WRITE)
                 val diagnostic = r.retainedDiagnostic
                 if (diagnostic == null) {
+                    if (index == playDspFastIndex && offset >= 4) pullPlayDspMirrorWord(offset and 3.inv())
                     before=readBytes(); result=if(write)value else before
                     if (programmedReply != null && reply01Position == 8 && (r.id == RETAINED_6C204_REGION || r.id == RETAINED_6C20C_REGION)) {
                         programmedReply!!.observe(context, address, write, result, before, ::refuse)
@@ -1361,6 +1474,8 @@ class DiscoveryBus(
                             if ((value and 1L) != 0L) {
                                 playDspPendingDueTick = context.tick() + PLAY_DSP_FA00_DELAY_TICKS
                             }
+                        } else if (index == playDspFastIndex && offset >= 4) {
+                            syncPlayDspMirrorWord(offset and 3.inv())
                         }
                         if (r.id == PLAY_DSP_AA10_REGION && address == 0xfff4aa10L && width == 4 &&
                             (value and 8L) != 0L && playDspIrqActive) {
@@ -1574,6 +1689,7 @@ class DiscoveryBus(
         check(acknowledgeImageEvent == null) { "Finish the image IRQ acknowledgement before saving" }
         check(!closed) { "Discovery bus is closed" }
         check(!accessRefused) { "Refused discovery bus cannot be snapshotted as runnable state" }
+        pullAllDirtyPlayDspMirrors()
         val encoder = java.util.Base64.getEncoder()
         val savedRegions = linkedMapOf<String, Map<String, Any?>>()
         regions.forEachIndexed { i, r ->
@@ -2612,6 +2728,7 @@ class DiscoveryBus(
                 repeatWritePositions.clear()
             }
             irq106State = restoredIrq106
+            syncAllPlayDspMirrors()
         }
     }
     override fun close() { closed=true }

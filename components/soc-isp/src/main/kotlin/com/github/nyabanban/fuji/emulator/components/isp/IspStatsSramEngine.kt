@@ -44,6 +44,9 @@ internal class IspStatsSramEngine {
     private val afBands = LongArray(AF_MAX_CELLS * 8)
     private val afWinLo = LongArray(5)
     private val afWinHi = LongArray(5)
+    private val nativeAeCfg = IntArray(8)
+    private val nativeAfCfg = IntArray(4)
+    private val nativeAfRects = IntArray(AF_MAX_CELLS * 4)
 
     private val histY = IntArray(HIST_BINS)
     private val histR = IntArray(HIST_BINS)
@@ -202,67 +205,126 @@ internal class IspStatsSramEngine {
         lastCellW = if (reg5c != 0L) rawCellW else (srcW / cols)
         lastCellH = if (reg60 != 0L) rawCellH else (srcH / rows)
 
-        cellSumR.fill(0L)
-        cellSumG1.fill(0L)
-        cellSumB.fill(0L)
-        cellSumG2.fill(0L)
-        cellCount.fill(0)
+        var nativeComputed = false
+        var nativeAfMeta = 0
+        val minRawBytes = srcW.toLong() * srcH.toLong() * (if (is16Bit) 2L else 1L)
+        if (NativeIspSimdBridge.isBayerAeCdafHistAvailable && raw.size.toLong() >= minRawBytes) {
+            nativeAfMeta = prepareAfGridRects(
+                srcW = srcW,
+                srcH = srcH,
+                reg124 = reg124,
+                reg128 = reg128,
+                reg12c = reg12c,
+                reg134 = reg134,
+                reg138 = reg138,
+                reg13c = reg13c,
+                reg1fc = reg1fc,
+                crop6e0c = crop6e0c,
+                crop6e10 = crop6e10,
+                crop6e14 = crop6e14,
+                crop6e18 = crop6e18,
+                viewX = activeX0,
+                viewY = activeY0,
+                viewW = activeW,
+                viewH = activeH,
+            )
+            val afRows = (nativeAfMeta ushr 16) and 0xFF
+            val afCols = (nativeAfMeta ushr 8) and 0xFF
+            val afStep = nativeAfMeta and 0xFF
+            nativeAeCfg[0] = srcW
+            nativeAeCfg[1] = srcH
+            nativeAeCfg[2] = if (is16Bit) 1 else 0
+            nativeAeCfg[3] = activeX0
+            nativeAeCfg[4] = activeY0
+            nativeAeCfg[5] = activeW
+            nativeAeCfg[6] = activeH
+            nativeAeCfg[7] = 0
+            nativeAfCfg[0] = afRows
+            nativeAfCfg[1] = afCols
+            nativeAfCfg[2] = afStep * 2
+            nativeAfCfg[3] = obG1
+            nativeComputed = NativeIspSimdBridge.bayerAeCdafHistMt(
+                raw = raw,
+                aeCfg = nativeAeCfg,
+                outCellSumR = cellSumR,
+                outCellSumG1 = cellSumG1,
+                outCellSumG2 = cellSumG2,
+                outCellSumB = cellSumB,
+                outCellCount = cellCount,
+                outHistRggb = null,
+                afCfg = nativeAfCfg,
+                afRects = nativeAfRects,
+                outAfMaxG = afMaxG,
+                outAfSumG = afSumG,
+                outAfCntG = afCntG,
+                outAfEdge = afEdgeSum,
+                outAfBands = afBands,
+            )
+        }
 
-        val xToGx = ensureXToGxLut(activeW, cols)
+        if (!nativeComputed) {
+            cellSumR.fill(0L)
+            cellSumG1.fill(0L)
+            cellSumB.fill(0L)
+            cellSumG2.fill(0L)
+            cellCount.fill(0)
 
-        // Subsample every 2x2 Bayer quad across the active sensor viewport [activeX0..activeEndX) x [activeY0..activeEndY)
-        val stepQuad = if (activeW >= 512 && activeH >= 256) 2 else 1
-        val stepPx = stepQuad * 2
-        if (is16Bit) {
-            var y = activeY0
-            while (y + 1 < activeEndY) {
-                val gy = (((y - activeY0).toLong() * rows) / activeH).toInt().coerceIn(0, rows - 1)
-                val rowEven = y * srcW
-                val rowOdd = (y + 1) * srcW
-                val rowBase = gy * cols
-                var x = activeX0
-                while (x + 1 < activeEndX) {
-                    val idx = rowBase + xToGx[x - activeX0]
-                    val pEven = (rowEven + x) shl 1
-                    val pOdd = (rowOdd + x) shl 1
-                    // Real-silicon GFX100S AE stats grid (sel 0..3 / sel 6..9 / sel 10) accumulates 10-bit
-                    // linear Bayer codes (0..1023) so 18% middle gray (~168..184 ADU) aligns with firmware
-                    // APEX target Y_target ~= 168 at 0.0 EV while LiveView ISP renders natural mid-gray Y~120..135.
-                    val r14 = ((raw[pEven].toInt() and 0xff) or ((raw[pEven + 1].toInt() and 0xff) shl 8)) ushr 6
-                    val g114 = ((raw[pEven + 2].toInt() and 0xff) or ((raw[pEven + 3].toInt() and 0xff) shl 8)) ushr 6
-                    val g214 = ((raw[pOdd].toInt() and 0xff) or ((raw[pOdd + 1].toInt() and 0xff) shl 8)) ushr 6
-                    val b14 = ((raw[pOdd + 2].toInt() and 0xff) or ((raw[pOdd + 3].toInt() and 0xff) shl 8)) ushr 6
-                    cellSumR[idx] += r14.toLong()
-                    cellSumG1[idx] += g114.toLong()
-                    cellSumG2[idx] += g214.toLong()
-                    cellSumB[idx] += b14.toLong()
-                    cellCount[idx]++
-                    x += stepPx
+            val xToGx = ensureXToGxLut(activeW, cols)
+
+            // Subsample every 2x2 Bayer quad across the active sensor viewport [activeX0..activeEndX) x [activeY0..activeEndY)
+            val stepQuad = if (activeW >= 512 && activeH >= 256) 2 else 1
+            val stepPx = stepQuad * 2
+            if (is16Bit) {
+                var y = activeY0
+                while (y + 1 < activeEndY) {
+                    val gy = (((y - activeY0).toLong() * rows) / activeH).toInt().coerceIn(0, rows - 1)
+                    val rowEven = y * srcW
+                    val rowOdd = (y + 1) * srcW
+                    val rowBase = gy * cols
+                    var x = activeX0
+                    while (x + 1 < activeEndX) {
+                        val idx = rowBase + xToGx[x - activeX0]
+                        val pEven = (rowEven + x) shl 1
+                        val pOdd = (rowOdd + x) shl 1
+                        // Real-silicon GFX100S AE stats grid (sel 0..3 / sel 6..9 / sel 10) accumulates 10-bit
+                        // linear Bayer codes (0..1023) so 18% middle gray (~168..184 ADU) aligns with firmware
+                        // APEX target Y_target ~= 168 at 0.0 EV while LiveView ISP renders natural mid-gray Y~120..135.
+                        val r14 = ((raw[pEven].toInt() and 0xff) or ((raw[pEven + 1].toInt() and 0xff) shl 8)) ushr 6
+                        val g114 = ((raw[pEven + 2].toInt() and 0xff) or ((raw[pEven + 3].toInt() and 0xff) shl 8)) ushr 6
+                        val g214 = ((raw[pOdd].toInt() and 0xff) or ((raw[pOdd + 1].toInt() and 0xff) shl 8)) ushr 6
+                        val b14 = ((raw[pOdd + 2].toInt() and 0xff) or ((raw[pOdd + 3].toInt() and 0xff) shl 8)) ushr 6
+                        cellSumR[idx] += r14.toLong()
+                        cellSumG1[idx] += g114.toLong()
+                        cellSumG2[idx] += g214.toLong()
+                        cellSumB[idx] += b14.toLong()
+                        cellCount[idx]++
+                        x += stepPx
+                    }
+                    y += stepPx
                 }
-                y += stepPx
-            }
-        } else {
-            var y = activeY0
-            while (y + 1 < activeEndY) {
-                val gy = (((y - activeY0).toLong() * rows) / activeH).toInt().coerceIn(0, rows - 1)
-                val rowEven = y * srcW
-                val rowOdd = (y + 1) * srcW
-                val rowBase = gy * cols
-                var x = activeX0
-                while (x + 1 < activeEndX) {
-                    val idx = rowBase + xToGx[x - activeX0]
-                    val r14 = (raw[rowEven + x].toInt() and 0xff) shl 2
-                    val g114 = (raw[rowEven + x + 1].toInt() and 0xff) shl 2
-                    val g214 = (raw[rowOdd + x].toInt() and 0xff) shl 2
-                    val b14 = (raw[rowOdd + x + 1].toInt() and 0xff) shl 2
-                    cellSumR[idx] += r14.toLong()
-                    cellSumG1[idx] += g114.toLong()
-                    cellSumG2[idx] += g214.toLong()
-                    cellSumB[idx] += b14.toLong()
-                    cellCount[idx]++
-                    x += stepPx
+            } else {
+                var y = activeY0
+                while (y + 1 < activeEndY) {
+                    val gy = (((y - activeY0).toLong() * rows) / activeH).toInt().coerceIn(0, rows - 1)
+                    val rowEven = y * srcW
+                    val rowOdd = (y + 1) * srcW
+                    val rowBase = gy * cols
+                    var x = activeX0
+                    while (x + 1 < activeEndX) {
+                        val idx = rowBase + xToGx[x - activeX0]
+                        val r14 = (raw[rowEven + x].toInt() and 0xff) shl 2
+                        val g114 = (raw[rowEven + x + 1].toInt() and 0xff) shl 2
+                        val g214 = (raw[rowOdd + x].toInt() and 0xff) shl 2
+                        val b14 = (raw[rowOdd + x + 1].toInt() and 0xff) shl 2
+                        cellSumR[idx] += r14.toLong()
+                        cellSumG1[idx] += g114.toLong()
+                        cellSumG2[idx] += g214.toLong()
+                        cellSumB[idx] += b14.toLong()
+                        cellCount[idx]++
+                        x += stepPx
+                    }
+                    y += stepPx
                 }
-                y += stepPx
             }
         }
 
@@ -351,28 +413,35 @@ internal class IspStatsSramEngine {
         // CDAF multi-band focus contrast stats (sel 4..5, sel 14..15, sel 32; DAT S5 0x024C1F40..0x024C2488,
         // S4 0x011BA830..0x011BA8EC 0xFFF70124/128/12C hardware AF grid ROI, S4 0x011E39C8/0x011E3AD4
         // 0xFFF6E00C/10 & 0xFFF6E014/18 CCDIF active crop, S4 0x011B8680 0xFFF701FC stats input frame size).
-        updateCdafFromBayer(
-            raw = raw,
-            srcW = srcW,
-            srcH = srcH,
-            is16Bit = is16Bit,
-            obG = obG1,
-            reg124 = reg124,
-            reg128 = reg128,
-            reg12c = reg12c,
-            reg134 = reg134,
-            reg138 = reg138,
-            reg13c = reg13c,
-            reg1fc = reg1fc,
-            crop6e0c = crop6e0c,
-            crop6e10 = crop6e10,
-            crop6e14 = crop6e14,
-            crop6e18 = crop6e18,
-            viewX = activeX0,
-            viewY = activeY0,
-            viewW = activeW,
-            viewH = activeH,
-        )
+        if (nativeComputed) {
+            val afRows = (nativeAfMeta ushr 16) and 0xFF
+            val afCols = (nativeAfMeta ushr 8) and 0xFF
+            val afStep = nativeAfMeta and 0xFF
+            commitCdafSram(afRows = afRows, afCols = afCols, step = afStep, obG = obG1, compactStride = true)
+        } else {
+            updateCdafFromBayer(
+                raw = raw,
+                srcW = srcW,
+                srcH = srcH,
+                is16Bit = is16Bit,
+                obG = obG1,
+                reg124 = reg124,
+                reg128 = reg128,
+                reg12c = reg12c,
+                reg134 = reg134,
+                reg138 = reg138,
+                reg13c = reg13c,
+                reg1fc = reg1fc,
+                crop6e0c = crop6e0c,
+                crop6e10 = crop6e10,
+                crop6e14 = crop6e14,
+                crop6e18 = crop6e18,
+                viewX = activeX0,
+                viewY = activeY0,
+                viewW = activeW,
+                viewH = activeH,
+            )
+        }
 
         lastMeanAeCode = if (totalCells > 0) (totalMeanAccum / totalCells).toInt() else 0
         aeFramesUpdated++
@@ -396,6 +465,198 @@ internal class IspStatsSramEngine {
 
     private fun sample14Signal(raw: ByteArray, idx: Int, is16Bit: Boolean): Int =
         if (is16Bit) (readU16(raw, idx) ushr 2) else ((raw[idx].toInt() and 0xff) shl 6)
+
+    /**
+     * Decodes SPX4 AF ROI grid registers into packed `(afRows << 16) | (afCols << 8) | step`
+     * and populates [nativeAfRects] with `[py0, py1, px0, px1]` for each cell `r * afCols + c`.
+     */
+    private fun prepareAfGridRects(
+        srcW: Int,
+        srcH: Int,
+        reg124: Long,
+        reg128: Long,
+        reg12c: Long,
+        reg134: Long,
+        reg138: Long,
+        reg13c: Long,
+        reg1fc: Long,
+        crop6e0c: Long,
+        crop6e10: Long,
+        crop6e14: Long,
+        crop6e18: Long,
+        viewX: Int,
+        viewY: Int,
+        viewW: Int,
+        viewH: Int,
+    ): Int {
+        val usePrimaryAf = (reg124 != 0L && reg128 != 0L)
+        val useSecondaryAf = !usePrimaryAf && (reg134 != 0L && reg138 != 0L)
+        val afCols: Int
+        val afRows: Int
+        val afX0: Int
+        val afY0: Int
+        val afCellW: Int
+        val afCellH: Int
+        val afGapX: Int
+        val afGapY: Int
+        if (usePrimaryAf) {
+            afX0 = ((reg124 ushr 16) and 0xFFFL).toInt()
+            afCols = (((reg124 ushr 12) and 0xFL).toInt() + 1).coerceIn(1, AF_MAX_COLS)
+            afCellW = ((reg124 and 0x1FFL).toInt() + 1).coerceAtLeast(2)
+            afY0 = ((reg128 ushr 16) and 0xFFFL).toInt()
+            afRows = (((reg128 ushr 12) and 0xFL).toInt() + 1).coerceIn(1, AF_MAX_ROWS)
+            afCellH = ((reg128 and 0x1FFL).toInt() + 1).coerceAtLeast(2)
+            afGapX = ((reg12c ushr 16) and 0x1FFL).toInt()
+            afGapY = (reg12c and 0x1FFL).toInt()
+        } else if (useSecondaryAf) {
+            afX0 = ((reg134 ushr 16) and 0xFFFL).toInt()
+            afCols = (((reg134 ushr 8) and 0xFL).toInt() + 1).coerceIn(1, AF_MAX_COLS)
+            afCellW = ((reg134 and 0xFFL).toInt() + 1).coerceAtLeast(2)
+            afY0 = ((reg138 ushr 16) and 0xFFFL).toInt()
+            afRows = (((reg138 ushr 8) and 0xFL).toInt() + 1).coerceIn(1, AF_MAX_ROWS)
+            afCellH = ((reg138 and 0xFFL).toInt() + 1).coerceAtLeast(2)
+            afGapX = ((reg13c ushr 16) and 0xFFL).toInt()
+            afGapY = (reg13c and 0xFFL).toInt()
+        } else {
+            afX0 = 0
+            afY0 = 0
+            afCols = AF_MAX_COLS
+            afRows = AF_MAX_ROWS
+            afCellW = (srcW / afCols).coerceAtLeast(2)
+            afCellH = (srcH / afRows).coerceAtLeast(2)
+            afGapX = 0
+            afGapY = 0
+        }
+
+        val afEndX = afX0 + afCols * afCellW + (afCols - 1) * afGapX
+        val afEndY = afY0 + afRows * afCellH + (afRows - 1) * afGapY
+
+        val c1W = (crop6e14 and 0x1FFFL).toInt()
+        val c1H = (crop6e18 and 0x7FFFL).toInt()
+        val c0W = (crop6e0c and 0x7FFFL).toInt()
+        val c0H = (crop6e10 and 0x7FFFL).toInt()
+        val r1fcW = if (reg1fc != 0L) ((reg1fc and 0x3FFFL).toInt() + 1) else 0
+        val r1fcH = if (reg1fc != 0L) (((reg1fc ushr 16) and 0x3FFFL).toInt() + 1) else 0
+        val g134Cols = if (reg134 != 0L) (((reg134 ushr 8) and 0xFL).toInt() + 1) else 0
+        val g138Rows = if (reg138 != 0L) (((reg138 ushr 8) and 0xFL).toInt() + 1) else 0
+        val g134OriginX = ((reg134 ushr 16) and 0xFFFL).toInt()
+        val g138OriginY = ((reg138 ushr 16) and 0xFFFL).toInt()
+        val g134W = if (g134Cols == 16) g134Cols * ((reg134 and 0xFFL).toInt() + 1) + 15 * (((reg13c ushr 16) and 0xFFL).toInt()) else 0
+        val g138H = if (g138Rows == 16) g138Rows * ((reg138 and 0xFFL).toInt() + 1) + 15 * ((reg13c and 0xFFL).toInt()) else 0
+
+        val hwOriginX: Int
+        val hwOriginY: Int
+        val hwFullW: Int
+        val hwFullH: Int
+        when {
+            r1fcW >= afEndX && r1fcH >= afEndY && r1fcW >= 2 && r1fcH >= 2 -> {
+                hwOriginX = 0; hwOriginY = 0; hwFullW = r1fcW; hwFullH = r1fcH
+            }
+            c1W >= afEndX && c1H >= afEndY && c1W >= 2 && c1H >= 2 -> {
+                hwOriginX = 0; hwOriginY = 0; hwFullW = c1W; hwFullH = c1H
+            }
+            c0W >= afEndX && c0H >= afEndY && c0W >= 2 && c0H >= 2 -> {
+                hwOriginX = 0; hwOriginY = 0; hwFullW = c0W; hwFullH = c0H
+            }
+            g134W >= 2 && g138H >= 2 && (g134OriginX + g134W) >= afEndX && (g138OriginY + g138H) >= afEndY -> {
+                hwOriginX = g134OriginX; hwOriginY = g138OriginY; hwFullW = g134W; hwFullH = g138H
+            }
+            else -> {
+                hwOriginX = 0; hwOriginY = 0
+                hwFullW = maxOf(srcW, afEndX).coerceAtLeast(2)
+                hwFullH = maxOf(srcH, afEndY).coerceAtLeast(2)
+            }
+        }
+
+        val scaleW = hwFullW.coerceAtLeast(2).toDouble()
+        val scaleH = hwFullH.coerceAtLeast(2).toDouble()
+        if (usePrimaryAf && afCols in 1..3 && afRows in 1..3) {
+            val ny0 = ((afY0 - hwOriginY).toDouble() / scaleH).coerceIn(0.0, 1.0)
+            val ny1 = ((afEndY - hwOriginY).toDouble() / scaleH).coerceIn(ny0, 1.0)
+            if (ny1 - ny0 >= 0.04) {
+                activeAfBoxNormY0 = ny0
+                activeAfBoxNormY1 = ny1
+                hasActiveAfBoxNormY = true
+            }
+        }
+        val strideX = (afCellW + afGapX).coerceAtLeast(2)
+        val strideY = (afCellH + afGapY).coerceAtLeast(2)
+        val step = if ((afCols * afRows) <= 9 || srcW < 512 || srcH < 256) 1 else 2
+
+        val viewEndX = (viewX + viewW).coerceIn(2, srcW)
+        val viewEndY = (viewY + viewH).coerceIn(2, srcH)
+        var outOff = 0
+        for (r in 0 until afRows) {
+            val hy0 = (afY0 - hwOriginY) + r * strideY
+            val hy1 = hy0 + afCellH
+            val py0 = (viewY + ((hy0.toDouble() / scaleH) * viewH).toInt()).coerceIn(viewY, (viewEndY - 2).coerceAtLeast(viewY)) and 1.inv()
+            val py1 = (viewY + ((hy1.toDouble() / scaleH) * viewH).toInt()).coerceIn(py0 + 2, viewEndY)
+            for (c in 0 until afCols) {
+                val hx0 = (afX0 - hwOriginX) + c * strideX
+                val hx1 = hx0 + afCellW
+                val px0 = ((viewX + ((hx0.toDouble() / scaleW) * viewW).toInt()).coerceIn(viewX, (viewEndX - 2).coerceAtLeast(viewX)) and 1.inv()) + 1
+                val px1 = (viewX + ((hx1.toDouble() / scaleW) * viewW).toInt()).coerceIn(px0 + 1, viewEndX)
+                nativeAfRects[outOff++] = py0
+                nativeAfRects[outOff++] = py1
+                nativeAfRects[outOff++] = px0
+                nativeAfRects[outOff++] = px1
+            }
+        }
+        return (afRows shl 16) or (afCols shl 8) or step
+    }
+
+    private fun commitCdafSram(afRows: Int, afCols: Int, step: Int, obG: Int, compactStride: Boolean) {
+        val winLo = afWinLo.also { it.fill(0L) }
+        val winHi = afWinHi.also { it.fill(0L) }
+        val sampleWeight = (step.toLong() * step.toLong()).coerceAtLeast(1L)
+
+        for (r in 0 until AF_MAX_ROWS) {
+            for (c in 0 until AF_MAX_COLS) {
+                val activeCell = (r < afRows && c < afCols)
+                val afIdx = if (compactStride) r * afCols + c else r * AF_MAX_COLS + c
+                val cnt = if (activeCell) afCntG[afIdx].coerceAtLeast(1) else 1
+                val avgG = if (activeCell && afCntG[afIdx] > 0) (afSumG[afIdx] / cnt).toInt() else obG
+                val maxG = if (activeCell) afMaxG[afIdx].coerceIn(0, 0xFFFF) else obG
+                val packed14 = ((maxG and 0xFFFF).toLong() shl 16) or (avgG and 0xFFFF).toLong()
+                putU32(SEL14_OFF + r * 64 + c * 4, packed14)
+
+                val scaledEdge = if (activeCell) (afEdgeSum[afIdx] * sampleWeight).coerceIn(0L, 0x7FFF_FFFFL) else 0L
+                putU32(SEL15_OFF + r * 64 + c * 4, scaledEdge)
+
+                val bandBase = afIdx shl 3
+                val cellOff32 = SEL32_OFF + r * 512 + c * 32
+                var cellLo = 0L
+                var cellHi = 0L
+                for (b in 0..7) {
+                    val scaled = if (activeCell) (afBands[bandBase + b] * sampleWeight).coerceIn(0L, 0x7FFF_FFFFL) else 0L
+                    putU32(cellOff32 + b * 4, scaled)
+                    // sel 4 (winLo): 1st-derivative squared Tenengrad BPF (b0, b1, b4, b5)
+                    // sel 5 (winHi): 2nd-derivative squared Laplacian HPF (b2, b3, b6, b7)
+                    if (b == 0 || b == 1 || b == 4 || b == 5) cellLo += scaled else cellHi += scaled
+                }
+
+                if (activeCell) {
+                    winLo[0] += cellLo
+                    winHi[0] += cellHi
+                    val qIdx = 1 + (if (afRows > 1 && r >= afRows / 2) 2 else 0) + (if (afCols > 1 && c >= afCols / 2) 1 else 0)
+                    winLo[qIdx] += cellLo
+                    winHi[qIdx] += cellHi
+                }
+            }
+        }
+
+        // For 1x1 Single-Point AF, mirror active ROI contrast across all 5 summary windows so every selector index sees it
+        if (afCols == 1 && afRows == 1) {
+            for (w in 1 until 5) {
+                winLo[w] = winLo[0]
+                winHi[w] = winHi[0]
+            }
+        }
+        for (w in 0 until 5) {
+            putU64(SEL4_OFF + w * 8, winLo[w])
+            putU64(SEL5_OFF + w * 8, winHi[w])
+        }
+    }
 
     private fun updateCdafFromBayer(
         raw: ByteArray,

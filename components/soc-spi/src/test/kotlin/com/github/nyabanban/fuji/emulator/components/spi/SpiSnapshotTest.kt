@@ -1123,4 +1123,79 @@ class SpiSnapshotTest {
         assertEquals(listOf(166 to true, 166 to false), gic.transitions.filter { it.first == 166 })
         bank.close()
     }
+
+    @Test fun continuousModeCoalescesNonDmaShiftsCompletesDmaSyncAndGridAlignsIdlePolls() {
+        val ports = mapOf(
+            "profile" to "spi-additional-ports-experimental-v1",
+            "controllers" to listOf(
+                mapOf("index" to 0, "peerPort" to "mount.spi", "requestEnable3Limit" to 16384),
+                mapOf("index" to 2, "peerPort" to "soc-spi.biscom", "requestEnable3Limit" to 16384),
+            ),
+        )
+        val context = TestContext(ports)
+        val spi1Replies = ArrayDeque(listOf(0xA5, 0x5A))
+        context.ports.register("power-peer", "power.spi", SpiPeer::class.java, object : SpiPeer {
+            override fun exchange(bits: Int, tx: Int, tick: Long): Int = spi1Replies.removeFirst()
+        })
+        context.ports.register("mount", "mount.spi", SpiPeer::class.java, object : SpiPeer {
+            override fun exchange(bits: Int, tx: Int, tick: Long): Int = tx xor 0xFF
+        })
+        val gic = object : EnabledEdgeInterruptSink {
+            override fun lineEnabled(irq: Int): Boolean = false
+            override fun edgeState(irq: Int): EdgeInterruptState = EdgeInterruptState(true, false, false)
+            override fun setLine(irq: Int, high: Boolean) = Unit
+        }
+        context.ports.register("soc-gic", "soc-gic.lines", InterruptSink::class.java, gic)
+        val bank = SpiFactory().create(
+            context,
+            mapOf(
+                "profile" to "spi-fifo-peer-experimental-v2",
+                "peerPort" to "power.spi",
+                "portsFile" to "extra-ports.yaml",
+                "continuousFixedMiso" to true,
+            ),
+        ) as StatefulComponent
+        val spi1 = checkNotNull(context.registeredPorts["soc-spi.spi1"] as? TickAwareMmioDevice)
+        val spi0 = checkNotNull(context.registeredPorts["soc-spi.spi0"] as? TickAwareMmioDevice)
+        val spi2 = checkNotNull(context.registeredPorts["soc-spi.spi2"] as? TickAwareMmioDevice)
+        val spi0Dma = checkNotNull(context.registeredPorts["soc-spi.spi0.dma"] as? SpiDmaFifo)
+
+        // 1. Primary SPI1 (non-DMA) in continuous mode defers wakeups to >=500k ticks while still completing lazily on read()
+        spi1.write(0L, 4, 0x0007L) // 8-bit, factor=1
+        spi1.write(0x10L, 4, 2L)   // divider=2 -> 16 ticks
+        spi1.write(4L, 4, 0x0aL)
+        context.currentTick = 1_000L
+        spi1.write(8L, 4, 0x11L)
+        assertEquals(501_000L, spi1.nextInterestedTick())
+        assertEquals(501_000L, spi1.nextDeadline())
+        // Lazy drain on guest status/RX read completes at exact shift.at (1_016L)
+        context.currentTick = 1_016L
+        assertEquals(0x07L, spi1.read(0x0cL, 4)) // tx empty + tx<8 + rx non-empty, not busy
+        assertEquals(0xA5L, spi1.read(8L, 4))
+        assertEquals(Long.MAX_VALUE, spi1.nextInterestedTick())
+
+        // 2. SPI0 DMA burst completes synchronously into RX FIFO in continuous mode (zero intermediate slice caps)
+        spi0.write(0x24L, 4, 3L)
+        spi0.write(0L, 4, 0x0007L)
+        spi0.write(0x10L, 4, 36L)
+        spi0.write(4L, 4, 0x0aL)
+        context.currentTick = 2_000L
+        spi0Dma.write(ByteBuffer.wrap(byteArrayOf(0x10, 0x20, 0x30, 0x40)))
+        assertEquals(4, spi0Dma.readableBytes())
+        assertEquals(null, spi0.nextDeadline())
+        val rxOut = ByteBuffer.allocate(4)
+        spi0Dma.read(rxOut)
+        kotlin.test.assertContentEquals(byteArrayOf(0xEF.toByte(), 0xDF.toByte(), 0xCF.toByte(), 0xBF.toByte()), rxOut.array())
+
+        // 3. SPI0 and SPI2 idle polls phase-align on the same 250k-tick grid once fast polls expire
+        context.currentTick = 100_000L
+        repeat(8) {
+            spi0.beforeInstruction(context.currentTick)
+            spi2.beforeInstruction(context.currentTick)
+            context.currentTick = minOf(spi0.nextInterestedTick(), spi2.nextInterestedTick())
+        }
+        assertEquals(spi0.nextInterestedTick(), spi2.nextInterestedTick())
+        assertEquals(0L, spi0.nextInterestedTick() % 250_000L)
+        bank.close()
+    }
 }

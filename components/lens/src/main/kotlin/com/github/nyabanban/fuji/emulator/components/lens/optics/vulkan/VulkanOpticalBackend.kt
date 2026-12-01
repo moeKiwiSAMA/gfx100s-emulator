@@ -56,6 +56,12 @@ class VulkanOpticalBackend(
     private var cpuFilterScratchR: FloatArray = FloatArray(0)
     private var cpuFilterScratchG: FloatArray = FloatArray(0)
     private var cpuFilterScratchB: FloatArray = FloatArray(0)
+    private var cpuFilterAuxR: FloatArray = FloatArray(0)
+    private var cpuFilterAuxG: FloatArray = FloatArray(0)
+    private var cpuFilterAuxB: FloatArray = FloatArray(0)
+    private var cpuFilterTmpR: FloatArray = FloatArray(0)
+    private var cpuFilterTmpG: FloatArray = FloatArray(0)
+    private var cpuFilterTmpB: FloatArray = FloatArray(0)
     private var uploadedSceneKey: Long = 0L
     private var uploadedScenePixels: Int = -1
     private var uploadedSceneRed: FloatArray? = null
@@ -1076,6 +1082,53 @@ class VulkanOpticalBackend(
         return out
     }
 
+    private fun ensureCpuFilterAux(n: Int) {
+        if (cpuFilterAuxR.size < n) {
+            cpuFilterAuxR = FloatArray(n)
+            cpuFilterAuxG = FloatArray(n)
+            cpuFilterAuxB = FloatArray(n)
+            cpuFilterTmpR = FloatArray(n)
+            cpuFilterTmpG = FloatArray(n)
+            cpuFilterTmpB = FloatArray(n)
+        }
+    }
+
+    private fun boxBlurPlaneH(src: FloatArray, dst: FloatArray, w: Int, h: Int, radius: Int) {
+        val invWin = 1.0f / (2 * radius + 1).toFloat()
+        val maxX = w - 1
+        for (y in 0 until h) {
+            val row = y * w
+            var sum = src[row] * (radius + 1)
+            for (k in 1..radius) sum += src[row + kotlin.math.min(k, maxX)]
+            for (x in 0 until w) {
+                dst[row + x] = sum * invWin
+                sum += src[row + kotlin.math.min(x + radius + 1, maxX)] - src[row + kotlin.math.max(x - radius, 0)]
+            }
+        }
+    }
+
+    private fun boxBlurPlaneV(src: FloatArray, dst: FloatArray, w: Int, h: Int, radius: Int) {
+        val invWin = 1.0f / (2 * radius + 1).toFloat()
+        val maxY = h - 1
+        val colSum = FloatArray(w)
+        val initW = (radius + 1).toFloat()
+        for (x in 0 until w) colSum[x] = src[x] * initW
+        for (k in 1..radius) {
+            val row = kotlin.math.min(k, maxY) * w
+            for (x in 0 until w) colSum[x] += src[row + x]
+        }
+        for (y in 0 until h) {
+            val dstRow = y * w
+            val addRow = kotlin.math.min(y + radius + 1, maxY) * w
+            val remRow = kotlin.math.max(y - radius, 0) * w
+            for (x in 0 until w) {
+                val s = colSum[x]
+                dst[dstRow + x] = s * invWin
+                colSum[x] = s + src[addRow + x] - src[remRow + x]
+            }
+        }
+    }
+
     private fun applyCpuFilterStackFallbackIntoScratch(
         source: LinearRgbImage,
         cfg: OpticalFilterStackConfig,
@@ -1114,6 +1167,160 @@ class VulkanOpticalBackend(
                 outR[idx] = (source.red[idx] * mul).toFloat()
                 outG[idx] = (source.green[idx] * mul).toFloat()
                 outB[idx] = (source.blue[idx] * mul).toFloat()
+            }
+        }
+
+        // Complete CPU parity fallback for Black Mist halation, Star diffraction, and UV glass defects
+        // when Vulkan demotes mid-flight after CmosFactory delegated spatial filtering to GPU.
+        if ((flags and OpticalFilterStackConfig.FLAG_BLACK_MIST) != 0 && cfg.blackMistStrength > 1e-4 && w >= 4 && h >= 4) {
+            ensureCpuFilterAux(n)
+            val hiR = cpuFilterAuxR; val hiG = cpuFilterAuxG; val hiB = cpuFilterAuxB
+            val tmpR = cpuFilterTmpR; val tmpG = cpuFilterTmpG; val tmpB = cpuFilterTmpB
+            val thr = cfg.blackMistThreshold.toFloat()
+            val knee = 0.25f
+            for (i in 0 until n) {
+                val r = outR[i]; val g = outG[i]; val b = outB[i]
+                val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val ex = (lum - thr).coerceAtLeast(0f)
+                val sw = if (ex > 0f) ex / (ex + knee) else 0f
+                hiR[i] = r * sw; hiG[i] = g * sw; hiB[i] = b * sw
+            }
+            val radius = cfg.blackMistRadiusPx.toInt().coerceIn(2, 24)
+            repeat(2) {
+                boxBlurPlaneH(hiR, tmpR, w, h, radius); boxBlurPlaneV(tmpR, hiR, w, h, radius)
+                boxBlurPlaneH(hiG, tmpG, w, h, radius); boxBlurPlaneV(tmpG, hiG, w, h, radius)
+                boxBlurPlaneH(hiB, tmpB, w, h, radius); boxBlurPlaneV(tmpB, hiB, w, h, radius)
+            }
+            val gain = (cfg.blackMistStrength * 0.65).toFloat()
+            val lift = (cfg.blackMistStrength * 0.008).toFloat()
+            for (i in 0 until n) {
+                outR[i] += hiR[i] * gain + lift
+                outG[i] += hiG[i] * gain + lift
+                outB[i] += hiB[i] * gain + lift
+            }
+        }
+
+        if ((flags and OpticalFilterStackConfig.FLAG_STAR_CROSS) != 0 && cfg.starStrength > 1e-4 && w >= 4 && h >= 4) {
+            ensureCpuFilterAux(n)
+            val accR = cpuFilterAuxR; val accG = cpuFilterAuxG; val accB = cpuFilterAuxB
+            accR.fill(0f, 0, n); accG.fill(0f, 0, n); accB.fill(0f, 0, n)
+            val rayCount = (cfg.starPoints.coerceIn(4, 8) / 2).coerceAtLeast(2)
+            val maxLen = cfg.starRadiusPx.toInt().coerceIn(4, 64)
+            val baseAngle = Math.toRadians(cfg.starAngleDeg)
+            val stepAngle = Math.PI / rayCount.toDouble()
+            val cosR = DoubleArray(rayCount) { k -> cos(baseAngle + k * stepAngle) }
+            val sinR = DoubleArray(rayCount) { k -> sin(baseAngle + k * stepAngle) }
+            val decay = FloatArray(maxLen + 1) { s ->
+                val t = s.toDouble() / maxLen.toDouble()
+                ((1.0 - t) * kotlin.math.exp(-2.6 * t)).toFloat()
+            }
+            val thr = cfg.starThreshold.toFloat()
+            val gain = (cfg.starStrength * 0.28 / rayCount.toDouble()).toFloat()
+            var hot = 0
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    val idx = row + x
+                    val r = outR[idx]; val g = outG[idx]; val b = outB[idx]
+                    val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                    if (lum <= thr) continue
+                    if (hot > 400 && ((x xor y) and 1) != 0) continue
+                    if (hot >= 2400) break
+                    val ex = (lum - thr) / kotlin.math.max(lum, 1e-4f)
+                    val sr = r * ex * gain; val sg = g * ex * gain; val sb = b * ex * gain
+                    hot++
+                    for (k in 0 until rayCount) {
+                        val dx = cosR[k]; val dy = sinR[k]
+                        for (s in 1..maxLen) {
+                            val wt = decay[s]
+                            val wr = sr * wt; val wg = sg * wt; val wb = sb * wt
+                            val x1 = kotlin.math.round(x + dx * s).toInt()
+                            val y1 = kotlin.math.round(y + dy * s).toInt()
+                            if (x1 in 0 until w && y1 in 0 until h) {
+                                val d1 = y1 * w + x1
+                                accR[d1] += wr; accG[d1] += wg; accB[d1] += wb
+                            }
+                            val x2 = kotlin.math.round(x - dx * s).toInt()
+                            val y2 = kotlin.math.round(y - dy * s).toInt()
+                            if (x2 in 0 until w && y2 in 0 until h) {
+                                val d2 = y2 * w + x2
+                                accR[d2] += wr; accG[d2] += wg; accB[d2] += wb
+                            }
+                        }
+                    }
+                }
+                if (hot >= 2400) break
+            }
+            if (hot > 0) {
+                for (i in 0 until n) {
+                    outR[i] += accR[i]; outG[i] += accG[i]; outB[i] += accB[i]
+                }
+            }
+        }
+
+        if ((flags and OpticalFilterStackConfig.FLAG_UV) != 0 && w >= 4 && h >= 4) {
+            if (cfg.uvSoftness > 1e-4) {
+                ensureCpuFilterAux(n)
+                val blurR = if (cfg.uvSoftness >= 0.25) 2 else 1
+                boxBlurPlaneH(outR, cpuFilterTmpR, w, h, blurR); boxBlurPlaneV(cpuFilterTmpR, cpuFilterAuxR, w, h, blurR)
+                boxBlurPlaneH(outG, cpuFilterTmpG, w, h, blurR); boxBlurPlaneV(cpuFilterTmpG, cpuFilterAuxG, w, h, blurR)
+                boxBlurPlaneH(outB, cpuFilterTmpB, w, h, blurR); boxBlurPlaneV(cpuFilterTmpB, cpuFilterAuxB, w, h, blurR)
+                val s = cfg.uvSoftness.toFloat(); val invS = 1f - s
+                for (i in 0 until n) {
+                    outR[i] = outR[i] * invS + cpuFilterAuxR[i] * s
+                    outG[i] = outG[i] * invS + cpuFilterAuxG[i] * s
+                    outB[i] = outB[i] * invS + cpuFilterAuxB[i] * s
+                }
+            }
+            if (cfg.uvGhostIntensity > 1e-4) {
+                ensureCpuFilterAux(n)
+                val gR = cpuFilterAuxR; val gG = cpuFilterAuxG; val gB = cpuFilterAuxB
+                var anySpec = false
+                for (y in 0 until h) {
+                    val srcRow = y * w; val dstRow = (h - 1 - y) * w
+                    for (x in 0 until w) {
+                        val si = srcRow + x; val di = dstRow + (w - 1 - x)
+                        val r = outR[si]; val g = outG[si]; val b = outB[si]
+                        val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                        if (lum > 0.45f) {
+                            val ex = (lum - 0.45f) / kotlin.math.max(lum, 1e-4f)
+                            gR[di] = r * ex; gG[di] = g * ex; gB[di] = b * ex
+                            anySpec = true
+                        } else {
+                            gR[di] = 0f; gG[di] = 0f; gB[di] = 0f
+                        }
+                    }
+                }
+                if (anySpec) {
+                    val gr = cfg.uvGhostRadiusPx.toInt().coerceIn(2, 16)
+                    boxBlurPlaneH(gR, cpuFilterTmpR, w, h, gr); boxBlurPlaneV(cpuFilterTmpR, gR, w, h, gr)
+                    boxBlurPlaneH(gG, cpuFilterTmpG, w, h, gr); boxBlurPlaneV(cpuFilterTmpG, gG, w, h, gr)
+                    boxBlurPlaneH(gB, cpuFilterTmpB, w, h, gr); boxBlurPlaneV(cpuFilterTmpB, gB, w, h, gr)
+                    val gGain = (cfg.uvGhostIntensity * 2.4).toFloat()
+                    for (i in 0 until n) {
+                        outR[i] += gR[i] * (gGain * 0.90f)
+                        outG[i] += gG[i] * (gGain * 1.24f)
+                        outB[i] += gB[i] * (gGain * 1.06f)
+                    }
+                }
+            }
+            val hasTint = kotlin.math.abs(cfg.uvTintR - 1.0) > 1e-4 || kotlin.math.abs(cfg.uvTintG - 1.0) > 1e-4 || kotlin.math.abs(cfg.uvTintB - 1.0) > 1e-4
+            if (cfg.uvVeilingGlare > 1e-4 || hasTint) {
+                var sR = 0.0; var sG = 0.0; var sB = 0.0
+                if (cfg.uvVeilingGlare > 1e-4) {
+                    for (i in 0 until n) { sR += outR[i]; sG += outG[i]; sB += outB[i] }
+                }
+                val invN = 1.0 / n.toDouble()
+                val keep = (1.0f - 0.28f * cfg.uvVeilingGlare.toFloat()).coerceAtLeast(0.55f)
+                val vR = (sR * invN * cfg.uvVeilingGlare * 0.50).toFloat()
+                val vG = (sG * invN * cfg.uvVeilingGlare * 0.50).toFloat()
+                val vB = (sB * invN * cfg.uvVeilingGlare * 0.50).toFloat()
+                val tR = cfg.uvTintR.toFloat(); val tG = cfg.uvTintG.toFloat(); val tB = cfg.uvTintB.toFloat()
+                for (i in 0 until n) {
+                    outR[i] = (outR[i] * keep + vR) * tR
+                    outG[i] = (outG[i] * keep + vG) * tG
+                    outB[i] = (outB[i] * keep + vB) * tB
+                }
             }
         }
         return LinearRgbImage(w, h, outR, outG, outB)

@@ -163,10 +163,12 @@ object NorFlashTool {
      * filling `[seg0Length, 0x02FE0000)` with `0xFF`, and preserving `[0x02FE0000, 0x04000000)`
      * calibration/settings when `preserveCalibration` is true and `norPath` already exists.
      */
+    @JvmOverloads
     fun flashDatIntoNor(
         datPath: Path,
         norPath: Path,
         preserveCalibration: Boolean = true,
+        calibrationSourceNor: Path = norPath,
     ): FlashResult {
         require(Files.isRegularFile(datPath)) { "Firmware DAT file not found: $datPath" }
         val datBytes = Files.readAllBytes(datPath)
@@ -192,19 +194,19 @@ object NorFlashTool {
         }
 
         val norBytes = ByteArray(NOR_SIZE_BYTES.toInt()) { 0xFF.toByte() }
-        val keptCalibration = preserveCalibration && Files.isRegularFile(norPath, NOFOLLOW_LINKS)
+        val keptCalibration = preserveCalibration && Files.isRegularFile(calibrationSourceNor, NOFOLLOW_LINKS)
         if (keptCalibration) {
-            require(Files.size(norPath) == NOR_SIZE_BYTES) {
-                "Existing NOR flash size mismatch (${Files.size(norPath)} != $NOR_SIZE_BYTES): $norPath"
+            require(Files.size(calibrationSourceNor) == NOR_SIZE_BYTES) {
+                "Existing NOR flash size mismatch (${Files.size(calibrationSourceNor)} != $NOR_SIZE_BYTES): $calibrationSourceNor"
             }
             val calStart = FIRMWARE_REGION_LIMIT.toInt()
             val calLen = norBytes.size - calStart
-            FileChannel.open(norPath, READ).use { ch ->
+            FileChannel.open(calibrationSourceNor, READ).use { ch ->
                 val dst = ByteBuffer.wrap(norBytes, calStart, calLen)
                 var pos = FIRMWARE_REGION_LIMIT
                 while (dst.hasRemaining()) {
                     val n = ch.read(dst, pos)
-                    check(n > 0) { "Short read preserving calibration region from $norPath" }
+                    check(n > 0) { "Short read preserving calibration region from $calibrationSourceNor" }
                     pos += n
                 }
             }

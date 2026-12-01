@@ -56,13 +56,20 @@ class EmulatorRuntime @JvmOverloads constructor(
         val activeNorPath: Path?,
         val bootPath: String,
         val bootRomPresent: Boolean,
+        val tempOverlayNorPath: Path? = null,
     )
     private val bootPlan: ResolvedBootPlan = resolveBootPlan()
+    private fun cleanupTempOverlayNor() {
+        val overlay = bootPlan.tempOverlayNorPath ?: return
+        runCatching { java.nio.file.Files.deleteIfExists(overlay) }
+        runCatching { java.nio.file.Files.deleteIfExists(overlay.resolveSibling("${overlay.fileName}.lock")) }
+    }
     private fun resolveBootPlan(): ResolvedBootPlan {
         val relaxed = CatalogRuntime.mode(config) == RelaxedPeripheralFallback.MODE
-        val hasFirmwareDat = (config["firmwareFile"] as? String)?.isNotBlank() == true
+        val rawFirmwareRel = (config["firmwareFile"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        val hasFirmwareDat = rawFirmwareRel != null
         val norRel = (config["norFlashFile"] as? String)?.takeIf { it.isNotBlank() }
-        if (!relaxed || hasFirmwareDat || norRel == null) {
+        if (!relaxed || norRel == null) {
             return ResolvedBootPlan(
                 effectiveConfig = config,
                 componentOverrides = emptyMap(),
@@ -73,10 +80,59 @@ class EmulatorRuntime @JvmOverloads constructor(
         }
         NorFlashTool.ensureLiveNorExists(home, config)
         val liveNor = requireNotNull(NorFlashTool.resolveNorFlashPath(home, config))
-        if (!java.nio.file.Files.isRegularFile(liveNor)) {
-            FirmwareGuidance.tryAutoSeedNorFromDroppedDat(home, config, liveNor, log)
+        var activeNor = liveNor
+        var tempOverlayNor: Path? = null
+        var baseConfig: Map<String, Any> = config
+        if (hasFirmwareDat) {
+            val datPath = home.resolve(rawFirmwareRel).toAbsolutePath().normalize()
+            val allowCustom = CustomFirmwareConfig.allowCustomFirmware(config, RelaxedPeripheralFallback.MODE)
+            val metaPath = home.resolve(config.getValue("firmwareMetadata") as String)
+            try {
+                FirmwareImage(FirmwareMetadata(metaPath), datPath, allowCustomFirmware = allowCustom)
+            } catch (err: Throwable) {
+                val issue = FirmwareGuidance.diagnose(err, home, config, explicitTarget = datPath)
+                    ?: FirmwareGuidance.buildIssue(
+                        kind = if (java.nio.file.Files.isRegularFile(datPath)) {
+                            FirmwareGuidance.Kind.INVALID_FIRMWARE_DAT
+                        } else {
+                            FirmwareGuidance.Kind.MISSING_FIRMWARE_DAT
+                        },
+                        home = home,
+                        config = config,
+                        explicitTarget = datPath,
+                        detailMessage = err.message ?: "Failed to load firmware image: $datPath",
+                    )
+                throw InvalidFirmwareArgumentException(issue, err)
+            }
+            val overlay = java.nio.file.Files.createTempFile("fuji-dat-nor-overlay-", ".bin")
+            try {
+                val calAvailable = java.nio.file.Files.isRegularFile(liveNor)
+                val flashed = NorFlashTool.flashDatIntoNor(
+                    datPath = datPath,
+                    norPath = overlay,
+                    preserveCalibration = calAvailable,
+                    calibrationSourceNor = liveNor,
+                )
+                log.info(
+                    "[FIRMWARE] Prepared non-destructive 64 MiB NOR overlay from {} (seg0={} B, preservedCalibration={}, bootSha256={})",
+                    datPath,
+                    flashed.seg0Length,
+                    flashed.preservedCalibration,
+                    flashed.bootBinSha256.take(12),
+                )
+                activeNor = overlay
+                tempOverlayNor = overlay
+                baseConfig = LinkedHashMap<String, Any>(config).apply { remove("firmwareFile") }
+            } catch (err: Throwable) {
+                runCatching { java.nio.file.Files.deleteIfExists(overlay) }
+                throw err
+            }
         }
-        if (!java.nio.file.Files.isRegularFile(liveNor)) {
+        if (!java.nio.file.Files.isRegularFile(activeNor)) {
+            FirmwareGuidance.tryAutoSeedNorFromDroppedDat(home, config, liveNor, log)
+            activeNor = liveNor
+        }
+        if (!java.nio.file.Files.isRegularFile(activeNor)) {
             val factoryRel = (config["factoryFlashFile"] as? String)?.takeIf { it.isNotBlank() } ?: "none"
             val detail = "Missing 64 MiB QSPI NOR Flash image at '$liveNor' (and factory template '$factoryRel' is not bundled). " +
                 "See flash/PUT_HERE for setup instructions, or flash an official/custom FUJIFILM .DAT firmware package with: " +
@@ -91,16 +147,18 @@ class EmulatorRuntime @JvmOverloads constructor(
                 ),
             )
         }
-        val bootRomRel = (config["bootRomFile"] as? String)?.takeIf { it.isNotBlank() }
-        val bootRomOptIn = config[BOOT_ROM_BOOT_KEY] == true
+        val directBootPath = if (tempOverlayNor != null) "dat-nor-overlay" else "flash-direct"
+        val bootRomRel = (baseConfig["bootRomFile"] as? String)?.takeIf { it.isNotBlank() }
+        val bootRomOptIn = baseConfig[BOOT_ROM_BOOT_KEY] == true
         if (bootRomRel == null || !bootRomOptIn) {
             val present = bootRomRel != null && java.nio.file.Files.isRegularFile(home.resolve(bootRomRel))
             return ResolvedBootPlan(
-                effectiveConfig = config,
+                effectiveConfig = baseConfig,
                 componentOverrides = emptyMap(),
-                activeNorPath = liveNor,
-                bootPath = "flash-direct",
+                activeNorPath = activeNor,
+                bootPath = directBootPath,
                 bootRomPresent = present,
+                tempOverlayNorPath = tempOverlayNor,
             )
         }
         val bootRomPath = home.resolve(bootRomRel).toAbsolutePath().normalize()
@@ -113,14 +171,15 @@ class EmulatorRuntime @JvmOverloads constructor(
                 norRel,
             )
             return ResolvedBootPlan(
-                effectiveConfig = config,
+                effectiveConfig = baseConfig,
                 componentOverrides = emptyMap(),
-                activeNorPath = liveNor,
-                bootPath = "flash-direct",
+                activeNorPath = activeNor,
+                bootPath = directBootPath,
                 bootRomPresent = false,
+                tempOverlayNorPath = tempOverlayNor,
             )
         }
-        val baseMetaRel = config["firmwareMetadata"] as? String
+        val baseMetaRel = baseConfig["firmwareMetadata"] as? String
         val bootRomMetaRel = baseMetaRel?.let { rel ->
             val p = Path.of(rel)
             val parent = p.parent
@@ -128,12 +187,12 @@ class EmulatorRuntime @JvmOverloads constructor(
             else "gfx100s-213-bootrom-release.yaml"
         }
         val bootRomMetaPath = bootRomMetaRel?.let { home.resolve(it).toAbsolutePath().normalize() }
-        val cfgCompRoot = (config["componentConfigs"] as? String)?.takeIf { it.isNotBlank() }?.let { home.resolve(it) }
-            ?: (config["components"] as? String)?.let { home.resolve(it) }
+        val cfgCompRoot = (baseConfig["componentConfigs"] as? String)?.takeIf { it.isNotBlank() }?.let { home.resolve(it) }
+            ?: (baseConfig["components"] as? String)?.let { home.resolve(it) }
         val bootStrapExists = cfgCompRoot?.resolve("soc-system-control/boot-strap.json")
             ?.let { java.nio.file.Files.isRegularFile(it) } == true
         if (bootRomMetaRel != null && bootRomMetaPath != null && java.nio.file.Files.isRegularFile(bootRomMetaPath) && bootStrapExists) {
-            val effective = LinkedHashMap<String, Any>(config)
+            val effective = LinkedHashMap<String, Any>(baseConfig)
             effective.remove(BOOT_ROM_BOOT_KEY)
             effective["firmwareMetadata"] = bootRomMetaRel
             effective.remove("clusterReset")
@@ -141,7 +200,7 @@ class EmulatorRuntime @JvmOverloads constructor(
             effective.remove("flashReadPairScope")
             effective.remove("flashWritableSetScope")
             @Suppress("UNCHECKED_CAST")
-            val disc = LinkedHashMap<String, Any>((config["discovery"] as? Map<String, Any>).orEmpty())
+            val disc = LinkedHashMap<String, Any>((baseConfig["discovery"] as? Map<String, Any>).orEmpty())
             disc["bootRomColdStart"] = "bootrom-release-coldstart-v4"
             effective["discovery"] = disc
             val overrides = mapOf<String, Map<String, Any>>(
@@ -152,14 +211,15 @@ class EmulatorRuntime @JvmOverloads constructor(
             log.info(
                 "[BOOT-ROM] Detected 32 KiB mask BootROM at {}; booting via full BootROM (PC=0xFFF00000) -> {}",
                 bootRomRel,
-                norRel,
+                if (tempOverlayNor != null) rawFirmwareRel else norRel,
             )
             return ResolvedBootPlan(
                 effectiveConfig = effective,
                 componentOverrides = overrides,
-                activeNorPath = liveNor,
-                bootPath = "bootrom-nor",
+                activeNorPath = activeNor,
+                bootPath = if (tempOverlayNor != null) "bootrom-dat-overlay" else "bootrom-nor",
                 bootRomPresent = true,
+                tempOverlayNorPath = tempOverlayNor,
             )
         }
         log.warn(
@@ -168,11 +228,12 @@ class EmulatorRuntime @JvmOverloads constructor(
             norRel,
         )
         return ResolvedBootPlan(
-            effectiveConfig = config,
+            effectiveConfig = baseConfig,
             componentOverrides = emptyMap(),
-            activeNorPath = liveNor,
-            bootPath = "flash-direct",
+            activeNorPath = activeNor,
+            bootPath = directBootPath,
             bootRomPresent = true,
+            tempOverlayNorPath = tempOverlayNor,
         )
     }
     val themeController = ThemeRuntimeController(
@@ -314,7 +375,7 @@ class EmulatorRuntime @JvmOverloads constructor(
         }.join()
             audioPlayback.startIfEnabled()
         }
-        catch (error: Throwable) { audioPlayback.close(); buttonEventSub.close(); profiler.close(); watchdog.close(); telemetryPublisher?.close(); owner.close(); throw error }
+        catch (error: Throwable) { audioPlayback.close(); buttonEventSub.close(); profiler.close(); watchdog.close(); telemetryPublisher?.close(); owner.close(); cleanupTempOverlayNor(); throw error }
     }
     private fun performSubMcuColdResetOnOwner() {
         owner.requireOwner()
@@ -1256,6 +1317,7 @@ class EmulatorRuntime @JvmOverloads constructor(
                             finally {
                                 try { owner.close() }
                                 finally {
+                                    cleanupTempOverlayNor()
                                     telemetryPublisher?.let { publisher ->
                                         LogArchiver.flushAsyncLoggers()
                                         runCatching { publisher.close() }

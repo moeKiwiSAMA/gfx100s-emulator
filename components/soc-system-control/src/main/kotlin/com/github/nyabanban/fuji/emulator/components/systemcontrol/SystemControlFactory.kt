@@ -149,6 +149,12 @@ class SystemControlFactory : ComponentFactory {
             )
         } else null
         private val usbDwc3 = if (usbDwc3Enabled) UsbDwc3Controller(::effectiveUsbVbusPresent) else null
+        private val usbXhci = if (usbDwc3Enabled) {
+            UsbXhciHostController(
+                dmaMemoryProvider = { context.ports.find("cpu.memory", DmaMemory::class.java) },
+                isHostModeProvider = { usbDwc3?.isHostMode() == true },
+            )
+        } else null
         private val bootColdStart = if (bootColdStartEnabled) BootColdStartMailbox() else null
         private val statusA200PortName = when {
             usbDwc3Enabled -> UsbDwc3Controller.STATUS_A200_V3_PORT
@@ -170,6 +176,10 @@ class SystemControlFactory : ComponentFactory {
             usbDwc3?.let { controller ->
                 context.ports.register(id, UsbDwc3Controller.DWC3_PORT, MmioDevice::class.java, controller.dwc3Device)
                 context.ports.register(id, UsbDwc3Controller.PHY_PORT, MmioDevice::class.java, controller.phyDevice)
+            }
+            usbXhci?.let { xhci ->
+                context.ports.register(id, UsbXhciHostController.XHCI_PORT, MmioDevice::class.java, xhci.xhciDevice)
+                context.ports.register(id, UsbXhciHostController.HID_KBD_PORT, UsbHidKeyboardPort::class.java, xhci)
             }
             bootColdStart?.let { mailbox ->
                 context.ports.register(id, BootColdStartMailbox.CTRL_8180_PORT, MmioDevice::class.java, mailbox.ctrl8180Device)
@@ -213,6 +223,7 @@ class SystemControlFactory : ComponentFactory {
             usbVbusA300?.let { usbVbusPortName },
             usbDwc3?.let { UsbDwc3Controller.DWC3_PORT },
             usbDwc3?.let { UsbDwc3Controller.PHY_PORT },
+            usbXhci?.let { UsbXhciHostController.XHCI_PORT },
             bootColdStart?.let { BootColdStartMailbox.CTRL_8180_PORT },
             bootColdStart?.let { BootColdStartMailbox.BOOT_STATUS_MAILBOX_PORT },
         )
@@ -225,6 +236,7 @@ class SystemControlFactory : ComponentFactory {
             (if (tail49500Enabled) mapOf("tail49500" to true, "tail49500State" to setup49530And49500.tailState()) else emptyMap()) +
             (usbVbusA300?.let { mapOf("usbVbusPresent" to values.getValue("usbVbusPresent"), "usbVbusA300State" to it.state()) } ?: emptyMap()) +
             (usbDwc3?.let { mapOf("usbDwc3State" to it.state()) } ?: emptyMap()) +
+            (usbXhci?.let { mapOf("usbXhciState" to it.state()) } ?: emptyMap()) +
             (bootColdStart?.let { mapOf("bootColdStartState" to it.state()) } ?: emptyMap()) +
             mapOf("masksA" to masksA,"masksB" to masksB,"wordsA" to a.toList(),"wordsB" to b.toList(),"booleanLastWrite" to booleanLast,"serialLastWrite" to serialLast,
                 "basis" to "DAT address/mask tables independently checked by consumer; retained words/zero reset HYPOTHESIS, physical clock/reset effects unknown")
@@ -365,6 +377,7 @@ class SystemControlFactory : ComponentFactory {
             if (usbDwc3 != null) {
                 if (validatedDwc3 != null) usbDwc3.applySnapshot(validatedDwc3) else usbDwc3.resetToDefault()
             }
+            usbXhci?.resetToDefault()
             if (bootColdStart != null && validatedBootColdStart != null) {
                 bootColdStart.applySnapshot(validatedBootColdStart)
             }

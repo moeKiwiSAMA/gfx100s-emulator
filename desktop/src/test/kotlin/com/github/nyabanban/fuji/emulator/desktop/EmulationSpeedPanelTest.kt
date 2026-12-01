@@ -131,4 +131,24 @@ class EmulationSpeedPanelTest {
         assertTrue(state.hotspotLines.any { it.contains("[SLICE]") && it.contains("QUANTUM=70.5%") })
         assertTrue(state.hotspotLines.any { it.contains("[CAP <8k]") && it.contains("SpiFactory") })
     }
+
+    @Test
+    fun sampleStacksToggleRemainsEnabledWhileProfilerActiveAndHotToggles() {
+        val repoRoot = java.nio.file.Path.of(System.getProperty("componentProjectRoot"))
+        val src = java.nio.file.Files.readString(
+            repoRoot.resolve("desktop/src/main/kotlin/com/github/nyabanban/fuji/emulator/desktop/panels/EmulationSpeedPanel.kt"),
+        )
+        assertFalse(
+            src.contains("sampleStacksCheck.isDisable = state.profilerActive"),
+            "Right-panel JVM Call Tree checkbox must remain enabled while profiler is running",
+        )
+        assertTrue(
+            src.contains("sampleStacksCheck.isDisable = false"),
+            "Right-panel JVM Call Tree checkbox must explicitly stay enabled",
+        )
+        assertTrue(
+            src.contains("latestState?.profilerActive == true") && src.contains("onProfilerStart(interval, selected)"),
+            "Toggling sampleStacksCheck while profiler is active must live-toggle Tier 2 stack sampling",
+        )
+    }
 }

@@ -281,24 +281,15 @@ internal class ImageScalerF000 private constructor(
 
         // Real-silicon GFX100S 2.13 Milbeaut packed 4:2:2 layout is YYUV422 [Y0, Y1, Cb, Cr] on all paths.
         val yyuv422Out = true
-        if (scaler?.supportsFacePreviewResize == true && memory is DirectGuestRamPort && srcW == 1024 && srcH == 576 &&
-            cropX == 0 && cropY == 0 && cropW == srcW && cropH == srcH && hDecim == 0 && vDecim == 0 &&
-            dstW == 640 && dstH == 360 && (srcStrideBytes == 2048 || srcStrideBytes == 2560) && dstStrideBytes == 1280) {
-            val source = memory.sliceDirect(srcAddr, srcSpan, false)
-            val target = memory.sliceDirect(dstAddr, dstSpan, true)
-            if (source != null && source.isNative && target != null && target.isNative &&
-                scaler.resizeFacePreview(source, srcStrideBytes, target, yyuv422Out, yyuvIn = true)) {
-                memory.notifyDirectWrite(dstAddr, dstSpan)
-                return
-            }
-        }
-
         val directMem = memory as? DirectGuestRamPort
         val directSrc = directMem?.sliceDirect(srcAddr, srcSpan, write = false)
         val stepX = 1 shl hDecim
         val stepY = 1 shl vDecim
         val rowBytes = dstW * 2
         val packedOutput = dstStrideBytes == rowBytes
+        // Prefer the byte-identical native AVX2/SSE SIMD CPU scaler directly on guest RAM (~40 us in
+        // L2/L3 cache) over a synchronous discrete-GPU Vulkan round-trip (1.18 MB PCIe upload +
+        // vkQueueWaitIdle + renderLock stall + 460 KB readback), which dominates SCALER time on dGPUs.
         if (srcW == 1024 && srcH == 576 && cropX == 0 && cropY == 0 && cropW == 1024 && cropH == 576 &&
             dstW == 640 && dstH == 360 && stepX == 1 && stepY == 1 && packedOutput && directSrc != null
         ) {
@@ -306,6 +297,14 @@ internal class ImageScalerF000 private constructor(
             val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
             if (directDst != null && disjoint &&
                 NativeRuntimeSimdBridge.scaleFacePreviewDirect(directSrc, srcStrideBytes, directDst, yyuv422Out)
+            ) {
+                directMem.notifyDirectWrite(dstAddr, dstSpan)
+                return
+            }
+            if (scaler?.supportsFacePreviewResize == true &&
+                (srcStrideBytes == 2048 || srcStrideBytes == 2560) &&
+                directSrc.isNative && directDst != null && directDst.isNative &&
+                scaler.resizeFacePreview(directSrc, srcStrideBytes, directDst, yyuv422Out, yyuvIn = true)
             ) {
                 directMem.notifyDirectWrite(dstAddr, dstSpan)
                 return

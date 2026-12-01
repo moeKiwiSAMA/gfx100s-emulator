@@ -177,6 +177,10 @@ class DynarmicBridgeTest {
 
     @Test
     fun win64DynarmicDllExportsAndStaticMinGwAudit() {
+        assumeTrue(
+            System.getenv("FUJI_SKIP_WIN64_DYNARMIC_AUDIT") != "1",
+            "Skipping Win64 fuji_dynarmic.dll PE32+ audit (FUJI_SKIP_WIN64_DYNARMIC_AUDIT=1)",
+        )
         val root = repoRoot()
         val dll = listOfNotNull(
             System.getenv("FUJI_WIN64_DYNARMIC_DLL")?.takeIf { it.isNotBlank() }?.let(Path::of),

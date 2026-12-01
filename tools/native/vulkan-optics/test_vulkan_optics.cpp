@@ -803,6 +803,41 @@ int main() {
         ASSERT_TRUE(oracle[4] != oracle[5] && oracle[5] != oracle[6], "Noisy frame and seed must affect pixels");
         ASSERT_TRUE(fuji_vk_upload_scene(ctx, sceneKey, fIn.data(), static_cast<size_t>(fw) * fh, nullptr) == FUJI_VK_OK,
                     "Reload scene for shared Bayer test");
+        /* Stage-2 ISP + Stats full cache hit + YYUV422 word-swizzle parity verification */
+        {
+            const auto& c0 = cases[0];
+            const auto statsReq0 = statsForLayout(0);
+            std::vector<uint8_t> uyvyCold(oracle[0].size());
+            std::vector<uint8_t> uyvyHit(oracle[0].size());
+            std::vector<uint8_t> yyuvHit(oracle[0].size());
+            FujiVkIspStatsOutput stCold{}, stHit{}, stYyuv{};
+            double coldMs = 0.0, hitMs = 0.0, yyuvMs = 0.0;
+            ASSERT_TRUE(fuji_vk_render_cached_scene_to_isp_yuv_with_stats(ctx, sceneKey, &fGnd, &fOp, &c0.sensor,
+                nullptr, nullptr, nullptr, uyvyCold.data(), uyvyCold.size(), nullptr, 0, &c0.isp,
+                &statsReq0, &stCold, &coldMs) == FUJI_VK_OK, "Stage-2 cold render failed");
+            ASSERT_TRUE(fuji_vk_render_cached_scene_to_isp_yuv_with_stats(ctx, sceneKey, &fGnd, &fOp, &c0.sensor,
+                nullptr, nullptr, nullptr, uyvyHit.data(), uyvyHit.size(), nullptr, 0, &c0.isp,
+                &statsReq0, &stHit, &hitMs) == FUJI_VK_OK, "Stage-2 cache hit render failed");
+            ASSERT_TRUE(uyvyCold == oracle[0] && uyvyHit == oracle[0], "Stage-2 cache hit UYVY must be bit-exact");
+            ASSERT_TRUE(std::memcmp(&stCold, &oracleStats[0], sizeof(stCold)) == 0 &&
+                        std::memcmp(&stHit, &oracleStats[0], sizeof(stHit)) == 0,
+                        "Stage-2 cache hit stats must be bit-exact");
+            FujiVkIspDemosaicParams yyuvIsp = c0.isp;
+            yyuvIsp.outputFormat = FUJI_VK_ISP_FMT_YYUV422;
+            ASSERT_TRUE(fuji_vk_render_cached_scene_to_isp_yuv_with_stats(ctx, sceneKey, &fGnd, &fOp, &c0.sensor,
+                nullptr, nullptr, nullptr, yyuvHit.data(), yyuvHit.size(), nullptr, 0, &yyuvIsp,
+                &statsReq0, &stYyuv, &yyuvMs) == FUJI_VK_OK, "Stage-2 YYUV422 cache hit render failed");
+            ASSERT_TRUE(std::memcmp(&stYyuv, &oracleStats[0], sizeof(stYyuv)) == 0, "Stage-2 YYUV422 stats mismatch");
+            for (size_t off = 0; off < uyvyCold.size(); off += 4) {
+                ASSERT_TRUE(yyuvHit[off + 0] == uyvyCold[off + 1] &&
+                            yyuvHit[off + 1] == uyvyCold[off + 3] &&
+                            yyuvHit[off + 2] == uyvyCold[off + 0] &&
+                            yyuvHit[off + 3] == uyvyCold[off + 2],
+                            "Word-swizzled YYUV422 must match UYVY422 bit-exact");
+            }
+            std::printf("[test_vulkan_optics] Stage-2 ISP+Stats Cache & YYUV422 Parity PASSED (cold=%.3f ms -> hit=%.3f ms, yyuv=%.3f ms)\n",
+                        coldMs, hitMs, yyuvMs);
+        }
         for (size_t i = 0; i < cases.size(); ++i) {
             const auto& c = cases[i];
             const auto statsReq = statsForLayout(i);

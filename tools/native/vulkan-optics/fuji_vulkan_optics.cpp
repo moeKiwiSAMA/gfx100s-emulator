@@ -86,6 +86,7 @@ struct VkBufferAlloc {
     void*          mapped = nullptr;
     bool           isHostCached = false;
     bool           isHostCoherent = true;
+    bool           isDeviceLocal = false;
 };
 
 struct VkDispatchTable {
@@ -185,7 +186,19 @@ struct FujiVkExternalFrame {
 
 struct FujiVkContext {
     static constexpr uint32_t kFrameSlots = 2u;
-    static constexpr uint32_t kDescSetsPerSlot = 8u; /* 0=Warp, 1=Bokeh, 2=CMOS, 3=Filter, 4=ISP Demosaic, 5=ISP Peaking, 6=ISP Stats, 7=BokehDown2x */
+    static constexpr uint32_t kDescSetsPerSlot = 9u; /* 0=Warp, 1=Bokeh, 2=CMOS, 3=Filter, 4=ISP Demosaic, 5=ISP Peaking, 6=ISP Stats, 7=BokehDown2x, 8=UniResz */
+
+    struct CachedDescBinding {
+        VkBuffer     b0 = nullptr;
+        VkDeviceSize off0 = 0;
+        VkDeviceSize s0 = 0;
+        VkBuffer     b1 = nullptr;
+        VkDeviceSize off1 = 0;
+        VkDeviceSize s1 = 0;
+        VkBuffer     ubo = nullptr;
+        VkDeviceSize uboSize = 0;
+        bool         valid = false;
+    };
 
     DynamicLib       loader;
     VkDispatchTable  vk{};
@@ -208,11 +221,12 @@ struct FujiVkContext {
     VkPipelineLayout      pipelineLayout = nullptr;
     VkDescriptorPool      descPool = nullptr;
     VkDescriptorSet       descSets[kFrameSlots][kDescSetsPerSlot] = {};
+    CachedDescBinding     descCache[kFrameSlots][kDescSetsPerSlot] = {};
 
     VkShaderModule        shaderModules[FUJI_VK_SHADER_COUNT] = {};
     VkPipeline       uniReszPipeline = nullptr;
     VkShaderModule   uniReszModule = nullptr;
-    VkBufferAlloc    bufUniReszIn{}, bufUniReszOut{}, bufUniReszParams{};
+    VkBufferAlloc    bufUniReszIn{}, bufUniReszOutDevice{}, bufUniReszOut{}, bufUniReszParams{};
     VkPipeline            pipelines[FUJI_VK_SHADER_COUNT] = {};
     VkShaderModule        statsShaderModule = nullptr;
     VkPipeline            statsPipeline = nullptr;
@@ -249,10 +263,12 @@ struct FujiVkContext {
     VkBufferAlloc bufFilter{};     /* GPU-only intermediate (device-local preferred) */
     VkBufferAlloc bufMid{};        /* GPU-only intermediate (device-local preferred) */
     VkBufferAlloc bufOut{};        /* Host-readable (HOST_CACHED preferred) when returning LinearRgb */
+    VkBufferAlloc bufBayerDevice{}; /* DEVICE_LOCAL VRAM target on discrete GPUs before bulk DMA to bufBayer */
     VkBufferAlloc bufBayer{};      /* Host-readable (HOST_CACHED preferred) */
     VkBufferAlloc bufIspIn{};        /* HOST_VISIBLE staging for 1D LUT (16 KiB) / standalone Bayer upload */
     VkBufferAlloc bufIspInDevice{};  /* DEVICE_LOCAL VRAM: [0..4095]=packed 1D LUT, [4096..]=GPU-resident 12-bit Bayer */
     VkBufferAlloc bufIspMid{};       /* GPU-only intermediate before Focus Peaking */
+    VkBufferAlloc bufIspOutDevice{}; /* DEVICE_LOCAL VRAM target on discrete GPUs before bulk DMA to bufIspOut */
     VkBufferAlloc bufIspOut{};       /* Host-readable (HOST_CACHED preferred) packed UYVY422 pairs */
     VkBufferAlloc bufFilterUbo{};
     VkBufferAlloc bufOpticsUbo{};
@@ -274,6 +290,12 @@ struct FujiVkContext {
     bool         cachedOpticsValid = false;
     FujiVkCmosParams cachedIspBayerParams{};
     bool         cachedIspBayerValid = false;
+    FujiVkIspDemosaicParams cachedIspOutParams{};
+    VkBuffer     cachedIspOutBuffer = nullptr;
+    bool         cachedIspOutValid = false;
+    FujiVkIspStatsParams cachedIspStatsParams{};
+    FujiVkIspStatsOutput cachedIspStatsOutput{};
+    bool         cachedIspStatsValid = false;
 
     void setError(const std::string& msg) { lastError = msg; }
 
@@ -293,14 +315,39 @@ struct FujiVkContext {
         return -1;
     }
 
+    void invalidateDescriptorCacheForBuffer(VkBuffer buf) {
+        if (!buf) return;
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            for (uint32_t d = 0; d < kDescSetsPerSlot; ++d) {
+                auto& c = descCache[s][d];
+                if (c.valid && (c.b0 == buf || c.b1 == buf || c.ubo == buf)) {
+                    c.valid = false;
+                }
+            }
+        }
+    }
+
+    void invalidateStage2IspCache() {
+        cachedIspOutValid = false;
+        cachedIspOutBuffer = nullptr;
+        cachedIspStatsValid = false;
+    }
+
     void freeBuffer(VkBufferAlloc& a) {
         // The driver can recycle an identical VkBuffer handle for a new allocation.
+        if (a.buffer) {
+            invalidateDescriptorCacheForBuffer(a.buffer);
+        }
         if (&a == &bufIspIn) {
             cachedLutValid = false;
             cachedLutDeviceSynced = false;
+            invalidateStage2IspCache();
         } else if (&a == &bufIspInDevice) {
             cachedLutDeviceSynced = false;
             cachedIspBayerValid = false;
+            invalidateStage2IspCache();
+        } else if (&a == &bufIspOut || &a == &bufIspOutDevice) {
+            invalidateStage2IspCache();
         }
         if (device) {
             if (a.mapped && a.memory && vk.unmapMemory) {
@@ -373,6 +420,7 @@ struct FujiVkContext {
         const VkFlags props = memProps.memoryTypes[memIdx].propertyFlags;
         a.isHostCached = (props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
         a.isHostCoherent = (props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        a.isDeviceLocal = (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
         a.allocSize = req.size;
         if (mapHost) {
             r = vk.mapMemory(device, a.memory, 0, VK_WHOLE_SIZE, 0, &a.mapped);
@@ -651,8 +699,15 @@ struct FujiVkContext {
         ensureHostBuffer(bufIn, kDefaultLvPixels * 16ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         ensureDeviceBuffer(bufMid, kDefaultMidBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         ensureDeviceBuffer(bufOut, kDefaultLvPixels * 16ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensureReadbackBuffer(bufBayer, kDefaultLvPixels * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensureReadbackBuffer(bufIspOut, (kDefaultLvPixels / 2ULL) * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensureReadbackBuffer(bufBayer, kDefaultLvPixels * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        ensureReadbackBuffer(bufIspOut, (kDefaultLvPixels / 2ULL) * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (info.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !bufIspOut.isDeviceLocal) {
+            ensureDeviceBuffer(bufIspOutDevice, (kDefaultLvPixels / 2ULL) * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        }
+    }
+
+    bool shouldUseDiscreteStaging(const VkBufferAlloc& readbackBuf) const {
+        return info.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !readbackBuf.isDeviceLocal;
     }
 
     void drainAllAsyncSlots() {
@@ -666,11 +721,27 @@ struct FujiVkContext {
         }
     }
 
+    CachedDescBinding* findDescCacheEntry(VkDescriptorSet ds) {
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            for (uint32_t d = 0; d < kDescSetsPerSlot; ++d) {
+                if (descSets[s][d] == ds) return &descCache[s][d];
+            }
+        }
+        return nullptr;
+    }
+
     void updateDescriptorSetWithOffsets(
         VkDescriptorSet ds,
         VkBuffer b0, VkDeviceSize off0, VkDeviceSize s0,
         VkBuffer b1, VkDeviceSize off1, VkDeviceSize s1,
         VkBuffer ubo, VkDeviceSize uboSize) {
+        CachedDescBinding* cached = findDescCacheEntry(ds);
+        if (cached && cached->valid &&
+            cached->b0 == b0 && cached->off0 == off0 && cached->s0 == s0 &&
+            cached->b1 == b1 && cached->off1 == off1 && cached->s1 == s1 &&
+            cached->ubo == ubo && cached->uboSize == uboSize) {
+            return;
+        }
         VkDescriptorBufferInfo bi[3]{};
         bi[0] = {b0, off0, s0};
         bi[1] = {b1, off1, s1};
@@ -686,6 +757,12 @@ struct FujiVkContext {
             writes[i].pBufferInfo = &bi[i];
         }
         vk.updateDescriptorSets(device, 3, writes, 0, nullptr);
+        if (cached) {
+            cached->b0 = b0; cached->off0 = off0; cached->s0 = s0;
+            cached->b1 = b1; cached->off1 = off1; cached->s1 = s1;
+            cached->ubo = ubo; cached->uboSize = uboSize;
+            cached->valid = true;
+        }
     }
 
     void updateDescriptorSet(VkDescriptorSet ds, VkBuffer b0, VkDeviceSize s0, VkBuffer b1, VkDeviceSize s1, VkBuffer ubo, VkDeviceSize uboSize) {
@@ -731,6 +808,7 @@ struct FujiVkContext {
             asyncSlots[s].ticket = 0ULL;
         }
         freeBuffer(bufUniReszIn);
+        freeBuffer(bufUniReszOutDevice);
         freeBuffer(bufUniReszOut);
         freeBuffer(bufUniReszParams);
         if (uniReszPipeline) vk.destroyPipeline(device, uniReszPipeline, nullptr);
@@ -740,10 +818,12 @@ struct FujiVkContext {
         freeBuffer(bufFilter);
         freeBuffer(bufMid);
         freeBuffer(bufOut);
+        freeBuffer(bufBayerDevice);
         freeBuffer(bufBayer);
         freeBuffer(bufIspIn);
         freeBuffer(bufIspInDevice);
         freeBuffer(bufIspMid);
+        freeBuffer(bufIspOutDevice);
         freeBuffer(bufIspOut);
         freeBuffer(bufFilterUbo);
         freeBuffer(bufOpticsUbo);
@@ -760,6 +840,13 @@ struct FujiVkContext {
         cachedOpticsValid = false;
         cachedOpticsKey = 0ULL;
         cachedOpticsBytes = 0ULL;
+        cachedIspBayerValid = false;
+        invalidateStage2IspCache();
+        for (uint32_t s = 0; s < kFrameSlots; ++s) {
+            for (uint32_t d = 0; d < kDescSetsPerSlot; ++d) {
+                descCache[s][d] = CachedDescBinding{};
+            }
+        }
         if (device) {
             for (auto& kv : specializedPipelines) {
                 if (kv.second && vk.destroyPipeline) vk.destroyPipeline(device, kv.second, nullptr);
@@ -1603,7 +1690,11 @@ static int32_t dispatch_optics_pipeline_internal(
         }
     }
     const VkDeviceSize bayerU32Bytes = dstPixels * 4ULL;
-    if (runCmos && !ctx->ensureReadbackBuffer(ctx->bufBayer, bayerU32Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+    if (runCmos && !ctx->ensureReadbackBuffer(ctx->bufBayer, bayerU32Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        return FUJI_VK_ERR_OUT_OF_MEMORY;
+    }
+    const bool stageBayerViaDevice = runCmos && ctx->shouldUseDiscreteStaging(ctx->bufBayer);
+    if (stageBayerViaDevice && !ctx->ensureDeviceBuffer(ctx->bufBayerDevice, bayerU32Bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
 
@@ -1652,7 +1743,8 @@ static int32_t dispatch_optics_pipeline_internal(
     }
     if (runCmos) {
         std::memcpy(ctx->bufCmosUbo.mapped, cmos, sizeof(FujiVkCmosParams));
-        ctx->updateDescriptorSet(ds[2], ctx->bufOut.buffer, dstBytes, ctx->bufBayer.buffer, bayerU32Bytes, ctx->bufCmosUbo.buffer, sizeof(FujiVkCmosParams));
+        VkBuffer bayerTarget = stageBayerViaDevice ? ctx->bufBayerDevice.buffer : ctx->bufBayer.buffer;
+        ctx->updateDescriptorSet(ds[2], ctx->bufOut.buffer, dstBytes, bayerTarget, bayerU32Bytes, ctx->bufCmosUbo.buffer, sizeof(FujiVkCmosParams));
     }
 
     ctx->vk.resetCommandBuffer(cmdBuf, 0);
@@ -1720,6 +1812,15 @@ static int32_t dispatch_optics_pipeline_internal(
         ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelines[FUJI_VK_SHADER_CMOS_BAYER]);
         ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[2], 0, nullptr);
         ctx->vk.cmdDispatch(cmdBuf, gx, gy, 1);
+        if (stageBayerViaDevice) {
+            VkMemoryBarrier compToXfer{};
+            compToXfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            compToXfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            compToXfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &compToXfer, 0, nullptr, 0, nullptr);
+            VkBufferCopy bayerCopy{0, 0, bayerU32Bytes};
+            ctx->vk.cmdCopyBuffer(cmdBuf, ctx->bufBayerDevice.buffer, ctx->bufBayer.buffer, 1, &bayerCopy);
+        }
     }
 
     if (ctx->vk.endCommandBuffer(cmdBuf) != VK_SUCCESS || !ctx->submitAndWait(slot)) {
@@ -1976,10 +2077,12 @@ static void pack_isp_pairs_to_yuv(
             const uint32_t* rowSrc = pairs + static_cast<size_t>(y) * pairsW;
             for (size_t x = 0; x < pairsW; ++x) {
                 uint32_t w = rowSrc[x];
-                rowDst[x * 4 + 0] = static_cast<uint8_t>((w >> 8) & 0xFFu);  /* Y0 */
-                rowDst[x * 4 + 1] = static_cast<uint8_t>((w >> 24) & 0xFFu); /* Y1 */
-                rowDst[x * 4 + 2] = static_cast<uint8_t>(w & 0xFFu);         /* U0 */
-                rowDst[x * 4 + 3] = static_cast<uint8_t>((w >> 16) & 0xFFu); /* V0 */
+                /* Swizzle little-endian UYVY [U0, Y0, V0, Y1] -> YYUV [Y0, Y1, U0, V0] in one 32-bit word. */
+                uint32_t yyuv = ((w >> 8) & 0x000000FFu) |
+                                ((w >> 16) & 0x0000FF00u) |
+                                ((w & 0x000000FFu) << 16) |
+                                ((w & 0x00FF0000u) << 8);
+                std::memcpy(rowDst + x * 4u, &yyuv, sizeof(yyuv));
             }
         }
     } else {
@@ -2063,8 +2166,12 @@ FUJI_VK_EXPORT int32_t fuji_vk_isp_demosaic(
     ctx->drainAllAsyncSlots();
     if (!ctx->ensureHostBuffer(ctx->bufIspIn, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
         !ctx->ensureDeviceBuffer(ctx->bufIspInDevice, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
-        !ctx->ensureReadbackBuffer(ctx->bufIspOut, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !ctx->ensureReadbackBuffer(ctx->bufIspOut, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
         (runPeaking && !ctx->ensureDeviceBuffer(ctx->bufIspMid, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))) {
+        return FUJI_VK_ERR_OUT_OF_MEMORY;
+    }
+    const bool stageIspOutViaDevice = ctx->shouldUseDiscreteStaging(ctx->bufIspOut);
+    if (stageIspOutViaDevice && !ctx->ensureDeviceBuffer(ctx->bufIspOutDevice, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
 
@@ -2074,6 +2181,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_isp_demosaic(
 
     auto t0 = std::chrono::steady_clock::now();
     ctx->cachedIspBayerValid = false;
+    ctx->invalidateStage2IspCache();
     uint32_t* inDst = reinterpret_cast<uint32_t*>(ctx->bufIspIn.mapped);
     upload_isp_lut_cached(ctx, inDst, lut_r_4096, lut_g_4096, lut_b_4096);
 
@@ -2090,10 +2198,11 @@ FUJI_VK_EXPORT int32_t fuji_vk_isp_demosaic(
     }
 
     std::memcpy(ctx->bufIspUbo.mapped, &p, sizeof(FujiVkIspDemosaicParams));
-    VkBuffer demosaicOut = runPeaking ? ctx->bufIspMid.buffer : ctx->bufIspOut.buffer;
+    VkBuffer ispFinalGpuOut = stageIspOutViaDevice ? ctx->bufIspOutDevice.buffer : ctx->bufIspOut.buffer;
+    VkBuffer demosaicOut = runPeaking ? ctx->bufIspMid.buffer : ispFinalGpuOut;
     ctx->updateDescriptorSet(ds[4], ctx->bufIspInDevice.buffer, inBytes, demosaicOut, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
     if (runPeaking) {
-        ctx->updateDescriptorSet(ds[5], ctx->bufIspMid.buffer, outPairsBytes, ctx->bufIspOut.buffer, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
+        ctx->updateDescriptorSet(ds[5], ctx->bufIspMid.buffer, outPairsBytes, ispFinalGpuOut, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
     }
 
     ctx->vk.resetCommandBuffer(cmdBuf, 0);
@@ -2133,6 +2242,16 @@ FUJI_VK_EXPORT int32_t fuji_vk_isp_demosaic(
         ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelines[FUJI_VK_SHADER_ISP_PEAKING]);
         ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[5], 0, nullptr);
         ctx->vk.cmdDispatch(cmdBuf, gx, gy, 1);
+    }
+
+    if (stageIspOutViaDevice) {
+        VkMemoryBarrier compToXfer{};
+        compToXfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        compToXfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        compToXfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &compToXfer, 0, nullptr, 0, nullptr);
+        VkBufferCopy outCopy{0, 0, outPairsBytes};
+        ctx->vk.cmdCopyBuffer(cmdBuf, ctx->bufIspOutDevice.buffer, ctx->bufIspOut.buffer, 1, &outCopy);
     }
 
     if (ctx->vk.endCommandBuffer(cmdBuf) != VK_SUCCESS || !ctx->submitAndWait(slot)) {
@@ -2323,7 +2442,11 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         !ctx->ensureHostBuffer(ctx->bufIspIn, lutBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
         !ctx->ensureDeviceBuffer(ctx->bufIspInDevice, ispInBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
         (runPeaking && !ctx->ensureDeviceBuffer(ctx->bufIspMid, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) ||
-        !ctx->ensureReadbackBuffer(ctx->bufIspOut, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        !ctx->ensureReadbackBuffer(ctx->bufIspOut, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        return FUJI_VK_ERR_OUT_OF_MEMORY;
+    }
+    const bool stageIspOutViaDevice = ctx->shouldUseDiscreteStaging(ctx->bufIspOut);
+    if (stageIspOutViaDevice && !ctx->ensureDeviceBuffer(ctx->bufIspOutDevice, outPairsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
     const bool stage1VramHit = candidateStage1Hit && (ctx->bufOut.buffer == prevOutBuf);
@@ -2333,10 +2456,6 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
             return FUJI_VK_ERR_OUT_OF_MEMORY;
         }
     }
-
-    const uint32_t slot = ctx->nextSlot();
-    VkCommandBuffer cmdBuf = ctx->cmdBufs[slot];
-    VkDescriptorSet* ds = ctx->descSets[slot];
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -2353,7 +2472,46 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
     // Frame-index variation affects the shader only when shot/read noise is enabled.
     if (!fusedCmos.enableNoise) fusedCmos.frameIndexLo = 0;
     const bool reuseBayer = stage1VramHit && ctx->cachedIspBayerValid && std::memcmp(&ctx->cachedIspBayerParams, &fusedCmos, sizeof(fusedCmos)) == 0;
-    if (!reuseBayer) ctx->cachedIspBayerValid = false;
+    if (!reuseBayer) {
+        ctx->cachedIspBayerValid = false;
+        ctx->invalidateStage2IspCache();
+    } else if (needLutCopyToDevice) {
+        ctx->cachedIspOutValid = false;
+    }
+
+    /* Full Stage-2 ISP + Stats cache hit: when scene, optics, CMOS, tone LUT, ISP demosaic params
+     * (ignoring outputFormat/stride packing, because bufIspOut always holds canonical UYVY422 pairs!),
+     * and requested stats params are all bit-identical to the cached GPU output, skip GPU submit,
+     * fence wait, and PCIe DMA completely (0.00 ms GPU)! */
+    FujiVkIspDemosaicParams ispCacheKey = p;
+    if (ispCacheKey.outputFormat == FUJI_VK_ISP_FMT_YYUV422) {
+        ispCacheKey.outputFormat = FUJI_VK_ISP_FMT_UYVY422;
+    }
+    ispCacheKey.dstStrideBytes = 0u;
+    const bool stage2OutHit = reuseBayer && !needLutCopyToDevice &&
+        ctx->cachedIspOutValid &&
+        ctx->cachedIspOutBuffer == ctx->bufIspOut.buffer &&
+        std::memcmp(&ctx->cachedIspOutParams, &ispCacheKey, sizeof(ispCacheKey)) == 0;
+    const bool stage2StatsHit = !runStats || (reuseBayer &&
+        ctx->cachedIspStatsValid &&
+        std::memcmp(&ctx->cachedIspStatsParams, &sp, sizeof(sp)) == 0);
+    if (stage2OutHit && stage2StatsHit) {
+        const uint32_t* pairs = reinterpret_cast<const uint32_t*>(ctx->bufIspOut.mapped);
+        if (mapped_uyvy) *mapped_uyvy = reinterpret_cast<const uint8_t*>(pairs);
+        else pack_isp_pairs_to_yuv(pairs, p, out_y_or_packed, out_uv_plane, stride, rowBytes, pairsW);
+        if (runStats) {
+            std::memcpy(out_stats, &ctx->cachedIspStatsOutput, FUJI_VK_STATS_OUTPUT_BYTES);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        if (out_gpu_ms) {
+            *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        return FUJI_VK_OK;
+    }
+
+    const uint32_t slot = ctx->nextSlot();
+    VkCommandBuffer cmdBuf = ctx->cmdBufs[slot];
+    VkDescriptorSet* ds = ctx->descSets[slot];
 
     FujiVkOpticsParams effOptics = *optics;
     if (runBokehDown) {
@@ -2407,14 +2565,21 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
             ctx->bufCmosUbo.buffer, sizeof(FujiVkCmosParams));
     }
 
-    /* Pass 4 reads packed LUT [0..4095] + DEVICE_LOCAL Bayer [4096..] from bufIspInDevice -> UYVY422 pairs */
-    std::memcpy(ctx->bufIspUbo.mapped, &p, sizeof(FujiVkIspDemosaicParams));
-    VkBuffer demosaicOut = runPeaking ? ctx->bufIspMid.buffer : ctx->bufIspOut.buffer;
-    ctx->updateDescriptorSet(ds[4], ctx->bufIspInDevice.buffer, ispInBytes, demosaicOut, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
-    if (runPeaking) {
-        ctx->updateDescriptorSet(ds[5], ctx->bufIspMid.buffer, outPairsBytes, ctx->bufIspOut.buffer, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
+    /* Pass 4 reads packed LUT [0..4095] + DEVICE_LOCAL Bayer [4096..] from bufIspInDevice -> UYVY422 pairs.
+     * On discrete GPUs, write into DEVICE_LOCAL bufIspOutDevice first and issue a single bulk DMA copy to
+     * HOST_CACHED bufIspOut (eliminates scattered 8x8 workgroup PCIe writes!). */
+    const bool needRunIsp = !stage2OutHit;
+    const bool needRunStats = runStats && !stage2StatsHit;
+    VkBuffer ispFinalGpuOut = stageIspOutViaDevice ? ctx->bufIspOutDevice.buffer : ctx->bufIspOut.buffer;
+    if (needRunIsp) {
+        std::memcpy(ctx->bufIspUbo.mapped, &p, sizeof(FujiVkIspDemosaicParams));
+        VkBuffer demosaicOut = runPeaking ? ctx->bufIspMid.buffer : ispFinalGpuOut;
+        ctx->updateDescriptorSet(ds[4], ctx->bufIspInDevice.buffer, ispInBytes, demosaicOut, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
+        if (runPeaking) {
+            ctx->updateDescriptorSet(ds[5], ctx->bufIspMid.buffer, outPairsBytes, ispFinalGpuOut, outPairsBytes, ctx->bufIspUbo.buffer, sizeof(FujiVkIspDemosaicParams));
+        }
     }
-    if (runStats) {
+    if (needRunStats) {
         std::memcpy(ctx->bufIspStatsUbo.mapped, &sp, sizeof(FujiVkIspStatsParams));
         ctx->updateDescriptorSetWithOffsets(
             ds[6],
@@ -2445,10 +2610,10 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         lutCopy.size = lutBytes;
         ctx->vk.cmdCopyBuffer(cmdBuf, ctx->bufIspIn.buffer, ctx->bufIspInDevice.buffer, 1, &lutCopy);
     }
-    if (runStats) {
+    if (needRunStats) {
         ctx->vk.cmdFillBuffer(cmdBuf, ctx->bufIspStatsDevice.buffer, 0, FUJI_VK_STATS_OUTPUT_BYTES, 0u);
     }
-    if (needLutCopyToDevice || runStats) {
+    if (needLutCopyToDevice || needRunStats) {
         VkMemoryBarrier xferToComp{};
         xferToComp.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         xferToComp.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2506,30 +2671,24 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
     }
 
     if (!reuseBayer) {
-        /* Pass 3: CMOS Bayer directly into bufIspIn + 16384 */
+        /* Pass 3: CMOS Bayer directly into bufIspInDevice + 16384 */
         ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelines[FUJI_VK_SHADER_CMOS_BAYER]);
         ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[2], 0, nullptr);
         ctx->vk.cmdDispatch(cmdBuf, ogx, ogy, 1);
+        ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     }
 
-    /* Pass 4: ISP Demosaic + CCM + Tone LUT + RGB->YCbCr directly from GPU-resident Bayer (specialized) */
+    /* Pass 4 (ISP Demosaic) and Pass 6 (ISP Stats Reduction) both read only bufIspInDevice and write
+     * disjoint buffers, so dispatch them back-to-back with ZERO intervening barrier for concurrent GPU execution! */
     const uint32_t igx = static_cast<uint32_t>((pairsW + 7u) / 8u);
     const uint32_t igy = (p.dstHeight + 7u) / 8u;
-    ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->getSpecializedIspDemosaicPipeline(p));
-    ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[4], 0, nullptr);
-    ctx->vk.cmdDispatch(cmdBuf, igx, igy, 1);
-
-    /* Pass 5: Optional 5-tap HPF Focus Peaking */
-    if (runPeaking) {
-        ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelines[FUJI_VK_SHADER_ISP_PEAKING]);
-        ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[5], 0, nullptr);
+    if (needRunIsp) {
+        ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->getSpecializedIspDemosaicPipeline(p));
+        ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[4], 0, nullptr);
         ctx->vk.cmdDispatch(cmdBuf, igx, igy, 1);
     }
 
-    /* Pass 6: Optional GPU-Resident ISP Stats Reduction (reads DEVICE_LOCAL Bayer, atomicAdd into DEVICE_LOCAL VRAM, copies 9,280 B to readback) */
-    if (runStats) {
+    if (needRunStats) {
         const uint32_t stepPx = std::max(sp.stepQuad, 1u) << 1u;
         const uint32_t quadsX = (sp.viewW + stepPx - 1u) / stepPx;
         const uint32_t quadsY = (sp.viewH + stepPx - 1u) / stepPx;
@@ -2538,18 +2697,32 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->statsPipeline);
         ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[6], 0, nullptr);
         ctx->vk.cmdDispatch(cmdBuf, sgx, sgy, 1u);
+    }
 
+    /* Pass 5: Optional 5-tap HPF Focus Peaking */
+    if (needRunIsp && runPeaking) {
+        ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        ctx->vk.cmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelines[FUJI_VK_SHADER_ISP_PEAKING]);
+        ctx->vk.cmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds[5], 0, nullptr);
+        ctx->vk.cmdDispatch(cmdBuf, igx, igy, 1);
+    }
+
+    /* Final coalesced VRAM -> HOST_CACHED DMA copies (ISP UYVY on discrete GPUs + 9,280 B Stats) */
+    const bool copyIspOut = needRunIsp && stageIspOutViaDevice;
+    if (copyIspOut || needRunStats) {
         VkMemoryBarrier compToXfer{};
         compToXfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         compToXfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         compToXfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         ctx->vk.cmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &compToXfer, 0, nullptr, 0, nullptr);
-
-        VkBufferCopy statsCopy{};
-        statsCopy.srcOffset = 0;
-        statsCopy.dstOffset = 0;
-        statsCopy.size = FUJI_VK_STATS_OUTPUT_BYTES;
-        ctx->vk.cmdCopyBuffer(cmdBuf, ctx->bufIspStatsDevice.buffer, ctx->bufIspStatsOut.buffer, 1, &statsCopy);
+        if (copyIspOut) {
+            VkBufferCopy outCopy{0, 0, outPairsBytes};
+            ctx->vk.cmdCopyBuffer(cmdBuf, ctx->bufIspOutDevice.buffer, ctx->bufIspOut.buffer, 1, &outCopy);
+        }
+        if (needRunStats) {
+            VkBufferCopy statsCopy{0, 0, FUJI_VK_STATS_OUTPUT_BYTES};
+            ctx->vk.cmdCopyBuffer(cmdBuf, ctx->bufIspStatsDevice.buffer, ctx->bufIspStatsOut.buffer, 1, &statsCopy);
+        }
     }
 
     if (ctx->vk.endCommandBuffer(cmdBuf) != VK_SUCCESS || !ctx->submitAndWait(slot)) {
@@ -2568,13 +2741,23 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         ctx->cachedOpticsValid = (opticsStage1Key != 0ULL);
     }
 
-    ctx->invalidateReadback(ctx->bufIspOut);
+    if (needRunIsp) {
+        ctx->invalidateReadback(ctx->bufIspOut);
+        ctx->cachedIspOutParams = ispCacheKey;
+        ctx->cachedIspOutBuffer = ctx->bufIspOut.buffer;
+        ctx->cachedIspOutValid = (opticsStage1Key != 0ULL);
+    }
     const uint32_t* pairs = reinterpret_cast<const uint32_t*>(ctx->bufIspOut.mapped);
     if (mapped_uyvy) *mapped_uyvy = reinterpret_cast<const uint8_t*>(pairs);
     else pack_isp_pairs_to_yuv(pairs, p, out_y_or_packed, out_uv_plane, stride, rowBytes, pairsW);
     if (runStats) {
-        ctx->invalidateReadback(ctx->bufIspStatsOut);
-        std::memcpy(out_stats, ctx->bufIspStatsOut.mapped, FUJI_VK_STATS_OUTPUT_BYTES);
+        if (needRunStats) {
+            ctx->invalidateReadback(ctx->bufIspStatsOut);
+            std::memcpy(&ctx->cachedIspStatsOutput, ctx->bufIspStatsOut.mapped, FUJI_VK_STATS_OUTPUT_BYTES);
+            ctx->cachedIspStatsParams = sp;
+            ctx->cachedIspStatsValid = (opticsStage1Key != 0ULL);
+        }
+        std::memcpy(out_stats, &ctx->cachedIspStatsOutput, FUJI_VK_STATS_OUTPUT_BYTES);
     }
 
     auto t1 = std::chrono::steady_clock::now();
@@ -2651,8 +2834,11 @@ FUJI_VK_EXPORT int32_t fuji_vk_resize_1024_to_640_422(
     const size_t in_bytes = static_cast<size_t>(575u) * src_stride + 2048u;
     if (source_bytes < in_bytes) return FUJI_VK_ERR_INVALID_ARG;
     if (!ctx->uniReszPipeline || !ctx->ensureHostBuffer(ctx->bufUniReszIn, in_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-        !ctx->ensureReadbackBuffer(ctx->bufUniReszOut, out_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !ctx->ensureReadbackBuffer(ctx->bufUniReszOut, out_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
         !ctx->ensureHostBuffer(ctx->bufUniReszParams, 16, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))
+        return FUJI_VK_ERR_DISPATCH_FAILED;
+    const bool stageOutViaDevice = ctx->shouldUseDiscreteStaging(ctx->bufUniReszOut);
+    if (stageOutViaDevice && !ctx->ensureDeviceBuffer(ctx->bufUniReszOutDevice, out_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
         return FUJI_VK_ERR_DISPATCH_FAILED;
 
     const auto start = std::chrono::steady_clock::now();
@@ -2663,8 +2849,9 @@ FUJI_VK_EXPORT int32_t fuji_vk_resize_1024_to_640_422(
     ctx->drainAllAsyncSlots();
     const uint32_t slot = ctx->nextSlot();
     const auto cmd = ctx->cmdBufs[slot];
-    const auto ds = ctx->descSets[slot][0];
-    ctx->updateDescriptorSet(ds, ctx->bufUniReszIn.buffer, in_bytes, ctx->bufUniReszOut.buffer, out_bytes,
+    const auto ds = ctx->descSets[slot][8];
+    VkBuffer gpuOut = stageOutViaDevice ? ctx->bufUniReszOutDevice.buffer : ctx->bufUniReszOut.buffer;
+    ctx->updateDescriptorSet(ds, ctx->bufUniReszIn.buffer, in_bytes, gpuOut, out_bytes,
                              ctx->bufUniReszParams.buffer, sizeof(params));
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -2674,6 +2861,15 @@ FUJI_VK_EXPORT int32_t fuji_vk_resize_1024_to_640_422(
     ctx->vk.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->uniReszPipeline);
     ctx->vk.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipelineLayout, 0, 1, &ds, 0, nullptr);
     ctx->vk.cmdDispatch(cmd, 10, 90, 1);
+    if (stageOutViaDevice) {
+        VkMemoryBarrier compToXfer{};
+        compToXfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        compToXfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        compToXfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        ctx->vk.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &compToXfer, 0, nullptr, 0, nullptr);
+        VkBufferCopy outCopy{0, 0, out_bytes};
+        ctx->vk.cmdCopyBuffer(cmd, ctx->bufUniReszOutDevice.buffer, ctx->bufUniReszOut.buffer, 1, &outCopy);
+    }
     if (ctx->vk.endCommandBuffer(cmd) != VK_SUCCESS || !ctx->submitAndWait(slot)) return FUJI_VK_ERR_DISPATCH_FAILED;
     ctx->invalidateReadback(ctx->bufUniReszOut);
     const auto complete = std::chrono::steady_clock::now();
@@ -2702,6 +2898,8 @@ FUJI_VK_EXPORT int32_t fuji_vk_upload_scene(
         return FUJI_VK_OK;
     }
     ctx->cachedOpticsValid = false;
+    ctx->cachedIspBayerValid = false;
+    ctx->invalidateStage2IspCache();
     if (!ctx->ensureHostBuffer(ctx->bufIn, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
         !ctx->ensureDeviceBuffer(ctx->bufSceneDevice, inBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
         ctx->cachedSceneValid = false;
@@ -3362,6 +3560,8 @@ bool fuji_vk_internal_acquire_scene_device_buffer(FujiVkContext* ctx, VkDeviceSi
 void fuji_vk_internal_commit_scene_device_buffer(FujiVkContext* ctx, uint64_t scene_key, VkDeviceSize bytes) {
     if (!ctx) return;
     ctx->cachedOpticsValid = false;
+    ctx->cachedIspBayerValid = false;
+    ctx->invalidateStage2IspCache();
     ctx->cachedSceneKey = scene_key;
     ctx->cachedSceneBytes = bytes;
     ctx->cachedSceneValid = (scene_key != 0ULL && bytes > 0ULL && ctx->bufSceneDevice.buffer != nullptr);
@@ -3372,6 +3572,12 @@ bool fuji_vk_internal_get_scene_device_buffer(FujiVkContext* ctx, VkBuffer* out_
     *out_buf = ctx->bufSceneDevice.buffer;
     *out_bytes = ctx->cachedSceneBytes;
     return true;
+}
+
+bool fuji_vk_internal_has_resident_scene(FujiVkContext* ctx, uint64_t scene_key, VkDeviceSize bytes) {
+    return ctx && scene_key != 0ULL && ctx->cachedSceneValid &&
+           ctx->cachedSceneKey == scene_key && ctx->cachedSceneBytes == bytes &&
+           ctx->bufSceneDevice.buffer != nullptr;
 }
 
 void fuji_vk_internal_set_error(FujiVkContext* ctx, const char* msg) {

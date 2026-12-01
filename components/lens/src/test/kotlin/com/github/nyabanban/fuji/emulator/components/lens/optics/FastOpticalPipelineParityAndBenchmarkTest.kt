@@ -1,14 +1,23 @@
 package com.github.nyabanban.fuji.emulator.components.lens.optics
 
 import com.github.nyabanban.fuji.emulator.api.BayerPattern
+import com.github.nyabanban.fuji.emulator.api.BokehMaskShape
 import com.github.nyabanban.fuji.emulator.api.Exposure
 import com.github.nyabanban.fuji.emulator.api.LensParameters
 import com.github.nyabanban.fuji.emulator.api.LinearRadianceFrame
+import com.github.nyabanban.fuji.emulator.api.OpticalPupilMask
 import com.github.nyabanban.fuji.emulator.api.SceneDimension
 import com.github.nyabanban.fuji.emulator.api.SensorGeometry
+import com.github.nyabanban.fuji.emulator.components.lens.optics.vulkan.OpticalFilterStackConfig
+import com.github.nyabanban.fuji.emulator.components.lens.optics.vulkan.OpticsBackendPreference
+import com.github.nyabanban.fuji.emulator.components.lens.optics.vulkan.VulkanOpticalBackend
 import org.junit.jupiter.api.Test
 import java.nio.ByteBuffer
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.sin
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -192,5 +201,123 @@ class FastOpticalPipelineParityAndBenchmarkTest {
             assertTrue(speedup >= 1.5, "Expected >=1.5x multi-threaded speedup on ${multi.parallelThreads} threads (got ${"%.2f".format(speedup)}x)")
         }
         assertTrue(abs(multiFps) > 0.0)
+    }
+
+    @Test
+    fun shapedPupilMaskBokehWithLoCaAndCatsEyeMatchesSingleThreadAndEliminatesPerfCliff() {
+        val star5Mask = object : OpticalPupilMask {
+            override val shape: BokehMaskShape = BokehMaskShape.STAR_5
+            override val angleDeg: Double = 0.0
+            override val scale: Double = 0.96
+            override val active: Boolean = true
+            override val cacheKey: Long = 0x57A5_110L
+            private val sector = 2.0 * PI / 5.0
+            private val halfSector = PI / 5.0
+            private val sinHalf = sin(halfSector)
+            override fun pupilWeight(ux: Double, uy: Double): Double {
+                val r = hypot(ux, uy)
+                val rOut = scale
+                val rIn = scale * 0.382
+                if (r >= rOut + 0.085) return 0.0
+                if (r <= rIn - 0.085) return 1.0
+                val theta = atan2(uy, ux) + PI * 0.5
+                var mod = theta % sector
+                if (mod < 0.0) mod += sector
+                val phi = if (mod <= halfSector) mod else (sector - mod)
+                val denom = rIn * sin(halfSector - phi) + rOut * sin(phi)
+                val edgeR = if (denom > 1e-6) (rOut * rIn * sinHalf) / denom else rIn
+                return ((edgeR - r) / 0.085 + 0.5).coerceIn(0.0, 1.0)
+            }
+        }
+
+        // 1. Bit-exact 1T vs NT parity with GF110-like LoCA + CatsEye + OnionRing + RimHighlight + STAR_5 mask
+        val wP = 192
+        val hP = 128
+        val (sceneP, depthP) = buildSynthetic3dScene(wP, hP)
+        val gf110Profile = OpticalLensProfile(
+            focalLengthMm = 110.0,
+            fNumber = 2.0,
+            minFNumber = 2.0,
+            focusDistanceM = 1.6,
+            longitudinalCaDefocusMm = 1.4,
+            apertureBladeCount = 9,
+            apertureBladeRoundness = 0.75,
+            bokehCatsEye = 0.38,
+            bokehOnionRing = 0.14,
+            bokehRimHighlight = 0.22,
+        )
+        val single = CpuOpticalPipeline(maxBokehRadiusPx = 18, parallelThreads = 1)
+        val multi = CpuOpticalPipeline(maxBokehRadiusPx = 18, parallelThreads = OpticalParallelExecutor.defaultThreadCount)
+        val img1 = single.renderLinearRgb(sceneP, wP, hP, gf110Profile, depthMeters = depthP, pupilMask = star5Mask)
+        val imgN = multi.renderLinearRgb(sceneP, wP, hP, gf110Profile, depthMeters = depthP, pupilMask = star5Mask)
+        assertContentEquals(img1.red, imgN.red, "STAR_5 + LoCA + CatsEye Red must be bit-exact 1T vs NT")
+        assertContentEquals(img1.green, imgN.green, "STAR_5 + LoCA + CatsEye Green must be bit-exact 1T vs NT")
+        assertContentEquals(img1.blue, imgN.blue, "STAR_5 + LoCA + CatsEye Blue must be bit-exact 1T vs NT")
+
+        // 2. LiveView-resolution (640x480) throughput benchmark with GF110 f/2.0 + STAR_5 pupil mask
+        val wB = 640
+        val hB = 480
+        val (sceneB, depthB) = buildSynthetic3dScene(wB, hB)
+        val ws = OpticalFrameWorkspace()
+        // Warmup
+        repeat(2) {
+            multi.renderLinearRgb(sceneB, wB, hB, gf110Profile, depthMeters = depthB, pupilMask = star5Mask, workspace = ws)
+        }
+        val iters = 5
+        val t0 = System.nanoTime()
+        repeat(iters) {
+            multi.renderLinearRgb(sceneB, wB, hB, gf110Profile, depthMeters = depthB, pupilMask = star5Mask, workspace = ws)
+        }
+        val msPerFrame = (System.nanoTime() - t0) / 1_000_000.0 / iters
+        println("[OPTICS-PERF-BENCH] 640x480 GF110 f/2.0 STAR_5+LoCA+CatsEye (${multi.parallelThreads}T): ${"%.2f".format(msPerFrame)} ms/f (${"%.1f".format(1000.0 / msPerFrame)} FPS)")
+        assertTrue(msPerFrame < 120.0, "GF110 f/2.0 STAR_5 bokeh must avoid perf cliff (<120 ms/f, got ${"%.2f".format(msPerFrame)} ms/f)")
+    }
+
+    @Test
+    fun vulkanCpuFallbackAppliesBlackMistStarCrossAndUvFilters() {
+        val w = 96
+        val h = 64
+        val n = w * h
+        val r = FloatArray(n) { 0.05f }
+        val g = FloatArray(n) { 0.05f }
+        val b = FloatArray(n) { 0.05f }
+        // Bright 4x4 specular highlight in center
+        for (y in (h / 2 - 2)..(h / 2 + 1)) {
+            for (x in (w / 2 - 2)..(w / 2 + 1)) {
+                val idx = y * w + x
+                r[idx] = 2.0f; g[idx] = 2.0f; b[idx] = 2.0f
+            }
+        }
+        val scene = LinearRgbImage(w, h, r, g, b)
+        val geom = SensorGeometry(w, h, 14, BayerPattern.RGGB, 3.76)
+        val lp = LensParameters("gf63", 63.0, 2.8, 2.0, 0.95, 0.0)
+        val exp = Exposure(0L, 1_000_000L, 100, lp)
+        val profile = OpticalLensProfile.fromLensParameters(lp)
+
+        VulkanOpticalBackend(preference = OpticsBackendPreference.CPU).use { backend ->
+            val baseBuf = ByteBuffer.allocate(n * 2)
+            backend.renderToBayer(scene, geom, exp, profile, IbisShiftState.ZERO, CmosNoiseConfig.NOISELESS, baseBuf, filterStack = OpticalFilterStackConfig.NONE)
+
+            val mistBuf = ByteBuffer.allocate(n * 2)
+            backend.renderToBayer(
+                scene, geom, exp, profile, IbisShiftState.ZERO, CmosNoiseConfig.NOISELESS, mistBuf,
+                filterStack = OpticalFilterStackConfig(blackMistStrength = 0.7, blackMistRadiusPx = 6.0, blackMistThreshold = 0.5),
+            )
+            assertFalse(baseBuf.array().contentEquals(mistBuf.array()), "CPU fallback must apply FLAG_BLACK_MIST")
+
+            val starBuf = ByteBuffer.allocate(n * 2)
+            backend.renderToBayer(
+                scene, geom, exp, profile, IbisShiftState.ZERO, CmosNoiseConfig.NOISELESS, starBuf,
+                filterStack = OpticalFilterStackConfig(starPoints = 6, starStrength = 0.8, starRadiusPx = 14.0, starThreshold = 0.6),
+            )
+            assertFalse(baseBuf.array().contentEquals(starBuf.array()), "CPU fallback must apply FLAG_STAR_CROSS")
+
+            val uvBuf = ByteBuffer.allocate(n * 2)
+            backend.renderToBayer(
+                scene, geom, exp, profile, IbisShiftState.ZERO, CmosNoiseConfig.NOISELESS, uvBuf,
+                filterStack = OpticalFilterStackConfig(uvEnabled = true, uvVeilingGlare = 0.15, uvGhostIntensity = 0.2, uvTintR = 1.05, uvTintG = 1.0, uvTintB = 0.92),
+            )
+            assertFalse(baseBuf.array().contentEquals(uvBuf.array()), "CPU fallback must apply FLAG_UV")
+        }
     }
 }

@@ -8177,6 +8177,39 @@
               ]
             }
           }
+        },
+        {
+          "id": "gfx100s.soc-system-control.usb-xhci",
+          "componentId": "soc-system-control",
+          "portId": "soc-system-control.usb-xhci",
+          "deviceId": "instance.gfx100s.soc-system-control",
+          "definitionId": "definition.soc-system-control.usb-xhci",
+          "base": 4289724416,
+          "optional": true,
+          "provenance": {
+            "address": {
+              "confidence": "DAT",
+              "evidence": [
+                "firmware-data/gfx100s/2.13/decoded/section5.bin"
+              ]
+            },
+            "span": {
+              "confidence": "IMPLEMENTATION_BOUNDARY",
+              "evidence": []
+            },
+            "physicalIdentity": {
+              "confidence": "HYPOTHESIS",
+              "evidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ]
+            },
+            "implementationSource": {
+              "confidence": "SOURCE",
+              "evidence": [
+                "components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt"
+              ]
+            }
+          }
         }
       ]
     },

@@ -378,6 +378,81 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_pack_decoded_y0l2(
     int32_t dst_stride
 );
 
+/*
+ * Movie RESZ (0xFFF7E000, E008=0x133) 10-bit packed 2x2 Y0L2 -> Y0L2 tile resampler.
+ * Operates directly on guest RAM pointers (src already offset to sourceStart =
+ * srcAddr + (crop_y / 2) * src_stride + (crop_x / 2) * 8).
+ * Dispatches specialized AVX-512 / AVX2 / SSE2 / Scalar multi-threaded strip kernels
+ * for 1:1 identity, 2:1 horizontal downscale, 1:1 horizontal vertical-scale, and general
+ * arbitrary scaling with L1-resident horizontal tiling and optional NT stores.
+ * 100% bit-exact (0-LSB) match to ImageScalerE000.scaleMovieTiles.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_scale_movie_tiles_y0l2_to_y0l2(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t src_stride,
+    int32_t dst_stride,
+    int32_t crop_x,
+    int32_t crop_y,
+    int32_t crop_w,
+    int32_t crop_h,
+    int32_t width,
+    int32_t height,
+    int32_t threads
+);
+
+/*
+ * Multi-threaded AVX-512 / AVX2 vpmaddwd 16x16 Bayer AE grid reduction +
+ * 4-bank privatized Bayer RGGB histogram + multi-band 13x9 CDAF contrast stats.
+ *
+ * ae_cfg[0..7]:
+ *   [0] src_w      Bayer frame width (>= 2)
+ *   [1] src_h      Bayer frame height (>= 2)
+ *   [2] is_16bit   1 = 16-bit LE Bayer, 0 = 8-bit Bayer
+ *   [3] active_x0  Active viewport X origin (even, >= 0)
+ *   [4] active_y0  Active viewport Y origin (even, >= 0)
+ *   [5] active_w   Active viewport width (even, >= 2)
+ *   [6] active_h   Active viewport height (even, >= 2)
+ *   [7] threads    0 = auto, 1 = single-threaded, >1 = max threads
+ *
+ * Output AE buffers (each length 256, 16x16 row-major):
+ *   out_cell_sum_r, out_cell_sum_g1, out_cell_sum_g2, out_cell_sum_b (int64_t[256])
+ *   out_cell_count (int32_t[256])
+ *
+ * Optional 4x256-bin Bayer RGGB histogram (NULL if unused):
+ *   out_hist_rggb (int32_t[1024]: R[0..255], G1[256..511], G2[512..767], B[768..1023])
+ *
+ * Optional CDAF multi-band stats (pass af_cfg == NULL to skip CDAF):
+ *   af_cfg[0..3]: [0]=af_rows, [1]=af_cols, [2]=af_step_px (2 or 4), [3]=ob_g
+ *   af_rects[af_rows * af_cols * 4]: [py0, py1, px0, px1] per cell (row-major)
+ *   out_af_max_g[af_rows * af_cols]   (int32_t)
+ *   out_af_sum_g[af_rows * af_cols]   (int64_t)
+ *   out_af_cnt_g[af_rows * af_cols]   (int32_t)
+ *   out_af_edge[af_rows * af_cols]    (int64_t)
+ *   out_af_bands[af_rows * af_cols*8] (int64_t)
+ *
+ * 100% bit-exact (0-LSB) match to IspStatsSramEngine.updateAeFromBayer + updateCdafFromBayer.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_bayer_ae_cdaf_hist_mt(
+    const uint8_t* raw,
+    const int32_t* ae_cfg,
+    int64_t* out_cell_sum_r,
+    int64_t* out_cell_sum_g1,
+    int64_t* out_cell_sum_g2,
+    int64_t* out_cell_sum_b,
+    int32_t* out_cell_count,
+    int32_t* out_hist_rggb,
+    const int32_t* af_cfg,
+    const int32_t* af_rects,
+    int32_t* out_af_max_g,
+    int64_t* out_af_sum_g,
+    int32_t* out_af_cnt_g,
+    int64_t* out_af_edge,
+    int64_t* out_af_bands
+);
+
 #ifdef __cplusplus
 }
 #endif

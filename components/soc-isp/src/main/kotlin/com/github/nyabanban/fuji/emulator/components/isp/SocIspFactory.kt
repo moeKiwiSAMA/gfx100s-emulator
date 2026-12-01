@@ -233,6 +233,28 @@ class SocIspFactory : ComponentFactory {
             },
         )
 
+        private fun buildContiguousMirrorChunks(sizeBytes: Int): List<MirrorChunk> {
+            require(sizeBytes > 0 && (sizeBytes and 3) == 0)
+            val wordCount = sizeBytes ushr 2
+            val chunkCount = (wordCount + MmioMirrorWindowSpec.MAX_SLOTS - 1) / MmioMirrorWindowSpec.MAX_SLOTS
+            return List(chunkCount) { c ->
+                val startWord = c * MmioMirrorWindowSpec.MAX_SLOTS
+                val count = minOf(MmioMirrorWindowSpec.MAX_SLOTS, wordCount - startWord)
+                val baseOff = startWord shl 2
+                val offsets = IntArray(count) { i -> baseOff + (i shl 2) }
+                val wordIndices = IntArray(count) { i -> startWord + i }
+                val mask = if (count == 64) -1L else (1L shl count) - 1L
+                MirrorChunk(baseOff, count shl 2, offsets, wordIndices, mask, mask)
+            }
+        }
+
+        private val ISP_90000_MIRROR_CHUNKS: List<MirrorChunk> =
+            buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_90000_SIZE.toInt())
+        private val ISP_89000_MIRROR_CHUNKS: List<MirrorChunk> =
+            buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_89000_SIZE.toInt())
+        private val ISP_8A000_MIRROR_CHUNKS: List<MirrorChunk> =
+            buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_8A000_SIZE.toInt())
+
         private fun buildChunkLookup(chunks: List<MirrorChunk>): Pair<IntArray, IntArray> {
             val maxWord = chunks.maxOfOrNull { it.offsets.last() ushr 2 } ?: 0
             val chunkIdxLut = IntArray(maxWord + 1) { -1 }
@@ -437,6 +459,76 @@ class SocIspFactory : ComponentFactory {
         private val bank50000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_50000_MIRROR_CHUNKS.size)
         private val bank68000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_68000_MIRROR_CHUNKS.size)
         private val bank6e000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_6E000_MIRROR_CHUNKS.size)
+        private val isp90000Mirrors = arrayOfNulls<MmioMirrorHandle>(ISP_90000_MIRROR_CHUNKS.size)
+        private val isp89000Mirrors = arrayOfNulls<MmioMirrorHandle>(ISP_89000_MIRROR_CHUNKS.size)
+        private val isp8a000Mirrors = arrayOfNulls<MmioMirrorHandle>(ISP_8A000_MIRROR_CHUNKS.size)
+        private var isp90000Backing: MmioDevice? = null
+        private var isp89000Backing: MmioDevice? = null
+        private var isp8a000Backing: MmioDevice? = null
+
+        private fun pullDirtyContiguousToDevice(handles: Array<MmioMirrorHandle?>, backing: MmioDevice?) {
+            if (backing == null || closed) return
+            for (c in handles.indices) {
+                val h = handles[c] ?: continue
+                var dirty = h.consumeDirtyMask()
+                if (dirty == 0L) continue
+                val baseOff = c.toLong() shl 8
+                while (dirty != 0L) {
+                    val slot = java.lang.Long.numberOfTrailingZeros(dirty)
+                    dirty = dirty and (dirty - 1L)
+                    val off = baseOff + (slot.toLong() shl 2)
+                    backing.write(off, 4, h.readSlot(slot).toLong() and 0xFFFF_FFFFL)
+                }
+            }
+        }
+
+        private fun syncContiguousFromDevice(
+            handles: Array<MmioMirrorHandle?>,
+            chunks: List<MirrorChunk>,
+            backing: MmioDevice?,
+        ) {
+            if (backing == null || closed) return
+            for (c in handles.indices) {
+                val h = handles[c] ?: continue
+                syncChunkMirror(h, chunks[c]) { off -> backing.read(off.toLong(), 4) }
+            }
+        }
+
+        private fun wrapContiguousMirroredDevice(
+            backing: MmioDevice,
+            handles: Array<MmioMirrorHandle?>,
+        ): RetainedMmioBank = object : RetainedMmioBank {
+            override val clockOrder: Int get() = backing.clockOrder
+            override fun read(offset: Long, size: Int): Long {
+                if (size == 4 && (offset and 3L) == 0L && offset >= 0L) {
+                    val c = (offset ushr 8).toInt()
+                    if (c in handles.indices) {
+                        val h = handles[c]
+                        if (h != null) {
+                            val slot = ((offset ushr 2) and 63L).toInt()
+                            if (h.consumeDirtyMask(1L shl slot) != 0L) {
+                                backing.write(offset, 4, h.readSlot(slot).toLong() and 0xFFFF_FFFFL)
+                            }
+                        }
+                    }
+                }
+                return backing.read(offset, size)
+            }
+            override fun write(offset: Long, size: Int, value: Long) {
+                backing.write(offset, size, value)
+                if (size == 4 && (offset and 3L) == 0L && offset >= 0L) {
+                    val c = (offset ushr 8).toInt()
+                    if (c in handles.indices) {
+                        val h = handles[c]
+                        if (h != null) {
+                            val slot = ((offset ushr 2) and 63L).toInt()
+                            h.consumeDirtyMask(1L shl slot)
+                            h.writeSlot(slot, value.toInt())
+                        }
+                    }
+                }
+            }
+        }
 
         private fun pullDirtyChunkArray(
             handles: Array<MmioMirrorHandle?>,
@@ -482,6 +574,9 @@ class SocIspFactory : ComponentFactory {
             pullDirtyBank50000FromMirrors()
             pullDirtyBank68000FromMirrors()
             pullDirtyBank6e000FromMirrors()
+            pullDirtyContiguousToDevice(isp90000Mirrors, isp90000Backing)
+            pullDirtyContiguousToDevice(isp89000Mirrors, isp89000Backing)
+            pullDirtyContiguousToDevice(isp8a000Mirrors, isp8a000Backing)
         }
 
         private fun coreReadableWord(off: Int): Long {
@@ -582,6 +677,9 @@ class SocIspFactory : ComponentFactory {
                     if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
                 }
             }
+            syncContiguousFromDevice(isp90000Mirrors, ISP_90000_MIRROR_CHUNKS, isp90000Backing)
+            syncContiguousFromDevice(isp89000Mirrors, ISP_89000_MIRROR_CHUNKS, isp89000Backing)
+            syncContiguousFromDevice(isp8a000Mirrors, ISP_8A000_MIRROR_CHUNKS, isp8a000Backing)
         }
 
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
@@ -606,6 +704,11 @@ class SocIspFactory : ComponentFactory {
                 addChunks(PORT_BANK_68000, BANK_68000_MIRROR_CHUNKS, this)
                 addChunks(PORT_BANK_6E000, BANK_6E000_MIRROR_CHUNKS, this)
                 pdafEngine?.let { addAll(it.describeMmioMirrorWindows()) }
+                if (movieCaptureV3 && companionEngines != null) {
+                    addChunks(ImagingCompanionEngines.PORT_ISP_90000, ISP_90000_MIRROR_CHUNKS, this)
+                    addChunks(ImagingCompanionEngines.PORT_ISP_89000, ISP_89000_MIRROR_CHUNKS, this)
+                    addChunks(ImagingCompanionEngines.PORT_ISP_8A000, ISP_8A000_MIRROR_CHUNKS, this)
+                }
             }
         }
 
@@ -614,6 +717,36 @@ class SocIspFactory : ComponentFactory {
             when (portName) {
                 PdafHardwareEngine.PORT_ID -> {
                     pdafEngine?.attachMmioMirror(handle)
+                }
+                ImagingCompanionEngines.PORT_ISP_90000 -> {
+                    val idx = addrOff ushr 8
+                    if (idx in isp90000Mirrors.indices && ISP_90000_MIRROR_CHUNKS[idx].addressOffset == addrOff) {
+                        isp90000Mirrors[idx] = handle
+                        val backing = isp90000Backing
+                        if (backing != null && !closed) {
+                            syncChunkMirror(handle, ISP_90000_MIRROR_CHUNKS[idx]) { off -> backing.read(off.toLong(), 4) }
+                        }
+                    }
+                }
+                ImagingCompanionEngines.PORT_ISP_89000 -> {
+                    val idx = addrOff ushr 8
+                    if (idx in isp89000Mirrors.indices && ISP_89000_MIRROR_CHUNKS[idx].addressOffset == addrOff) {
+                        isp89000Mirrors[idx] = handle
+                        val backing = isp89000Backing
+                        if (backing != null && !closed) {
+                            syncChunkMirror(handle, ISP_89000_MIRROR_CHUNKS[idx]) { off -> backing.read(off.toLong(), 4) }
+                        }
+                    }
+                }
+                ImagingCompanionEngines.PORT_ISP_8A000 -> {
+                    val idx = addrOff ushr 8
+                    if (idx in isp8a000Mirrors.indices && ISP_8A000_MIRROR_CHUNKS[idx].addressOffset == addrOff) {
+                        isp8a000Mirrors[idx] = handle
+                        val backing = isp8a000Backing
+                        if (backing != null && !closed) {
+                            syncChunkMirror(handle, ISP_8A000_MIRROR_CHUNKS[idx]) { off -> backing.read(off.toLong(), 4) }
+                        }
+                    }
                 }
                 PORT_CORE -> {
                     val idx = CORE_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
@@ -662,6 +795,9 @@ class SocIspFactory : ComponentFactory {
             for (i in bank50000Mirrors.indices) { bank50000Mirrors[i]?.invalidateAll(); bank50000Mirrors[i] = null }
             for (i in bank68000Mirrors.indices) { bank68000Mirrors[i]?.invalidateAll(); bank68000Mirrors[i] = null }
             for (i in bank6e000Mirrors.indices) { bank6e000Mirrors[i]?.invalidateAll(); bank6e000Mirrors[i] = null }
+            for (i in isp90000Mirrors.indices) { isp90000Mirrors[i]?.invalidateAll(); isp90000Mirrors[i] = null }
+            for (i in isp89000Mirrors.indices) { isp89000Mirrors[i]?.invalidateAll(); isp89000Mirrors[i] = null }
+            for (i in isp8a000Mirrors.indices) { isp8a000Mirrors[i]?.invalidateAll(); isp8a000Mirrors[i] = null }
         }
         private var started = false
         private var closed = false
@@ -747,9 +883,13 @@ class SocIspFactory : ComponentFactory {
         private var lastLv0Plane0Addr = -1L
         private var lastLv0SizeWord = -1L
         private var lastLv0PumpTick = Long.MIN_VALUE
+        private val recentLv0Plane0Addrs = LongArray(4) { -1L }
+        private var recentLv0AddrCount = 0
         private var lastLv1Plane0Addr = -1L
         private var lastLv1SizeWord = -1L
         private var lastLv1PumpTick = Long.MIN_VALUE
+        private val recentLv1Plane0Addrs = LongArray(4) { -1L }
+        private var recentLv1AddrCount = 0
         private var widescreenLv1OutW = 0
         private var widescreenLv1OutH = 0
         private var widescreenLv1Stride = 0L
@@ -1530,18 +1670,28 @@ class SocIspFactory : ComponentFactory {
             // Live-view DMA pump port
             context.ports.register(id, PORT_LIVE_VIEW_DMA, LiveViewDmaPort::class.java, object : LiveViewDmaPort {
                 override fun pumpLiveViewDma(tick: Long): Boolean = this@IspController.pumpLiveViewDma(tick)
+                override fun minCommitPumpIntervalTicks(): Long =
+                    if (this@IspController.autoFrameIrqs) {
+                        maxOf(950_000L, this@IspController.activeFrameIrqPeriod() + 50_000L)
+                    } else {
+                        950_000L
+                    }
                 override fun lastPumpTick(): Long {
                     val ch0 = this@IspController.channelLastPumpTick(
                         this@IspController.liveView0Words,
                         this@IspController.lastLv0Plane0Addr,
                         this@IspController.lastLv0SizeWord,
                         this@IspController.lastLv0PumpTick,
+                        this@IspController.recentLv0Plane0Addrs,
+                        this@IspController.recentLv0AddrCount,
                     )
                     val ch1 = this@IspController.channelLastPumpTick(
                         this@IspController.liveView1Words,
                         this@IspController.lastLv1Plane0Addr,
                         this@IspController.lastLv1SizeWord,
                         this@IspController.lastLv1PumpTick,
+                        this@IspController.recentLv1Plane0Addrs,
+                        this@IspController.recentLv1AddrCount,
                     )
                     if (ch0 == null && ch1 == null) return this@IspController.lastLiveViewPumpTick
                     if (ch0 == Long.MIN_VALUE || ch1 == Long.MIN_VALUE) return Long.MIN_VALUE
@@ -1612,9 +1762,12 @@ class SocIspFactory : ComponentFactory {
                 context.ports.register(id, ImagingCompanionEngines.PORT_ISP_86000, MmioDevice::class.java, comp.createIsp86000Device(closedCheck))
                 context.ports.register(id, ImagingCompanionEngines.PORT_ISP_87000, MmioDevice::class.java, comp.createIsp87000Device(closedCheck))
                 context.ports.register(id, ImagingCompanionEngines.PORT_ISP_88000, MmioDevice::class.java, comp.createIsp88000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_89000, MmioDevice::class.java, comp.createIsp89000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_8A000, MmioDevice::class.java, comp.createIsp8a000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_90000, MmioDevice::class.java, comp.createIsp90000Device(closedCheck))
+                val dev89000 = comp.createIsp89000Device(closedCheck).also { isp89000Backing = it }
+                val dev8a000 = comp.createIsp8a000Device(closedCheck).also { isp8a000Backing = it }
+                val dev90000 = comp.createIsp90000Device(closedCheck).also { isp90000Backing = it }
+                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_89000, MmioDevice::class.java, wrapContiguousMirroredDevice(dev89000, isp89000Mirrors))
+                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_8A000, MmioDevice::class.java, wrapContiguousMirroredDevice(dev8a000, isp8a000Mirrors))
+                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_90000, MmioDevice::class.java, wrapContiguousMirroredDevice(dev90000, isp90000Mirrors))
                 context.ports.register(id, ImagingCompanionEngines.PORT_ISP_98000, MmioDevice::class.java, comp.createIsp98000Device(closedCheck))
             }
         }
@@ -1894,11 +2047,35 @@ class SocIspFactory : ComponentFactory {
             )
         }
 
+        private fun isRecentRingAddr(addrs: LongArray, count: Int, addr: Long): Boolean {
+            for (i in 0 until count) {
+                if (addrs[i] == addr) return true
+            }
+            return false
+        }
+
+        private fun recordRecentRingAddr(addrs: LongArray, count: Int, addr: Long): Int {
+            for (i in 0 until count) {
+                if (addrs[i] == addr) return count
+            }
+            if (count < addrs.size) {
+                addrs[count] = addr
+                return count + 1
+            }
+            for (i in 0 until addrs.size - 1) {
+                addrs[i] = addrs[i + 1]
+            }
+            addrs[addrs.size - 1] = addr
+            return addrs.size
+        }
+
         private fun channelLastPumpTick(
             words: LongArray,
             lastAddr: Long,
             lastSize: Long,
             lastTick: Long,
+            recentAddrs: LongArray,
+            recentCount: Int,
         ): Long? {
             if (words.isEmpty()) return null
             val ctrl = words[IDX_LV_0D4]
@@ -1909,7 +2086,10 @@ class SocIspFactory : ComponentFactory {
             val width = ((sizeWord and 0xffffL) + 1L).toInt()
             val height = (((sizeWord ushr 16) and 0xffffL) + 1L).toInt()
             if (width !in 2..2048 || width % 2 != 0 || height !in 1..2048) return null
-            if (lastTick == Long.MIN_VALUE || plane0Addr != lastAddr || sizeWord != lastSize) {
+            if (lastTick == Long.MIN_VALUE || sizeWord != lastSize) {
+                return Long.MIN_VALUE
+            }
+            if (plane0Addr != lastAddr && (!autoFrameIrqs || !isRecentRingAddr(recentAddrs, recentCount, plane0Addr))) {
                 return Long.MIN_VALUE
             }
             return lastTick
@@ -1969,10 +2149,14 @@ class SocIspFactory : ComponentFactory {
             if (pumped) {
                 lastLiveViewPumpTick = tick
                 if (words === liveView0Words) {
+                    if (sizeWord != lastLv0SizeWord) recentLv0AddrCount = 0
+                    recentLv0AddrCount = recordRecentRingAddr(recentLv0Plane0Addrs, recentLv0AddrCount, plane0Addr)
                     lastLv0Plane0Addr = plane0Addr
                     lastLv0SizeWord = sizeWord
                     lastLv0PumpTick = tick
                 } else if (words === liveView1Words) {
+                    if (sizeWord != lastLv1SizeWord) recentLv1AddrCount = 0
+                    recentLv1AddrCount = recordRecentRingAddr(recentLv1Plane0Addrs, recentLv1AddrCount, plane0Addr)
                     lastLv1Plane0Addr = plane0Addr
                     lastLv1SizeWord = sizeWord
                     lastLv1PumpTick = tick
@@ -2793,9 +2977,11 @@ class SocIspFactory : ComponentFactory {
                 lastLv0Plane0Addr = -1L
                 lastLv0SizeWord = -1L
                 lastLv0PumpTick = Long.MIN_VALUE
+                recentLv0AddrCount = 0
                 lastLv1Plane0Addr = -1L
                 lastLv1SizeWord = -1L
                 lastLv1PumpTick = Long.MIN_VALUE
+                recentLv1AddrCount = 0
                 lastFrameSyncTick = Long.MIN_VALUE
                 nextAutoIrqTick = context.clock.ticks() + activeFrameIrqPeriod()
                 irq106ArmedAt = null

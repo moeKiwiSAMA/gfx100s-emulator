@@ -49,6 +49,7 @@ class UsbDwc3ControllerTest {
                 UsbDwc3Controller.USB_VBUS_V2_PORT,
                 UsbDwc3Controller.DWC3_PORT,
                 UsbDwc3Controller.PHY_PORT,
+                UsbXhciHostController.XHCI_PORT,
             ),
             comp.additionalMmioPorts(),
         )
@@ -179,5 +180,71 @@ class UsbDwc3ControllerTest {
         val restored = factory.create(TestContext(statusData), cfg) as StatefulComponent
         restored.restoreSnapshot(snap)
         assertEquals(comp.state(), restored.state())
+    }
+
+    @Test
+    fun xhciHostEnumeratesVirtualHidKeyboardAndDeliversReports() {
+        val statusData = mapOf("schema" to 1, "profile" to StatusA200Input.PROFILE, "value" to 1L)
+        val ctx = TestContext(statusData)
+        val ram = ByteArray(0x10000)
+        val dma = object : DmaMemory {
+            override fun read(address: Long, destination: java.nio.ByteBuffer) {
+                val off = (address - 0x02000000L).toInt()
+                destination.put(ram, off, destination.remaining())
+            }
+            override fun write(address: Long, source: java.nio.ByteBuffer) {
+                val off = (address - 0x02000000L).toInt()
+                source.get(ram, off, source.remaining())
+            }
+        }
+        ctx.ports.register("cpu", "cpu.memory", DmaMemory::class.java, dma)
+        val factory = SystemControlFactory()
+        val cfg = factory.descriptor.settings.associate { it.key to it.default } + mapOf(
+            "profile" to UsbDwc3Controller.PROFILE,
+            "statusA200InputFile" to "status-a200.json",
+        )
+        val comp = factory.create(ctx, cfg) as StatefulComponent
+        comp.start()
+
+        val xhci = assertNotNull(ctx.ports.find(UsbXhciHostController.XHCI_PORT, MmioDevice::class.java))
+        val hid = assertNotNull(ctx.ports.find(UsbXhciHostController.HID_KBD_PORT, UsbHidKeyboardPort::class.java))
+
+        assertEquals(UsbXhciHostController.CAPBASE_VALUE, xhci.read(0x0000, 4))
+        assertEquals(0x20L, xhci.read(0x0000, 1))
+        assertEquals(UsbXhciHostController.HCSPARAMS1_VALUE, xhci.read(0x0004, 4))
+        assertTrue(hid.isConnected())
+
+        // Port 1 connected + reset -> enabled (PED=bit 1, PRC=bit 21)
+        assertTrue((xhci.read(0x0420, 4) and 1L) != 0L)
+        xhci.write(0x0420, 4, (1L shl 9) or (1L shl 4))
+        val postReset = xhci.read(0x0420, 4)
+        assertTrue((postReset and 2L) != 0L, "Port 1 must enable after reset")
+
+        // Set up ERST @ 0x02001000 -> Event Ring @ 0x02002000 (16 entries), Cmd Ring @ 0x02003000
+        val bb = java.nio.ByteBuffer.wrap(ram).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        bb.putLong(0x1000, 0x02002000L)
+        bb.putInt(0x1008, 16)
+        xhci.write(0x1028, 4, 1L) // ERSTSZ = 1
+        xhci.write(0x1030, 4, 0x02001000L) // ERSTBA lo
+        xhci.write(0x0038, 4, 0x02003001L) // CRCR lo (cycle=1)
+        xhci.write(0x0020, 4, 1L) // USBCMD RUN
+
+        // Issue TRB_ENABLE_SLOT (type=9, cycle=1) on Command Ring
+        bb.putInt(0x3000, 0)
+        bb.putInt(0x3004, 0)
+        bb.putInt(0x3008, 0)
+        bb.putInt(0x300C, (9 shl 10) or 1)
+        xhci.write(0x2000, 4, 0L) // Ring DB[0]
+
+        // Verify Command Completion Event TRB in Event Ring @ 0x02002000 (slot=1, COMP_SUCCESS=1)
+        val evStatus = bb.getInt(0x2008)
+        val evFlags = bb.getInt(0x200C)
+        assertEquals(1, (evStatus ushr 24) and 0xFF)
+        assertEquals(33, (evFlags ushr 10) and 0x3F)
+        assertEquals(1, (evFlags ushr 24) and 0xFF)
+
+        // Enqueue ASCII text "ls\n" -> 6 reports (3 press + 3 release)
+        hid.enqueueAsciiText("ls\n")
+        assertEquals(6, hid.pendingReportCount())
     }
 }

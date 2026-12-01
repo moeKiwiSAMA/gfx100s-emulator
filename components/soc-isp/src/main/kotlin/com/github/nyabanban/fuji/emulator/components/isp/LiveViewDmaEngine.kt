@@ -37,11 +37,94 @@ internal class LiveViewDmaEngine {
 
     private val movieTiles = ReccMovieTiles()
     private var movieRaster = ByteArray(0)
+    private var movieRasterSource = ByteArray(0)
+    private var movieRasterStride = DEFAULT_SENSOR_WIDTH * 2
+    private var movieRasterIsYyuv422 = false
+    private var movieRasterPinnedSlot: CachedYuvSlot? = null
     private var movieRasterBase = -1L
     private var movieNextRow = -1
     private var movieFrameHeight = 0
     private var movieActiveWidth = 0
     private var movieTopRows = 0
+
+    private fun findReusableMovieSlot(
+        tick: Long,
+        sensor: SensorPort,
+        lens: LensParameters?,
+        exposure: ExposureParams,
+        colorPipeline: IspColorPipeline,
+    ): CachedYuvSlot? {
+        val gainSig = exposure.gainSignature xor colorPipeline.signature
+        val fullCropKey = resolveCropRect(
+            DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT,
+            DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT,
+            CropZoom.FULL_FRAME,
+        ).cacheKey
+        val effDuration = exposure.durationNanos.coerceAtLeast(1L)
+        val effIso = exposure.iso.coerceAtLeast(1)
+        val effLens = lens ?: DEFAULT_LENS
+        val fusedExposure = Exposure(tick, effDuration, effIso, effLens)
+        val fusedKey = sensor.fusedFrameStateKey(fusedExposure)
+        if (fusedKey >= 0L) {
+            for (slot in yuvSlots) {
+                if (
+                    slot.fusedStateKey == fusedKey &&
+                    slot.gainSignature == gainSig &&
+                    slot.dstW == DEFAULT_SENSOR_WIDTH &&
+                    slot.dstH == DEFAULT_SENSOR_HEIGHT &&
+                    !slot.isSemiPlanar &&
+                    slot.peakingCacheKey == MfAssistPeakingFilter.DISABLED.cacheKey &&
+                    slot.cropCacheKey == fullCropKey &&
+                    slot.stride >= DEFAULT_SENSOR_WIDTH * 2
+                ) {
+                    val minBytes = (DEFAULT_SENSOR_HEIGHT - 1) * slot.stride + DEFAULT_SENSOR_WIDTH * 2
+                    val y = slot.yuvBytes ?: continue
+                    if (y.size >= minBytes) {
+                        slot.lastUsedSeq = ++slotAccessSeq
+                        cacheHits++
+                        return slot
+                    }
+                }
+            }
+        }
+        if (
+            cachedRawSensor === sensor &&
+            cachedRawBytes != null &&
+            cachedRawSrcW == DEFAULT_SENSOR_WIDTH &&
+            cachedRawSrcH == DEFAULT_SENSOR_HEIGHT &&
+            effDuration == lastExposedDurationNanos &&
+            effIso == lastExposedIso &&
+            effLens == lastExposedLens
+        ) {
+            val sensorGen = sensor.currentFrameGeneration()
+            if (tick == lastExposedTick || (sensorGen >= 0L && sensorGen == cachedSensorGen)) {
+                for (slot in yuvSlots) {
+                    if (
+                        slot.rawGeneration == rawGeneration &&
+                        slot.gainSignature == gainSig &&
+                        slot.srcW == cachedRawSrcW &&
+                        slot.srcH == cachedRawSrcH &&
+                        slot.is16Bit == cachedRawIs16Bit &&
+                        slot.dstW == DEFAULT_SENSOR_WIDTH &&
+                        slot.dstH == DEFAULT_SENSOR_HEIGHT &&
+                        !slot.isSemiPlanar &&
+                        slot.peakingCacheKey == MfAssistPeakingFilter.DISABLED.cacheKey &&
+                        slot.cropCacheKey == fullCropKey &&
+                        slot.stride >= DEFAULT_SENSOR_WIDTH * 2
+                    ) {
+                        val minBytes = (DEFAULT_SENSOR_HEIGHT - 1) * slot.stride + DEFAULT_SENSOR_WIDTH * 2
+                        val y = slot.yuvBytes ?: continue
+                        if (y.size >= minBytes) {
+                            slot.lastUsedSeq = ++slotAccessSeq
+                            cacheHits++
+                            return slot
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
 
     fun renderMovieTileStrip(
         tick: Long, base: Long, width: Int, frameHeight: Int, firstRow: Int, rows: Int, stride: Int,
@@ -54,36 +137,67 @@ internal class LiveViewDmaEngine {
             movieFrameHeight
         } else frameHeight
         if (!continuing) {
-            val sourceBytes = DEFAULT_SENSOR_WIDTH * DEFAULT_SENSOR_HEIGHT * 2
-            if (movieRaster.size != sourceBytes) movieRaster = ByteArray(sourceBytes)
-            // The sensor's native live raster is 1024 x 576. Use the same GPU exposure, lens and
-            // color transform as LV, and keep this exposure across the firmware's strip requests.
-            val produced = pumpPackedUyvy(tick, base, DEFAULT_SENSOR_WIDTH * 2L,
-                DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, sensor, memory, lens,
-                MfAssistPeakingFilter.DISABLED, exposure, null, colorPipeline) { packed ->
-                packed.copyInto(movieRaster, endIndex = sourceBytes)
-            }
-            if (!produced) {
-                movieRasterBase = -1L
-                return false
+            movieRasterPinnedSlot = null
+            // Reuse the 1024x576 packed 4:2:2 (YYUV422 or UYVY422) frame already rendered by LiveView
+            // for this exact sensor/GPU frame so Movie Recording never double-dispatches Vulkan GPU
+            // Optics+ISP or CPU demosaic + 1.18 MB buffer copies at 60fps.
+            val shared = findReusableMovieSlot(tick, sensor, lens, exposure, colorPipeline)
+            if (shared != null) {
+                movieRasterSource = checkNotNull(shared.yuvBytes)
+                movieRasterStride = shared.stride
+                movieRasterIsYyuv422 = shared.isYyuv422
+                movieRasterPinnedSlot = shared
+            } else {
+                val sourceBytes = DEFAULT_SENSOR_WIDTH * DEFAULT_SENSOR_HEIGHT * 2
+                var pinnedSlot: CachedYuvSlot? = null
+                var directBuf: ByteArray? = null
+                // The sensor's native live raster is 1024 x 576. Use the same GPU exposure, lens and
+                // color transform as LV, and keep this exposure across the firmware's strip requests.
+                val produced = pumpPackedUyvy(tick, base, DEFAULT_SENSOR_WIDTH * 2L,
+                    DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, sensor, memory, lens,
+                    MfAssistPeakingFilter.DISABLED, exposure, null, colorPipeline) { packed ->
+                    val owner = yuvSlots.firstOrNull { it.yuvBytes === packed }
+                    if (owner != null) {
+                        pinnedSlot = owner
+                        directBuf = packed
+                    } else {
+                        if (movieRaster.size != sourceBytes) movieRaster = ByteArray(sourceBytes)
+                        packed.copyInto(movieRaster, endIndex = sourceBytes)
+                        directBuf = movieRaster
+                    }
+                }
+                if (!produced || directBuf == null) {
+                    movieRasterBase = -1L
+                    movieRasterPinnedSlot = null
+                    return false
+                }
+                movieRasterSource = directBuf
+                movieRasterStride = DEFAULT_SENSOR_WIDTH * 2
+                movieRasterIsYyuv422 = false
+                movieRasterPinnedSlot = pinnedSlot
             }
         }
         // The lower strip establishes the active height. Correct the initial upper strip
         // when a new mode has a different split, before raising the lower strip's IRQ.
         if (continuing && movieFrameHeight != projectionHeight && !movieTiles.write(
-                memory, base, width, projectionHeight, 0, firstRow, stride, movieRaster,
-                DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT)) return false
+                memory, base, width, projectionHeight, 0, firstRow, stride, movieRasterSource,
+                DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT,
+                sourceStride = movieRasterStride, sourceIsYyuv422 = movieRasterIsYyuv422)) return false
         if (firstRow == 0) movieTopRows = rows
         movieRasterBase = base
         movieNextRow = firstRow + rows
         movieActiveWidth = width
         movieFrameHeight = projectionHeight
-        return movieTiles.write(memory, base, width, projectionHeight, firstRow, rows, stride,
-            movieRaster, DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, extendBottom = firstRow > 0)
+        val ok = movieTiles.write(memory, base, width, projectionHeight, firstRow, rows, stride,
+            movieRasterSource, DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, extendBottom = firstRow > 0,
+            sourceStride = movieRasterStride, sourceIsYyuv422 = movieRasterIsYyuv422)
+        if (firstRow > 0) movieRasterPinnedSlot = null
+        return ok
     }
 
     fun invalidateStillBayerExposure() {
         movieRasterBase = -1L
+        movieRasterPinnedSlot = null
         movieActiveWidth = 0
         stillBayerBase = -1L
     }
@@ -355,6 +469,20 @@ internal class LiveViewDmaEngine {
     private var lastAeFusedKey: Long = -1L
     private var lastStatsConfig: StatsConfig? = null
     private var lastStatsCropKey = -1L
+    private var lastStatsCropKeyAlt = -1L
+    private fun isStatsCropUpToDate(cropKey: Long): Boolean =
+        lastStatsCropKey == cropKey || lastStatsCropKeyAlt == cropKey
+    private fun recordStatsCrop(sameFrameAndConfig: Boolean, cropKey: Long) {
+        if (sameFrameAndConfig) {
+            if (lastStatsCropKey != cropKey) {
+                lastStatsCropKeyAlt = lastStatsCropKey
+                lastStatsCropKey = cropKey
+            }
+        } else {
+            lastStatsCropKey = cropKey
+            lastStatsCropKeyAlt = -1L
+        }
+    }
     private class WrittenRingEntry {
         var memory: DmaMemory? = null
         var baseAddr: Long = -1L
@@ -362,6 +490,7 @@ internal class LiveViewDmaEngine {
         var bytes: ByteArray? = null
         var contentVersion: Long = 0L
         var rowBytes: Int = 0
+        var srcStride: Int = 0
         var stride: Int = 0
         var height: Int = 0
         var writeSeq: Long = 0L
@@ -603,10 +732,11 @@ internal class LiveViewDmaEngine {
         val vy = viewRect?.cropY ?: 0
         val vw = viewRect?.cropW ?: srcW
         val vh = viewRect?.cropH ?: srcH
+        val viewCropKey = viewRect?.cacheKey ?: 0L
         if (
             lastAeRawGeneration == rawGeneration &&
             lastStatsConfig == statsConfig &&
-            lastStatsCropKey == (viewRect?.cacheKey ?: 0L) &&
+            isStatsCropUpToDate(viewCropKey) &&
             statsConfig.engine.aeFramesUpdated > 0L
         ) {
             return
@@ -652,10 +782,11 @@ internal class LiveViewDmaEngine {
                     reg138 = statsConfig.reg138,
                     commitHist = false,
                 )
+                val sameFrameAndCfg = lastAeRawGeneration == rawGeneration && lastStatsConfig == statsConfig
                 lastAeRawGeneration = rawGeneration
                 lastAeFusedKey = -1L
                 lastStatsConfig = statsConfig
-                lastStatsCropKey = viewRect?.cacheKey ?: 0L
+                recordStatsCrop(sameFrameAndCfg, viewCropKey)
                 return
             }
         }
@@ -688,10 +819,11 @@ internal class LiveViewDmaEngine {
             viewW = vw,
             viewH = vh,
         )
+        val sameFrameAndCfg = lastAeRawGeneration == rawGeneration && lastStatsConfig == statsConfig
         lastAeRawGeneration = rawGeneration
         lastAeFusedKey = -1L
         lastStatsConfig = statsConfig
-        lastStatsCropKey = viewRect?.cacheKey ?: 0L
+        recordStatsCrop(sameFrameAndCfg, viewCropKey)
     }
 
     private fun findCachedSlot(
@@ -735,13 +867,15 @@ internal class LiveViewDmaEngine {
         uvByteCount: Int,
     ): CachedYuvSlot? {
         if (fusedKey < 0L) return null
+        val packedRowBytes = if (isSemiPlanar) dstW else dstW * 2
         for (slot in yuvSlots) {
+            val strideMatch = slot.stride == stride || (!isSemiPlanar && slot.stride == packedRowBytes)
             if (
                 slot.fusedStateKey == fusedKey &&
                 slot.gainSignature == gainSig &&
                 slot.dstW == dstW &&
                 slot.dstH == dstH &&
-                slot.stride == stride &&
+                strideMatch &&
                 slot.isSemiPlanar == isSemiPlanar &&
                 slot.isNv12 == isNv12 &&
                 slot.isYyuv422 == isYyuv422 &&
@@ -749,7 +883,8 @@ internal class LiveViewDmaEngine {
                 slot.cropCacheKey == cropCacheKey
             ) {
                 val y = slot.yuvBytes ?: continue
-                if (y.size < yByteCount) continue
+                val requiredY = if (slot.stride == stride) yByteCount else (dstH - 1) * slot.stride + packedRowBytes
+                if (y.size < requiredY) continue
                 if (isSemiPlanar) {
                     val uv = slot.uvBytes ?: continue
                     if (uv.size < uvByteCount) continue
@@ -770,9 +905,11 @@ internal class LiveViewDmaEngine {
         isYyuv422: Boolean = false,
         cropCacheKey: Long = 0L,
     ): CachedYuvSlot {
+        val pinned = if (movieRasterBase != -1L && movieNextRow in 1 until movieFrameHeight) movieRasterPinnedSlot else null
         // Prefer reusing the slot that already holds buffers for this exact channel geometry.
         for (slot in yuvSlots) {
             if (
+                slot !== pinned &&
                 slot.dstW == dstW &&
                 slot.dstH == dstH &&
                 slot.stride == stride &&
@@ -784,14 +921,15 @@ internal class LiveViewDmaEngine {
                 return slot
             }
         }
-        // Otherwise evict the least-recently-used slot.
-        var lru = yuvSlots[0]
-        for (i in 1 until yuvSlots.size) {
-            if (yuvSlots[i].lastUsedSeq < lru.lastUsedSeq) {
-                lru = yuvSlots[i]
+        // Otherwise evict the least-recently-used unpinned slot.
+        var lru: CachedYuvSlot? = null
+        for (slot in yuvSlots) {
+            if (slot === pinned) continue
+            if (lru == null || slot.lastUsedSeq < lru.lastUsedSeq) {
+                lru = slot
             }
         }
-        return lru
+        return lru ?: yuvSlots[0]
     }
 
     private fun resolveCropRect(srcW: Int, srcH: Int, dstW: Int, dstH: Int, cropZoom: CropZoom): ResolvedCropRect {
@@ -895,7 +1033,14 @@ internal class LiveViewDmaEngine {
             ((bytes[offset + 6].toLong() and 0xFFL) shl 48) or
             ((bytes[offset + 7].toLong() and 0xFFL) shl 56)
 
-    private fun spotCheckMatches(bytes: ByteArray, directDst: MemorySegment, rowBytes: Int, stride: Int, height: Int): Boolean {
+    private fun spotCheckMatches(
+        bytes: ByteArray,
+        directDst: MemorySegment,
+        rowBytes: Int,
+        srcStride: Int,
+        dstStride: Int,
+        height: Int,
+    ): Boolean {
         if (rowBytes < 8 || height <= 0) return false
         val layout = ValueLayout.JAVA_LONG_UNALIGNED
         val r0 = 0
@@ -905,22 +1050,14 @@ internal class LiveViewDmaEngine {
         val r4 = height - 1
         val cMid = ((rowBytes - 8) ushr 1).coerceAtLeast(0)
         val cEnd = rowBytes - 8
-        val o0 = r0 * stride
-        val o1 = r0 * stride + cEnd
-        val o2 = r1 * stride + cMid
-        val o3 = r2 * stride
-        val o4 = r2 * stride + cMid
-        val o5 = r2 * stride + cEnd
-        val o6 = r3 * stride + cMid
-        val o7 = r4 * stride + cEnd
-        return directDst.get(layout, o0.toLong()) == readLeLong(bytes, o0) &&
-            directDst.get(layout, o1.toLong()) == readLeLong(bytes, o1) &&
-            directDst.get(layout, o2.toLong()) == readLeLong(bytes, o2) &&
-            directDst.get(layout, o3.toLong()) == readLeLong(bytes, o3) &&
-            directDst.get(layout, o4.toLong()) == readLeLong(bytes, o4) &&
-            directDst.get(layout, o5.toLong()) == readLeLong(bytes, o5) &&
-            directDst.get(layout, o6.toLong()) == readLeLong(bytes, o6) &&
-            directDst.get(layout, o7.toLong()) == readLeLong(bytes, o7)
+        return directDst.get(layout, (r0 * dstStride).toLong()) == readLeLong(bytes, r0 * srcStride) &&
+            directDst.get(layout, (r0 * dstStride + cEnd).toLong()) == readLeLong(bytes, r0 * srcStride + cEnd) &&
+            directDst.get(layout, (r1 * dstStride + cMid).toLong()) == readLeLong(bytes, r1 * srcStride + cMid) &&
+            directDst.get(layout, (r2 * dstStride).toLong()) == readLeLong(bytes, r2 * srcStride) &&
+            directDst.get(layout, (r2 * dstStride + cMid).toLong()) == readLeLong(bytes, r2 * srcStride + cMid) &&
+            directDst.get(layout, (r2 * dstStride + cEnd).toLong()) == readLeLong(bytes, r2 * srcStride + cEnd) &&
+            directDst.get(layout, (r3 * dstStride + cMid).toLong()) == readLeLong(bytes, r3 * srcStride + cMid) &&
+            directDst.get(layout, (r4 * dstStride + cEnd).toLong()) == readLeLong(bytes, r4 * srcStride + cEnd)
     }
 
     private fun writeStrided2D(
@@ -931,6 +1068,7 @@ internal class LiveViewDmaEngine {
         stride: Int,
         height: Int,
         contentVersion: Long = 0L,
+        srcStride: Int = stride,
     ) {
         if (height <= 0 || rowBytes <= 0) return
         val totalSpan = (height - 1).toLong() * stride.toLong() + rowBytes.toLong()
@@ -945,10 +1083,11 @@ internal class LiveViewDmaEngine {
                             e.contentVersion == contentVersion &&
                             e.bytes === bytes &&
                             e.rowBytes == rowBytes &&
+                            e.srcStride == srcStride &&
                             e.stride == stride &&
                             e.height == height &&
                             (ringWriteSeq - e.writeSeq) <= 16L &&
-                            spotCheckMatches(bytes, directDst, rowBytes, stride, height)
+                            spotCheckMatches(bytes, directDst, rowBytes, srcStride, stride, height)
                         ) {
                             e.writeSeq = ++ringWriteSeq
                             directRamFramesWritten++
@@ -957,8 +1096,19 @@ internal class LiveViewDmaEngine {
                         }
                     }
                 }
-                if (stride == rowBytes && totalSpan < 262144L) {
+                if (srcStride == rowBytes && stride == rowBytes && totalSpan <= 4_194_304L) {
                     MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
+                } else if (srcStride != stride) {
+                    for (row in 0 until height) {
+                        MemorySegment.copy(
+                            bytes,
+                            row * srcStride,
+                            directDst,
+                            ValueLayout.JAVA_BYTE,
+                            row.toLong() * stride.toLong(),
+                            rowBytes,
+                        )
+                    }
                 } else if (!NativeIspSimdBridge.copyStrided2dDirect(bytes, directDst, rowBytes, stride, height)) {
                     if (stride == rowBytes) {
                         MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
@@ -988,6 +1138,7 @@ internal class LiveViewDmaEngine {
                     slotEntry.bytes = bytes
                     slotEntry.contentVersion = contentVersion
                     slotEntry.rowBytes = rowBytes
+                    slotEntry.srcStride = srcStride
                     slotEntry.stride = stride
                     slotEntry.height = height
                     slotEntry.writeSeq = ++ringWriteSeq
@@ -997,13 +1148,12 @@ internal class LiveViewDmaEngine {
                 return
             }
         }
-        if (stride == rowBytes) {
+        if (srcStride == rowBytes && stride == rowBytes) {
             memory.write(baseAddr, ByteBuffer.wrap(bytes, 0, height * rowBytes))
             return
         }
         for (row in 0 until height) {
-            val offset = row * stride
-            memory.write(baseAddr + offset.toLong(), ByteBuffer.wrap(bytes, offset, rowBytes))
+            memory.write(baseAddr + row.toLong() * stride.toLong(), ByteBuffer.wrap(bytes, row * srcStride, rowBytes))
         }
     }
 
@@ -1107,6 +1257,7 @@ internal class LiveViewDmaEngine {
         statsReq: LiveViewIspStatsRequest,
         gpuMs: Double,
         viewRect: ResolvedCropRect,
+        fusedKey: Long,
     ) {
         val snapshot = VulkanIspStatsBridge.decodeOutputWords(
             raw = fusedStatsScratch,
@@ -1134,9 +1285,10 @@ internal class LiveViewDmaEngine {
             reg138 = statsConfig.reg138,
             commitHist = true,
         )
+        val sameFusedAndCfg = lastAeFusedKey == fusedKey && lastStatsConfig == statsConfig
         lastAeRawGeneration = -1L
         lastStatsConfig = statsConfig
-        lastStatsCropKey = viewRect.cacheKey
+        recordStatsCrop(sameFusedAndCfg, viewRect.cacheKey)
     }
 
     private fun buildFusedIspRequest(
@@ -1229,8 +1381,8 @@ internal class LiveViewDmaEngine {
                 return false
             }
         }
-        fun deliver(frame: ByteArray, contentVersion: Long = 0L) {
-            if (consumePacked == null) writeStrided2D(memory, addr, frame, rowBytes, stride, height, contentVersion)
+        fun deliver(frame: ByteArray, contentVersion: Long = 0L, srcStride: Int = stride) {
+            if (consumePacked == null) writeStrided2D(memory, addr, frame, rowBytes, stride, height, contentVersion, srcStride)
             else consumePacked(frame)
         }
 
@@ -1259,7 +1411,7 @@ internal class LiveViewDmaEngine {
                 fusedKey >= 0L &&
                     lastAeFusedKey == fusedKey &&
                     lastStatsConfig == statsConfig &&
-                    lastStatsCropKey == baseViewRect.cacheKey &&
+                    isStatsCropUpToDate(baseViewRect.cacheKey) &&
                     statsConfig.engine.aeFramesUpdated > 0L &&
                     statsConfig.engine.histFramesUpdated > 0L
                 )
@@ -1280,13 +1432,17 @@ internal class LiveViewDmaEngine {
                 )
                 if (fusedHit != null) {
                     cacheHits++
-                    deliver(checkNotNull(fusedHit.yuvBytes), fusedHit.contentVersion)
+                    deliver(checkNotNull(fusedHit.yuvBytes), fusedHit.contentVersion, fusedHit.stride)
                     return true
                 }
             }
-            val slot = selectSlotForFill(width, height, stride, false, false, yyuv422, cropKey)
-            val frameBytes = slot.yuvBytes?.takeIf { it.size >= byteCount }
-                ?: ByteArray(byteCount).also { slot.yuvBytes = it }
+            // Store fused packed outputs tightly packed (stride = rowBytes) so channels sharing the
+            // same (dstW, dstH) with different guest RAM pitches (e.g. LV0 2560B vs LV1/RECC 2048B)
+            // reuse one Vulkan GPU dispatch and read back with a single contiguous memcpy.
+            val packedByteCount = height * rowBytes
+            val slot = selectSlotForFill(width, height, rowBytes, false, false, yyuv422, cropKey)
+            val frameBytes = slot.yuvBytes?.takeIf { it.size >= packedByteCount }
+                ?: ByteArray(packedByteCount).also { slot.yuvBytes = it }
             val statsReq = if (statsUpToDate) {
                 null
             } else {
@@ -1296,7 +1452,7 @@ internal class LiveViewDmaEngine {
                 tick = tick,
                 dstW = width,
                 dstH = height,
-                stride = stride,
+                stride = rowBytes,
                 outputFormat = if (yyuv422) LiveViewIspFusionRequest.FMT_YYUV422 else LiveViewIspFusionRequest.FMT_UYVY422,
                 lens = lens,
                 peaking = peaking,
@@ -1312,7 +1468,7 @@ internal class LiveViewDmaEngine {
                 cacheMisses++
                 rawGeneration++
                 if (statsConfig != null && statsReq != null) {
-                    ingestFusedGpuStats(statsConfig, statsReq, fusedReq.statsGpuMs, baseViewRect)
+                    ingestFusedGpuStats(statsConfig, statsReq, fusedReq.statsGpuMs, baseViewRect, fusedKey)
                     lastAeFusedKey = fusedKey
                 }
                 slot.rawGeneration = rawGeneration
@@ -1322,7 +1478,7 @@ internal class LiveViewDmaEngine {
                 slot.is16Bit = true
                 slot.dstW = width
                 slot.dstH = height
-                slot.stride = stride
+                slot.stride = rowBytes
                 slot.isSemiPlanar = false
                 slot.isNv12 = false
                 slot.isYyuv422 = yyuv422
@@ -1331,7 +1487,7 @@ internal class LiveViewDmaEngine {
                 slot.fusedStateKey = fusedKey
                 slot.contentVersion = ++nextSlotContentVersion
                 slot.lastUsedSeq = ++slotAccessSeq
-                deliver(frameBytes, slot.contentVersion)
+                deliver(frameBytes, slot.contentVersion, rowBytes)
                 return true
             }
             }
@@ -1360,7 +1516,15 @@ internal class LiveViewDmaEngine {
         cacheMisses++
         // True zero-copy direct demosaic into guest RAM on streaming dynamic scenes where consecutive
         // sensor frames change (avoids double-demosaicing when CMOS updates slower than LV DMA).
-        if (consumePacked == null && consecutiveRawChanges >= 2 && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
+        // When movie recording is active at 1024x576 full-frame without peaking, keep the demosaiced
+        // 1024x576 YYUV422 frame in yuvSlots so renderMovieTileStrip() reuses it directly with zero
+        // second demosaic!
+        val shareForMovie = movieRasterBase != -1L &&
+            width == DEFAULT_SENSOR_WIDTH &&
+            height == DEFAULT_SENSOR_HEIGHT &&
+            !peaking.enabled &&
+            !cropRect.zoomed
+        if (consumePacked == null && !shareForMovie && consecutiveRawChanges >= 2 && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
             val directDst = memory.sliceDirect(addr, byteCountLong, write = true)
             if (directDst != null && tryNativeIspPipelineDirect(
                     raw = activeRaw,
@@ -1938,7 +2102,7 @@ internal class LiveViewDmaEngine {
                 fusedKey >= 0L &&
                     lastAeFusedKey == fusedKey &&
                     lastStatsConfig == statsConfig &&
-                    lastStatsCropKey == baseViewRect.cacheKey &&
+                    isStatsCropUpToDate(baseViewRect.cacheKey) &&
                     statsConfig.engine.aeFramesUpdated > 0L &&
                     statsConfig.engine.histFramesUpdated > 0L
                 )
@@ -1994,7 +2158,7 @@ internal class LiveViewDmaEngine {
                 cacheMisses++
                 rawGeneration++
                 if (statsConfig != null && statsReq != null) {
-                    ingestFusedGpuStats(statsConfig, statsReq, fusedReq.statsGpuMs, baseViewRect)
+                    ingestFusedGpuStats(statsConfig, statsReq, fusedReq.statsGpuMs, baseViewRect, fusedKey)
                     lastAeFusedKey = fusedKey
                 }
                 slot.rawGeneration = rawGeneration
@@ -2631,7 +2795,7 @@ internal class LiveViewDmaEngine {
         const val ENABLE_BIT_28 = 0x10000000L
         const val IDLE_BIT_8 = 0x100L
         const val UNITY_GAIN_1024 = 1024
-        private const val YUV_CACHE_SLOTS = 4
+        private const val YUV_CACHE_SLOTS = 6
         private const val DEFAULT_SENSOR_WIDTH = 1024
         private const val DEFAULT_SENSOR_HEIGHT = 576
         private const val MAX_STRIDE_BYTES = 65536L

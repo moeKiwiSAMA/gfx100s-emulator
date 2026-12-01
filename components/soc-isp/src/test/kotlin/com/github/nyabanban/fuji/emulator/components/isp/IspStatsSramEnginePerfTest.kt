@@ -159,4 +159,140 @@ class IspStatsSramEnginePerfTest {
         println("PERF_W9_ISP_STATS_1024x576 medianMs=${"%.3f".format(medianMs)} minMs=${"%.3f".format(samplesMs.first())}")
         assertTrue(medianMs < 10.0, "Expected fast 1024x576 AE+CDAF sweep (<10ms), got ${medianMs}ms")
     }
+
+    private fun readFullStatsBank(engine: IspStatsSramEngine): LongArray {
+        val out = LongArray(IspStatsSramEngine.BANK_SIZE / 4)
+        for (i in 0 until IspStatsSramEngine.RESULT_SURFACE_BASE_OFF / 4) {
+            out[i] = engine.readHead(i * 4, 4)
+        }
+        val surfStart = IspStatsSramEngine.RESULT_SURFACE_BASE_OFF / 4
+        val surfEnd = IspStatsSramEngine.SEL33_HIST_Y_OFF / 4
+        for (i in surfStart until surfEnd) {
+            out[i] = engine.readResultSurfaceWord((i - surfStart) * 4)
+        }
+        return out
+    }
+
+    @Test
+    fun nativeBayerAeCdafMatchesKotlinBitForBitAndBenchmarks2kAnd4k() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+            NativeIspSimdBridge.isBayerAeCdafHistAvailable,
+            "Native libfuji_isp_simd with Bayer AE+CDAF+Hist symbol not loaded",
+        )
+
+        // 1. Bit-exact 0-LSB parity across entire Stats SRAM (sel 0..3, 4..5, 6..9, 10, 14..15, 32)
+        val cases = listOf(
+            Triple(1024, 576, true),
+            Triple(1024, 576, false),
+            Triple(256, 192, true),
+            Triple(256, 192, false),
+            Triple(2048, 1536, true),
+        )
+        for ((w, h, is16) in cases) {
+            val raw = if (is16) makeBayer16(w, h, seed = 41) else makeBayer8(w, h, seed = 43)
+            val kotlinEngine = IspStatsSramEngine()
+            val nativeEngine = IspStatsSramEngine()
+            try {
+                NativeIspSimdBridge.forceDisabled = true
+                kotlinEngine.updateAeFromBayer(raw = raw, srcW = w, srcH = h, is16Bit = is16, reg5c = 0L, reg60 = 0L)
+            } finally {
+                NativeIspSimdBridge.forceDisabled = false
+            }
+            nativeEngine.updateAeFromBayer(raw = raw, srcW = w, srcH = h, is16Bit = is16, reg5c = 0L, reg60 = 0L)
+            val kBank = readFullStatsBank(kotlinEngine)
+            val nBank = readFullStatsBank(nativeEngine)
+            for (i in kBank.indices) {
+                assertEquals(kBank[i], nBank[i], "Stats SRAM mismatch at word $i (off=0x${(i * 4).toString(16)}) for ${w}x$h is16=$is16")
+            }
+            assertEquals(kotlinEngine.lastMeanAeCode, nativeEngine.lastMeanAeCode)
+        }
+
+        // 2. Sub-viewport + 1x1 Single-Point AF & 3x3 Zone AF parity + 4-bank RGGB histogram parity
+        run {
+            val w = 1024
+            val h = 576
+            val raw = makeBayer16(w, h, seed = 77)
+            val reg124 = (200L shl 16) or (2L shl 12) or 127L // 3 cols x 128
+            val reg128 = (100L shl 16) or (2L shl 12) or 95L  // 3 rows x 96
+            val kEng = IspStatsSramEngine()
+            val nEng = IspStatsSramEngine()
+            try {
+                NativeIspSimdBridge.forceDisabled = true
+                kEng.updateAeFromBayer(raw, w, h, true, 0L, 0L, reg124 = reg124, reg128 = reg128, viewX = 128, viewY = 0, viewW = 768, viewH = 576)
+            } finally {
+                NativeIspSimdBridge.forceDisabled = false
+            }
+            nEng.updateAeFromBayer(raw, w, h, true, 0L, 0L, reg124 = reg124, reg128 = reg128, viewX = 128, viewY = 0, viewW = 768, viewH = 576)
+            val kBank = readFullStatsBank(kEng)
+            val nBank = readFullStatsBank(nEng)
+            for (i in kBank.indices) {
+                assertEquals(kBank[i], nBank[i], "Zone AF + viewport mismatch at word $i")
+            }
+
+            // Direct 4-bank Bayer RGGB histogram parity check
+            val aeCfg = intArrayOf(w, h, 1, 0, 0, w, h, 0)
+            val sumR = LongArray(256); val sumG1 = LongArray(256); val sumG2 = LongArray(256); val sumB = LongArray(256)
+            val cnt = IntArray(256); val gotHist = IntArray(1024)
+            assertTrue(NativeIspSimdBridge.bayerAeCdafHistMt(raw, aeCfg, sumR, sumG1, sumG2, sumB, cnt, gotHist))
+            val refHist = IntArray(1024)
+            var y = 0
+            while (y + 1 < h) {
+                var x = 0
+                while (x + 1 < w) {
+                    val pe = (y * w + x) shl 1
+                    val po = ((y + 1) * w + x) shl 1
+                    refHist[raw[pe + 1].toInt() and 0xFF]++
+                    refHist[256 + (raw[pe + 3].toInt() and 0xFF)]++
+                    refHist[512 + (raw[po + 1].toInt() and 0xFF)]++
+                    refHist[768 + (raw[po + 3].toInt() and 0xFF)]++
+                    x += 4
+                }
+                y += 4
+            }
+            for (i in 0 until 1024) {
+                assertEquals(refHist[i], gotHist[i], "4-bank Bayer RGGB histogram mismatch at bin $i")
+            }
+        }
+
+        // 3. Steady-state A/B Benchmark on 1024x576, 2048x1536, and 4096x3072
+        for ((w, h) in listOf(1024 to 576, 2048 to 1536, 4096 to 3072)) {
+            val raw = makeBayer16(w, h, seed = 99)
+            val kEng = IspStatsSramEngine()
+            val nEng = IspStatsSramEngine()
+
+            val jvmMs = try {
+                NativeIspSimdBridge.forceDisabled = true
+                repeat(5) { kEng.updateAeFromBayer(raw, w, h, true, 0L, 0L) }
+                val s = List(9) {
+                    val t0 = System.nanoTime()
+                    kEng.updateAeFromBayer(raw, w, h, true, 0L, 0L)
+                    (System.nanoTime() - t0) / 1e6
+                }.sorted()
+                s[s.size / 2]
+            } finally {
+                NativeIspSimdBridge.forceDisabled = false
+            }
+
+            repeat(5) { nEng.updateAeFromBayer(raw, w, h, true, 0L, 0L) }
+            val simdSamples = List(15) {
+                val t0 = System.nanoTime()
+                nEng.updateAeFromBayer(raw, w, h, true, 0L, 0L)
+                (System.nanoTime() - t0) / 1e6
+            }.sorted()
+            val simdMs = simdSamples[simdSamples.size / 2]
+
+            // Also verify 4K bit-exact parity
+            val kBank = readFullStatsBank(kEng)
+            val nBank = readFullStatsBank(nEng)
+            for (i in kBank.indices) {
+                assertEquals(kBank[i], nBank[i], "Benchmark ${w}x$h parity mismatch at word $i")
+            }
+
+            val speedup = jvmMs / simdMs.coerceAtLeast(1e-6)
+            println(
+                "AB_BENCH_BAYER_AE_CDAF ${w}x$h | jvmMs=${"%.3f".format(jvmMs)} | simdMs=${"%.3f".format(simdMs)} | speedup=${"%.2f".format(speedup)}x | maxErr=0-LSB",
+            )
+            assertTrue(simdMs < jvmMs, "Expected native SIMD Bayer AE+CDAF to beat JVM on ${w}x$h (jvm=$jvmMs, simd=$simdMs)")
+        }
+    }
 }

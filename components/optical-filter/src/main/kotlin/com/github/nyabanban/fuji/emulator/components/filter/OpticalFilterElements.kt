@@ -716,16 +716,27 @@ class BlackMistFilterElement(
         internal fun boxBlurV(src: FloatArray, dst: FloatArray, width: Int, height: Int, radius: Int) {
             val invWin = 1.0f / (2 * radius + 1).toFloat()
             val maxY = height - 1
+            // Row-major cache-friendly vertical sliding-window box blur: avoids strided column misses
+            // across large 1024x576 / 2048x1536 planes while keeping exact float arithmetic parity.
+            val colSum = FloatArray(width)
+            val initWeight = (radius + 1).toFloat()
             for (x in 0 until width) {
-                var sum = src[x] * (radius + 1)
-                for (k in 1..radius) {
-                    sum += src[min(k, maxY) * width + x]
+                colSum[x] = src[x] * initWeight
+            }
+            for (k in 1..radius) {
+                val row = min(k, maxY) * width
+                for (x in 0 until width) {
+                    colSum[x] += src[row + x]
                 }
-                for (y in 0 until height) {
-                    dst[y * width + x] = sum * invWin
-                    val addY = min(y + radius + 1, maxY)
-                    val remY = max(y - radius, 0)
-                    sum += src[addY * width + x] - src[remY * width + x]
+            }
+            for (y in 0 until height) {
+                val dstRow = y * width
+                val addRow = min(y + radius + 1, maxY) * width
+                val remRow = max(y - radius, 0) * width
+                for (x in 0 until width) {
+                    val s = colSum[x]
+                    dst[dstRow + x] = s * invWin
+                    colSum[x] = s + src[addRow + x] - src[remRow + x]
                 }
             }
         }
@@ -838,30 +849,59 @@ class GndFilterElement(
     ) {
         if (!active || width <= 0 || height <= 0) return
         val darkGain = 2.0.pow(-clampedStops)
-        val rad = Math.toRadians(angleDeg)
-        val nx = -sin(rad)
-        val ny = cos(rad)
-        val invW = 1.0 / max(1, width - 1).toDouble()
         val invH = 1.0 / max(1, height - 1).toDouble()
         val halfFeather = clampedFeather * 0.5
         val invFeather = 1.0 / clampedFeather
 
-        for (y in 0 until height) {
-            val v = y * invH - clampedHorizon
-            val row = y * width
-            for (x in 0 until width) {
-                val u = x * invW - 0.5
-                // proj < 0 is above horizon (darkened sky); proj > 0 is below horizon (clear).
-                val proj = u * nx + v * ny
+        // Fast horizontal horizon path (angleDeg ~ 0): constant gain per row, skips clear bottom rows in O(1).
+        if (abs(angleDeg) < 1e-4) {
+            for (y in 0 until height) {
+                val proj = y * invH - clampedHorizon
                 val t = ((proj + halfFeather) * invFeather).coerceIn(0.0, 1.0)
                 val smooth = t * t * (3.0 - 2.0 * t)
                 val gain = (darkGain + (1.0 - darkGain) * smooth).toFloat()
-                if (gain < 0.9999f) {
-                    val idx = row + x
-                    red[idx] *= gain
-                    green[idx] *= gain
-                    blue[idx] *= gain
+                if (gain >= 0.9999f) continue
+                val row = y * width
+                val end = row + width
+                var i = row
+                while (i < end) {
+                    red[i] *= gain
+                    green[i] *= gain
+                    blue[i] *= gain
+                    i++
                 }
+            }
+            return
+        }
+
+        val rad = Math.toRadians(angleDeg)
+        val nx = -sin(rad)
+        val ny = cos(rad)
+        val invW = 1.0 / max(1, width - 1).toDouble()
+        val darkGainF = darkGain.toFloat()
+        val spanGainF = (1.0 - darkGain).toFloat()
+        val stepX = (invW * nx * invFeather).toFloat()
+
+        for (y in 0 until height) {
+            val v = y * invH - clampedHorizon
+            var t = (((-0.5) * nx + v * ny + halfFeather) * invFeather).toFloat()
+            val row = y * width
+            for (x in 0 until width) {
+                if (t < 1.0f) {
+                    val gain = if (t <= 0.0f) {
+                        darkGainF
+                    } else {
+                        val smooth = t * t * (3.0f - 2.0f * t)
+                        darkGainF + spanGainF * smooth
+                    }
+                    if (gain < 0.9999f) {
+                        val idx = row + x
+                        red[idx] *= gain
+                        green[idx] *= gain
+                        blue[idx] *= gain
+                    }
+                }
+                t += stepX
             }
         }
     }

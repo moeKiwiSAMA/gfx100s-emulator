@@ -98,8 +98,26 @@ class OpticalFrameWorkspace(initialPixels: Int = 0) {
     internal var blurColSum: DoubleArray = DoubleArray(0)
     internal var polyScaleLut: FloatArray = FloatArray(0)
     internal var pupilMaskLut: FloatArray = FloatArray(0)
+    internal var pupilMaskRowMinLx: IntArray = IntArray(0)
+    internal var pupilMaskRowMaxLx: IntArray = IntArray(0)
     internal var pupilMaskLutKey: Long = 0L
+    internal var sparsePupilKey: Long = 0L
+    internal var sparsePupilWidth: Int = 0
+    internal var sparsePupilMaxR: Int = 0
+    internal var sparsePupilRimBits: Long = 0L
+    internal var sparsePupilOnionBits: Long = 0L
+    internal var sparsePupilBins: Array<SparsePupilKernel?> = emptyArray()
     internal var outputBayerBuffer: ByteArray = ByteArray(0)
+
+    internal class SparsePupilKernel(
+        val radInt: Int,
+        val count: Int,
+        val dx: IntArray,
+        val dy: IntArray,
+        val off: IntArray,
+        val dist: FloatArray,
+        val weight: FloatArray,
+    )
 
     internal fun ensureOpticalCapacity(pixelCount: Int) {
         if (opticalR.size < pixelCount) {
@@ -137,21 +155,115 @@ class OpticalFrameWorkspace(initialPixels: Int = 0) {
     internal fun ensurePupilMaskLut(mask: OpticalPupilMask, radius: Int): FloatArray {
         val stride = radius * 2 + 1
         val size = stride * stride
-        if (pupilMaskLut.size == size && pupilMaskLutKey == mask.cacheKey) {
+        if (pupilMaskLut.size == size && pupilMaskRowMinLx.size == stride && pupilMaskLutKey == mask.cacheKey) {
             return pupilMaskLut
         }
         val lut = if (pupilMaskLut.size == size) pupilMaskLut else FloatArray(size).also { pupilMaskLut = it }
+        val minLx = if (pupilMaskRowMinLx.size == stride) pupilMaskRowMinLx else IntArray(stride).also { pupilMaskRowMinLx = it }
+        val maxLx = if (pupilMaskRowMaxLx.size == stride) pupilMaskRowMaxLx else IntArray(stride).also { pupilMaskRowMaxLx = it }
         val invR = 1.0 / radius.toDouble()
         var idx = 0
-        for (iy in -radius..radius) {
-            val uy = iy * invR
-            for (ix in -radius..radius) {
-                val ux = ix * invR
-                lut[idx++] = mask.pupilWeight(ux, uy).toFloat().coerceIn(0f, 1f)
+        for (ly in 0 until stride) {
+            val uy = (ly - radius) * invR
+            var rowMin = stride
+            var rowMax = -1
+            for (lx in 0 until stride) {
+                val ux = (lx - radius) * invR
+                val w = mask.pupilWeight(ux, uy).toFloat().coerceIn(0f, 1f)
+                lut[idx++] = w
+                if (w > 0f) {
+                    if (lx < rowMin) rowMin = lx
+                    rowMax = lx
+                }
             }
+            minLx[ly] = rowMin
+            maxLx[ly] = rowMax
         }
         pupilMaskLutKey = mask.cacheKey
         return lut
+    }
+
+    internal fun ensureSparsePupilKernels(
+        mask: OpticalPupilMask,
+        lut: FloatArray,
+        lutRadius: Int,
+        width: Int,
+        maxRadiusPx: Int,
+        radialLut: FloatArray?,
+        radialModSteps: Int,
+        rimHighlight: Double,
+        onionRing: Double,
+    ): Array<SparsePupilKernel?> {
+        val rimBits = rimHighlight.toBits()
+        val onionBits = onionRing.toBits()
+        val maxBin = (maxRadiusPx * 4).coerceAtLeast(1)
+        if (sparsePupilBins.size == maxBin + 1 &&
+            sparsePupilKey == mask.cacheKey &&
+            sparsePupilWidth == width &&
+            sparsePupilMaxR == maxRadiusPx &&
+            sparsePupilRimBits == rimBits &&
+            sparsePupilOnionBits == onionBits
+        ) {
+            return sparsePupilBins
+        }
+        val lutStride = lutRadius * 2 + 1
+        val bins = arrayOfNulls<SparsePupilKernel>(maxBin + 1)
+        val tmpDx = IntArray((maxRadiusPx * 2 + 3) * (maxRadiusPx * 2 + 3))
+        val tmpDy = IntArray(tmpDx.size)
+        val tmpOff = IntArray(tmpDx.size)
+        val tmpDist = FloatArray(tmpDx.size)
+        val tmpW = FloatArray(tmpDx.size)
+        for (bin in 1..maxBin) {
+            val r = bin * 0.25f
+            val radInt = ceil(r.toDouble()).toInt()
+            val outerLimitSq = (r + 0.5f) * (r + 0.5f)
+            val invR = lutRadius.toFloat() / r
+            val invRadScale = radialModSteps.toFloat() / r
+            var count = 0
+            for (dy in -radInt..radInt) {
+                val ly = (lutRadius + 0.5f - dy * invR).toInt()
+                if (ly !in 0 until lutStride) continue
+                val dySq = (dy * dy).toFloat()
+                if (dySq > outerLimitSq) continue
+                val pRow = ly * lutStride
+                val yOff = dy * width
+                for (dx in -radInt..radInt) {
+                    val dSq = dx * dx + dySq
+                    if (dSq > outerLimitSq) continue
+                    val lx = (lutRadius + 0.5f - dx * invR).toInt()
+                    if (lx !in 0 until lutStride) continue
+                    var w = lut[pRow + lx]
+                    if (w <= 0f) continue
+                    val dist = sqrt(dSq)
+                    if (radialLut != null) {
+                        val uIdx = (dist * invRadScale + 0.5f).toInt().coerceIn(0, radialModSteps)
+                        w *= radialLut[uIdx]
+                    }
+                    tmpDx[count] = dx
+                    tmpDy[count] = dy
+                    tmpOff[count] = yOff + dx
+                    tmpDist[count] = dist
+                    tmpW[count] = w
+                    count++
+                }
+            }
+            bins[bin] = SparsePupilKernel(
+                radInt = radInt,
+                count = count,
+                dx = tmpDx.copyOf(count),
+                dy = tmpDy.copyOf(count),
+                off = tmpOff.copyOf(count),
+                dist = tmpDist.copyOf(count),
+                weight = tmpW.copyOf(count),
+            )
+        }
+        sparsePupilKey = mask.cacheKey
+        sparsePupilWidth = width
+        sparsePupilMaxR = maxRadiusPx
+        sparsePupilRimBits = rimBits
+        sparsePupilOnionBits = onionBits
+        sparsePupilBins = bins
+        return bins
     }
 
     internal fun ensureOutputBayer(byteCount: Int): ByteArray {
@@ -1025,10 +1137,43 @@ class CpuOpticalPipeline(
         val shaped = profile.hasShapedBokeh() || activeMask != null || lensHook != null
         val polyScaleLut = if (shaped && activeMask == null) buildPolyScaleLutIfNeeded(profile, workspace) else null
         val pupilMaskLut = activeMask?.let { workspace.ensurePupilMaskLut(it, PUPIL_LUT_RADIUS) }
+        val pupilRowMinLx = if (pupilMaskLut != null) workspace.pupilMaskRowMinLx else null
+        val pupilRowMaxLx = if (pupilMaskLut != null) workspace.pupilMaskRowMaxLx else null
+        val sparsePupilBins = if (activeMask != null && pupilMaskLut != null && lensHook == null && maxBokehRadiusPx <= DIST_LUT_RADIUS) {
+            val radialLut = buildRadialBokehModLut(profile.bokehRimHighlight, profile.bokehOnionRing)
+            workspace.ensureSparsePupilKernels(
+                mask = activeMask,
+                lut = pupilMaskLut,
+                lutRadius = PUPIL_LUT_RADIUS,
+                width = width,
+                maxRadiusPx = maxBokehRadiusPx,
+                radialLut = radialLut,
+                radialModSteps = RADIAL_MOD_LUT_STEPS,
+                rimHighlight = profile.bokehRimHighlight,
+                onionRing = profile.bokehOnionRing,
+            )
+        } else {
+            null
+        }
 
         if (!hasLoCa) {
             computeCocMap(depth, pixelCount, width, height, profile, baseF, maxR, cocMap, lensHook)
-            if (shaped) {
+            if (sparsePupilBins != null) {
+                applySparsePupilAllChannels(
+                    inR = inR,
+                    inG = inG,
+                    inB = inB,
+                    depth = depth,
+                    cocMap = cocMap,
+                    width = width,
+                    height = height,
+                    profile = profile,
+                    sparseBins = sparsePupilBins,
+                    outR = outR,
+                    outG = outG,
+                    outB = outB,
+                )
+            } else if (shaped) {
                 applyShapedDepthBokehAllChannels(
                     inR = inR,
                     inG = inG,
@@ -1040,6 +1185,8 @@ class CpuOpticalPipeline(
                     profile = profile,
                     polyScaleLut = polyScaleLut,
                     pupilMaskLut = pupilMaskLut,
+                    pupilRowMinLx = pupilRowMinLx,
+                    pupilRowMaxLx = pupilRowMaxLx,
                     outR = outR,
                     outG = outG,
                     outB = outB,
@@ -1066,9 +1213,31 @@ class CpuOpticalPipeline(
         val fG = baseF
         val fB = (baseF - effLoCa).coerceAtLeast(1e-3)
 
+        if (sparsePupilBins != null) {
+            applySparsePupilLoCa(
+                inR = inR,
+                inG = inG,
+                inB = inB,
+                depth = depth,
+                cocBase = cocMap,
+                width = width,
+                height = height,
+                profile = profile,
+                fR = fR,
+                fG = fG,
+                fB = fB,
+                maxR = maxR,
+                sparseBins = sparsePupilBins,
+                outR = outR,
+                outG = outG,
+                outB = outB,
+            )
+            return
+        }
+
         if (shaped && maxBokehRadiusPx <= DIST_LUT_RADIUS &&
-            (polyScaleLut != null || profile.effectiveBladePolygonStrength() <= MIN_EFFECT_EPSILON) &&
-            pupilMaskLut == null && lensHook == null
+            (pupilMaskLut != null || polyScaleLut != null || profile.effectiveBladePolygonStrength() <= MIN_EFFECT_EPSILON) &&
+            lensHook == null
         ) {
             applyShapedDepthBokehLoCaFast(
                 inR = inR,
@@ -1084,6 +1253,9 @@ class CpuOpticalPipeline(
                 fB = fB,
                 maxR = maxR,
                 polyScaleLut = polyScaleLut,
+                pupilMaskLut = pupilMaskLut,
+                pupilRowMinLx = pupilRowMinLx,
+                pupilRowMaxLx = pupilRowMaxLx,
                 outR = outR,
                 outG = outG,
                 outB = outB,
@@ -1495,6 +1667,534 @@ class CpuOpticalPipeline(
         }
     }
 
+    /**
+     * Ultra-fast sparse non-zero tap convolution for shaped entrance-pupil masks (`STAR_5`, `HEART`,
+     * `HEXAGON`, `RING`) with zero opaque-cutout iterations, pre-multiplied radial rim/onion weights,
+     * and branchless `centerIdx + tapOff[k]` indexing for interior pixels.
+     */
+    private fun applySparsePupilAllChannels(
+        inR: FloatArray,
+        inG: FloatArray,
+        inB: FloatArray,
+        depth: FloatArray,
+        cocMap: FloatArray,
+        width: Int,
+        height: Int,
+        profile: OpticalLensProfile,
+        sparseBins: Array<OpticalFrameWorkspace.SparsePupilKernel?>,
+        outR: FloatArray,
+        outG: FloatArray,
+        outB: FloatArray,
+    ) {
+        val maxBin = sparseBins.size - 1
+        val halfW = (width - 1) * 0.5
+        val halfH = (height - 1) * 0.5
+        val invHalfDiag = 1.0 / max(hypot(halfW, halfH), 1.0)
+        val catsEyeEff = profile.effectiveCatsEyeStrength()
+        val hasAnyCatsEye = catsEyeEff > MIN_EFFECT_EPSILON
+
+        OpticalParallelExecutor.parallelStripes(
+            totalWork = height,
+            threads = effectiveThreads(width * height),
+            minChunkSize = 8,
+        ) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowOffset = y * width
+                val cyNorm = (y - halfH) * invHalfDiag
+                for (x in 0 until width) {
+                    val centerIdx = rowOffset + x
+                    val r = cocMap[centerIdx]
+                    if (r < MIN_BOKEH_RADIUS_PX) {
+                        outR[centerIdx] = inR[centerIdx]
+                        outG[centerIdx] = inG[centerIdx]
+                        outB[centerIdx] = inB[centerIdx]
+                        continue
+                    }
+                    val bin = (r * 4f + 0.5f).toInt().coerceIn(1, maxBin)
+                    val kernel = sparseBins[bin] ?: continue
+                    val tapCount = kernel.count
+                    if (tapCount == 0) {
+                        outR[centerIdx] = inR[centerIdx]
+                        outG[centerIdx] = inG[centerIdx]
+                        outB[centerIdx] = inB[centerIdx]
+                        continue
+                    }
+                    val centerDepth = depth[centerIdx]
+                    val radInt = kernel.radInt
+                    val interior = x >= radInt && x < width - radInt && y >= radInt && y < height - radInt
+                    val tapOff = kernel.off
+                    val tapDist = kernel.dist
+                    val tapW = kernel.weight
+
+                    var hasCatsEye = false
+                    var catsShiftXf = 0f
+                    var catsShiftYf = 0f
+                    var outerLimit = 0f
+                    var outerLimitSq = 0f
+                    var catInnerSq = 0f
+                    if (hasAnyCatsEye) {
+                        val cxNorm = (x - halfW) * invHalfDiag
+                        val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
+                        if (rNorm > 0.05) {
+                            hasCatsEye = true
+                            val shift = catsEyeEff * rNorm * 0.72 * r.toDouble()
+                            catsShiftXf = ((cxNorm / rNorm) * shift).toFloat()
+                            catsShiftYf = ((cyNorm / rNorm) * shift).toFloat()
+                            outerLimit = r + 0.5f
+                            outerLimitSq = outerLimit * outerLimit
+                            val catInner = max(0f, r - 0.5f)
+                            catInnerSq = catInner * catInner
+                        }
+                    }
+
+                    var sumR = 0f
+                    var sumG = 0f
+                    var sumB = 0f
+                    var sumW = 0f
+                    if (!hasCatsEye) {
+                        if (interior) {
+                            var k = 0
+                            while (k < tapCount) {
+                                val nIdx = centerIdx + tapOff[k]
+                                val nDepth = depth[nIdx]
+                                if (nDepth > 0f && (nDepth >= centerDepth || cocMap[nIdx] + 0.5f >= tapDist[k])) {
+                                    val w = tapW[k]
+                                    sumR += inR[nIdx] * w
+                                    sumG += inG[nIdx] * w
+                                    sumB += inB[nIdx] * w
+                                    sumW += w
+                                }
+                                k++
+                            }
+                        } else {
+                            val tapDx = kernel.dx
+                            val tapDy = kernel.dy
+                            var k = 0
+                            while (k < tapCount) {
+                                val nx = x + tapDx[k]
+                                val ny = y + tapDy[k]
+                                if (nx in 0 until width && ny in 0 until height) {
+                                    val nIdx = ny * width + nx
+                                    val nDepth = depth[nIdx]
+                                    if (nDepth > 0f && (nDepth >= centerDepth || cocMap[nIdx] + 0.5f >= tapDist[k])) {
+                                        val w = tapW[k]
+                                        sumR += inR[nIdx] * w
+                                        sumG += inG[nIdx] * w
+                                        sumB += inB[nIdx] * w
+                                        sumW += w
+                                    }
+                                }
+                                k++
+                            }
+                        }
+                    } else {
+                        val tapDx = kernel.dx
+                        val tapDy = kernel.dy
+                        if (interior) {
+                            var k = 0
+                            while (k < tapCount) {
+                                val cdx = tapDx[k].toFloat() + catsShiftXf
+                                val cdy = tapDy[k].toFloat() + catsShiftYf
+                                val cDistSq = cdx * cdx + cdy * cdy
+                                if (cDistSq < outerLimitSq) {
+                                    val nIdx = centerIdx + tapOff[k]
+                                    val nDepth = depth[nIdx]
+                                    if (nDepth > 0f && (nDepth >= centerDepth || cocMap[nIdx] + 0.5f >= tapDist[k])) {
+                                        var w = tapW[k]
+                                        if (cDistSq > catInnerSq) {
+                                            val cw = outerLimit - sqrt(cDistSq)
+                                            if (cw > 0f) {
+                                                if (cw < 1f) w *= cw
+                                                sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                            }
+                                        } else {
+                                            sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                        }
+                                    }
+                                }
+                                k++
+                            }
+                        } else {
+                            var k = 0
+                            while (k < tapCount) {
+                                val cdx = tapDx[k].toFloat() + catsShiftXf
+                                val cdy = tapDy[k].toFloat() + catsShiftYf
+                                val cDistSq = cdx * cdx + cdy * cdy
+                                if (cDistSq < outerLimitSq) {
+                                    val nx = x + tapDx[k]
+                                    val ny = y + tapDy[k]
+                                    if (nx in 0 until width && ny in 0 until height) {
+                                        val nIdx = ny * width + nx
+                                        val nDepth = depth[nIdx]
+                                        if (nDepth > 0f && (nDepth >= centerDepth || cocMap[nIdx] + 0.5f >= tapDist[k])) {
+                                            var w = tapW[k]
+                                            if (cDistSq > catInnerSq) {
+                                                val cw = outerLimit - sqrt(cDistSq)
+                                                if (cw > 0f) {
+                                                    if (cw < 1f) w *= cw
+                                                    sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                                }
+                                            } else {
+                                                sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                            }
+                                        }
+                                    }
+                                }
+                                k++
+                            }
+                        }
+                    }
+                    if (sumW > 0f) {
+                        val invW = 1f / sumW
+                        outR[centerIdx] = sumR * invW
+                        outG[centerIdx] = sumG * invW
+                        outB[centerIdx] = sumB * invW
+                    } else {
+                        outR[centerIdx] = inR[centerIdx]
+                        outG[centerIdx] = inG[centerIdx]
+                        outB[centerIdx] = inB[centerIdx]
+                    }
+                }
+            }
+        }
+    }
+
+    private fun evalSparsePupilSingleChannel(
+        inPlane: FloatArray,
+        depth: FloatArray,
+        cocBase: FloatArray,
+        scaleF: Float,
+        maxR: Float,
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        centerIdx: Int,
+        centerDepth: Float,
+        r: Float,
+        kernel: OpticalFrameWorkspace.SparsePupilKernel,
+        hasCatsEye: Boolean,
+        catsDirX: Float,
+        catsDirY: Float,
+    ): Float {
+        val tapCount = kernel.count
+        if (tapCount == 0) return inPlane[centerIdx]
+        val radInt = kernel.radInt
+        val interior = x >= radInt && x < width - radInt && y >= radInt && y < height - radInt
+        val tapOff = kernel.off
+        val tapDist = kernel.dist
+        val tapW = kernel.weight
+        var sum = 0f
+        var sumW = 0f
+        if (!hasCatsEye) {
+            if (interior) {
+                var k = 0
+                while (k < tapCount) {
+                    val nIdx = centerIdx + tapOff[k]
+                    val nDepth = depth[nIdx]
+                    if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleF, maxR) + 0.5f >= tapDist[k])) {
+                        val w = tapW[k]
+                        sum += inPlane[nIdx] * w
+                        sumW += w
+                    }
+                    k++
+                }
+            } else {
+                val tapDx = kernel.dx
+                val tapDy = kernel.dy
+                var k = 0
+                while (k < tapCount) {
+                    val nx = x + tapDx[k]
+                    val ny = y + tapDy[k]
+                    if (nx in 0 until width && ny in 0 until height) {
+                        val nIdx = ny * width + nx
+                        val nDepth = depth[nIdx]
+                        if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleF, maxR) + 0.5f >= tapDist[k])) {
+                            val w = tapW[k]
+                            sum += inPlane[nIdx] * w
+                            sumW += w
+                        }
+                    }
+                    k++
+                }
+            }
+        } else {
+            val tapDx = kernel.dx
+            val tapDy = kernel.dy
+            val catsShiftX = catsDirX * r
+            val catsShiftY = catsDirY * r
+            val outerLimit = r + 0.5f
+            val outerLimitSq = outerLimit * outerLimit
+            val catInner = max(0f, r - 0.5f)
+            val catInnerSq = catInner * catInner
+            if (interior) {
+                var k = 0
+                while (k < tapCount) {
+                    val cdx = tapDx[k].toFloat() + catsShiftX
+                    val cdy = tapDy[k].toFloat() + catsShiftY
+                    val cDistSq = cdx * cdx + cdy * cdy
+                    if (cDistSq < outerLimitSq) {
+                        val nIdx = centerIdx + tapOff[k]
+                        val nDepth = depth[nIdx]
+                        if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleF, maxR) + 0.5f >= tapDist[k])) {
+                            var w = tapW[k]
+                            if (cDistSq > catInnerSq) {
+                                val cw = outerLimit - sqrt(cDistSq)
+                                if (cw > 0f) {
+                                    if (cw < 1f) w *= cw
+                                    sum += inPlane[nIdx] * w; sumW += w
+                                }
+                            } else {
+                                sum += inPlane[nIdx] * w; sumW += w
+                            }
+                        }
+                    }
+                    k++
+                }
+            } else {
+                var k = 0
+                while (k < tapCount) {
+                    val cdx = tapDx[k].toFloat() + catsShiftX
+                    val cdy = tapDy[k].toFloat() + catsShiftY
+                    val cDistSq = cdx * cdx + cdy * cdy
+                    if (cDistSq < outerLimitSq) {
+                        val nx = x + tapDx[k]
+                        val ny = y + tapDy[k]
+                        if (nx in 0 until width && ny in 0 until height) {
+                            val nIdx = ny * width + nx
+                            val nDepth = depth[nIdx]
+                            if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleF, maxR) + 0.5f >= tapDist[k])) {
+                                var w = tapW[k]
+                                if (cDistSq > catInnerSq) {
+                                    val cw = outerLimit - sqrt(cDistSq)
+                                    if (cw > 0f) {
+                                        if (cw < 1f) w *= cw
+                                        sum += inPlane[nIdx] * w; sumW += w
+                                    }
+                                } else {
+                                    sum += inPlane[nIdx] * w; sumW += w
+                                }
+                            }
+                        }
+                    }
+                    k++
+                }
+            }
+        }
+        return if (sumW > 0f) sum / sumW else inPlane[centerIdx]
+    }
+
+    private fun applySparsePupilLoCa(
+        inR: FloatArray,
+        inG: FloatArray,
+        inB: FloatArray,
+        depth: FloatArray,
+        cocBase: FloatArray,
+        width: Int,
+        height: Int,
+        profile: OpticalLensProfile,
+        fR: Double,
+        fG: Double,
+        fB: Double,
+        maxR: Float,
+        sparseBins: Array<OpticalFrameWorkspace.SparsePupilKernel?>,
+        outR: FloatArray,
+        outG: FloatArray,
+        outB: FloatArray,
+    ) {
+        val pixelCount = width * height
+        val maxBin = sparseBins.size - 1
+        val s1 = profile.focusDistanceM
+        val pxPerMmRadius = (width.toDouble() / profile.sensorWidthMm) * 0.5
+        fun scaleFor(focalMm: Double): Float {
+            val fM = focalMm.coerceAtLeast(1e-3) * 0.001
+            val denom = (s1 - fM).coerceAtLeast(1e-6)
+            return (((fM * fM / profile.fNumber) * 1000.0 / denom) * pxPerMmRadius).toFloat()
+        }
+        val scaleRf = scaleFor(fR)
+        val scaleGf = scaleFor(fG)
+        val scaleBf = scaleFor(fB)
+        val threads = effectiveThreads(pixelCount)
+
+        OpticalParallelExecutor.parallelStripes(
+            totalWork = pixelCount,
+            threads = threads,
+            minChunkSize = 4096,
+        ) { start, end ->
+            for (i in start until end) {
+                val d = depth[i].toDouble()
+                cocBase[i] = when {
+                    d > 0.0 && d.isFinite() -> (abs(d - s1) / d).toFloat()
+                    d == Double.POSITIVE_INFINITY -> 1.0f
+                    else -> 0.0f
+                }
+            }
+        }
+
+        val halfW = (width - 1) * 0.5
+        val halfH = (height - 1) * 0.5
+        val invHalfDiag = 1.0 / max(hypot(halfW, halfH), 1.0)
+        val catsEyeEff = profile.effectiveCatsEyeStrength()
+        val hasAnyCatsEye = catsEyeEff > MIN_EFFECT_EPSILON
+
+        OpticalParallelExecutor.parallelStripes(
+            totalWork = height,
+            threads = threads,
+            minChunkSize = 8,
+        ) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowOffset = y * width
+                val cyNorm = (y - halfH) * invHalfDiag
+                for (x in 0 until width) {
+                    val centerIdx = rowOffset + x
+                    val baseC = cocBase[centerIdx]
+                    val rR = (baseC * scaleRf).coerceIn(0f, maxR)
+                    val rG = (baseC * scaleGf).coerceIn(0f, maxR)
+                    val rB = (baseC * scaleBf).coerceIn(0f, maxR)
+                    val rMax = max(rR, max(rG, rB))
+                    if (rMax < MIN_BOKEH_RADIUS_PX) {
+                        outR[centerIdx] = inR[centerIdx]
+                        outG[centerIdx] = inG[centerIdx]
+                        outB[centerIdx] = inB[centerIdx]
+                        continue
+                    }
+                    val centerDepth = depth[centerIdx]
+                    var hasCatsEye = false
+                    var catsDirX = 0f
+                    var catsDirY = 0f
+                    if (hasAnyCatsEye) {
+                        val cxNorm = (x - halfW) * invHalfDiag
+                        val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
+                        if (rNorm > 0.05) {
+                            hasCatsEye = true
+                            val factor = (catsEyeEff * rNorm * 0.72).toFloat()
+                            catsDirX = ((cxNorm / rNorm) * factor).toFloat()
+                            catsDirY = ((cyNorm / rNorm) * factor).toFloat()
+                        }
+                    }
+
+                    val binR = if (rR >= MIN_BOKEH_RADIUS_PX) (rR * 4f + 0.5f).toInt().coerceIn(1, maxBin) else 0
+                    val binG = if (rG >= MIN_BOKEH_RADIUS_PX) (rG * 4f + 0.5f).toInt().coerceIn(1, maxBin) else 0
+                    val binB = if (rB >= MIN_BOKEH_RADIUS_PX) (rB * 4f + 0.5f).toInt().coerceIn(1, maxBin) else 0
+
+                    if (binR > 0 && binR == binG && binG == binB) {
+                        val kernel = sparseBins[binG]
+                        if (kernel == null || kernel.count == 0) {
+                            outR[centerIdx] = inR[centerIdx]; outG[centerIdx] = inG[centerIdx]; outB[centerIdx] = inB[centerIdx]
+                            continue
+                        }
+                        val tapCount = kernel.count
+                        val radInt = kernel.radInt
+                        val interior = x >= radInt && x < width - radInt && y >= radInt && y < height - radInt
+                        val tapOff = kernel.off
+                        val tapDist = kernel.dist
+                        val tapW = kernel.weight
+                        var sumR = 0f; var sumG = 0f; var sumB = 0f; var sumW = 0f
+                        if (!hasCatsEye) {
+                            if (interior) {
+                                var k = 0
+                                while (k < tapCount) {
+                                    val nIdx = centerIdx + tapOff[k]
+                                    val nDepth = depth[nIdx]
+                                    if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleGf, maxR) + 0.5f >= tapDist[k])) {
+                                        val w = tapW[k]
+                                        sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                    }
+                                    k++
+                                }
+                            } else {
+                                val tapDx = kernel.dx; val tapDy = kernel.dy
+                                var k = 0
+                                while (k < tapCount) {
+                                    val nx = x + tapDx[k]; val ny = y + tapDy[k]
+                                    if (nx in 0 until width && ny in 0 until height) {
+                                        val nIdx = ny * width + nx
+                                        val nDepth = depth[nIdx]
+                                        if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleGf, maxR) + 0.5f >= tapDist[k])) {
+                                            val w = tapW[k]
+                                            sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                        }
+                                    }
+                                    k++
+                                }
+                            }
+                        } else {
+                            val tapDx = kernel.dx; val tapDy = kernel.dy
+                            val catsShiftX = catsDirX * rG; val catsShiftY = catsDirY * rG
+                            val outerLimit = rG + 0.5f; val outerLimitSq = outerLimit * outerLimit
+                            val catInner = max(0f, rG - 0.5f); val catInnerSq = catInner * catInner
+                            if (interior) {
+                                var k = 0
+                                while (k < tapCount) {
+                                    val cdx = tapDx[k].toFloat() + catsShiftX
+                                    val cdy = tapDy[k].toFloat() + catsShiftY
+                                    val cDistSq = cdx * cdx + cdy * cdy
+                                    if (cDistSq < outerLimitSq) {
+                                        val nIdx = centerIdx + tapOff[k]
+                                        val nDepth = depth[nIdx]
+                                        if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleGf, maxR) + 0.5f >= tapDist[k])) {
+                                            var w = tapW[k]
+                                            if (cDistSq > catInnerSq) {
+                                                val cw = outerLimit - sqrt(cDistSq)
+                                                if (cw > 0f) {
+                                                    if (cw < 1f) w *= cw
+                                                    sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                                }
+                                            } else {
+                                                sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                            }
+                                        }
+                                    }
+                                    k++
+                                }
+                            } else {
+                                var k = 0
+                                while (k < tapCount) {
+                                    val cdx = tapDx[k].toFloat() + catsShiftX
+                                    val cdy = tapDy[k].toFloat() + catsShiftY
+                                    val cDistSq = cdx * cdx + cdy * cdy
+                                    if (cDistSq < outerLimitSq) {
+                                        val nx = x + tapDx[k]; val ny = y + tapDy[k]
+                                        if (nx in 0 until width && ny in 0 until height) {
+                                            val nIdx = ny * width + nx
+                                            val nDepth = depth[nIdx]
+                                            if (nDepth > 0f && (nDepth >= centerDepth || min(cocBase[nIdx] * scaleGf, maxR) + 0.5f >= tapDist[k])) {
+                                                var w = tapW[k]
+                                                if (cDistSq > catInnerSq) {
+                                                    val cw = outerLimit - sqrt(cDistSq)
+                                                    if (cw > 0f) {
+                                                        if (cw < 1f) w *= cw
+                                                        sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                                    }
+                                                } else {
+                                                    sumR += inR[nIdx] * w; sumG += inG[nIdx] * w; sumB += inB[nIdx] * w; sumW += w
+                                                }
+                                            }
+                                        }
+                                    }
+                                    k++
+                                }
+                            }
+                        }
+                        if (sumW > 0f) {
+                            val invW = 1f / sumW
+                            outR[centerIdx] = sumR * invW; outG[centerIdx] = sumG * invW; outB[centerIdx] = sumB * invW
+                        } else {
+                            outR[centerIdx] = inR[centerIdx]; outG[centerIdx] = inG[centerIdx]; outB[centerIdx] = inB[centerIdx]
+                        }
+                    } else {
+                        val kR = if (binR > 0) sparseBins[binR] else null
+                        val kG = if (binG > 0) sparseBins[binG] else null
+                        val kB = if (binB > 0) sparseBins[binB] else null
+                        outR[centerIdx] = if (kR != null) evalSparsePupilSingleChannel(inR, depth, cocBase, scaleRf, maxR, width, height, x, y, centerIdx, centerDepth, rR, kR, hasCatsEye, catsDirX, catsDirY) else inR[centerIdx]
+                        outG[centerIdx] = if (kG != null) evalSparsePupilSingleChannel(inG, depth, cocBase, scaleGf, maxR, width, height, x, y, centerIdx, centerDepth, rG, kG, hasCatsEye, catsDirX, catsDirY) else inG[centerIdx]
+                        outB[centerIdx] = if (kB != null) evalSparsePupilSingleChannel(inB, depth, cocBase, scaleBf, maxR, width, height, x, y, centerIdx, centerDepth, rB, kB, hasCatsEye, catsDirX, catsDirY) else inB[centerIdx]
+                    }
+                }
+            }
+        }
+    }
+
     private fun applyShapedDepthBokehAllChannels(
         inR: FloatArray,
         inG: FloatArray,
@@ -1506,6 +2206,8 @@ class CpuOpticalPipeline(
         profile: OpticalLensProfile,
         polyScaleLut: FloatArray?,
         pupilMaskLut: FloatArray?,
+        pupilRowMinLx: IntArray?,
+        pupilRowMaxLx: IntArray?,
         outR: FloatArray,
         outG: FloatArray,
         outB: FloatArray,
@@ -1514,10 +2216,17 @@ class CpuOpticalPipeline(
         val catsEyeEff = profile.effectiveCatsEyeStrength()
         val onionRing = profile.bokehOnionRing
         val rimHighlight = profile.bokehRimHighlight
-        // Fast pure-Float LUT path for aperture pupil bokeh masks (STAR_5 / HEART / HEXAGON / RING)
-        // with zero trig calls and ~70% early skip on opaque cutout regions.
-        if (pupilMaskLut != null && lensHook == null && catsEyeEff <= MIN_EFFECT_EPSILON && onionRing <= MIN_EFFECT_EPSILON && rimHighlight <= MIN_EFFECT_EPSILON) {
-            val distLut = DIST_LUT_FLOAT
+        val radialLut = buildRadialBokehModLut(rimHighlight, onionRing)
+        val distLut = DIST_LUT_FLOAT
+        // Fast pure-Float LUT path for aperture pupil bokeh masks (STAR_5 / HEART / HEXAGON / RING),
+        // including cat's-eye vignetting, rim-highlight / onion-ring radial LUT modulation, and
+        // per-row active span culling (skips ~70-85% of opaque cutout pixels with zero trig calls).
+        if (pupilMaskLut != null && lensHook == null) {
+            val halfW = (width - 1) * 0.5
+            val halfH = (height - 1) * 0.5
+            val invHalfDiag = 1.0 / max(hypot(halfW, halfH), 1.0)
+            val hasAnyCatsEye = catsEyeEff > MIN_EFFECT_EPSILON
+            val hasRowSpans = pupilRowMinLx != null && pupilRowMaxLx != null
             OpticalParallelExecutor.parallelStripes(
                 totalWork = height,
                 threads = effectiveThreads(width * height),
@@ -1525,6 +2234,7 @@ class CpuOpticalPipeline(
             ) { yStart, yEnd ->
                 for (y in yStart until yEnd) {
                     val rowOffset = y * width
+                    val cyNorm = (y - halfH) * invHalfDiag
                     for (x in 0 until width) {
                         val centerIdx = rowOffset + x
                         val r = cocMap[centerIdx]
@@ -1540,8 +2250,27 @@ class CpuOpticalPipeline(
                         val yMax = min(height - 1, y + radInt)
                         val outerLimit = r + 0.5f
                         val outerLimitSq = outerLimit * outerLimit
+                        val catInnerF = max(0f, r - 0.5f)
+                        val catInnerSqF = catInnerF * catInnerF
                         val useLut = radInt <= DIST_LUT_RADIUS
-                        val invR = PUPIL_LUT_RADIUS.toFloat() / max(r, 1e-4f)
+                        val safeR = max(r, 1e-4f)
+                        val invR = PUPIL_LUT_RADIUS.toFloat() / safeR
+                        val rOverLut = safeR / PUPIL_LUT_RADIUS.toFloat()
+                        val invRadialScale = RADIAL_MOD_LUT_STEPS.toFloat() / safeR
+
+                        var hasCatsEye = false
+                        var catsShiftXf = 0f
+                        var catsShiftYf = 0f
+                        if (hasAnyCatsEye) {
+                            val cxNorm = (x - halfW) * invHalfDiag
+                            val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
+                            if (rNorm > 0.05) {
+                                hasCatsEye = true
+                                val shift = catsEyeEff * rNorm * 0.72 * r.toDouble()
+                                catsShiftXf = ((cxNorm / rNorm) * shift).toFloat()
+                                catsShiftYf = ((cyNorm / rNorm) * shift).toFloat()
+                            }
+                        }
 
                         var sumR = 0f
                         var sumG = 0f
@@ -1551,26 +2280,53 @@ class CpuOpticalPipeline(
                             val dyInt = ny - y
                             val ly = (PUPIL_LUT_RADIUS + 0.5f - dyInt * invR).toInt()
                             if (ly !in 0 until PUPIL_LUT_STRIDE) continue
+                            val minLxRow = if (hasRowSpans) pupilRowMinLx!![ly] else 0
+                            val maxLxRow = if (hasRowSpans) pupilRowMaxLx!![ly] else PUPIL_LUT_STRIDE - 1
+                            if (minLxRow > maxLxRow) continue
                             val dySq = (dyInt * dyInt).toFloat()
                             val remSq = outerLimitSq - dySq
                             if (remSq < 0f) continue
                             val maxDx = floor(sqrt(remSq.toDouble())).toInt()
-                            val xMin = max(0, x - maxDx)
-                            val xMax = min(width - 1, x + maxDx)
+                            var xMin = max(0, x - maxDx)
+                            var xMax = min(width - 1, x + maxDx)
+                            if (hasRowSpans) {
+                                val spanMinDx = floor((PUPIL_LUT_RADIUS - maxLxRow - 1) * rOverLut).toInt()
+                                val spanMaxDx = ceil((PUPIL_LUT_RADIUS - minLxRow + 1) * rOverLut).toInt()
+                                if (x + spanMinDx > xMin) xMin = x + spanMinDx
+                                if (x + spanMaxDx < xMax) xMax = x + spanMaxDx
+                                if (xMin > xMax) continue
+                            }
                             val nRow = ny * width
                             val pLutRow = ly * PUPIL_LUT_STRIDE
                             val dLutRow = if (useLut) (dyInt + DIST_LUT_RADIUS) * DIST_LUT_STRIDE + DIST_LUT_RADIUS - x else 0
+                            val cdy = dyInt.toFloat() + catsShiftYf
+                            val cdySq = cdy * cdy
                             for (nx in xMin..xMax) {
-                                val lx = (PUPIL_LUT_RADIUS + 0.5f - (nx - x) * invR).toInt()
-                                if (lx !in 0 until PUPIL_LUT_STRIDE) continue
-                                val w = pupilMaskLut[pLutRow + lx]
+                                val dxInt = nx - x
+                                val lx = (PUPIL_LUT_RADIUS + 0.5f - dxInt * invR).toInt()
+                                if (lx !in minLxRow..maxLxRow) continue
+                                var w = pupilMaskLut[pLutRow + lx]
                                 if (w <= 0f) continue
                                 val nIdx = nRow + nx
                                 val nDepth = depth[nIdx]
                                 if (nDepth <= 0f) continue
-                                if (nDepth < centerDepth) {
-                                    val dist = if (useLut) distLut[dLutRow + nx] else sqrt(((nx - x) * (nx - x)).toDouble() + dySq).toFloat()
-                                    if (cocMap[nIdx] + 0.5f < dist) continue
+                                val dist = if (nDepth < centerDepth || radialLut != null) {
+                                    if (useLut) distLut[dLutRow + nx] else sqrt((dxInt * dxInt).toDouble() + dySq).toFloat()
+                                } else 0f
+                                if (nDepth < centerDepth && cocMap[nIdx] + 0.5f < dist) continue
+                                if (hasCatsEye) {
+                                    val cdx = dxInt.toFloat() + catsShiftXf
+                                    val cDistSq = cdx * cdx + cdySq
+                                    if (cDistSq >= outerLimitSq) continue
+                                    if (cDistSq > catInnerSqF) {
+                                        val catW = outerLimit - sqrt(cDistSq.toDouble()).toFloat()
+                                        if (catW <= 0f) continue
+                                        if (catW < 1f) w *= catW
+                                    }
+                                }
+                                if (radialLut != null) {
+                                    val uIdx = (dist * invRadialScale + 0.5f).toInt().coerceIn(0, RADIAL_MOD_LUT_STEPS)
+                                    w *= radialLut[uIdx]
                                 }
                                 sumR += inR[nIdx] * w
                                 sumG += inG[nIdx] * w
@@ -1601,10 +2357,6 @@ class CpuOpticalPipeline(
         val sector = (2.0 * Math.PI) / profile.apertureBladeCount.toDouble()
         val halfSector = sector * 0.5
         val cosHalfSector = cos(halfSector)
-        val hasOnion = onionRing > MIN_EFFECT_EPSILON
-        val hasRim = rimHighlight > MIN_EFFECT_EPSILON
-        val radialLut = buildRadialBokehModLut(rimHighlight, onionRing)
-        val distLut = DIST_LUT_FLOAT
 
         OpticalParallelExecutor.parallelStripes(
             totalWork = height,
@@ -1688,7 +2440,7 @@ class CpuOpticalPipeline(
                                 val lutIdx = lutRow + nx
                                 val dist = distLut[lutIdx]
                                 if (nDepth < centerDepth && cocMap[nIdx] + 0.5f < dist) continue
-                                val rawW = if (hasPoly) (r * polyScaleLut!![lutIdx] + 0.5f - dist) else (outerLimitF - dist)
+                                val rawW = if (hasPoly) (r * polyScaleLut[lutIdx] + 0.5f - dist) else (outerLimitF - dist)
                                 if (rawW <= 0f) continue
                                 var wf = if (rawW >= 1f) 1f else rawW
                                 if (hasCatsEye) {
@@ -1892,7 +2644,7 @@ class CpuOpticalPipeline(
                                 val lutIdx = lutRow + nx
                                 val dist = distLut[lutIdx]
                                 if (nDepth < centerDepth && cocMap[nIdx] + 0.5f < dist) continue
-                                val rawW = if (hasPoly) (r * polyScaleLut!![lutIdx] + 0.5f - dist) else (outerLimitF - dist)
+                                val rawW = if (hasPoly) (r * polyScaleLut[lutIdx] + 0.5f - dist) else (outerLimitF - dist)
                                 if (rawW <= 0f) continue
                                 var wf = if (rawW >= 1f) 1f else rawW
                                 if (hasCatsEye) {
@@ -1993,6 +2745,9 @@ class CpuOpticalPipeline(
         fB: Double,
         maxR: Float,
         polyScaleLut: FloatArray?,
+        pupilMaskLut: FloatArray?,
+        pupilRowMinLx: IntArray?,
+        pupilRowMaxLx: IntArray?,
         outR: FloatArray,
         outG: FloatArray,
         outB: FloatArray,
@@ -2033,6 +2788,8 @@ class CpuOpticalPipeline(
         val radialLut = buildRadialBokehModLut(profile.bokehRimHighlight, profile.bokehOnionRing)
         val distLut = DIST_LUT_FLOAT
         val hasPoly = polyScaleLut != null
+        val hasPupil = pupilMaskLut != null
+        val hasRowSpans = hasPupil && pupilRowMinLx != null && pupilRowMaxLx != null
 
         OpticalParallelExecutor.parallelStripes(
             totalWork = height,
@@ -2083,36 +2840,75 @@ class CpuOpticalPipeline(
                         val catInnerSqF = catInnerF * catInnerF
                         val catsShiftXf = catsDirX * r
                         val catsShiftYf = catsDirY * r
-                        val invRadialScale = RADIAL_MOD_LUT_STEPS.toFloat() / max(r, 1e-4f)
+                        val safeR = max(r, 1e-4f)
+                        val invRadialScale = RADIAL_MOD_LUT_STEPS.toFloat() / safeR
+                        val invPupilR = PUPIL_LUT_RADIUS.toFloat() / safeR
+                        val rOverLut = safeR / PUPIL_LUT_RADIUS.toFloat()
                         var sumRf = 0f
                         var sumGf = 0f
                         var sumBf = 0f
                         var sumWf = 0f
                         for (ny in yMin..yMax) {
                             val dyInt = ny - y
+                            var pLutRow = 0
+                            var minLxRow = 0
+                            var maxLxRow = PUPIL_LUT_STRIDE - 1
+                            if (hasPupil) {
+                                val ly = (PUPIL_LUT_RADIUS + 0.5f - dyInt * invPupilR).toInt()
+                                if (ly !in 0 until PUPIL_LUT_STRIDE) continue
+                                if (hasRowSpans) {
+                                    minLxRow = pupilRowMinLx[ly]
+                                    maxLxRow = pupilRowMaxLx[ly]
+                                    if (minLxRow > maxLxRow) continue
+                                }
+                                pLutRow = ly * PUPIL_LUT_STRIDE
+                            }
                             val dyFloat = dyInt.toFloat()
                             val remSqF = outerLimitSqF - dyFloat * dyFloat
                             if (remSqF < 0f) continue
                             val maxDx = floor(sqrt(remSqF.toDouble())).toInt()
-                            val xMin = max(0, x - maxDx)
-                            val xMax = min(width - 1, x + maxDx)
+                            var xMin = max(0, x - maxDx)
+                            var xMax = min(width - 1, x + maxDx)
+                            if (hasRowSpans) {
+                                val spanMinDx = floor((PUPIL_LUT_RADIUS - maxLxRow - 1) * rOverLut).toInt()
+                                val spanMaxDx = ceil((PUPIL_LUT_RADIUS - minLxRow + 1) * rOverLut).toInt()
+                                if (x + spanMinDx > xMin) xMin = x + spanMinDx
+                                if (x + spanMaxDx < xMax) xMax = x + spanMaxDx
+                                if (xMin > xMax) continue
+                            }
                             val nRow = ny * width
                             val lutRow = (dyInt + DIST_LUT_RADIUS) * DIST_LUT_STRIDE + DIST_LUT_RADIUS - x
                             val cdy = dyFloat + catsShiftYf
                             val cdySq = cdy * cdy
                             for (nx in xMin..xMax) {
+                                var wf: Float
+                                val dist: Float
                                 val nIdx = nRow + nx
-                                val nDepth = depth[nIdx]
-                                if (nDepth <= 0f) continue
-                                val lutIdx = lutRow + nx
-                                val dist = distLut[lutIdx]
-                                if (nDepth < centerDepth) {
-                                    val nCoc = min(cocBase[nIdx] * scaleGf, maxR)
-                                    if (nCoc + 0.5f < dist) continue
+                                if (hasPupil) {
+                                    val lx = (PUPIL_LUT_RADIUS + 0.5f - (nx - x) * invPupilR).toInt()
+                                    if (lx !in minLxRow..maxLxRow) continue
+                                    wf = pupilMaskLut[pLutRow + lx]
+                                    if (wf <= 0f) continue
+                                    val nDepth = depth[nIdx]
+                                    if (nDepth <= 0f) continue
+                                    dist = distLut[lutRow + nx]
+                                    if (nDepth < centerDepth) {
+                                        val nCoc = min(cocBase[nIdx] * scaleGf, maxR)
+                                        if (nCoc + 0.5f < dist) continue
+                                    }
+                                } else {
+                                    val nDepth = depth[nIdx]
+                                    if (nDepth <= 0f) continue
+                                    val lutIdx = lutRow + nx
+                                    dist = distLut[lutIdx]
+                                    if (nDepth < centerDepth) {
+                                        val nCoc = min(cocBase[nIdx] * scaleGf, maxR)
+                                        if (nCoc + 0.5f < dist) continue
+                                    }
+                                    val rawW = if (hasPoly) (r * polyScaleLut[lutIdx] + 0.5f - dist) else (outerLimitF - dist)
+                                    if (rawW <= 0f) continue
+                                    wf = if (rawW >= 1f) 1f else rawW
                                 }
-                                val rawW = if (hasPoly) (r * polyScaleLut!![lutIdx] + 0.5f - dist) else (outerLimitF - dist)
-                                if (rawW <= 0f) continue
-                                var wf = if (rawW >= 1f) 1f else rawW
                                 if (hasCatsEye) {
                                     val cdx = (nx - x).toFloat() + catsShiftXf
                                     val cDistSq = cdx * cdx + cdySq
@@ -2161,15 +2957,35 @@ class CpuOpticalPipeline(
                     val catsShiftRX = catsDirX * rR; val catsShiftRY = catsDirY * rR
                     val catsShiftGX = catsDirX * rG; val catsShiftGY = catsDirY * rG
                     val catsShiftBX = catsDirX * rB; val catsShiftBY = catsDirY * rB
-                    val invRadR = RADIAL_MOD_LUT_STEPS.toFloat() / max(rR, 1e-4f)
-                    val invRadG = RADIAL_MOD_LUT_STEPS.toFloat() / max(rG, 1e-4f)
-                    val invRadB = RADIAL_MOD_LUT_STEPS.toFloat() / max(rB, 1e-4f)
+                    val safeRR = max(rR, 1e-4f); val safeRG = max(rG, 1e-4f); val safeRB = max(rB, 1e-4f)
+                    val invRadR = RADIAL_MOD_LUT_STEPS.toFloat() / safeRR
+                    val invRadG = RADIAL_MOD_LUT_STEPS.toFloat() / safeRG
+                    val invRadB = RADIAL_MOD_LUT_STEPS.toFloat() / safeRB
+                    val invPupR = PUPIL_LUT_RADIUS.toFloat() / safeRR
+                    val invPupG = PUPIL_LUT_RADIUS.toFloat() / safeRG
+                    val invPupB = PUPIL_LUT_RADIUS.toFloat() / safeRB
                     var sumR = 0f; var sumWR = 0f
                     var sumG = 0f; var sumWG = 0f
                     var sumB = 0f; var sumWB = 0f
 
                     for (ny in yMin..yMax) {
                         val dyInt = ny - y
+                        var pRowR = -1; var pRowG = -1; var pRowB = -1
+                        if (hasPupil) {
+                            if (doR) {
+                                val ly = (PUPIL_LUT_RADIUS + 0.5f - dyInt * invPupR).toInt()
+                                if (ly in 0 until PUPIL_LUT_STRIDE && (!hasRowSpans || pupilRowMinLx[ly] <= pupilRowMaxLx[ly])) pRowR = ly * PUPIL_LUT_STRIDE
+                            }
+                            if (doG) {
+                                val ly = (PUPIL_LUT_RADIUS + 0.5f - dyInt * invPupG).toInt()
+                                if (ly in 0 until PUPIL_LUT_STRIDE && (!hasRowSpans || pupilRowMinLx[ly] <= pupilRowMaxLx[ly])) pRowG = ly * PUPIL_LUT_STRIDE
+                            }
+                            if (doB) {
+                                val ly = (PUPIL_LUT_RADIUS + 0.5f - dyInt * invPupB).toInt()
+                                if (ly in 0 until PUPIL_LUT_STRIDE && (!hasRowSpans || pupilRowMinLx[ly] <= pupilRowMaxLx[ly])) pRowB = ly * PUPIL_LUT_STRIDE
+                            }
+                            if (pRowR < 0 && pRowG < 0 && pRowB < 0) continue
+                        }
                         val dyFloat = dyInt.toFloat()
                         val remSqF = outerMaxSqF - dyFloat * dyFloat
                         if (remSqF < 0f) continue
@@ -2187,15 +3003,22 @@ class CpuOpticalPipeline(
                             if (nDepth <= 0f) continue
                             val lutIdx = lutRow + nx
                             val dist = distLut[lutIdx]
-                            val poly = if (hasPoly) polyScaleLut!![lutIdx] else 1f
+                            val poly = if (hasPoly) polyScaleLut[lutIdx] else 1f
                             val isFg = nDepth < centerDepth
                             val nBase = if (isFg) cocBase[nIdx] else 0f
-                            val dxFloat = if (hasCatsEye) (nx - x).toFloat() else 0f
+                            val dxInt = nx - x
+                            val dxFloat = if (hasCatsEye) dxInt.toFloat() else 0f
 
-                            if (doR && (!isFg || min(nBase * scaleRf, maxR) + 0.5f >= dist)) {
-                                val rawW = if (hasPoly) (rR * poly + 0.5f - dist) else (outerRF - dist)
-                                if (rawW > 0f) {
-                                    var wf = if (rawW >= 1f) 1f else rawW
+                            if (doR && (!hasPupil || pRowR >= 0) && (!isFg || min(nBase * scaleRf, maxR) + 0.5f >= dist)) {
+                                val wf0 = if (hasPupil) {
+                                    val lx = (PUPIL_LUT_RADIUS + 0.5f - dxInt * invPupR).toInt()
+                                    if (lx in 0 until PUPIL_LUT_STRIDE) pupilMaskLut[pRowR + lx] else 0f
+                                } else {
+                                    val rawW = if (hasPoly) (rR * poly + 0.5f - dist) else (outerRF - dist)
+                                    if (rawW >= 1f) 1f else rawW
+                                }
+                                if (wf0 > 0f) {
+                                    var wf = wf0
                                     var ok = true
                                     if (hasCatsEye) {
                                         val cdx = dxFloat + catsShiftRX
@@ -2213,10 +3036,16 @@ class CpuOpticalPipeline(
                                     }
                                 }
                             }
-                            if (doG && (!isFg || min(nBase * scaleGf, maxR) + 0.5f >= dist)) {
-                                val rawW = if (hasPoly) (rG * poly + 0.5f - dist) else (outerGF - dist)
-                                if (rawW > 0f) {
-                                    var wf = if (rawW >= 1f) 1f else rawW
+                            if (doG && (!hasPupil || pRowG >= 0) && (!isFg || min(nBase * scaleGf, maxR) + 0.5f >= dist)) {
+                                val wf0 = if (hasPupil) {
+                                    val lx = (PUPIL_LUT_RADIUS + 0.5f - dxInt * invPupG).toInt()
+                                    if (lx in 0 until PUPIL_LUT_STRIDE) pupilMaskLut[pRowG + lx] else 0f
+                                } else {
+                                    val rawW = if (hasPoly) (rG * poly + 0.5f - dist) else (outerGF - dist)
+                                    if (rawW >= 1f) 1f else rawW
+                                }
+                                if (wf0 > 0f) {
+                                    var wf = wf0
                                     var ok = true
                                     if (hasCatsEye) {
                                         val cdx = dxFloat + catsShiftGX
@@ -2234,10 +3063,16 @@ class CpuOpticalPipeline(
                                     }
                                 }
                             }
-                            if (doB && (!isFg || min(nBase * scaleBf, maxR) + 0.5f >= dist)) {
-                                val rawW = if (hasPoly) (rB * poly + 0.5f - dist) else (outerBF - dist)
-                                if (rawW > 0f) {
-                                    var wf = if (rawW >= 1f) 1f else rawW
+                            if (doB && (!hasPupil || pRowB >= 0) && (!isFg || min(nBase * scaleBf, maxR) + 0.5f >= dist)) {
+                                val wf0 = if (hasPupil) {
+                                    val lx = (PUPIL_LUT_RADIUS + 0.5f - dxInt * invPupB).toInt()
+                                    if (lx in 0 until PUPIL_LUT_STRIDE) pupilMaskLut[pRowB + lx] else 0f
+                                } else {
+                                    val rawW = if (hasPoly) (rB * poly + 0.5f - dist) else (outerBF - dist)
+                                    if (rawW >= 1f) 1f else rawW
+                                }
+                                if (wf0 > 0f) {
+                                    var wf = wf0
                                     var ok = true
                                     if (hasCatsEye) {
                                         val cdx = dxFloat + catsShiftBX

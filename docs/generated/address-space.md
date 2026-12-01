@@ -2,7 +2,7 @@
 
 Generated from catalog/catalog.yaml by :address-catalog:compileCatalog. Do not edit.
 
-Dictionary gfx100s-213-discovery-v1 / SHA256 c01d47ad89e31bf6bfde6214cb15ddb852f73ca39b9f1ee522b9fdafb5326e67. Firmware gfx100s-213 / ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12.
+Dictionary gfx100s-213-discovery-v1 / SHA256 80d71739ec33321e8abb9298d5554c963d8504b2ddbcefe809990136d3757704. Firmware gfx100s-213 / ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12.
 
 All intervals are half open. Candidate envelope lengths and fill values are HYPOTHESIS, not measured hardware spans or reset values. Component behavior and lifecycle checks remain active.
 
@@ -235,7 +235,7 @@ Generated from body.profileWindows; default windows above remain unchanged. Each
 - soc-jpeg / soc-jpeg-codec-experimental-v2: replace 1 ports with 2 optional windows. Metadata: catalog/compiled/firmware-profiles/soc-jpeg-codec-experimental-v2.json
 - soc-system-control / retained-banks-usb-vbus-experimental-v1: replace 1 ports with 2 optional windows. Metadata: catalog/compiled/firmware-profiles/retained-banks-usb-vbus-experimental-v1.json
 - soc-uart / pl011-multi-uart-experimental-v1: replace 3 ports with 3 optional windows. Metadata: catalog/compiled/firmware-profiles/pl011-multi-uart-experimental-v1.json
-- soc-system-control / retained-banks-usb-dwc3-experimental-v2: replace 1 ports with 4 optional windows. Metadata: catalog/compiled/firmware-profiles/retained-banks-usb-dwc3-experimental-v2.json
+- soc-system-control / retained-banks-usb-dwc3-experimental-v2: replace 1 ports with 5 optional windows. Metadata: catalog/compiled/firmware-profiles/retained-banks-usb-dwc3-experimental-v2.json
 - soc-panel / panel-init-repeatable-a8000-experimental-v2: replace 1 ports with 2 optional windows. Metadata: catalog/compiled/firmware-profiles/panel-init-repeatable-a8000-experimental-v2.json
 - soc-isp / isp-banks-movie-capture-v3: replace 1 ports with 30 optional windows. Metadata: catalog/compiled/firmware-profiles/isp-banks-movie-capture-v3.json
 

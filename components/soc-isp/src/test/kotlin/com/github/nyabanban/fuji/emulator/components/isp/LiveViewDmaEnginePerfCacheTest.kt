@@ -961,4 +961,93 @@ class LiveViewDmaEnginePerfCacheTest {
         val meanLuma = (1 until totalBytes step 2).map { ram[it].toInt() and 0xFF }.average()
         assertTrue(meanLuma > 40.0, "Latched stillReadout UYVY luma should be positive (got $meanLuma)")
     }
+
+    @Test
+    fun fusedPackedSlotReusedAcrossDifferentGuestStridesAndAlternatingAspectCrops() {
+        val w = 1024
+        val h169 = 576
+        val h43 = 768
+        var fusedCalls = 0
+        val requestedStrides = mutableListOf<Int>()
+        val sensor = object : SensorPort {
+            override fun supportsFusedIspStats(): Boolean = true
+            override fun fusedFrameStateKey(exposure: Exposure): Long = 0x0042_CAFE_1234L
+            override fun expose(exposure: Exposure, destination: ByteBuffer): Int = error("unused")
+            override fun tryExposeFusedIspYuv(
+                request: com.github.nyabanban.fuji.emulator.api.LiveViewIspFusionRequest,
+                outYOrPacked: ByteArray,
+                outUvPlane: ByteArray?,
+            ): Boolean {
+                fusedCalls++
+                requestedStrides.add(request.dstStrideBytes)
+                val rowBytes = request.dstWidth * 2
+                for (y in 0 until request.dstHeight) {
+                    val base = y * request.dstStrideBytes
+                    for (x in 0 until rowBytes) {
+                        outYOrPacked[base + x] = ((y * 13 + x * 7 + fusedCalls) and 0xFF).toByte()
+                    }
+                }
+                val outWords = request.outStatsWords
+                if (request.statsRequest != null && outWords != null) {
+                    outWords.fill(0)
+                    outWords[2319] = 1024
+                    request.statsProduced = true
+                }
+                return true
+            }
+        }
+
+        val engine = LiveViewDmaEngine()
+        val statsCfg = LiveViewDmaEngine.StatsConfig(engine = IspStatsSramEngine(), reg5c = 0L, reg60 = 0L)
+        val addrLv0 = 0x8800_0000L
+        val addrLv1 = 0x8900_0000L
+        val addrLcd43 = 0x8A00_0000L
+        val bufLv0 = ByteArray(h169 * 2560) { 0x55.toByte() }
+        val bufLv1 = ByteArray(h169 * 2048) { 0x33.toByte() }
+        val bufLcd43 = ByteArray(h43 * 2048)
+        val regions = mapOf(addrLv0 to bufLv0, addrLv1 to bufLv1, addrLcd43 to bufLcd43)
+        val sink = object : DmaMemory {
+            private fun locate(address: Long, size: Long): Pair<ByteArray, Int> {
+                for ((base, arr) in regions) {
+                    if (address >= base && address + size <= base + arr.size.toLong()) {
+                        return arr to (address - base).toInt()
+                    }
+                }
+                throw IllegalArgumentException("Unmapped DMA access addr=0x${address.toString(16)} size=$size")
+            }
+            override fun check(address: Long, size: Long, write: Boolean) {
+                require(write)
+                locate(address, size)
+            }
+            override fun read(address: Long, destination: ByteBuffer) = error("unused")
+            override fun write(address: Long, source: ByteBuffer) {
+                val (arr, off) = locate(address, source.remaining().toLong())
+                source.get(arr, off, source.remaining())
+            }
+        }
+
+        // 1. LV0 (1024x576, stride=2560) renders tightly packed (dstStrideBytes=2048) and scatters into 2560B pitch.
+        assertTrue(engine.pumpLiveViewDma(100L, addrLv0, 2560L, sizeWord(w, h169), LiveViewDmaEngine.ENABLE_BIT_28, sensor, sink, null, statsConfig = statsCfg, yyuv422 = true))
+        assertEquals(1, fusedCalls)
+        assertEquals(2048, requestedStrides.last(), "Fused GPU output should be tightly packed at rowBytes=2048")
+        assertEquals(0x55.toByte(), bufLv0[2048], "Row padding beyond rowBytes=2048 must be preserved")
+
+        // 2. LV1 (1024x576, stride=2048) on same fusedKey must reuse LV0's tightly-packed slot with ZERO second GPU dispatch!
+        assertTrue(engine.pumpLiveViewDma(100L, addrLv1, 2048L, sizeWord(w, h169), LiveViewDmaEngine.ENABLE_BIT_28, sensor, sink, null, statsConfig = statsCfg, yyuv422 = true))
+        assertEquals(1, fusedCalls, "Different guest RAM stride on identical 1024x576 frame must reuse fused slot")
+        for (row in 0 until h169) {
+            for (c in 0 until 2048) {
+                assertEquals(bufLv0[row * 2560 + c], bufLv1[row * 2048 + c], "Row $row col $c mismatch between strided and packed copy")
+            }
+        }
+
+        // 3. Alternating 4:3 (1024x768) and 16:9 (1024x576) with statsConfig on same fusedKey must not thrash stats cache!
+        assertTrue(engine.pumpLiveViewDma(100L, addrLcd43, 2048L, sizeWord(w, h43), LiveViewDmaEngine.ENABLE_BIT_28, sensor, sink, null, statsConfig = statsCfg, yyuv422 = true))
+        assertEquals(2, fusedCalls, "Cold 4:3 geometry renders once")
+        repeat(4) {
+            assertTrue(engine.pumpLiveViewDma(100L, addrLv0, 2560L, sizeWord(w, h169), LiveViewDmaEngine.ENABLE_BIT_28, sensor, sink, null, statsConfig = statsCfg, yyuv422 = true))
+            assertTrue(engine.pumpLiveViewDma(100L, addrLcd43, 2048L, sizeWord(w, h43), LiveViewDmaEngine.ENABLE_BIT_28, sensor, sink, null, statsConfig = statsCfg, yyuv422 = true))
+        }
+        assertEquals(2, fusedCalls, "Alternating 16:9 and 4:3 channels on same fusedKey must hit 2-slot stats & YUV cache")
+    }
 }

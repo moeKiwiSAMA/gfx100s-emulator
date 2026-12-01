@@ -81,7 +81,7 @@ class Qcow2BlockStoreTest {
             assertContentEquals(expectedRaw, full.array())
         }
 
-        // Large 64 GiB virtual QCOW2 stays tiny on disk and hashes quickly
+        // Large 64 GiB virtual QCOW2 stays tiny on disk and supports 64-bit high-offset reads/writes
         val largeImg = tempRoot.resolve("card-64g.qcow2")
         val cap64g = 64L * 1024L * 1024L * 1024L
         Qcow2BlockStore.create(largeImg, cap64g)
@@ -92,7 +92,23 @@ class Qcow2BlockStoreTest {
             val back = ByteBuffer.allocate(1024)
             assertEquals(1024, big.read(cap64g - 4096L, back))
             assertContentEquals(payload, back.array())
-            assertEquals(64, big.computeLogicalSha256().length)
+        }
+
+        // Multi-L1 sparse QCOW2 (> 512 MiB so L1[0] exercises the unallocated L1-skip fastpath) hashes deterministically
+        val multiL1Img = tempRoot.resolve("card-520m.qcow2")
+        val capMultiL1 = 520L * 1024L * 1024L
+        Qcow2BlockStore.create(multiL1Img, capMultiL1)
+        assertTrue(Files.size(multiL1Img) <= 256L * 1024L)
+        val multiL1Sha = Qcow2BlockStore.open(multiL1Img, tempRoot, readOnly = false, expectedCapacityBytes = capMultiL1).use { multi ->
+            val payload = ByteArray(1024) { 0x5C }
+            assertEquals(1024, multi.write(capMultiL1 - 4096L, ByteBuffer.wrap(payload)))
+            val back = ByteBuffer.allocate(1024)
+            assertEquals(1024, multi.read(capMultiL1 - 4096L, back))
+            assertContentEquals(payload, back.array())
+            multi.computeLogicalSha256().also { assertEquals(64, it.length) }
+        }
+        Qcow2BlockStore.open(multiL1Img, tempRoot, readOnly = true, expectedCapacityBytes = capMultiL1).use { reopened ->
+            assertEquals(multiL1Sha, reopened.computeLogicalSha256())
         }
     }
 

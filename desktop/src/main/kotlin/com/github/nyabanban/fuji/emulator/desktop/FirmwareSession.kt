@@ -1002,6 +1002,7 @@ class FirmwareSession(
         val usbVbusA300V2Port = "soc-system-control.usb-vbus-a300-v2"
         val usbDwc3Port = "soc-system-control.usb-dwc3"
         val usb3PhyPort = "soc-system-control.usb3-phy"
+        val usbXhciPort = "soc-system-control.usb-xhci"
         val write49530Port = "soc-system-control.fff49530-pair"
         val tail49500Port = "soc-system-control.fff49500-tail"
         if (bootStrapPort in sysCtrlAdditional) {
@@ -1045,6 +1046,11 @@ class FirmwareSession(
                 "usb3-phy metadata differs from 0xffb23800..0xffb23c04 window"
             }
         }
+        if (usbXhciPort in sysCtrlAdditional) {
+            require(activeWindows.singleOrNull { it.id == "soc-system-control" && it.optional && it.port == usbXhciPort && it.address == 0xffb00000L && it.size == 0x4000L } != null) {
+                "usb-xhci metadata differs from 0xffb00000..0xffb04000 window"
+            }
+        }
         if (write49530Port in sysCtrlAdditional) {
             require(activeWindows.singleOrNull { it.id == "soc-system-control" && it.optional && it.port == write49530Port && it.address == 0xfff49530L && it.size == 8L } != null) {
                 "fff49530-pair metadata differs from 0xfff49530..0xfff49538 pair"
@@ -1066,6 +1072,7 @@ class FirmwareSession(
                 usbVbusA300V2Port,
                 usbDwc3Port,
                 usb3PhyPort,
+                usbXhciPort,
                 write49530Port,
                 tail49500Port,
             )
@@ -1826,10 +1833,11 @@ class FirmwareSession(
             // last 59.94 Hz frame window (950,000 ticks @ 54 MHz), eliminating duplicate full-frame demosaics
             // while preserving 60 Hz LCDC fallback when autoFrameIrqs is inactive and strict determinism.
             val latestPump = liveDma.lastPumpTick()
+            val minInterval = liveDma.minCommitPumpIntervalTicks()
             if (relaxedMode &&
                 latestPump != Long.MIN_VALUE &&
                 virtualTick >= latestPump &&
-                (virtualTick - latestPump) < 950_000L
+                (virtualTick - latestPump) < minInterval
             ) {
                 return
             }

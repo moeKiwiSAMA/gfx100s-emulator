@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 static_assert(sizeof(FujiVkScene3dMilkFrogParams) == 448, "FujiVkScene3dMilkFrogParams must be 448 bytes");
 static_assert(sizeof(FujiVkScene3dQrBallParams) == 96, "FujiVkScene3dQrBallParams must be 96 bytes");
@@ -41,6 +42,7 @@ extern bool fuji_vk_internal_get_device_view(FujiVkContext* ctx, FujiVkInternalD
 extern bool fuji_vk_internal_acquire_scene_device_buffer(FujiVkContext* ctx, VkDeviceSize bytes, VkBuffer* out_buf);
 extern void fuji_vk_internal_commit_scene_device_buffer(FujiVkContext* ctx, uint64_t scene_key, VkDeviceSize bytes);
 extern bool fuji_vk_internal_get_scene_device_buffer(FujiVkContext* ctx, VkBuffer* out_buf, VkDeviceSize* out_bytes);
+extern bool fuji_vk_internal_has_resident_scene(FujiVkContext* ctx, uint64_t scene_key, VkDeviceSize bytes);
 extern void fuji_vk_internal_set_error(FujiVkContext* ctx, const char* msg);
 
 namespace {
@@ -52,6 +54,8 @@ struct S3dBuf {
     VkDeviceMemory memory = nullptr;
     VkDeviceSize   capacity = 0;
     void*          mapped = nullptr;
+    bool           isHostCached = false;
+    bool           isHostCoherent = true;
 };
 
 struct S3dVk {
@@ -63,6 +67,7 @@ struct S3dVk {
     PFN_vkBindBufferMemory            bindBufferMemory = nullptr;
     PFN_vkMapMemory                   mapMemory = nullptr;
     PFN_vkUnmapMemory                 unmapMemory = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges invalidateMappedMemoryRanges = nullptr;
     PFN_vkCreateShaderModule          createShaderModule = nullptr;
     PFN_vkDestroyShaderModule         destroyShaderModule = nullptr;
     PFN_vkCreateDescriptorSetLayout   createDescriptorSetLayout = nullptr;
@@ -96,6 +101,12 @@ struct S3dVk {
 struct Scene3dState {
     static constexpr uint32_t kNumDescSets = 4u; /* 0=pass0, 1=pass1, 2=pass2, 3=single */
 
+    struct CachedSetBinding {
+        VkBuffer     bufs[7] = {};
+        VkDeviceSize sizes[7] = {};
+        bool         valid = false;
+    };
+
     FujiVkInternalDeviceView view{};
     S3dVk                    vk{};
     bool                     initialized = false;
@@ -106,8 +117,15 @@ struct Scene3dState {
     VkPipelineLayout      pipelineLayout = nullptr;
     VkDescriptorPool      descPool = nullptr;
     VkDescriptorSet       descSets[kNumDescSets] = {};
+    CachedSetBinding      descCache[kNumDescSets] = {};
     VkShaderModule        shaderModules[FUJI_VK_SCENE3D_SHADER_COUNT] = {};
     VkPipeline            pipelines[FUJI_VK_SCENE3D_SHADER_COUNT] = {};
+
+    /* Last rendered Scene3D frame key + depth grid cache (0.00 ms GPU on duplicate frame requests) */
+    uint64_t           cachedRenderHash = 0ULL;
+    uint64_t           cachedRenderSceneKey = 0ULL;
+    VkDeviceSize       cachedRenderSceneBytes = 0ULL;
+    std::vector<float> cachedDepthGrid;
 
     S3dBuf bufDummy{};
     S3dBuf bufUbo{};
@@ -158,13 +176,133 @@ struct Scene3dState {
         return -1;
     }
 
+    void invalidateDescCacheForBuffer(VkBuffer buf) {
+        if (!buf) return;
+        for (uint32_t s = 0; s < kNumDescSets; ++s) {
+            if (!descCache[s].valid) continue;
+            for (uint32_t i = 0; i < 7u; ++i) {
+                if (descCache[s].bufs[i] == buf) {
+                    descCache[s].valid = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    void invalidateRenderCache() {
+        cachedRenderHash = 0ULL;
+        cachedRenderSceneKey = 0ULL;
+        cachedRenderSceneBytes = 0ULL;
+    }
+
+    static uint64_t computeRenderHash(uint32_t kind, uint64_t sceneKey, const void* ubo, size_t uboBytes) {
+        uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(kind) * 1099511628211ULL);
+        auto mix = [&](const void* ptr, size_t n) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= static_cast<uint64_t>(p[i]);
+                h *= 1099511628211ULL;
+            }
+        };
+        mix(&sceneKey, sizeof(sceneKey));
+        mix(ubo, uboBytes);
+        return (h == 0ULL) ? 1ULL : h;
+    }
+
+    bool tryHitRenderCache(
+        FujiVkContext* ctx,
+        uint64_t hash,
+        uint64_t sceneKey,
+        VkDeviceSize sceneBytes,
+        float* outDepthGrid,
+        uint32_t outDepthGridLen,
+        uint32_t numTiles) const {
+        if (hash == 0ULL || cachedRenderHash != hash || cachedRenderSceneKey != sceneKey ||
+            cachedRenderSceneBytes != sceneBytes || cachedDepthGrid.size() < numTiles) {
+            return false;
+        }
+        if (!fuji_vk_internal_has_resident_scene(ctx, sceneKey, sceneBytes)) {
+            return false;
+        }
+        if (outDepthGrid && outDepthGridLen >= numTiles) {
+            std::memcpy(outDepthGrid, cachedDepthGrid.data(), static_cast<size_t>(numTiles) * sizeof(float));
+        }
+        return true;
+    }
+
+    void storeRenderCache(uint64_t hash, uint64_t sceneKey, VkDeviceSize sceneBytes, uint32_t numTiles) {
+        cachedRenderHash = hash;
+        cachedRenderSceneKey = sceneKey;
+        cachedRenderSceneBytes = sceneBytes;
+        cachedDepthGrid.resize(numTiles);
+        if (numTiles > 0u && bufDepthGrid.mapped) {
+            invalidateReadback(bufDepthGrid);
+            std::memcpy(cachedDepthGrid.data(), bufDepthGrid.mapped, static_cast<size_t>(numTiles) * sizeof(float));
+        }
+    }
+
     void freeBuf(S3dBuf& a) {
+        if (a.buffer) invalidateDescCacheForBuffer(a.buffer);
         if (view.device) {
             if (a.mapped && a.memory && vk.unmapMemory) vk.unmapMemory(view.device, a.memory);
             if (a.buffer && vk.destroyBuffer) vk.destroyBuffer(view.device, a.buffer, nullptr);
             if (a.memory && vk.freeMemory) vk.freeMemory(view.device, a.memory, nullptr);
         }
         a = S3dBuf{};
+    }
+
+    void invalidateReadback(const S3dBuf& a) const {
+        if (!a.memory || a.isHostCoherent || !vk.invalidateMappedMemoryRanges) return;
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = a.memory;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        vk.invalidateMappedMemoryRanges(view.device, 1, &range);
+    }
+
+    bool ensureReadbackBuf(S3dBuf& a, VkDeviceSize needed, VkFlags usage) {
+        if (needed == 0) needed = 64;
+        if (a.buffer && a.mapped && a.capacity >= needed) return true;
+        freeBuf(a);
+        VkDeviceSize cap = std::max<VkDeviceSize>(needed, 4096);
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = cap;
+        bci.usage = usage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vk.createBuffer(view.device, &bci, nullptr, &a.buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vk.getBufferMemoryRequirements(view.device, a.buffer, &req);
+        int32_t m = findMemoryType(
+            req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (m < 0 && vk.invalidateMappedMemoryRanges) {
+            m = findMemoryType(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        }
+        if (m < 0) {
+            m = findMemoryType(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+        if (m < 0) { freeBuf(a); return false; }
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = static_cast<uint32_t>(m);
+        if (vk.allocateMemory(view.device, &mai, nullptr, &a.memory) != VK_SUCCESS) { freeBuf(a); return false; }
+        if (vk.bindBufferMemory(view.device, a.buffer, a.memory, 0) != VK_SUCCESS) { freeBuf(a); return false; }
+        if (vk.mapMemory(view.device, a.memory, 0, VK_WHOLE_SIZE, 0, &a.mapped) != VK_SUCCESS || !a.mapped) {
+            freeBuf(a);
+            return false;
+        }
+        const VkFlags props = view.memProps->memoryTypes[m].propertyFlags;
+        a.isHostCached = (props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        a.isHostCoherent = (props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        a.capacity = cap;
+        return true;
     }
 
     bool ensureHostBuf(S3dBuf& a, VkDeviceSize needed, VkFlags usage) {
@@ -274,17 +412,34 @@ struct Scene3dState {
         VkBuffer b4, VkDeviceSize s4,
         VkBuffer b5, VkDeviceSize s5,
         VkBuffer ubo, VkDeviceSize uboSize) {
-        VkDescriptorBufferInfo bi[7]{
-            {b0 ? b0 : bufDummy.buffer, 0, b0 ? s0 : 64},
-            {b1 ? b1 : bufDummy.buffer, 0, b1 ? s1 : 64},
-            {b2 ? b2 : bufDummy.buffer, 0, b2 ? s2 : 64},
-            {b3 ? b3 : bufDummy.buffer, 0, b3 ? s3 : 64},
-            {b4 ? b4 : bufDummy.buffer, 0, b4 ? s4 : 64},
-            {b5 ? b5 : bufDummy.buffer, 0, b5 ? s5 : 64},
-            {ubo, 0, uboSize},
+        VkBuffer effBufs[7]{
+            b0 ? b0 : bufDummy.buffer,
+            b1 ? b1 : bufDummy.buffer,
+            b2 ? b2 : bufDummy.buffer,
+            b3 ? b3 : bufDummy.buffer,
+            b4 ? b4 : bufDummy.buffer,
+            b5 ? b5 : bufDummy.buffer,
+            ubo,
         };
+        VkDeviceSize effSizes[7]{
+            b0 ? s0 : 64,
+            b1 ? s1 : 64,
+            b2 ? s2 : 64,
+            b3 ? s3 : 64,
+            b4 ? s4 : 64,
+            b5 ? s5 : 64,
+            uboSize,
+        };
+        CachedSetBinding& cached = descCache[setIdx];
+        if (cached.valid &&
+            std::memcmp(cached.bufs, effBufs, sizeof(effBufs)) == 0 &&
+            std::memcmp(cached.sizes, effSizes, sizeof(effSizes)) == 0) {
+            return;
+        }
+        VkDescriptorBufferInfo bi[7]{};
         VkWriteDescriptorSet writes[7]{};
         for (uint32_t i = 0; i < 7u; ++i) {
+            bi[i] = {effBufs[i], 0, effSizes[i]};
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = descSets[setIdx];
             writes[i].dstBinding = i;
@@ -293,6 +448,9 @@ struct Scene3dState {
             writes[i].pBufferInfo = &bi[i];
         }
         vk.updateDescriptorSets(view.device, 7u, writes, 0, nullptr);
+        std::memcpy(cached.bufs, effBufs, sizeof(effBufs));
+        std::memcpy(cached.sizes, effSizes, sizeof(effSizes));
+        cached.valid = true;
     }
 
     void computeBarrier() {
@@ -328,6 +486,7 @@ struct Scene3dState {
         LOAD_S3D(bindBufferMemory, vkBindBufferMemory);
         LOAD_S3D(mapMemory, vkMapMemory);
         LOAD_S3D(unmapMemory, vkUnmapMemory);
+        vk.invalidateMappedMemoryRanges = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(load("vkInvalidateMappedMemoryRanges"));
         LOAD_S3D(createShaderModule, vkCreateShaderModule);
         LOAD_S3D(destroyShaderModule, vkDestroyShaderModule);
         LOAD_S3D(createDescriptorSetLayout, vkCreateDescriptorSetLayout);
@@ -445,7 +604,7 @@ struct Scene3dState {
             cpci.stage.module = shaderModules[s];
             cpci.stage.pName = "main";
             cpci.layout = pipelineLayout;
-            if (vk.createComputePipelines(view.device, nullptr, 1, &cpci, nullptr, &pipelines[s]) != VK_SUCCESS) {
+            if (vk.createComputePipelines(view.device, view.pipelineCache, 1, &cpci, nullptr, &pipelines[s]) != VK_SUCCESS) {
                 fuji_vk_internal_set_error(ctx, ("Scene3D: vkCreateComputePipelines failed for shader " + std::to_string(s)).c_str());
                 return false;
             }
@@ -479,6 +638,9 @@ struct Scene3dState {
         freeBuf(bufMonaFg);
         freeBuf(bufMonaBg);
         freeBuf(bufLayeredBase);
+        invalidateRenderCache();
+        cachedDepthGrid.clear();
+        for (auto& c : descCache) c = CachedSetBinding{};
         if (view.device) {
             for (uint32_t s = 0; s < FUJI_VK_SCENE3D_SHADER_COUNT; ++s) {
                 if (pipelines[s] && vk.destroyPipeline) vk.destroyPipeline(view.device, pipelines[s], nullptr);
@@ -594,6 +756,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_upload_mesh(
     st->cachedMeshKey = mesh_key;
     st->cachedMeshVerts = vertex_count;
     st->cachedMeshTris = tri_count;
+    st->invalidateRenderCache();
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FUJI_VK_OK;
@@ -625,6 +788,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_upload_stage(
     st->cachedStageKey = stage_key;
     st->cachedStageW = width;
     st->cachedStageH = height;
+    st->invalidateRenderCache();
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FUJI_VK_OK;
@@ -662,6 +826,11 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_milk_frog(
     if (ubo.orbCount > FUJI_VK_SCENE3D_MAX_ORBS) ubo.orbCount = FUJI_VK_SCENE3D_MAX_ORBS;
 
     const VkDeviceSize sceneBytes = static_cast<VkDeviceSize>(w) * h * 16ULL;
+    const uint64_t renderHash = Scene3dState::computeRenderHash(1u, out_scene_key, &ubo, sizeof(ubo));
+    if (st->tryHitRenderCache(ctx, renderHash, out_scene_key, sceneBytes, out_depth_grid, out_depth_grid_len, numTiles)) {
+        if (out_gpu_ms) *out_gpu_ms = 0.0;
+        return FUJI_VK_OK;
+    }
     const VkDeviceSize xformBytes = static_cast<VkDeviceSize>(ubo.vertexCount) * 32ULL;
     const VkDeviceSize striBytes = static_cast<VkDeviceSize>(ubo.triCount) * 96ULL;
     const VkDeviceSize tcntBytes = static_cast<VkDeviceSize>(numTiles) * 4ULL;
@@ -680,7 +849,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_milk_frog(
         !st->ensureDeviceBuf(st->bufScreenTris, striBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !st->ensureDeviceBuf(st->bufTileCounts, tcntBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
         !st->ensureDeviceBuf(st->bufTileTris, ttrisBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
-        !st->ensureHostBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        !st->ensureReadbackBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         fuji_vk_internal_set_error(ctx, "Scene3D: failed to allocate Milk Frog GPU working buffers");
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
@@ -747,8 +916,9 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_milk_frog(
     }
 
     fuji_vk_internal_commit_scene_device_buffer(ctx, out_scene_key, sceneBytes);
+    st->storeRenderCache(renderHash, out_scene_key, sceneBytes, numTiles);
     if (out_depth_grid && out_depth_grid_len >= numTiles) {
-        std::memcpy(out_depth_grid, st->bufDepthGrid.mapped, static_cast<size_t>(gridBytes));
+        std::memcpy(out_depth_grid, st->cachedDepthGrid.data(), static_cast<size_t>(gridBytes));
     }
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -774,6 +944,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_upload_qr_matrix(
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
     st->cachedQrKey = qr_key;
+    st->invalidateRenderCache();
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FUJI_VK_OK;
@@ -808,10 +979,15 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_qr_ball(
     ubo.tilesY = tilesY;
 
     const VkDeviceSize sceneBytes = static_cast<VkDeviceSize>(w) * h * 16ULL;
+    const uint64_t renderHash = Scene3dState::computeRenderHash(2u, out_scene_key, &ubo, sizeof(ubo));
+    if (st->tryHitRenderCache(ctx, renderHash, out_scene_key, sceneBytes, out_depth_grid, out_depth_grid_len, numTiles)) {
+        if (out_gpu_ms) *out_gpu_ms = 0.0;
+        return FUJI_VK_OK;
+    }
     const VkDeviceSize gridBytes = static_cast<VkDeviceSize>(numTiles) * 4ULL;
     VkBuffer dstSceneBuf = nullptr;
     if (!fuji_vk_internal_acquire_scene_device_buffer(ctx, sceneBytes, &dstSceneBuf) ||
-        !st->ensureHostBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        !st->ensureReadbackBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         fuji_vk_internal_set_error(ctx, "Scene3D: failed to allocate QR-Ball GPU buffers");
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
@@ -834,8 +1010,9 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_qr_ball(
     }
 
     fuji_vk_internal_commit_scene_device_buffer(ctx, out_scene_key, sceneBytes);
+    st->storeRenderCache(renderHash, out_scene_key, sceneBytes, numTiles);
     if (out_depth_grid && out_depth_grid_len >= numTiles) {
-        std::memcpy(out_depth_grid, st->bufDepthGrid.mapped, static_cast<size_t>(gridBytes));
+        std::memcpy(out_depth_grid, st->cachedDepthGrid.data(), static_cast<size_t>(gridBytes));
     }
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -871,6 +1048,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_upload_mona_lisa(
     st->cachedMonaKey = portrait_key;
     st->cachedMonaW = src_width;
     st->cachedMonaH = src_height;
+    st->invalidateRenderCache();
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FUJI_VK_OK;
@@ -907,10 +1085,15 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_mona_lisa(
 
     const VkDeviceSize srcBytes = static_cast<VkDeviceSize>(st->cachedMonaW) * st->cachedMonaH * 16ULL;
     const VkDeviceSize sceneBytes = static_cast<VkDeviceSize>(w) * h * 16ULL;
+    const uint64_t renderHash = Scene3dState::computeRenderHash(3u, out_scene_key, &ubo, sizeof(ubo));
+    if (st->tryHitRenderCache(ctx, renderHash, out_scene_key, sceneBytes, out_depth_grid, out_depth_grid_len, numTiles)) {
+        if (out_gpu_ms) *out_gpu_ms = 0.0;
+        return FUJI_VK_OK;
+    }
     const VkDeviceSize gridBytes = static_cast<VkDeviceSize>(numTiles) * 4ULL;
     VkBuffer dstSceneBuf = nullptr;
     if (!fuji_vk_internal_acquire_scene_device_buffer(ctx, sceneBytes, &dstSceneBuf) ||
-        !st->ensureHostBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        !st->ensureReadbackBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         fuji_vk_internal_set_error(ctx, "Scene3D: failed to allocate Mona Lisa GPU buffers");
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
@@ -934,8 +1117,9 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_mona_lisa(
     }
 
     fuji_vk_internal_commit_scene_device_buffer(ctx, out_scene_key, sceneBytes);
+    st->storeRenderCache(renderHash, out_scene_key, sceneBytes, numTiles);
     if (out_depth_grid && out_depth_grid_len >= numTiles) {
-        std::memcpy(out_depth_grid, st->bufDepthGrid.mapped, static_cast<size_t>(gridBytes));
+        std::memcpy(out_depth_grid, st->cachedDepthGrid.data(), static_cast<size_t>(gridBytes));
     }
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -968,6 +1152,7 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_upload_layered_base(
     st->cachedLayeredKey = base_key;
     st->cachedLayeredW = width;
     st->cachedLayeredH = height;
+    st->invalidateRenderCache();
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return FUJI_VK_OK;
@@ -1002,10 +1187,15 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_layered(
     ubo.tilesY = tilesY;
 
     const VkDeviceSize sceneBytes = static_cast<VkDeviceSize>(w) * h * 16ULL;
+    const uint64_t renderHash = Scene3dState::computeRenderHash(4u, out_scene_key, &ubo, sizeof(ubo));
+    if (st->tryHitRenderCache(ctx, renderHash, out_scene_key, sceneBytes, out_depth_grid, out_depth_grid_len, numTiles)) {
+        if (out_gpu_ms) *out_gpu_ms = 0.0;
+        return FUJI_VK_OK;
+    }
     const VkDeviceSize gridBytes = static_cast<VkDeviceSize>(numTiles) * 4ULL;
     VkBuffer dstSceneBuf = nullptr;
     if (!fuji_vk_internal_acquire_scene_device_buffer(ctx, sceneBytes, &dstSceneBuf) ||
-        !st->ensureHostBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        !st->ensureReadbackBuf(st->bufDepthGrid, gridBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         fuji_vk_internal_set_error(ctx, "Scene3D: failed to allocate layered GPU buffers");
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
@@ -1028,8 +1218,9 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_render_layered(
     }
 
     fuji_vk_internal_commit_scene_device_buffer(ctx, out_scene_key, sceneBytes);
+    st->storeRenderCache(renderHash, out_scene_key, sceneBytes, numTiles);
     if (out_depth_grid && out_depth_grid_len >= numTiles) {
-        std::memcpy(out_depth_grid, st->bufDepthGrid.mapped, static_cast<size_t>(gridBytes));
+        std::memcpy(out_depth_grid, st->cachedDepthGrid.data(), static_cast<size_t>(gridBytes));
     }
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1052,13 +1243,14 @@ FUJI_VK_EXPORT int32_t fuji_vk_scene3d_readback_scene(
         return FUJI_VK_ERR_INVALID_ARG;
     }
     auto t0 = std::chrono::steady_clock::now();
-    if (!st->ensureHostBuf(st->bufReadback, needBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+    if (!st->ensureReadbackBuf(st->bufReadback, needBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
         return FUJI_VK_ERR_OUT_OF_MEMORY;
     }
     if (!st->beginCmd()) return FUJI_VK_ERR_DISPATCH_FAILED;
     VkBufferCopy region{0, 0, needBytes};
     st->vk.cmdCopyBuffer(st->cmdBuf, srcBuf, st->bufReadback.buffer, 1, &region);
     if (!st->submitAndWait()) return FUJI_VK_ERR_DISPATCH_FAILED;
+    st->invalidateReadback(st->bufReadback);
     std::memcpy(out_rgba_depth, st->bufReadback.mapped, static_cast<size_t>(needBytes));
     auto t1 = std::chrono::steady_clock::now();
     if (out_gpu_ms) *out_gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

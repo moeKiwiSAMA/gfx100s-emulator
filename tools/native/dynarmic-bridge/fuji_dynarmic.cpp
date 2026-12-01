@@ -1441,6 +1441,7 @@ struct FujiDynEngine {
     };
     struct alignas(64) PaddedWorkerGen {
         std::atomic<uint64_t> value{0u};
+        std::atomic<uint64_t> entered{0u};
     };
     std::array<MtMmioRequest, FUJI_DYN_MAX_CORES> mt_mmio_reqs{};
     alignas(64) std::atomic<uint32_t> mt_mmio_pending_mask{0u};
@@ -1455,10 +1456,6 @@ struct FujiDynEngine {
     uint64_t mt_epoch_base_vtick = 0u;
     uint32_t mt_epoch_base_subticks = 0u;
     alignas(64) std::atomic<uint32_t> mt_workers_remaining{0u};
-    /* SMP-MT start barrier: number of epoch workers that have actually entered execute_core_mt_epoch.
-     * Core 0 (owner thread) waits for all of them before running so it never races ahead of
-     * still-parked worker cores by a host futex wake-up latency (tens of thousands of guest insns). */
-    alignas(64) std::atomic<uint32_t> mt_epoch_workers_entered{0u};
     alignas(64) std::atomic<uint32_t> mt_workers_parked_mask{0u};
     alignas(64) std::atomic<uint32_t> mt_owner_parked{0u};
     alignas(64) std::atomic<bool> mt_shutdown{false};
@@ -2442,6 +2439,40 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 /* TTBR0: switch user page table, invalidate fastmem and (for non-global OS) JIT cache */
                 return Callback{&ttbr0_write_cb, owner};
             }
+            /* Direct inline pointer fastpaths for side-effect-free CP15 registers (CGO 2024
+             * Coordination Elimination: Jinhu Jiang et al., "A System-Level Dynamic Binary
+             * Translator using Automatically-Learned Translation Rules", IEEE/ACM CGO 2024).
+             * Compiles MCR directly to a single x86-64 `mov [addr], reg` without C++ callback
+             * spills on every RTOS context switch (TPIDRPRW/TPIDRURW) or fault/timer setup. */
+            if (!two && opc1 == 0u) {
+                if (n == 1u && m == 0u && opc2 == 1u) return &owner->cp15.actlr;
+                if (n == 1u && m == 1u) {
+                    if (opc2 == 0u) return &owner->cp15.scr;
+                    if (opc2 == 1u) return &owner->cp15.sder;
+                    if (opc2 == 2u) return &owner->cp15.nsacr;
+                }
+                if (n == 5u) {
+                    if (m == 0u && opc2 == 0u) return &owner->cp15.dfsr;
+                    if (m == 0u && opc2 == 1u) return &owner->cp15.ifsr;
+                    if (m == 1u && opc2 == 0u) return &owner->cp15.adfsr;
+                    if (m == 1u && opc2 == 1u) return &owner->cp15.aifsr;
+                }
+                if (n == 6u && m == 0u) {
+                    if (opc2 == 0u) return &owner->cp15.dfar;
+                    if (opc2 == 2u) return &owner->cp15.ifar;
+                }
+                if (n == 7u && m == 4u && opc2 == 0u) return &owner->cp15.par;
+                if (n == 13u && m == 0u) {
+                    if (opc2 == 0u) return &owner->cp15.fcseidr;
+                    if (opc2 == 2u) return &owner->cp15.tpidrurw;
+                    if (opc2 == 3u) return &owner->cp15.tpidruro;
+                    if (opc2 == 4u) return &owner->cp15.tpidrprw;
+                }
+                if (n == 14u) {
+                    if (m == 0u && opc2 == 0u) return &owner->cp15.cntfrq;
+                    if (m == 1u && opc2 == 0u) return &owner->cp15.cntkctl;
+                }
+            }
             if (opc1 == 0u && n == 7u) {
                 /* Coherent-JIT architectural NOPs: D-cache maintenance (c6/c10/c14), CP15 ISB/BPIALL* */
                 if (m == 6u || m == 10u || m == 14u ||
@@ -2478,18 +2509,37 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 if (n == 0u && m == 0u) {
                     if (opc2 == 0u) return &owner->cp15.midr;
                     if (opc2 == 5u) return &mpidr_val;
-                } else if (n == 1u && m == 0u && opc2 == 0u) {
-                    return &owner->cp15.sctlr;
+                } else if (n == 1u && m == 0u) {
+                    if (opc2 == 0u) return &owner->cp15.sctlr;
+                    if (opc2 == 1u) return &owner->cp15.actlr;
+                    if (opc2 == 2u) return &owner->cp15.cpacr;
                 } else if (n == 2u && m == 0u) {
                     if (opc2 == 0u) return &owner->cp15.ttbr0;
                     if (opc2 == 1u) return &owner->cp15.ttbr1;
                     if (opc2 == 2u) return &owner->cp15.ttbcr;
                 } else if (n == 3u && m == 0u && opc2 == 0u) {
                     return &owner->cp15.dacr;
+                } else if (n == 5u) {
+                    if (m == 0u && opc2 == 0u) return &owner->cp15.dfsr;
+                    if (m == 0u && opc2 == 1u) return &owner->cp15.ifsr;
+                    if (m == 1u && opc2 == 0u) return &owner->cp15.adfsr;
+                    if (m == 1u && opc2 == 1u) return &owner->cp15.aifsr;
+                } else if (n == 6u && m == 0u) {
+                    if (opc2 == 0u) return &owner->cp15.dfar;
+                    if (opc2 == 2u) return &owner->cp15.ifar;
+                } else if (n == 7u && m == 4u && opc2 == 0u) {
+                    return &owner->cp15.par;
+                } else if (n == 10u && m == 2u) {
+                    if (opc2 == 0u) return &owner->cp15.prrr;
+                    if (opc2 == 1u) return &owner->cp15.nmrr;
                 } else if (n == 12u && m == 0u && opc2 == 0u) {
                     return &owner->cp15.vbar;
-                } else if (n == 13u && m == 0u && opc2 == 1u) {
-                    return &owner->cp15.contextidr;
+                } else if (n == 13u && m == 0u) {
+                    if (opc2 == 0u) return &owner->cp15.fcseidr;
+                    if (opc2 == 1u) return &owner->cp15.contextidr;
+                } else if (n == 14u) {
+                    if (m == 0u && opc2 == 0u) return &owner->cp15.cntfrq;
+                    if (m == 1u && opc2 == 0u) return &owner->cp15.cntkctl;
                 }
             }
             return inner.CompileGetOneWord(two, opc1, crn, crm, opc2);
@@ -4732,6 +4782,7 @@ void FujiDynEngine::ensure_mt_workers_started() {
     mt_shutdown.store(false, std::memory_order_release);
     for (uint32_t i = 0u; i < FUJI_DYN_MAX_CORES; ++i) {
         mt_worker_gen[i].value.store(0u, std::memory_order_release);
+        mt_worker_gen[i].entered.store(0u, std::memory_order_release);
     }
     for (uint32_t i = 1u; i < num_cores; ++i) {
         mt_workers[i] = std::thread(&FujiDynEngine::mt_worker_loop, this, i);
@@ -4761,7 +4812,7 @@ void FujiDynEngine::mt_worker_loop(uint32_t worker_core_id) {
     uint64_t seen_gen = 0u;
     const uint32_t my_bit = 1u << worker_core_id;
     constexpr uint32_t BUSY_SPIN_ITERS = 3000u;
-    constexpr uint32_t IDLE_SPIN_ITERS = 128u;
+    constexpr uint32_t IDLE_SPIN_ITERS = 512u;
     uint32_t spin_iters = IDLE_SPIN_ITERS;
     for (;;) {
         uint64_t cur_gen = mt_worker_gen[worker_core_id].value.load(std::memory_order_acquire);
@@ -4786,7 +4837,9 @@ void FujiDynEngine::mt_worker_loop(uint32_t worker_core_id) {
             return;
         }
         seen_gen = cur_gen;
-        mt_epoch_workers_entered.fetch_add(1u, std::memory_order_acq_rel);
+        /* Contention-free per-worker epoch-entry stamp on this worker's private cache line
+         * (replaces shared-line mt_epoch_workers_entered.fetch_add LOCK XADD). */
+        mt_worker_gen[worker_core_id].entered.store(cur_gen, std::memory_order_release);
         if (auto* c = get_core(this, worker_core_id)) {
             execute_core_mt_epoch(this, c, mt_epoch_budget, mt_epoch_base_vtick, mt_epoch_base_subticks);
             const bool short_or_idle = (c->run_executed < 256u) ||
@@ -6250,32 +6303,44 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
             }
             engine->mt_epoch_mask.store(epoch_mask, std::memory_order_release);
             engine->mt_workers_remaining.store(worker_count, std::memory_order_release);
-            engine->mt_epoch_workers_entered.store(0u, std::memory_order_release);
             engine->mt_epoch_active.store(true, std::memory_order_release);
 
+            /* Single-fence Dekker epoch publish (CGO 2024 Coordination Elimination):
+             * Only the owner thread mutates mt_worker_gen[i].value, so plain release stores
+             * followed by a single seq_cst fence before reading mt_workers_parked_mask replace
+             * N per-core LOCK XADDs while preserving exact Dekker wakeup safety. */
+            uint64_t target_gen[FUJI_DYN_MAX_CORES]{};
             for (uint32_t i = 1u; i < ncores; ++i) {
                 if ((worker_mask & (1u << i)) != 0u) {
-                    engine->mt_worker_gen[i].value.fetch_add(1u, std::memory_order_seq_cst);
+                    const uint64_t next_gen = engine->mt_worker_gen[i].value.load(std::memory_order_relaxed) + 1u;
+                    target_gen[i] = next_gen;
+                    engine->mt_worker_gen[i].value.store(next_gen, std::memory_order_release);
                 }
             }
-            const uint32_t need_wake = engine->mt_workers_parked_mask.load(std::memory_order_seq_cst) & worker_mask;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            const uint32_t need_wake = engine->mt_workers_parked_mask.load(std::memory_order_relaxed) & worker_mask;
             if (need_wake != 0u) {
-                std::lock_guard<std::mutex> lk(engine->mt_pool_mutex);
-                for (uint32_t i = 1u; i < ncores; ++i) {
-                    if ((need_wake & (1u << i)) != 0u) {
-                        engine->mt_worker_wake_cv[i].notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(engine->mt_pool_mutex);
+                    for (uint32_t i = 1u; i < ncores; ++i) {
+                        if ((need_wake & (1u << i)) != 0u) {
+                            engine->mt_worker_wake_cv[i].notify_one();
+                        }
                     }
                 }
-            }
-
-            /* Start barrier: do not let core 0 run ahead while worker threads are still being woken
-             * from their condvar park. Without it core 0 executes its whole slice (or hits an IRQ /
-             * MMIO halt that ends the epoch) before parked workers even start, so over IRQ-dense
-             * boot phases the secondary cores fall far behind core 0 in guest progress -- an
-             * inter-core skew real lock-step silicon never exhibits (firmware init ordering race). */
-            if (worker_count != 0u) {
-                for (uint32_t spin = 0u;
-                     engine->mt_epoch_workers_entered.load(std::memory_order_acquire) < worker_count; ++spin) {
+                /* Start barrier ONLY for condvar-parked workers: do not let core 0 run ahead
+                 * while a worker is still waking from futex/condvar park, while skipping all
+                 * start-barrier waiting & shared-counter contention when workers are spinning hot. */
+                for (uint32_t spin = 0u; ; ++spin) {
+                    bool all_entered = true;
+                    for (uint32_t i = 1u; i < ncores; ++i) {
+                        if ((need_wake & (1u << i)) != 0u &&
+                            engine->mt_worker_gen[i].entered.load(std::memory_order_acquire) < target_gen[i]) {
+                            all_entered = false;
+                            break;
+                        }
+                    }
+                    if (all_entered) break;
                     if (spin < 4096u) {
                         fuji_cpu_pause();
                     } else {

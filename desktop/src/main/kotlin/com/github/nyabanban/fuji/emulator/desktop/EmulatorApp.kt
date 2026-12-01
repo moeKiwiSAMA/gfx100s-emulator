@@ -401,6 +401,54 @@ class EmulatorApp : Application() {
             tooltip = Tooltip().apply { textProperty().bind(I18n.bind("app.header.input_bindings.tooltip")) }
             setOnAction { inputBindings?.showDialog() }
         }
+        var usbKeyboardDialog: com.github.nyabanban.fuji.emulator.desktop.input.VirtualUsbKeyboardDialog? = null
+        val usbKeyboardBtn = Button().apply {
+            id = "header-usb-keyboard-btn"
+            styleClass += "studio-header-btn-secondary"
+            minWidth = Region.USE_PREF_SIZE
+            textProperty().bind(I18n.bind("app.header.usb_keyboard"))
+            tooltip = Tooltip().apply { textProperty().bind(I18n.bind("app.header.usb_keyboard.tooltip")) }
+            setOnAction {
+                val dlg = usbKeyboardDialog ?: com.github.nyabanban.fuji.emulator.desktop.input.VirtualUsbKeyboardDialog(
+                    owner = stage,
+                    sendText = { txt ->
+                        runtime.owner.submit {
+                            runtime.host.ports.find(
+                                com.github.nyabanban.fuji.emulator.desktop.input.VirtualUsbKeyboardDialog.HID_PORT_NAME,
+                                com.github.nyabanban.fuji.emulator.api.UsbHidKeyboardPort::class.java,
+                            )?.enqueueAsciiText(txt)
+                        }
+                    },
+                    sendKey = { usage, mod ->
+                        runtime.owner.submit {
+                            runtime.host.ports.find(
+                                com.github.nyabanban.fuji.emulator.desktop.input.VirtualUsbKeyboardDialog.HID_PORT_NAME,
+                                com.github.nyabanban.fuji.emulator.api.UsbHidKeyboardPort::class.java,
+                            )?.enqueueHidKey(usage, mod)
+                        }
+                    },
+                    isAttached = {
+                        runCatching {
+                            runtime.owner.submit {
+                                runtime.host.ports.find(
+                                    com.github.nyabanban.fuji.emulator.desktop.input.VirtualUsbKeyboardDialog.HID_PORT_NAME,
+                                    com.github.nyabanban.fuji.emulator.api.UsbHidKeyboardPort::class.java,
+                                )?.isConnected() ?: false
+                            }.join()
+                        }.getOrDefault(false)
+                    },
+                    setAttached = { on ->
+                        runtime.owner.submit {
+                            runtime.host.ports.find(
+                                com.github.nyabanban.fuji.emulator.desktop.input.VirtualUsbKeyboardDialog.HID_PORT_NAME,
+                                com.github.nyabanban.fuji.emulator.api.UsbHidKeyboardPort::class.java,
+                            )?.setConnected(on)
+                        }
+                    },
+                ).also { usbKeyboardDialog = it }
+                dlg.show()
+            }
+        }
         val dump = Button().apply {
             id = "header-dump-btn"
             styleClass += "studio-header-btn-secondary"
@@ -542,7 +590,7 @@ class EmulatorApp : Application() {
             alignment = javafx.geometry.Pos.CENTER_LEFT
             styleClass += "studio-console-header"
         }
-        val headerActionsRow = javafx.scene.layout.FlowPane(5.0, 4.0, lensWindowBtn, inputBindingsBtn, flashMenu, dump).apply {
+        val headerActionsRow = javafx.scene.layout.FlowPane(5.0, 4.0, lensWindowBtn, inputBindingsBtn, usbKeyboardBtn, flashMenu, dump).apply {
             id = "header-actions-row"
             minWidth = 0.0
             prefWrapLength = 340.0

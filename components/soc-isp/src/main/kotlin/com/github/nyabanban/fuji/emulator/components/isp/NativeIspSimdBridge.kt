@@ -46,6 +46,7 @@ object NativeIspSimdBridge {
     @Volatile private var mveEncodeH264Y0l2Handle: MethodHandle? = null
     @Volatile private var mvePackDecodedY0l2Handle: MethodHandle? = null
     @Volatile private var copyStrided2dHandle: MethodHandle? = null
+    @Volatile private var bayerAeCdafHistHandle: MethodHandle? = null
     @Volatile private var simdLevelHandle: MethodHandle? = null
     @Volatile private var defaultThreadsHandle: MethodHandle? = null
     @Volatile private var backendNameHandle: MethodHandle? = null
@@ -219,6 +220,30 @@ object NativeIspSimdBridge {
                         critical,
                     )
                 }
+                val hBayerAeCdafHist = lib.find("fuji_isp_bayer_ae_cdaf_hist_mt").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // raw
+                            ValueLayout.ADDRESS, // ae_cfg
+                            ValueLayout.ADDRESS, // out_cell_sum_r
+                            ValueLayout.ADDRESS, // out_cell_sum_g1
+                            ValueLayout.ADDRESS, // out_cell_sum_g2
+                            ValueLayout.ADDRESS, // out_cell_sum_b
+                            ValueLayout.ADDRESS, // out_cell_count
+                            ValueLayout.ADDRESS, // out_hist_rggb
+                            ValueLayout.ADDRESS, // af_cfg
+                            ValueLayout.ADDRESS, // af_rects
+                            ValueLayout.ADDRESS, // out_af_max_g
+                            ValueLayout.ADDRESS, // out_af_sum_g
+                            ValueLayout.ADDRESS, // out_af_cnt_g
+                            ValueLayout.ADDRESS, // out_af_edge
+                            ValueLayout.ADDRESS, // out_af_bands
+                        ),
+                        critical,
+                    )
+                }
                 val resolvedLevel = (hLevel.invokeExact() as Int)
                 val resolvedThreads = (hThreads.invokeExact() as Int)
                 val namePtr = hBackend.invokeExact() as MemorySegment
@@ -241,6 +266,7 @@ object NativeIspSimdBridge {
                 mveEncodeH264Y0l2Handle = hMveEncodeH264Y0l2
                 mvePackDecodedY0l2Handle = hMvePackDecodedY0l2
                 copyStrided2dHandle = hCopyStrided2d
+                bayerAeCdafHistHandle = hBayerAeCdafHist
                 demosaicMtHandle = hDemosaic
                 return !forceDisabled
             } catch (t: Throwable) {
@@ -514,6 +540,58 @@ object NativeIspSimdBridge {
         if (src.size.toLong() < totalSpan || dst.byteSize() < totalSpan) return false
         return try {
             (h.invokeExact(MemorySegment.ofArray(src), dst, rowBytes, stride, height) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    val isBayerAeCdafHistAvailable: Boolean
+        get() = !forceDisabled && bayerAeCdafHistHandle != null
+
+    /**
+     * Multi-threaded AVX-512 / AVX2 `vpmaddwd` 16x16 Bayer AE grid reduction +
+     * optional 4-bank privatized RGGB histogram + optional multi-band CDAF contrast reduction
+     * in a single zero-copy critical Panama FFM call.
+     */
+    fun bayerAeCdafHistMt(
+        raw: ByteArray,
+        aeCfg: IntArray,
+        outCellSumR: LongArray,
+        outCellSumG1: LongArray,
+        outCellSumG2: LongArray,
+        outCellSumB: LongArray,
+        outCellCount: IntArray,
+        outHistRggb: IntArray? = null,
+        afCfg: IntArray? = null,
+        afRects: IntArray? = null,
+        outAfMaxG: IntArray? = null,
+        outAfSumG: LongArray? = null,
+        outAfCntG: IntArray? = null,
+        outAfEdge: LongArray? = null,
+        outAfBands: LongArray? = null,
+    ): Boolean {
+        val h = bayerAeCdafHistHandle
+        if (forceDisabled || h == null || aeCfg.size < 8) return false
+        return try {
+            (
+                h.invokeExact(
+                    MemorySegment.ofArray(raw),
+                    MemorySegment.ofArray(aeCfg),
+                    MemorySegment.ofArray(outCellSumR),
+                    MemorySegment.ofArray(outCellSumG1),
+                    MemorySegment.ofArray(outCellSumG2),
+                    MemorySegment.ofArray(outCellSumB),
+                    MemorySegment.ofArray(outCellCount),
+                    if (outHistRggb != null) MemorySegment.ofArray(outHistRggb) else MemorySegment.NULL,
+                    if (afCfg != null) MemorySegment.ofArray(afCfg) else MemorySegment.NULL,
+                    if (afRects != null) MemorySegment.ofArray(afRects) else MemorySegment.NULL,
+                    if (outAfMaxG != null) MemorySegment.ofArray(outAfMaxG) else MemorySegment.NULL,
+                    if (outAfSumG != null) MemorySegment.ofArray(outAfSumG) else MemorySegment.NULL,
+                    if (outAfCntG != null) MemorySegment.ofArray(outAfCntG) else MemorySegment.NULL,
+                    if (outAfEdge != null) MemorySegment.ofArray(outAfEdge) else MemorySegment.NULL,
+                    if (outAfBands != null) MemorySegment.ofArray(outAfBands) else MemorySegment.NULL,
+                ) as Int
+                ) == 0
         } catch (_: Throwable) {
             false
         }

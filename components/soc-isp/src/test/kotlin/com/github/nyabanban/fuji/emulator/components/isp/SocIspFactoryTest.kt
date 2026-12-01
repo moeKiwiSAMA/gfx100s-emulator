@@ -1159,4 +1159,158 @@ class SocIspFactoryTest {
             isp.close()
         }
     }
+
+    @Test
+    fun isp90000And89000And8a000PassiveRwMirrorsSyncDirtyWritesAndSnapshots(@TempDir tempDir: Path) {
+        val ctx = StubContext(tempDir)
+        val isp = SocIspFactory().create(
+            ctx,
+            mapOf(
+                "profile" to SocIspFactory.PROFILE_V3,
+                "initialFill" to 0L,
+                "resultSurfaceFile" to "",
+                "resultSurfaceSha256" to "",
+            ),
+        ) as StatefulComponent
+        val mirrorPort = assertIs<NativeMmioMirrorPort>(isp)
+        try {
+            val specs = mirrorPort.describeMmioMirrorWindows()
+            val specs90 = specs.filter { it.portName == ImagingCompanionEngines.PORT_ISP_90000 }
+            val specs89 = specs.filter { it.portName == ImagingCompanionEngines.PORT_ISP_89000 }
+            val specs8a = specs.filter { it.portName == ImagingCompanionEngines.PORT_ISP_8A000 }
+            assertEquals(128, specs90.size, "0xFFF90000..0xFFF97FFF must expose 128 x 64-word mirror chunks")
+            assertEquals(8192, specs90.sumOf { it.slots.size })
+            assertEquals(1001, specs89.sumOf { it.slots.size })
+            assertEquals(411, specs8a.sumOf { it.slots.size })
+
+            java.lang.foreign.Arena.ofConfined().use { arena ->
+                val handles = LinkedHashMap<Pair<String, Long>, MmioMirrorHandle>()
+                try {
+                for (spec in specs90 + specs89 + specs8a) {
+                    val seg = arena.allocate(MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
+                    val rw = arena.allocate(MmioMirrorHandle.RW_CONTROL_BYTES, 8L)
+                    val h = MmioMirrorHandle(spec, seg, rw)
+                    mirrorPort.attachMmioMirror(spec.portName, h)
+                    handles[spec.portName to spec.addressOffset] = h
+                }
+                fun simulateNativeWrite(portName: String, offset: Long, value: Int) {
+                    val chunkOff = offset and 0xFFL.inv()
+                    val slot = ((offset ushr 2) and 63L).toInt()
+                    val h = requireNotNull(handles[portName to chunkOff])
+                    assertTrue((h.currentWritableMask() and (1L shl slot)) != 0L)
+                    h.writeSlotRaw(slot, value)
+                    val rw = requireNotNull(h.rwControlSegment)
+                    val curDirty = rw.get(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, MmioMirrorHandle.RW_OFF_DIRTY_MASK)
+                    rw.set(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, MmioMirrorHandle.RW_OFF_DIRTY_MASK, curDirty or (1L shl slot))
+                }
+
+                // Simulate native passive writes across 0xFFF90000..0xFFF97FFF, 0xFFF89000, and 0xFFF8A000
+                simulateNativeWrite(ImagingCompanionEngines.PORT_ISP_90000, 0x0000L, 0x1234_5678)
+                simulateNativeWrite(ImagingCompanionEngines.PORT_ISP_90000, 0x6FFCL, 0xCAFE_BABEu.toInt())
+                simulateNativeWrite(ImagingCompanionEngines.PORT_ISP_90000, 0x7FFCL, 0x0FED_CBA9)
+                simulateNativeWrite(ImagingCompanionEngines.PORT_ISP_89000, 0x0F9CL, 0x0102_0304)
+                simulateNativeWrite(ImagingCompanionEngines.PORT_ISP_8A000, 0x0668L, 0x0506_0708)
+
+                // Java fallback read sees dirty native writes coherently
+                val dev90 = requireNotNull(ctx.ports.find(ImagingCompanionEngines.PORT_ISP_90000, MmioDevice::class.java))
+                val dev89 = requireNotNull(ctx.ports.find(ImagingCompanionEngines.PORT_ISP_89000, MmioDevice::class.java))
+                val dev8a = requireNotNull(ctx.ports.find(ImagingCompanionEngines.PORT_ISP_8A000, MmioDevice::class.java))
+                assertTrue(dev90 is RetainedMmioBank)
+                assertEquals(0x1234_5678L, dev90.read(0x0000L, 4))
+                assertEquals(0xCAFE_BABEL, dev90.read(0x6FFCL, 4))
+
+                // Snapshot pulls all remaining dirty native writes and restores coherently into mirror slots
+                val snap = isp.saveSnapshot()
+                dev90.write(0x7FFCL, 4, 0L)
+                dev89.write(0x0F9CL, 4, 0L)
+                dev8a.write(0x0668L, 4, 0L)
+                isp.restoreSnapshot(snap)
+
+                assertEquals(0x0FED_CBA9, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_90000 to 0x7F00L]).readSlot(63))
+                assertEquals(0x0102_0304, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_89000 to 0x0F00L]).readSlot(39))
+                assertEquals(0x0506_0708, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_8A000 to 0x0600L]).readSlot(26))
+                } finally {
+                    mirrorPort.detachMmioMirrors()
+                }
+            }
+        } finally {
+            isp.close()
+        }
+    }
+
+    @Test
+    fun liveViewLastPumpTickThrottlesSteadyStateRingRotationAndResetsOnNewSize(@TempDir tempRoot: Path) {
+        val ctx = StubContext(tempRoot)
+        ctx.ports.register("soc-gic", "soc-gic.lines", InterruptSink::class.java, StubGicSink())
+        val raw = ByteArray(16 * 8 * 2) { 0x40 }
+        ctx.ports.register("cmos", "cmos", SensorPort::class.java, object : SensorPort {
+            override fun expose(exposure: Exposure, destination: ByteBuffer): Int {
+                destination.put(raw)
+                return raw.size
+            }
+        })
+        val ram = ByteArray(0x4000)
+        val base = 0x8000_0000L
+        ctx.ports.register("cpu", "cpu.memory", DmaMemory::class.java, object : DmaMemory {
+            override fun check(address: Long, size: Long, write: Boolean) {
+                require(write && address >= base && address + size <= base + ram.size)
+            }
+            override fun read(address: Long, destination: ByteBuffer) = error("unused")
+            override fun write(address: Long, source: ByteBuffer) {
+                source.get(ram, (address - base).toInt(), source.remaining())
+            }
+        })
+        val isp = SocIspFactory().create(
+            ctx,
+            mapOf(
+                "profile" to SocIspFactory.PROFILE_AUTO_FRAME_IRQS,
+                "initialFill" to 0L,
+                "resultSurfaceFile" to "",
+                "resultSurfaceSha256" to "",
+            ),
+        )
+        isp.start()
+        try {
+            val lv1 = requireNotNull(ctx.ports.find(SocIspFactory.PORT_LIVE_VIEW_1, MmioDevice::class.java))
+            val lvDma = requireNotNull(ctx.ports.find(SocIspFactory.PORT_LIVE_VIEW_DMA, LiveViewDmaPort::class.java))
+            val size16x8 = ((7L shl 16) or 15L)
+            val size8x4 = ((3L shl 16) or 7L)
+            val slot0 = base
+            val slot1 = base + 0x400L
+            val slot2 = base + 0x800L
+
+            lv1.write(0x018, 4, size16x8)
+            lv1.write(0x0d0, 4, 32L)
+            lv1.write(0x0c0, 4, 0L)
+            lv1.write(0x0c4, 4, slot0)
+            ctx.currentTick = 1_000_000L
+            lv1.write(0x0d4, 4, LiveViewDmaEngine.ENABLE_BIT_28)
+            assertEquals(1_000_000L, lvDma.lastPumpTick())
+
+            // Unseen ring slot1 must still return Long.MIN_VALUE so first population never displays stale RAM.
+            lv1.write(0x0c4, 4, slot1)
+            assertEquals(Long.MIN_VALUE, lvDma.lastPumpTick())
+            ctx.currentTick = 2_000_000L
+            assertTrue(lvDma.pumpLiveViewDma(ctx.currentTick))
+            assertEquals(2_000_000L, lvDma.lastPumpTick())
+
+            // Unseen ring slot2 also returns Long.MIN_VALUE until populated once.
+            lv1.write(0x0c4, 4, slot2)
+            assertEquals(Long.MIN_VALUE, lvDma.lastPumpTick())
+            ctx.currentTick = 3_000_000L
+            assertTrue(lvDma.pumpLiveViewDma(ctx.currentTick))
+            assertEquals(3_000_000L, lvDma.lastPumpTick())
+
+            // Steady-state rotation back to already-populated slot0 must preserve lastPumpTick() for LCDC throttling!
+            lv1.write(0x0c4, 4, slot0)
+            assertEquals(3_000_000L, lvDma.lastPumpTick())
+
+            // Changing resolution resets the ring and returns Long.MIN_VALUE immediately.
+            lv1.write(0x018, 4, size8x4)
+            assertEquals(Long.MIN_VALUE, lvDma.lastPumpTick())
+            assertTrue(lvDma.minCommitPumpIntervalTicks() >= SocIspFactory.AUTO_FRAME_IRQ_PERIOD)
+        } finally {
+            isp.close()
+        }
+    }
 }

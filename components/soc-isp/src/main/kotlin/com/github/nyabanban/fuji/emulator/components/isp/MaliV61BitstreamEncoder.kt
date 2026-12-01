@@ -116,27 +116,46 @@ internal object MaliV61BitstreamEncoder {
         }
 
         fun writeBit(bit: Int) {
-            cur = (cur shl 1) or (bit and 1)
-            bitsInCur++
-            if (bitsInCur == 8) {
-                writePayloadByte(cur)
+            val nextCur = (cur shl 1) or (bit and 1)
+            val nextBits = bitsInCur + 1
+            if (nextBits == 8) {
+                writePayloadByte(nextCur)
                 cur = 0
                 bitsInCur = 0
+            } else {
+                cur = nextCur
+                bitsInCur = nextBits
             }
         }
 
         fun writeBits(value: Long, count: Int) {
+            if (count <= 0) return
             var remaining = count
-            while (remaining > 0) {
-                val take = minOf(remaining, 8 - bitsInCur)
-                remaining -= take
-                cur = (cur shl take) or ((value ushr remaining).toInt() and ((1 shl take) - 1))
-                bitsInCur += take
-                if (bitsInCur == 8) {
-                    writePayloadByte(cur)
-                    cur = 0
-                    bitsInCur = 0
-                }
+            var c = cur
+            var b = bitsInCur
+            val space = 8 - b
+            if (remaining < space) {
+                cur = (c shl remaining) or (value.toInt() and ((1 shl remaining) - 1))
+                bitsInCur = b + remaining
+                return
+            }
+            if (b != 0) {
+                remaining -= space
+                c = (c shl space) or ((value ushr remaining).toInt() and ((1 shl space) - 1))
+                writePayloadByte(c)
+                c = 0
+                b = 0
+            }
+            while (remaining >= 8) {
+                remaining -= 8
+                writePayloadByte((value ushr remaining).toInt() and 0xFF)
+            }
+            if (remaining > 0) {
+                cur = value.toInt() and ((1 shl remaining) - 1)
+                bitsInCur = remaining
+            } else {
+                cur = 0
+                bitsInCur = 0
             }
         }
 
@@ -144,8 +163,7 @@ internal object MaliV61BitstreamEncoder {
             require(value >= 0)
             val codeNum = value + 1
             val bits = 32 - Integer.numberOfLeadingZeros(codeNum)
-            if (bits > 1) writeBits(0L, bits - 1)
-            writeBits(codeNum.toLong(), bits)
+            writeBits(codeNum.toLong(), (bits shl 1) - 1)
         }
 
         fun writeSe(value: Int) {
@@ -443,12 +461,18 @@ internal object MaliV61BitstreamEncoder {
                     for (i in 0 until 4) {
                         var bottom = 0
                         var right = 0
-                        for (j in 0 until 4) {
-                            bottom += pixels[240 + i * 4 + j].toInt() ushr 2
-                            right += pixels[(i * 4 + j) * 16 + 15].toInt() ushr 2
-                        }
-                        topLuma[firstCol + i] = (bottom + 2) / 4
-                        leftLuma[i] = (right + 2) / 4
+                        val bBase = 240 + (i shl 2)
+                        val rBase = i shl 6
+                        bottom = (pixels[bBase].toInt() ushr 2) +
+                            (pixels[bBase + 1].toInt() ushr 2) +
+                            (pixels[bBase + 2].toInt() ushr 2) +
+                            (pixels[bBase + 3].toInt() ushr 2)
+                        right = (pixels[rBase + 15].toInt() ushr 2) +
+                            (pixels[rBase + 31].toInt() ushr 2) +
+                            (pixels[rBase + 47].toInt() ushr 2) +
+                            (pixels[rBase + 63].toInt() ushr 2)
+                        topLuma[firstCol + i] = (bottom + 2) ushr 2
+                        leftLuma[i] = (right + 2) ushr 2
                     }
                     var cbSum = 0
                     var crSum = 0
@@ -456,8 +480,8 @@ internal object MaliV61BitstreamEncoder {
                         cbSum += pixels[256 + i].toInt() ushr 2
                         crSum += pixels[320 + i].toInt() ushr 2
                     }
-                    recCb[mx] = (cbSum + 32) / 64
-                    recCr[mx] = (crSum + 32) / 64
+                    recCb[mx] = (cbSum + 32) ushr 6
+                    recCr[mx] = (crSum + 32) ushr 6
                     chroma?.raw(mx, pixels)
                     chroma?.save(mx, idx, current)
                     current?.saveEdges(idx, topLuma, firstCol, leftLuma, recCb[mx], recCr[mx])
@@ -487,12 +511,12 @@ internal object MaliV61BitstreamEncoder {
                     }
                 } else {
                     val topSum = topLuma[firstCol] + topLuma[firstCol + 1] + topLuma[firstCol + 2] + topLuma[firstCol + 3]
-                    val leftSum = leftLuma.sum()
+                    val leftSum = leftLuma[0] + leftLuma[1] + leftLuma[2] + leftLuma[3]
                     val prediction = when {
                         mx == 0 && my == 0 -> 128
-                        mx == 0 -> (topSum + 2) / 4
-                        my == 0 -> (leftSum + 2) / 4
-                        else -> (topSum + leftSum + 4) / 8
+                        mx == 0 -> (topSum + 2) ushr 2
+                        my == 0 -> (leftSum + 2) ushr 2
+                        else -> (topSum + leftSum + 4) ushr 3
                     }
                     dcY = ((targetY - prediction) * 64) / 40
                     val reconstructed = (prediction + ((dcY * 40 + 32) shr 6)).coerceIn(0, 255)
@@ -624,18 +648,13 @@ internal object MaliV61BitstreamEncoder {
             val adjCode = rawLevelCode - 2 // >= 0 since absLevel >= 2
             if (adjCode < 14) {
                 // level_prefix = adjCode zeros followed by 1; level_suffix absent (suffixLength == 0)
-                for (z in 0 until adjCode) bw.writeBit(0)
-                bw.writeBit(1)
+                bw.writeBits(1L, adjCode + 1)
             } else if (adjCode < 30) {
                 // Escape prefix 14: 14 zeros + 1 + 4-bit suffix (adjCode - 14)
-                for (z in 0 until 14) bw.writeBit(0)
-                bw.writeBit(1)
-                bw.writeBits((adjCode - 14).toLong(), 4)
+                bw.writeBits(16L or (adjCode - 14).toLong(), 19)
             } else {
                 // Escape prefix 15: 15 zeros + 1 + 12-bit suffix (adjCode - 30)
-                for (z in 0 until 15) bw.writeBit(0)
-                bw.writeBit(1)
-                bw.writeBits((adjCode - 30).toLong(), 12)
+                bw.writeBits(4096L or (adjCode - 30).toLong(), 28)
             }
         }
         // total_zeros = 0 (Table 9-7 for TotalCoeff=1 -> `1`; Table 9-9a for ChromaDC TotalCoeff=1 -> `1`)

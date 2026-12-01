@@ -63,21 +63,32 @@ string(SUBSTRING "${FUJI_PATCH_SHA256}" 0 8 FUJI_PATCH_REV)
 target_compile_definitions(dynarmic PRIVATE "FUJI_DYNARMIC_OVERLAY_REV=0x${FUJI_PATCH_REV}")
 
 set(patched_files
+    "backend/x64/a32_emit_x64.cpp"
     "backend/x64/a32_emit_x64_memory.cpp"
+    "backend/x64/block_of_code.cpp"
     "backend/x64/emit_x64_memory.cpp.inc"
+    "backend/x64/emit_x64_memory.h"
     "backend/x64/a32_interface.cpp"
     "backend/x64/a32_jitstate.h"
     "backend/x64/a32_jitstate.cpp"
     "backend/arm64/a32_interface.cpp"
     "backend/arm64/a32_jitstate.h"
     "backend/arm64/a32_jitstate.cpp"
+    "common/spin_lock_x64.cpp"
     "interface/A32/a32.h"
     "frontend/A32/a32_location_descriptor.h"
     "frontend/A32/a32_location_descriptor.cpp"
     "frontend/A32/translate/translate_arm.cpp"
     "frontend/A32/translate/translate_thumb.cpp"
+    "frontend/A32/translate/impl/a32_translate_impl.cpp"
+    "frontend/A32/translate/impl/barrier.cpp"
     "frontend/A32/translate/impl/coprocessor.cpp"
+    "frontend/A32/translate/impl/data_processing.cpp"
+    "frontend/A32/translate/impl/hint.cpp"
+    "frontend/A32/translate/impl/thumb16.cpp"
+    "frontend/A32/translate/impl/thumb32_control.cpp"
     "frontend/A32/translate/impl/thumb32_coprocessor.cpp"
+    "frontend/A32/translate/impl/thumb32_load_byte.cpp"
     "ir/opt/passes.h"
     "ir/opt/a32_get_set_elimination_pass.cpp"
 )
@@ -92,16 +103,26 @@ endforeach()
 target_include_directories(dynarmic BEFORE PRIVATE "${overlay}")
 
 set(patched_cpp_sources
+    "backend/x64/a32_emit_x64.cpp"
     "backend/x64/a32_emit_x64_memory.cpp"
+    "backend/x64/block_of_code.cpp"
     "backend/x64/a32_interface.cpp"
     "backend/x64/a32_jitstate.cpp"
     "backend/arm64/a32_interface.cpp"
     "backend/arm64/a32_jitstate.cpp"
+    "common/spin_lock_x64.cpp"
     "frontend/A32/a32_location_descriptor.cpp"
     "frontend/A32/translate/translate_arm.cpp"
     "frontend/A32/translate/translate_thumb.cpp"
+    "frontend/A32/translate/impl/a32_translate_impl.cpp"
+    "frontend/A32/translate/impl/barrier.cpp"
     "frontend/A32/translate/impl/coprocessor.cpp"
+    "frontend/A32/translate/impl/data_processing.cpp"
+    "frontend/A32/translate/impl/hint.cpp"
+    "frontend/A32/translate/impl/thumb16.cpp"
+    "frontend/A32/translate/impl/thumb32_control.cpp"
     "frontend/A32/translate/impl/thumb32_coprocessor.cpp"
+    "frontend/A32/translate/impl/thumb32_load_byte.cpp"
     "ir/opt/a32_get_set_elimination_pass.cpp"
 )
 set(patched_matched_count 0)
@@ -116,11 +137,11 @@ foreach(source IN LISTS dynarmic_sources)
         endif()
     endforeach()
 endforeach()
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT patched_matched_count EQUAL 9)
-    message(FATAL_ERROR "Expected 9 patched Dynarmic A32/x64 C++ sources, matched ${patched_matched_count}")
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT patched_matched_count EQUAL 8)
-    message(FATAL_ERROR "Expected 8 patched Dynarmic A32/arm64 C++ sources, matched ${patched_matched_count}")
-elseif(patched_matched_count LESS 6)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT patched_matched_count EQUAL 19)
+    message(FATAL_ERROR "Expected 19 patched Dynarmic A32/x64 C++ sources, matched ${patched_matched_count}")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT patched_matched_count EQUAL 15)
+    message(FATAL_ERROR "Expected 15 patched Dynarmic A32/arm64 C++ sources, matched ${patched_matched_count}")
+elseif(patched_matched_count LESS 13)
     message(FATAL_ERROR "Missing patched Dynarmic A32 frontend/IR C++ sources (matched ${patched_matched_count})")
 endif()
 

@@ -194,4 +194,28 @@ class OpticalFilterFactoryTest {
         assertTrue(ring.pupilWeight(0.0, 0.0) < 0.15, "RING center must be dark (<0.15)")
         assertTrue(ring.pupilWeight(0.75, 0.0) > 0.9, "RING outer annulus must be bright (>0.9)")
     }
+
+    @Test
+    fun gndHorizontalFastPathAndTiltedAngleMatchExactLinearAttenuation() {
+        val w = 80
+        val h = 60
+        val n = w * h
+        val scratch = OpticalFilterScratch()
+
+        // 0° horizontal fast path: top darkened by exact 2^-3 = 0.125, bottom untouched (1.0)
+        val gnd0 = GndFilterElement(enabled = true, stops = 3.0, horizon = 0.5, feather = 0.12, angleDeg = 0.0)
+        val r0 = FloatArray(n) { 1.0f }; val g0 = FloatArray(n) { 1.0f }; val b0 = FloatArray(n) { 1.0f }
+        gnd0.applySpatialLinearRgb(r0, g0, b0, w, h, scratch)
+        assertEquals(0.125f, r0[0], 1e-4f, "GND 0° top row must attenuate by 2^-3")
+        assertEquals(1.0f, r0[(h - 1) * w + w / 2], 1e-4f, "GND 0° bottom row must stay 1.0")
+        assertEquals(r0[5 * w + 0], r0[5 * w + w - 1], 1e-6f, "GND 0° must be constant across a row")
+
+        // Tilted 30° path: top-left darker than top-right, bottom-right brighter than bottom-left
+        val gnd30 = GndFilterElement(enabled = true, stops = 3.0, horizon = 0.5, feather = 0.12, angleDeg = 30.0)
+        val r30 = FloatArray(n) { 1.0f }; val g30 = FloatArray(n) { 1.0f }; val b30 = FloatArray(n) { 1.0f }
+        gnd30.applySpatialLinearRgb(r30, g30, b30, w, h, scratch)
+        val midRow = h / 2
+        assertTrue(r30[midRow * w + 2] != r30[midRow * w + w - 3], "Tilted GND 30° must vary horizontally across mid-row")
+        assertTrue(r30[0] < 0.25f && r30[(h - 1) * w + (w - 1)] > 0.85f)
+    }
 }

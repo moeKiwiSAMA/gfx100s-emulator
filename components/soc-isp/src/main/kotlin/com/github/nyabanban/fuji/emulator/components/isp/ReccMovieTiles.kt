@@ -11,6 +11,8 @@ import java.util.stream.IntStream
 /** Packs one RECC_S destination strip into the 10-bit 2x2 Y0L2 layout consumed by RESZ. */
 internal class ReccMovieTiles {
     private var xOffsets = IntArray(0)
+    private var xYyuvLumaOffsets = IntArray(0)
+    private var xYyuvPairOffsets = IntArray(0)
     private var mapSourceWidth = 0
     private var rowInts = IntArray(0)
     private var stripInts = IntArray(0)
@@ -19,11 +21,13 @@ internal class ReccMovieTiles {
     fun write(
         memory: DmaMemory, base: Long, width: Int, frameHeight: Int, firstRow: Int, rows: Int, stride: Int,
         source: ByteArray, sourceW: Int, sourceH: Int, extendBottom: Boolean = false,
+        sourceStride: Int = sourceW * 2, sourceIsYyuv422: Boolean = false,
     ): Boolean {
         if (width !in 2..16384 || width % 2 != 0 || firstRow < 0 || firstRow % 2 != 0 ||
             frameHeight !in 2..16384 || rows !in 1..frameHeight || firstRow > frameHeight - rows ||
             stride !in width * 4..0x3ffff || sourceW < 2 || sourceW % 2 != 0 || sourceH < 1 ||
-            source.size.toLong() < 2L * sourceW * sourceH) return false
+            sourceStride < sourceW * 2 ||
+            source.size.toLong() < (sourceH - 1L) * sourceStride + sourceW * 2L) return false
         if (extendBottom && firstRow + rows != frameHeight) return false
         // The firmware programs RESZ to consume the complete 16-line surface envelope.
         val outputRows = if (extendBottom) ((frameHeight + 15) and -16) - firstRow else rows
@@ -37,19 +41,25 @@ internal class ReccMovieTiles {
             return false
         }
         val oneToOneX = width == sourceW
-        val xMap = if (oneToOneX) {
-            xOffsets
-        } else {
-            if (xOffsets.size != width || mapSourceWidth != sourceW) {
-                xOffsets = IntArray(width) { x -> (x.toLong() * sourceW / width).toInt() * 2 }
-                mapSourceWidth = sourceW
+        if (!oneToOneX && (xOffsets.size != width || mapSourceWidth != sourceW)) {
+            xOffsets = IntArray(width) { x -> (x.toLong() * sourceW / width).toInt() * 2 }
+            xYyuvLumaOffsets = IntArray(width) { x ->
+                val sx = (x.toLong() * sourceW / width).toInt()
+                ((sx and -2) shl 1) + (sx and 1)
             }
-            xOffsets
+            xYyuvPairOffsets = IntArray(width ushr 1) { p ->
+                val sx = ((p.toLong() shl 1) * sourceW / width).toInt()
+                (sx and -2) shl 1
+            }
+            mapSourceWidth = sourceW
         }
+        val xMap = xOffsets
+        val xLumaMap = xYyuvLumaOffsets
+        val xPairMap = xYyuvPairOffsets
         val direct = (memory as? DirectGuestRamPort)?.sliceDirect(start, span, write = true)
         val tilePairs = (outputRows + 1) ushr 1
         val maxActiveRow = firstRow + rows - 1
-        val srcRowBytes = sourceW * 2
+        val srcRowBytes = sourceStride
 
         if (direct != null && tilePairs >= 16 && outputRows.toLong() * width.toLong() >= PARALLEL_PIXEL_THRESHOLD) {
             val stripes = minOf(tilePairs / 8, Runtime.getRuntime().availableProcessors().coerceIn(1, 8))
@@ -72,7 +82,7 @@ internal class ReccMovieTiles {
                         if (top == prevTop && bottom == prevBottom && prevDstOff >= 0) {
                             System.arraycopy(packed, prevDstOff, packed, dstOff, width)
                         } else {
-                            packRowInts(source, top, bottom, width, oneToOneX, xMap, packed, dstOff)
+                            packRowInts(source, top, bottom, width, oneToOneX, sourceIsYyuv422, xMap, xLumaMap, xPairMap, packed, dstOff)
                             prevTop = top
                             prevBottom = bottom
                             prevDstOff = dstOff
@@ -100,7 +110,7 @@ internal class ReccMovieTiles {
                 val top = (minOf(firstRow + y, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
                 val bottom = (minOf(firstRow + y + 1, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
                 if (top != previousTop || bottom != previousBottom) {
-                    packRowInts(source, top, bottom, width, oneToOneX, xMap, ints, 0)
+                    packRowInts(source, top, bottom, width, oneToOneX, sourceIsYyuv422, xMap, xLumaMap, xPairMap, ints, 0)
                     previousTop = top
                     previousBottom = bottom
                 }
@@ -120,7 +130,7 @@ internal class ReccMovieTiles {
             val top = (minOf(firstRow + y, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
             val bottom = (minOf(firstRow + y + 1, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
             if (top != previousTop || bottom != previousBottom) {
-                packRowInts(source, top, bottom, width, oneToOneX, xMap, ints, 0)
+                packRowInts(source, top, bottom, width, oneToOneX, sourceIsYyuv422, xMap, xLumaMap, xPairMap, ints, 0)
                 row.rewind()
                 for (i in 0 until width) row.putInt(ints[i])
                 previousTop = top
@@ -143,33 +153,110 @@ internal class ReccMovieTiles {
             bottom: Int,
             width: Int,
             oneToOneX: Boolean,
+            sourceIsYyuv422: Boolean,
             xOffsets: IntArray,
+            xYyuvLumaOffsets: IntArray,
+            xYyuvPairOffsets: IntArray,
             outInts: IntArray,
             outBase: Int,
         ) {
+            val sameRow = top == bottom
+            if (sourceIsYyuv422) {
+                if (oneToOneX) {
+                    var x = 0
+                    if (sameRow) {
+                        while (x < width) {
+                            val ti = top + (x shl 1)
+                            val yPair = ((source[ti].toInt() and 255) shl 2) or ((source[ti + 1].toInt() and 255) shl 22)
+                            outInts[outBase + x] = yPair or ((source[ti + 2].toInt() and 255) shl 12)
+                            outInts[outBase + x + 1] = yPair or ((source[ti + 3].toInt() and 255) shl 12)
+                            x += 2
+                        }
+                    } else {
+                        while (x < width) {
+                            val off = x shl 1
+                            val ti = top + off
+                            val bi = bottom + off
+                            val cb = ((source[ti + 2].toInt() and 255) + (source[bi + 2].toInt() and 255) + 1) ushr 1
+                            val cr = ((source[ti + 3].toInt() and 255) + (source[bi + 3].toInt() and 255) + 1) ushr 1
+                            outInts[outBase + x] = ((source[ti].toInt() and 255) shl 2) or (cb shl 12) or ((source[ti + 1].toInt() and 255) shl 22)
+                            outInts[outBase + x + 1] = ((source[bi].toInt() and 255) shl 2) or (cr shl 12) or ((source[bi + 1].toInt() and 255) shl 22)
+                            x += 2
+                        }
+                    }
+                } else {
+                    var x = 0
+                    var p = 0
+                    if (sameRow) {
+                        while (x < width) {
+                            val l0 = xYyuvLumaOffsets[x]
+                            val l1 = xYyuvLumaOffsets[x + 1]
+                            val pair = xYyuvPairOffsets[p++]
+                            val yPair = ((source[top + l0].toInt() and 255) shl 2) or ((source[top + l1].toInt() and 255) shl 22)
+                            outInts[outBase + x] = yPair or ((source[top + pair + 2].toInt() and 255) shl 12)
+                            outInts[outBase + x + 1] = yPair or ((source[top + pair + 3].toInt() and 255) shl 12)
+                            x += 2
+                        }
+                    } else {
+                        while (x < width) {
+                            val l0 = xYyuvLumaOffsets[x]
+                            val l1 = xYyuvLumaOffsets[x + 1]
+                            val pair = xYyuvPairOffsets[p++]
+                            val cb = ((source[top + pair + 2].toInt() and 255) + (source[bottom + pair + 2].toInt() and 255) + 1) ushr 1
+                            val cr = ((source[top + pair + 3].toInt() and 255) + (source[bottom + pair + 3].toInt() and 255) + 1) ushr 1
+                            outInts[outBase + x] = ((source[top + l0].toInt() and 255) shl 2) or (cb shl 12) or ((source[top + l1].toInt() and 255) shl 22)
+                            outInts[outBase + x + 1] = ((source[bottom + l0].toInt() and 255) shl 2) or (cr shl 12) or ((source[bottom + l1].toInt() and 255) shl 22)
+                            x += 2
+                        }
+                    }
+                }
+                return
+            }
             if (oneToOneX) {
                 var x = 0
-                while (x < width) {
-                    val off = x shl 1
-                    val ti = top + off
-                    val bi = bottom + off
-                    val cb = ((source[ti].toInt() and 255) + (source[bi].toInt() and 255) + 1) ushr 1
-                    val cr = ((source[ti + 2].toInt() and 255) + (source[bi + 2].toInt() and 255) + 1) ushr 1
-                    outInts[outBase + x] = ((source[ti + 1].toInt() and 255) shl 2) or (cb shl 12) or ((source[ti + 3].toInt() and 255) shl 22)
-                    outInts[outBase + x + 1] = ((source[bi + 1].toInt() and 255) shl 2) or (cr shl 12) or ((source[bi + 3].toInt() and 255) shl 22)
-                    x += 2
+                if (sameRow) {
+                    while (x < width) {
+                        val ti = top + (x shl 1)
+                        val yPair = ((source[ti + 1].toInt() and 255) shl 2) or ((source[ti + 3].toInt() and 255) shl 22)
+                        outInts[outBase + x] = yPair or ((source[ti].toInt() and 255) shl 12)
+                        outInts[outBase + x + 1] = yPair or ((source[ti + 2].toInt() and 255) shl 12)
+                        x += 2
+                    }
+                } else {
+                    while (x < width) {
+                        val off = x shl 1
+                        val ti = top + off
+                        val bi = bottom + off
+                        val cb = ((source[ti].toInt() and 255) + (source[bi].toInt() and 255) + 1) ushr 1
+                        val cr = ((source[ti + 2].toInt() and 255) + (source[bi + 2].toInt() and 255) + 1) ushr 1
+                        outInts[outBase + x] = ((source[ti + 1].toInt() and 255) shl 2) or (cb shl 12) or ((source[ti + 3].toInt() and 255) shl 22)
+                        outInts[outBase + x + 1] = ((source[bi + 1].toInt() and 255) shl 2) or (cr shl 12) or ((source[bi + 3].toInt() and 255) shl 22)
+                        x += 2
+                    }
                 }
             } else {
                 var x = 0
-                while (x < width) {
-                    val left = xOffsets[x]
-                    val right = xOffsets[x + 1]
-                    val pair = left and -4
-                    val cb = ((source[top + pair].toInt() and 255) + (source[bottom + pair].toInt() and 255) + 1) ushr 1
-                    val cr = ((source[top + pair + 2].toInt() and 255) + (source[bottom + pair + 2].toInt() and 255) + 1) ushr 1
-                    outInts[outBase + x] = ((source[top + left + 1].toInt() and 255) shl 2) or (cb shl 12) or ((source[top + right + 1].toInt() and 255) shl 22)
-                    outInts[outBase + x + 1] = ((source[bottom + left + 1].toInt() and 255) shl 2) or (cr shl 12) or ((source[bottom + right + 1].toInt() and 255) shl 22)
-                    x += 2
+                if (sameRow) {
+                    while (x < width) {
+                        val left = xOffsets[x]
+                        val right = xOffsets[x + 1]
+                        val pair = left and -4
+                        val yPair = ((source[top + left + 1].toInt() and 255) shl 2) or ((source[top + right + 1].toInt() and 255) shl 22)
+                        outInts[outBase + x] = yPair or ((source[top + pair].toInt() and 255) shl 12)
+                        outInts[outBase + x + 1] = yPair or ((source[top + pair + 2].toInt() and 255) shl 12)
+                        x += 2
+                    }
+                } else {
+                    while (x < width) {
+                        val left = xOffsets[x]
+                        val right = xOffsets[x + 1]
+                        val pair = left and -4
+                        val cb = ((source[top + pair].toInt() and 255) + (source[bottom + pair].toInt() and 255) + 1) ushr 1
+                        val cr = ((source[top + pair + 2].toInt() and 255) + (source[bottom + pair + 2].toInt() and 255) + 1) ushr 1
+                        outInts[outBase + x] = ((source[top + left + 1].toInt() and 255) shl 2) or (cb shl 12) or ((source[top + right + 1].toInt() and 255) shl 22)
+                        outInts[outBase + x + 1] = ((source[bottom + left + 1].toInt() and 255) shl 2) or (cr shl 12) or ((source[bottom + right + 1].toInt() and 255) shl 22)
+                        x += 2
+                    }
                 }
             }
         }

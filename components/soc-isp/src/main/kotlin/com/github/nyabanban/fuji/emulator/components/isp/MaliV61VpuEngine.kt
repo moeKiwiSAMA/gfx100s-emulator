@@ -55,8 +55,9 @@ internal class MaliV61VpuEngine(
         const val WINDOW_SIZE = 0x300L
         const val IRQ_LINE = 138
         const val COMPLETION_DELAY_TICKS = 64L
-        private const val ASYNC_ENCODE_POLL_TICKS = 8_192L
-        private const val ASYNC_ENCODE_MAX_VIRTUAL_TICKS = 270_000L // 5.0 ms @ 54 MHz (< 1/3 frame @ 59.94p): full async H.264 overlap with 0 Owner park
+        private const val ASYNC_ENCODE_POLL_TICKS = 32_768L // 0.61 ms @ 54 MHz: eliminates <8192 Dynarmic slice-budget caps while completing well before next doorbell
+        private const val ASYNC_ENCODE_MAX_VIRTUAL_TICKS = 450_000L // 8.33 ms @ 54 MHz (1/2 frame @ 59.94p): full async H.264 overlap with 0 Owner park
+        private val EMPTY_WORDS = IntArray(0)
         private val LITTLE_INT: ValueLayout.OfInt = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
         private val LITTLE_SHORT: ValueLayout.OfShort = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
         private val ASYNC_VPU_EXECUTOR = Executors.newSingleThreadExecutor { r ->
@@ -194,6 +195,8 @@ internal class MaliV61VpuEngine(
         val pendingFrames = ArrayDeque<QueuedFrame>()
         val pendingHeaders = ArrayDeque<QueuedBitstream>()
         val pendingBitstreams = ArrayDeque<QueuedBitstream>()
+        val samplePool = arrayOfNulls<BlockSamples>(2)
+        var samplePoolCursor = 0
 
         var needsSequenceNegotiation = true
         var awaitingOutputFlush = false
@@ -260,6 +263,7 @@ internal class MaliV61VpuEngine(
     private var decodeErrorCount = 0L
     private class AsyncH264Result(
         val encodedNal: ByteArray?,
+        val encodedLen: Int,
         val nextAvc: AvcReferenceFrame?,
     )
 
@@ -314,11 +318,11 @@ internal class MaliV61VpuEngine(
 
     private fun commitAsyncH264Result(c: PendingAsyncH264Commit, result: AsyncH264Result?) {
         val session = sessions[c.lsid]
-        val emptyWords = IntArray(0)
+        val emptyWords = EMPTY_WORDS
         val encodedNal = result?.encodedNal
         val dstVa = c.bw[8].toLong() and 0xFFFF_FFFFL
-        val writeLen = encodedNal?.size ?: 0
-        val stored = encodedNal != null && writeLen <= c.allocLen && writeMveBytes(c.mem, c.l1Base, dstVa, encodedNal)
+        val writeLen = if (encodedNal != null) result.encodedLen else 0
+        val stored = encodedNal != null && writeLen in 1..c.allocLen && writeMveBytes(c.mem, c.l1Base, dstVa, encodedNal, writeLen)
         val emptyEos = c.yPlaneVa == 0L && (c.fw[4] and FRAME_FLAG_EOS) != 0
         if (stored) {
             session.avcReference = result.nextAvc
@@ -386,7 +390,7 @@ internal class MaliV61VpuEngine(
                 MaliV61BitstreamEncoder.buildH264Sps(width, height, session.fpsQ16, fullRange = true, colour = session.colour),
                 MaliV61BitstreamEncoder.buildH264Pps(),
             )
-            val emptyWords = IntArray(0)
+            val emptyWords = EMPTY_WORDS
             headersValid = session.pendingHeaders.size >= headers.size
             var hIdx = 0
             while (session.pendingHeaders.isNotEmpty() && hIdx < headers.size) {
@@ -443,12 +447,13 @@ internal class MaliV61VpuEngine(
         val now = clockProvider()
         asyncEncodeDeadlineTick = now + ASYNC_ENCODE_MAX_VIRTUAL_TICKS
         pendingTicks[lsid] = now + ASYNC_ENCODE_POLL_TICKS
+        val sampleTarget = acquireReusableBlockSamples(session, width, height, previousAvc)
         asyncEncodeJob = ASYNC_VPU_EXECUTOR.submit<AsyncH264Result> {
-            if (!headersValid || allocLen <= 0L) return@submit AsyncH264Result(null, null)
-            val samples = sampleMacroblocksY0l2Native(pagePtrsRef, resolvedPages, y0l2VaBaseOff, width, height, stride)
-                ?: return@submit AsyncH264Result(null, null)
+            if (!headersValid || allocLen <= 0L) return@submit AsyncH264Result(null, 0, null)
+            val samples = sampleMacroblocksY0l2Native(pagePtrsRef, resolvedPages, y0l2VaBaseOff, width, height, stride, sampleTarget)
+                ?: return@submit AsyncH264Result(null, 0, null)
             var nextAvc: AvcReferenceFrame? = null
-            fun runNative(detail: ByteArray?): ByteArray? {
+            fun runNative(detail: ByteArray?): Int {
                 val hasPcm = targetBytes > 0 && detail != null
                 val keepRef = pFramesSnapshot > 0
                 val prev = previousAvc.takeUnless { keyframe }
@@ -506,7 +511,7 @@ internal class MaliV61VpuEngine(
                     )
                     if (rc > 0) {
                         frame?.pcmSlabUsed = nativePcmUsedOut[0]
-                        return nativeNalScratch.copyOf(rc)
+                        return rc
                     } else if (rc == -2) {
                         nalCap = maxOf(nativeNalScratch.size * 2, totalMbs * 580 + 4096)
                         nativeNalScratch = ByteArray(nalCap)
@@ -514,17 +519,23 @@ internal class MaliV61VpuEngine(
                         pcmSlabCap = totalMbs * AvcReferenceFrame.PCM_BLOCK_BYTES
                         frame.ensurePcmSlabCapacity(pcmSlabCap)
                     } else {
-                        return null
+                        return -1
                     }
                 }
-                return null
+                return -1
             }
-            val detailed = runNative(samples.luma4x4)
-            val exceedsRate = detailed != null && frameBudget > 0 && detailed.size > budget + maxOf(512, frameBudget / 50)
-            val encodedNal = if (detailed != null && (exceedsRate || detailed.size > allocLen) && samples.luma4x4 != null) {
+            val detailedLen = runNative(samples.luma4x4)
+            val exceedsRate = detailedLen > 0 && frameBudget > 0 && detailedLen > budget + maxOf(512, frameBudget / 50)
+            val finalLen = if (detailedLen > 0 && (exceedsRate || detailedLen > allocLen) && samples.luma4x4 != null) {
                 runNative(null)
-            } else detailed
-            AsyncH264Result(encodedNal, nextAvc)
+            } else detailedLen
+            if (finalLen > 0) {
+                // Return nativeNalScratch directly (zero per-frame ~200 KB copyOf allocation);
+                // commitAsyncH264Result runs on Owner before any next async job starts.
+                AsyncH264Result(nativeNalScratch, finalLen, nextAvc)
+            } else {
+                AsyncH264Result(null, 0, nextAvc)
+            }
         }
         return true
     }
@@ -792,7 +803,66 @@ internal class MaliV61VpuEngine(
 
     private fun writeMveBytes(mem: DmaMemory, l1Base: Long, mveVa: Long, src: ByteArray, length: Int = src.size): Boolean {
         if (length !in 0..src.size || mveVa < 0 || mveVa + length > 0x1_0000_0000L) return false
+        if (length == 0) return true
         val direct = mem as? DirectGuestRamPort
+        // Fast path: slice L1/L2 page tables once and coalesce contiguous physical runs into
+        // single MemorySegment.copy calls (cuts ~50 sliceDirect calls/frame down to 1-2).
+        if (direct != null && length >= 4096) {
+            val l1Seg = direct.sliceDirect(l1Base, 4096L, write = false)
+            if (l1Seg != null) {
+                var remaining = length
+                var srcOff = 0
+                var va = mveVa and 0xFFFF_FFFFL
+                var curL1Idx = -1L
+                var l2Seg: MemorySegment? = null
+                var runPa = -1L
+                var runSrcOff = 0
+                var runBytes = 0
+                fun flushRun(): Boolean {
+                    if (runBytes <= 0) return true
+                    val seg = direct.sliceDirect(runPa, runBytes.toLong(), write = true) ?: return false
+                    MemorySegment.copy(src, runSrcOff, seg, ValueLayout.JAVA_BYTE, 0L, runBytes)
+                    runBytes = 0
+                    runPa = -1L
+                    return true
+                }
+                var fastOk = true
+                while (remaining > 0) {
+                    val l1Idx = (va ushr 22) and 0x3FFL
+                    if (l1Idx != curL1Idx) {
+                        curL1Idx = l1Idx
+                        val l1Entry = l1Seg.get(LITTLE_INT, l1Idx shl 2).toLong() and 0xFFFF_FFFFL
+                        if ((l1Entry and 3L) == 0L) { fastOk = false; break }
+                        val l2Base = (l1Entry and 0x3FFF_FFFCL) shl 10
+                        l2Seg = direct.sliceDirect(l2Base, 4096L, write = false)
+                        if (l2Seg == null) { fastOk = false; break }
+                    }
+                    val l2Idx = (va ushr 12) and 0x3FFL
+                    val l2Entry = l2Seg!!.get(LITTLE_INT, l2Idx shl 2).toLong() and 0xFFFF_FFFFL
+                    if ((l2Entry and 3L) == 0L) { fastOk = false; break }
+                    val pageOff = (va and 0xFFFL).toInt()
+                    val pa = ((l2Entry and 0x3FFF_FFFCL) shl 10) or pageOff.toLong()
+                    val chunk = minOf(remaining, 0x1000 - pageOff)
+                    if (runBytes == 0) {
+                        runPa = pa
+                        runSrcOff = srcOff
+                        runBytes = chunk
+                    } else if (pa == runPa + runBytes.toLong()) {
+                        runBytes += chunk
+                    } else {
+                        if (!flushRun()) { fastOk = false; break }
+                        runPa = pa
+                        runSrcOff = srcOff
+                        runBytes = chunk
+                    }
+                    srcOff += chunk
+                    va = (va + chunk.toLong()) and 0xFFFF_FFFFL
+                    remaining -= chunk
+                }
+                if (fastOk && flushRun()) return true
+                if (!fastOk) return false
+            }
+        }
         var remaining = length
         var srcOff = 0
         var va = mveVa and 0xFFFF_FFFFL
@@ -959,7 +1029,7 @@ internal class MaliV61VpuEngine(
         val bufOutMvePa = translateMveVa(mem, l1Base, MVE_VA_BUF_OUT_MVE) ?: return null
 
         val session = sessions[lsid]
-        val emptyWords = IntArray(0)
+        val emptyWords = EMPTY_WORDS
 
         // 1. Process all Host -> VPU control messages on MSG_IN
         var guard = 0
@@ -1185,7 +1255,7 @@ internal class MaliV61VpuEngine(
 
     private fun encodePendingFrames(lsid: Int, mem: DmaMemory, l1Base: Long, rings: DoorbellRings) {
         val session = sessions[lsid]
-        val emptyWords = IntArray(0)
+        val emptyWords = EMPTY_WORDS
         val msgInPa = rings.msgInPa
         val msgOutPa = rings.msgOutPa
         val bufInHostPa = rings.bufInHostPa
@@ -1651,6 +1721,39 @@ internal class MaliV61VpuEngine(
         return count
     }
 
+    private fun acquireReusableBlockSamples(
+        session: LsidSession,
+        width: Int,
+        height: Int,
+        previousRef: AvcReferenceFrame?,
+    ): BlockSamples {
+        val mbW = (width + 15) / 16
+        val mbH = (height + 15) / 16
+        val total = mbW * mbH
+        val detailLen = mbW * 4 * mbH * 4
+        val pool = session.samplePool
+        for (attempt in 0 until pool.size) {
+            val idx = (session.samplePoolCursor + attempt) and 1
+            val existing = pool[idx]
+            if (existing != null &&
+                existing.y.size == total &&
+                existing.cb.size == total &&
+                existing.cr.size == total &&
+                existing.luma4x4?.size == detailLen &&
+                existing.y !== previousRef?.y &&
+                existing.y !== session.avcReference?.y
+            ) {
+                session.samplePoolCursor = (idx + 1) and 1
+                return existing
+            }
+        }
+        val slotIdx = session.samplePoolCursor and 1
+        session.samplePoolCursor = (slotIdx + 1) and 1
+        val fresh = BlockSamples(ByteArray(total), ByteArray(total), ByteArray(total), ByteArray(detailLen))
+        pool[slotIdx] = fresh
+        return fresh
+    }
+
     private fun sampleMacroblocksY0l2Native(
         pagePtrs: LongArray,
         pageCount: Int,
@@ -1658,19 +1761,23 @@ internal class MaliV61VpuEngine(
         width: Int,
         height: Int,
         stride: Int,
+        reuse: BlockSamples? = null,
     ): BlockSamples? {
         val mbW = (width + 15) / 16
         val mbH = (height + 15) / 16
         val total = mbW * mbH
-        val yArr = ByteArray(total)
-        val cbArr = ByteArray(total)
-        val crArr = ByteArray(total)
-        val detail = ByteArray(mbW * 4 * mbH * 4)
+        val detailLen = mbW * 4 * mbH * 4
+        val target = if (reuse != null && reuse.y.size == total && reuse.luma4x4?.size == detailLen) {
+            reuse
+        } else {
+            BlockSamples(ByteArray(total), ByteArray(total), ByteArray(total), ByteArray(detailLen))
+        }
+        val detail = target.luma4x4 ?: ByteArray(detailLen)
         return if (NativeIspSimdBridge.mveSampleMacroblocksY0l2(
-                pagePtrs, pageCount, vaBaseOff, width, height, stride, yArr, cbArr, crArr, detail,
+                pagePtrs, pageCount, vaBaseOff, width, height, stride, target.y, target.cb, target.cr, detail,
             )
         ) {
-            BlockSamples(yArr, cbArr, crArr, detail)
+            target
         } else {
             null
         }

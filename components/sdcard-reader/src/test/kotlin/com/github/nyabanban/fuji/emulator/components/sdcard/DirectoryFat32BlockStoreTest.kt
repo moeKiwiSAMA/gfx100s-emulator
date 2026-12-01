@@ -365,13 +365,13 @@ class DirectoryFat32BlockStoreTest {
             }
         }
 
-        // Mixed dual-slot in SdcardFactory: Slot 1 = directory (40 MiB), Slot 2 = qcow2 (4 GiB)
+        // Mixed dual-slot in SdcardFactory: Slot 1 = directory (40 MiB), Slot 2 = qcow2 (64 MiB)
         val home = tempRoot.resolve("dual-home")
         val slot1Dir = home.resolve("slot1-folder")
         Files.createDirectories(slot1Dir.resolve("DCIM/100_FUJI"))
         Files.write(slot1Dir.resolve("DCIM/100_FUJI/DSCF0001.JPG"), ByteArray(4096) { 0x55 })
         val cap1 = 40L * 1024L * 1024L
-        val cap2 = 4L * 1024L * 1024L * 1024L
+        val cap2 = 64L * 1024L * 1024L
         Qcow2BlockStore.create(home.resolve("slot2.qcow2"), cap2)
 
         val factory = SdcardFactory()

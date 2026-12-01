@@ -88,6 +88,11 @@ int main() {
     std::vector<float> grid(TX * TY, 0.0f);
     CHECK(fuji_vk_scene3d_render_milk_frog(ctx, 0xABCD1001ULL, &mf, grid.data(), static_cast<uint32_t>(grid.size()), &gpuMs) == FUJI_VK_OK, "render_milk_frog");
     std::printf("[test_vulkan_scene3d] MilkFrog 256x144 raster: %.2f ms\n", gpuMs);
+    /* Verify Scene3D frame-key cache hit returns bit-exact depth grid with 0.00 ms GPU */
+    std::vector<float> gridCached(TX * TY, -1.0f);
+    double cachedMs = -1.0;
+    CHECK(fuji_vk_scene3d_render_milk_frog(ctx, 0xABCD1001ULL, &mf, gridCached.data(), static_cast<uint32_t>(gridCached.size()), &cachedMs) == FUJI_VK_OK, "render_milk_frog cache hit");
+    CHECK(cachedMs == 0.0 && gridCached == grid, "Scene3D cache hit must return bit-exact depth grid at 0.00 ms");
 
     std::vector<float> fb(W * H * 4u, 0.0f);
     CHECK(fuji_vk_scene3d_readback_scene(ctx, fb.data(), W * H, &gpuMs) == FUJI_VK_OK, "readback milk_frog");

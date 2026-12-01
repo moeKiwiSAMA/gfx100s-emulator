@@ -755,6 +755,27 @@ internal class ImageScalerE000 private constructor(
         require(sourceSpan in 1..MAX_PIXEL_DMA_BYTES && targetSpan in 1..MAX_PIXEL_DMA_BYTES)
         memory.check(sourceStart, sourceSpan, false)
         memory.check(dstAddr, targetSpan, true)
+        val direct = memory as? DirectGuestRamPort
+        val directSrc = direct?.sliceDirect(sourceStart, sourceSpan, write = false)
+        val directDst = direct?.sliceDirect(dstAddr, targetSpan, write = true)
+        val disjoint = sourceStart + sourceSpan <= dstAddr || dstAddr + targetSpan <= sourceStart
+        if (directSrc != null && directDst != null && disjoint &&
+            NativeRuntimeSimdBridge.scaleMovieTilesDirect(
+                src = directSrc,
+                dst = directDst,
+                srcStride = srcStride,
+                dstStride = dstStride,
+                cropX = cropX,
+                cropY = cropY,
+                cropW = cropW,
+                cropH = cropH,
+                width = width,
+                height = height,
+            )
+        ) {
+            direct.notifyDirectWrite(dstAddr, targetSpan)
+            return
+        }
         // Gather only active bytes. The 4K recording ring pads a 15,552-byte tile row to 36,864.
         // Gathering the crop first also preserves a source that overlaps the destination.
         val sourceSize = sourceRows * sourceRowBytes

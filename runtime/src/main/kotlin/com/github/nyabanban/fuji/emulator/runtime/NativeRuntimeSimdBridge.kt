@@ -27,6 +27,7 @@ object NativeRuntimeSimdBridge {
     @Volatile private var attemptedLoad = false
     @Volatile private var packMovieTilesHandle: MethodHandle? = null
     @Volatile private var unpackMovieTilesHandle: MethodHandle? = null
+    @Volatile private var scaleMovieTilesHandle: MethodHandle? = null
     @Volatile private var scaleYyuv422BilinearHandle: MethodHandle? = null
     @Volatile private var scaleFacePreviewHandle: MethodHandle? = null
     @Volatile private var faceIntegralsHandle: MethodHandle? = null
@@ -37,6 +38,9 @@ object NativeRuntimeSimdBridge {
 
     internal val isUnpackMovieTilesAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && unpackMovieTilesHandle != null
+
+    internal val isScaleMovieTilesAvailable: Boolean
+        get() = !forceDisabled && ensureLoaded() && scaleMovieTilesHandle != null
 
     internal val isScaleYyuv422Available: Boolean
         get() = !forceDisabled && ensureLoaded() && scaleYyuv422BilinearHandle != null
@@ -49,7 +53,7 @@ object NativeRuntimeSimdBridge {
 
     val isAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() &&
-            (packMovieTilesHandle != null || unpackMovieTilesHandle != null ||
+            (packMovieTilesHandle != null || unpackMovieTilesHandle != null || scaleMovieTilesHandle != null ||
                 scaleYyuv422BilinearHandle != null || scaleFacePreviewHandle != null || faceIntegralsHandle != null)
 
     fun ensureLoaded(hintDir: Path? = null): Boolean {
@@ -114,6 +118,26 @@ object NativeRuntimeSimdBridge {
                             ValueLayout.JAVA_INT, // src_stride
                             ValueLayout.JAVA_INT, // dst_stride
                             ValueLayout.JAVA_INT, // first_tile_row
+                            ValueLayout.JAVA_INT, // crop_x
+                            ValueLayout.JAVA_INT, // crop_y
+                            ValueLayout.JAVA_INT, // crop_w
+                            ValueLayout.JAVA_INT, // crop_h
+                            ValueLayout.JAVA_INT, // width
+                            ValueLayout.JAVA_INT, // height
+                            ValueLayout.JAVA_INT, // threads
+                        ),
+                        critical,
+                    )
+                }
+                scaleMovieTilesHandle = lib.find("fuji_isp_scale_movie_tiles_y0l2_to_y0l2").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // src
+                            ValueLayout.ADDRESS, // dst
+                            ValueLayout.JAVA_INT, // src_stride
+                            ValueLayout.JAVA_INT, // dst_stride
                             ValueLayout.JAVA_INT, // crop_x
                             ValueLayout.JAVA_INT, // crop_y
                             ValueLayout.JAVA_INT, // crop_w
@@ -269,6 +293,28 @@ object NativeRuntimeSimdBridge {
         val h = unpackMovieTilesHandle ?: return false
         return try {
             (h.invokeExact(src, dst, srcStride, dstStride, firstTileRow, cropX, cropY, cropW, cropH, width, height, threads) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal fun scaleMovieTilesDirect(
+        src: MemorySegment,
+        dst: MemorySegment,
+        srcStride: Int,
+        dstStride: Int,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+        width: Int,
+        height: Int,
+        threads: Int = 0,
+    ): Boolean {
+        if (forceDisabled || !ensureLoaded()) return false
+        val h = scaleMovieTilesHandle ?: return false
+        return try {
+            (h.invokeExact(src, dst, srcStride, dstStride, cropX, cropY, cropW, cropH, width, height, threads) as Int) == 0
         } catch (_: Throwable) {
             false
         }

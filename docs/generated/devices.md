@@ -2336,6 +2336,12 @@ Sources: [ReadWordInput.kt](../../components/soc-system-control/src/main/kotlin/
 | reg.soc-system-control.usb3-phy.misc | 0x4 / 1 / 4 | [4] / [4] | IMPLEMENTED_PARTIAL | reg.soc-system-control.usb3-phy.misc.raw[0:32] DAT | kotlin:soc-system-control | address=DAT; width=DAT; name=DAT; initial=HYPOTHESIS; behavior=HYPOTHESIS | [raw](../../firmware-data/gfx100s/2.13/decoded/section5.bin) |
 | reg.soc-system-control.usb3-phy.readback | 0x400 / 1 / 4 | [4] / [4] | IMPLEMENTED_PARTIAL | reg.soc-system-control.usb3-phy.readback.raw[0:32] DAT | kotlin:soc-system-control | address=DAT; width=DAT; name=DAT; initial=HYPOTHESIS; behavior=HYPOTHESIS | [raw](../../firmware-data/gfx100s/2.13/decoded/section5.bin) |
 
+### definition.soc-system-control.usb-xhci
+
+| Register ID | Offset / count / stride | Read / write widths | Status | Fields / definition confidence | Behavior | Property provenance | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| reg.soc-system-control.usb-xhci.capbase | 0x0 / 1 / 4 | [1, 2, 4] / [] | IMPLEMENTED_PARTIAL | reg.soc-system-control.usb-xhci.capbase.raw[0:32] HYPOTHESIS | kotlin:soc-system-control | address=DAT; width=HYPOTHESIS; name=HYPOTHESIS; initial=HYPOTHESIS; behavior=HYPOTHESIS | [raw](../../components/soc-system-control/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/systemcontrol/UsbXhciHostController.kt) |
+
 ### definition.soc-system-control.coldstart-8180
 
 | Register ID | Offset / count / stride | Read / write widths | Status | Fields / definition confidence | Behavior | Property provenance | Evidence |
