@@ -48,7 +48,10 @@ class Method4SnapshotTest {
         }
     }
 
-    private class Method4TestContext(val ram: BackingRam) : ComponentContext {
+    private class Method4TestContext(
+        val ram: BackingRam,
+        override val relaxedMode: Boolean = false,
+    ) : ComponentContext {
         val claims = linkedMapOf<String, Any>()
         val irqSink = RecordingIrqSink()
         var tick = 100L
@@ -365,5 +368,65 @@ class Method4SnapshotTest {
         mmio.write(0x0c, 4, 0x4000L)
         mmio.write(0x04, 4, 1L)
         assertEquals(2, engine.state()["page"])
+    }
+
+    @Test
+    fun relaxedModeSkipsPerPageHashingWhileProducingBitIdenticalOutputAndValidSnapshots() {
+        val built = buildMultiPageStream()
+        val expectedSha = MessageDigest.getInstance("SHA-256").digest(built.expectedOutput).joinToString("") { "%02x".format(it) }
+        val sourceBase = 0x0001_0000L
+        val destBase = 0x0003_0000L
+        val packedSize = built.fullStreamBytes.size
+
+        val factory = Method4Factory()
+        val config = mapOf(
+            "profile" to Method4Factory.V2_PROFILE,
+            "memoryPort" to "cpu.memory",
+            "interruptPort" to "soc-gic.lines",
+            "irq" to 128L,
+        )
+
+        val relaxedRam = BackingRam(0x100000)
+        relaxedRam.putBytes(sourceBase, built.fullStreamBytes)
+        val relaxedCtx = Method4TestContext(relaxedRam, relaxedMode = true)
+        val engine = factory.create(relaxedCtx, config) as StatefulComponent
+        val mmio = engine as ScheduledMmioDevice
+
+        mmio.write(0x20, 4, 0x8400_0400L)
+        mmio.write(0x20, 4, 0x9400_1400L)
+        mmio.write(0x10, 4, destBase)
+        mmio.write(0x14, 4, built.expectedOutput.size.toLong())
+        mmio.write(0x18, 4, 20L)
+        mmio.write(0x1c, 4, built.pageCount.toLong())
+
+        val pages = listOf(
+            (sourceBase + 20L) to 0x4000L,
+            (sourceBase + 0x4000L) to 0x4000L,
+            (sourceBase + 0x8000L) to (packedSize - 0x8000).toLong(),
+        )
+        for ((idx, pair) in pages.withIndex()) {
+            relaxedCtx.tick = (idx + 1) * 1000L
+            mmio.write(0x08, 4, pair.first)
+            mmio.write(0x0c, 4, pair.second)
+            mmio.write(0x04, 4, 1L)
+            mmio.beforeInstruction(relaxedCtx.tick + 1L)
+            if (idx < pages.lastIndex) {
+                mmio.write(0x28, 4, 1L)
+                mmio.beforeInstruction(relaxedCtx.tick + 2L)
+            }
+        }
+
+        assertContentEquals(built.expectedOutput, relaxedRam.slice(destBase, built.expectedOutput.size))
+        val snap = jsonRoundTripMap(engine.saveSnapshot())
+        assertEquals(expectedSha, snap["completedSha256"])
+        assertEquals(3, snap["eventCount"])
+        assertEquals(emptyList<Any?>(), snap["events"])
+
+        val strictRam = BackingRam(0x100000)
+        relaxedRam.bytes.copyInto(strictRam.bytes)
+        val restored = factory.create(Method4TestContext(strictRam, relaxedMode = false), config) as StatefulComponent
+        restored.restoreSnapshot(snap)
+        assertEquals(expectedSha, restored.state()["completedSha256"])
+        assertEquals(expectedSha, restored.state()["outputReadbackSha256"])
     }
 }

@@ -257,6 +257,8 @@ class PowerPeerFactory : ComponentFactory {
             else->error("unsupported power button profile")
         }
         private var buttons: ButtonPort?=null
+        private var uart0Serial: UartSerialPort?=null
+        private var rl78Bootloader: RenesasRl78BootloaderPeer?=null
         init {
             require(profile in listOf("disabled","checksum-registers-experimental-v1","masked-retained-registers-experimental-v2","finite-candidate-reads-experimental-v3"))
             val file=config.getValue("inputFile") as String
@@ -334,6 +336,13 @@ class PowerPeerFactory : ComponentFactory {
                     selected.copyInto(delegated);registers=connection;preparedConnection=connection is PreparedPowerRegisterConnection
                 } catch(error:Throwable) {connection.close();throw error}
             }
+            val u0 = context.ports.find("soc-uart.uart0.serial", UartSerialPort::class.java)
+            if (u0 != null) {
+                val peer = RenesasRl78BootloaderPeer(u0)
+                u0.attachPeer(peer)
+                uart0Serial = u0
+                rl78Bootloader = peer
+            }
         }
         override fun validateSettings(settings: Map<String,Any>) {
             require("powerButtonProfile" !in settings || settings["powerButtonProfile"]==powerButtonProfile) { "power switch profile requires restart" }
@@ -343,6 +352,8 @@ class PowerPeerFactory : ComponentFactory {
         override fun applySettings(settings: Map<String,Any>) {validateSettings(settings);super.applySettings(settings)}
         override fun close() {
             if (!closed && nvramDirty) { nvramPath?.let { runCatching { persistNvram(it) } } }
+            rl78Bootloader?.let { peer -> uart0Serial?.detachPeer(peer) }
+            rl78Bootloader=null;uart0Serial=null
             batteryListenerLease?.close();batteryListenerLease=null;gpioInputs=null;gicLines=null;lastDrivenChargerGpio=null;lastObservedSel0E=-1
             preparedRead?.cancel();preparedRead=null;preparedDelegatedTick=-1L;candidateReads?.close();closed=true;registers?.close();registers=null;pins=null;buttons=null;battery=null;delegated.fill(false)
         }

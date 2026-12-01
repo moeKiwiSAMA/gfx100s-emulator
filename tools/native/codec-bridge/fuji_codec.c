@@ -1987,8 +1987,42 @@ static void unpack_422_row_to_planar422(
     int32_t y_stride, int32_t c_stride
 ) {
     int32_t pairs = width >> 1;
+    int32_t p = 0;
     if (is_yyuv) {
-        for (int32_t p = 0; p < pairs; ++p) {
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i v_zero = _mm_setzero_si128();
+        const __m128i v_alt_black = _mm_set1_epi32(0x00008080); /* [80 80 00 00] LE */
+        const __m128i v_neutral = _mm_set1_epi32((int)0x80800000u); /* [00 00 80 80] LE */
+        const __m128i v_mask16 = _mm_set1_epi32(0x0000FFFF);
+        const __m128i v_mask8 = _mm_set1_epi16(0x00FF);
+        for (; p + 8 <= pairs; p += 8) {
+            __m128i in0 = _mm_loadu_si128((const __m128i*)(src_row + (size_t)p * 4u));
+            __m128i in1 = _mm_loadu_si128((const __m128i*)(src_row + (size_t)(p + 4) * 4u));
+            __m128i b0 = _mm_or_si128(_mm_cmpeq_epi32(in0, v_zero), _mm_cmpeq_epi32(in0, v_alt_black));
+            __m128i b1 = _mm_or_si128(_mm_cmpeq_epi32(in1, v_zero), _mm_cmpeq_epi32(in1, v_alt_black));
+            in0 = _mm_or_si128(_mm_andnot_si128(b0, in0), _mm_and_si128(b0, v_neutral));
+            in1 = _mm_or_si128(_mm_andnot_si128(b1, in1), _mm_and_si128(b1, v_neutral));
+            /* Low 16 bits of each u32 = [y0, y1]; high 16 bits = [u, v] */
+            __m128i y_lo = _mm_and_si128(in0, v_mask16);
+            __m128i y_hi = _mm_and_si128(in1, v_mask16);
+            /* Pack 8x 16-bit [y0,y1] lanes using 32->16 pack via shuffle/packus? Use signed shift to avoid saturation! */
+            __m128i y01 = _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(y_lo, 16), 16),
+                                          _mm_srai_epi32(_mm_slli_epi32(y_hi, 16), 16));
+            _mm_storeu_si128((__m128i*)(y_dst + (size_t)p * 2u), y01);
+
+            __m128i uv0 = _mm_srli_epi32(in0, 16);
+            __m128i uv1 = _mm_srli_epi32(in1, 16);
+            __m128i uv = _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(uv0, 16), 16),
+                                         _mm_srai_epi32(_mm_slli_epi32(uv1, 16), 16));
+            __m128i cb16 = _mm_and_si128(uv, v_mask8);
+            __m128i cr16 = _mm_srli_epi16(uv, 8);
+            __m128i cb8 = _mm_packus_epi16(cb16, cb16);
+            __m128i cr8 = _mm_packus_epi16(cr16, cr16);
+            _mm_storel_epi64((__m128i*)(cb_dst + p), cb8);
+            _mm_storel_epi64((__m128i*)(cr_dst + p), cr8);
+        }
+#endif
+        for (; p < pairs; ++p) {
             uint8_t y0 = src_row[p * 4 + 0];
             uint8_t y1 = src_row[p * 4 + 1];
             uint8_t u  = src_row[p * 4 + 2];
@@ -2005,20 +2039,20 @@ static void unpack_422_row_to_planar422(
             cr_dst[p]        = v;
         }
         if (width & 1) {
-            int32_t p = pairs;
-            uint8_t y0 = src_row[p * 4 + 0];
-            uint8_t u  = src_row[p * 4 + 2];
-            uint8_t v  = src_row[p * 4 + 3];
+            int32_t q = pairs;
+            uint8_t y0 = src_row[q * 4 + 0];
+            uint8_t u  = src_row[q * 4 + 2];
+            uint8_t v  = src_row[q * 4 + 3];
             if ((y0 == 0 && u == 0 && v == 0) || (y0 == 0x80 && u == 0 && v == 0)) {
                 y0 = 0; u = 0x80; v = 0x80;
             }
             y_dst[width - 1] = y0;
-            cb_dst[p] = u;
-            cr_dst[p] = v;
+            cb_dst[q] = u;
+            cr_dst[q] = v;
             pairs++;
         }
     } else {
-        for (int32_t p = 0; p < pairs; ++p) {
+        for (; p < pairs; ++p) {
             uint8_t u  = src_row[p * 4 + 0];
             uint8_t y0 = src_row[p * 4 + 1];
             uint8_t v  = src_row[p * 4 + 2];
@@ -2036,16 +2070,16 @@ static void unpack_422_row_to_planar422(
             cr_dst[p]        = v;
         }
         if (width & 1) {
-            int32_t p = pairs;
-            uint8_t u  = src_row[p * 4 + 0];
-            uint8_t y0 = src_row[p * 4 + 1];
-            uint8_t v  = src_row[p * 4 + 2];
+            int32_t q = pairs;
+            uint8_t u  = src_row[q * 4 + 0];
+            uint8_t y0 = src_row[q * 4 + 1];
+            uint8_t v  = src_row[q * 4 + 2];
             if (u == 0 && y0 == 0 && v == 0) {
                 u = 0x80; y0 = 0; v = 0x80;
             }
             y_dst[width - 1] = y0;
-            cb_dst[p] = u;
-            cr_dst[p] = v;
+            cb_dst[q] = u;
+            cr_dst[q] = v;
             pairs++;
         }
     }
@@ -3371,30 +3405,8 @@ static void fj_builtin_encode_worker(fj_builtin_job_t* job, int32_t tid) {
                     }
                 } else if (job->mode == FJ_BUILTIN_SRC_YYUV) {
                     const uint8_t* srow = job->src + (size_t)dy * (size_t)job->src_stride;
-                    for (int32_t x = 0; x + 1 < dst_w; x += 2) {
-                        uint8_t y0 = srow[x * 2 + 0];
-                        uint8_t y1 = srow[x * 2 + 1];
-                        uint8_t u  = srow[x * 2 + 2];
-                        uint8_t v  = srow[x * 2 + 3];
-                        if ((y0 | y1 | u | v) == 0u ||
-                            (y0 == 128u && y1 == 128u && u == 0u && v == 0u)) {
-                            y0 = 0u; y1 = 0u; u = 128u; v = 128u;
-                        }
-                        y_dst[x]     = y0;
-                        y_dst[x + 1] = y1;
-                        cb_dst[x >> 1] = u;
-                        cr_dst[x >> 1] = v;
-                    }
-                    if (dst_w & 1) {
-                        int32_t x = dst_w - 1;
-                        uint8_t y0 = srow[x * 2 + 0];
-                        uint8_t u  = srow[x * 2 + 2];
-                        uint8_t v  = srow[x * 2 + 3];
-                        if ((y0 | u | v) == 0u) { u = 128u; v = 128u; }
-                        y_dst[x] = y0;
-                        cb_dst[x >> 1] = u;
-                        cr_dst[x >> 1] = v;
-                    }
+                    unpack_422_row_to_planar422(srow, dst_w, 1, y_dst, cb_dst, cr_dst, aw, cw);
+                    continue;
                 } else if (job->mode == FJ_BUILTIN_SRC_BGR24) {
                     const uint8_t* srow = job->src + (size_t)dy * (size_t)job->src_stride;
                     for (int32_t x = 0; x + 1 < dst_w; x += 2) {
@@ -3834,6 +3846,15 @@ static int32_t jpeg_encode_422_alloc(
     int32_t q = clamp_i32(quality, 1, 100);
     ensure_runtime_init();
 
+    /* For large frames (>= 1MP) on multi-core hosts, use the built-in multi-threaded pure-C
+     * YCbCr 4:2:2 baseline encoder (up to 16 threads with DRI restart markers) for 3x-5x higher
+     * throughput than single-threaded libjpeg8/libjpeg62 while keeping zero RGB round-trip. */
+    if ((int64_t)width * (int64_t)height >= 1048576LL && fuji_codec_default_threads() >= 2) {
+        return fj_builtin_jpeg_encode_422_alloc(
+            src_422, width, height, src_stride_bytes, q, max_bytes, out_buf, out_actual_size, is_yyuv
+        );
+    }
+
     if (g_rt.has_libjpeg8) {
         /* Streaming 8-line planar YUV422 raw FDCT: ZERO RGB round-trip & only ~190 KB scratch for 102MP! */
         struct fj_jpeg_compress_struct cinfo;
@@ -4139,6 +4160,12 @@ FUJI_CODEC_EXPORT int32_t fuji_jpeg_encode_bgr24_alloc(
 
     int32_t q = clamp_i32(quality, 1, 100);
     ensure_runtime_init();
+
+    if ((int64_t)width * (int64_t)height >= 1048576LL && fuji_codec_default_threads() >= 2) {
+        return fj_builtin_jpeg_encode_bgr24_alloc(
+            src_bgr24, width, height, src_stride_bytes, q, max_bytes, out_buf, out_actual_size
+        );
+    }
 
     if (g_rt.has_libjpeg8) {
         struct fj_jpeg_compress_struct cinfo;

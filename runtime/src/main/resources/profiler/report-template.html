@@ -1,0 +1,3214 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GFX100S Emulator — Pipeline &amp; JVM Call Tree Profiler</title>
+
+  <!-- Google Fonts: Inter Tight (Unified Typography Across Display, UI & Telemetry; clean system fallback offline) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <style>
+    /* ========================================================================
+       DESIGN SYSTEM: NEO-SWISS + DIGITAL BRUTALISM + HIGH-SAT FLAT MATERIAL
+       3-LEVEL SPATIAL RHYTHM: 2px MICRO-SEAM / 10px INTRA-GROUP / 24px SECTION
+       INTENSITY-DRIVEN COLOR SEMANTICS:
+         - Cyber Lime (#CFFF04): Masthead rule, Theme Toggle, Timeline Ceiling,
+           Primary Status, Interactive Focus/Hover, and restrained focal sparks
+           inside Kinetic Stamps (NEVER on bars, scrollbars, or secondary text)
+         - Electric Indigo (#5D00FF) -> Neon Fuchsia (#FF2E9A): Discrete 5-Step
+           Intensity Scale (Low = Indigo, High = Fuchsia; never categorical)
+         - Neutral Slate: Idle / Waiting / Structural Frame
+       ======================================================================== */
+    :root,
+    [data-theme="light"] {
+      --font-sans: 'Inter Tight', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+
+      /* 3-Level Spatial Rhythm Tokens */
+      --gap-seam: 2px;
+      --gap-intra: 10px;
+      --gap-section: 24px;
+      --pad-x: 16px;
+
+      /* Crisp opaque surface hierarchy */
+      --page: #E5E3DA;
+      --card: #FFFFFF;
+      --inset: #F2F0E8;
+      --ink: #1C1C1C;
+      --muted: #525049;
+
+      /* Toned-down structural hairlines & interactive control borders */
+      --hairline: #E3E0D6;
+      --btn-border: #C5C2B7;
+      --btn-hover-border: #1C1C1C;
+      --rule-strong: #1C1C1C;
+
+      /* Core 4-Color Palette Tokens */
+      --lime: #CFFF04;
+      --lime-text: #1C1C1C;
+      --indigo: #5D00FF;
+      --indigo-hi: #8A5CFF;
+      --indigo-soft: #AE8FFF;
+      --indigo-lo: #3A00A3;
+      --indigo-text: #5D00FF;
+      --fuchsia: #FF2E9A;
+      --fuchsia-hi: #FF6EB8;
+      --fuchsia-lo: #C81974;
+      --graphite: #1C1C1C;
+      --neutral-bar: #A6A39A;
+
+      /* Aligned Component Surfaces (100% Solid Opaque) */
+      --header-bg: #FFFFFF;
+      --header-ink: #1C1C1C;
+      --header-muted: #525049;
+      --btn-bg: #FFFFFF;
+      --btn-ink: #1C1C1C;
+      --btn-hover-bg: #F2F0E8;
+      --toggle-bg: #1C1C1C;
+      --toggle-ink: #CFFF04;
+      --stamp-bg: #0A0A0F;
+      --chart-bg: #FFFFFF;
+      --chart-grid: #E3E0D6;
+      --chart-ink: #1C1C1C;
+      --match-bg: #E9DEFF;
+      --ripple-bg: rgba(28, 28, 28, 0.14);
+      --shadow-ink: #1C1C1C;
+
+      /* Neo-Swiss Custom Scrollbar Tokens (Light — No Lime) */
+      --scroll-track: #DDDAD0;
+      --scroll-thumb: #1C1C1C;
+      --scroll-thumb-hover: #5D00FF;
+      --scroll-thumb-active: #FF2E9A;
+    }
+
+    [data-theme="dark"] {
+      /* Crisp opaque surface hierarchy */
+      --page: #090909;
+      --card: #151515;
+      --inset: #1E1E1E;
+      --ink: #FFFFFF;
+      --muted: #B8B6AE;
+
+      /* Toned-down structural hairlines & interactive control borders */
+      --hairline: #232323;
+      --btn-border: #363636;
+      --btn-hover-border: #CFFF04;
+      --rule-strong: #CFFF04;
+
+      /* Core 4-Color Palette Tokens */
+      --lime: #CFFF04;
+      --lime-text: #CFFF04;
+      --indigo: #5D00FF;
+      --indigo-hi: #8A5CFF;
+      --indigo-soft: #B294FF;
+      --indigo-lo: #3A00A3;
+      --indigo-text: #9E7BFF;
+      --fuchsia: #FF2E9A;
+      --fuchsia-hi: #FF6EB8;
+      --fuchsia-lo: #C81974;
+      --graphite: #1C1C1C;
+      --neutral-bar: #54534E;
+
+      /* Aligned Component Surfaces (100% Solid Opaque) */
+      --header-bg: #151515;
+      --header-ink: #FFFFFF;
+      --header-muted: #B8B6AE;
+      --btn-bg: #1E1E1E;
+      --btn-ink: #FFFFFF;
+      --btn-hover-bg: #292929;
+      --toggle-bg: #CFFF04;
+      --toggle-ink: #1C1C1C;
+      --stamp-bg: #050508;
+      --chart-bg: #0D0D0D;
+      --chart-grid: #222222;
+      --chart-ink: #F4F3EE;
+      --match-bg: #271547;
+      --ripple-bg: rgba(207, 255, 4, 0.22);
+      --shadow-ink: #CFFF04;
+
+      /* Neo-Swiss Custom Scrollbar Tokens (Dark — No Lime) */
+      --scroll-track: #0D0D0D;
+      --scroll-thumb: #3D3D3D;
+      --scroll-thumb-hover: #5D00FF;
+      --scroll-thumb-active: #FF2E9A;
+    }
+
+    * {
+      box-sizing: border-box;
+      border-radius: 0 !important;
+      font-family: var(--font-sans);
+      scrollbar-width: thin;
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+    }
+
+    /* ========================================================================
+       CUSTOM NEO-SWISS BRUTALIST SCROLLBARS (0px RADIUS, SOLID OPAQUE)
+       ======================================================================== */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    .card ::-webkit-scrollbar,
+    .tree-host::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: var(--scroll-track);
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: var(--scroll-thumb);
+      border-radius: 0 !important;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--scroll-thumb-hover);
+    }
+
+    ::-webkit-scrollbar-thumb:active {
+      background: var(--scroll-thumb-active);
+    }
+
+    ::-webkit-scrollbar-corner {
+      background: var(--scroll-track);
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--page);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+      transition: background-color 0.16s ease, color 0.16s ease;
+    }
+
+    /* Subtle editorial paper grain */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 9990;
+      opacity: 0.028;
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+    }
+
+    .mono {
+      font-family: var(--font-sans);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .shell {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 20px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: var(--gap-section);
+    }
+
+    /* Coupled Top Command Assembly (Masthead + Controls + KPI Ribbon) */
+    .command-deck {
+      display: flex;
+      flex-direction: column;
+      gap: var(--gap-seam);
+    }
+
+    .overview-band {
+      display: flex;
+      flex-direction: column;
+      gap: var(--gap-intra);
+    }
+
+    /* Geometric Brutalist Click Ripple (0px radius) */
+    .ripple-el {
+      position: relative;
+      overflow: hidden;
+    }
+    .ripple-wave {
+      position: absolute;
+      border-radius: 0 !important;
+      transform: scale(0);
+      animation: ripple-pop 420ms cubic-bezier(0.2, 0, 0, 1);
+      pointer-events: none;
+      background: var(--ripple-bg);
+    }
+    @keyframes ripple-pop {
+      to { transform: scale(4); opacity: 0; }
+    }
+
+    /* ========================================================================
+       1. TOP EDITORIAL MASTHEAD (SINGLE TOP RULE, FIXED-WIDTH STATUS SLOT)
+       ======================================================================== */
+    .masthead {
+      background: var(--header-bg);
+      color: var(--header-ink);
+      border-top: 2px solid var(--rule-strong);
+    }
+
+    .masthead-main {
+      padding: 14px var(--pad-x);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .masthead-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .stamp-44 {
+      width: 44px;
+      height: 44px;
+      flex-shrink: 0;
+      background: var(--stamp-bg);
+    }
+
+    .stamp-48 {
+      width: 48px;
+      height: 48px;
+      flex-shrink: 0;
+      background: var(--stamp-bg);
+    }
+
+    .masthead-title {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-weight: 800;
+      font-size: 22px;
+      line-height: 1.02;
+      letter-spacing: -0.02em;
+      text-transform: uppercase;
+      color: var(--header-ink);
+    }
+
+    .masthead-meta {
+      margin-top: 4px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--header-muted);
+    }
+
+    /* Dedicated Borderless Read-Only Telemetry Sub-bar */
+    .telemetry-bar {
+      padding: 7px var(--pad-x);
+      background: var(--inset);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 11px;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .telemetry-list {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .t-readout {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .t-readout.muted {
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .t-readout.indigo {
+      color: var(--indigo-text);
+    }
+
+    .t-readout.fuchsia {
+      color: var(--fuchsia);
+    }
+
+    .t-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      flex-shrink: 0;
+      background: var(--muted);
+    }
+
+    .t-dot.lime { background: var(--lime); }
+    .t-dot.indigo { background: var(--indigo); }
+    .t-dot.fuchsia { background: var(--fuchsia); }
+
+    .t-divider {
+      color: var(--btn-border);
+      user-select: none;
+    }
+
+    /* Fixed-Width Prominent Borderless Status Indicator (Zero Horizontal Shift) */
+    .t-status {
+      width: 132px;
+      flex-shrink: 0;
+      justify-content: center;
+      white-space: nowrap;
+      padding: 2px 8px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+    }
+
+    .t-status .t-dot {
+      background: currentColor;
+    }
+
+    .t-status-live {
+      background: var(--lime);
+      color: var(--graphite);
+    }
+
+    .t-status-paused {
+      background: var(--indigo);
+      color: #FFFFFF;
+    }
+
+    .t-status-stopped,
+    .t-status-frozen {
+      background: var(--fuchsia);
+      color: #FFFFFF;
+    }
+
+    #pollStatus {
+      min-width: 62px;
+      justify-content: flex-end;
+    }
+
+    /* Theme Toggle Button */
+    .theme-toggle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-width: 82px;
+      padding: 6px 12px;
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      background: var(--toggle-bg);
+      color: var(--toggle-ink);
+      border: none;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease;
+    }
+
+    .theme-toggle:hover {
+      transform: translate(-1px, -1px);
+      box-shadow: 2px 2px 0px var(--indigo);
+    }
+
+    .theme-toggle:active {
+      transform: translate(0, 0);
+      box-shadow: none;
+    }
+
+    /* ========================================================================
+       2. COMPACT CONTROL & TIME-WINDOW STRIPS (COUPLED VIA 2px MICRO-SEAM)
+       ======================================================================== */
+    .control-strip {
+      display: flex;
+      flex-direction: column;
+      gap: var(--gap-seam);
+    }
+
+    .strip-row {
+      padding: 8px var(--pad-x);
+      background: var(--card);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .strip-row.sub {
+      background: var(--inset);
+    }
+
+    .grp {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sep {
+      width: 1px;
+      height: 16px;
+      background: var(--hairline);
+      margin: 0 3px;
+    }
+
+    /* Clean borderless inline checkboxes */
+    label.chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink);
+      cursor: pointer;
+      user-select: none;
+      padding: 4px 6px;
+    }
+
+    label.chk.disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+    }
+
+    label.chk input {
+      accent-color: var(--indigo);
+      margin: 0;
+      cursor: pointer;
+    }
+
+    label.chk input:disabled {
+      cursor: not-allowed;
+    }
+
+    /* Crisp Interactive Controls */
+    button.btn, select.sel, input.field {
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      background: var(--btn-bg);
+      color: var(--btn-ink);
+      border: 1px solid var(--btn-border);
+      padding: 4px 10px;
+      line-height: 1.3;
+    }
+
+    button.btn {
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    button.btn:hover:not(:disabled) {
+      background: var(--btn-hover-bg);
+      border-color: var(--btn-hover-border);
+      transform: translate(-1px, -1px);
+      box-shadow: 2px 2px 0px var(--shadow-ink);
+    }
+
+    button.btn:active:not(:disabled) {
+      transform: translate(0, 0);
+      box-shadow: none;
+    }
+
+    button.btn:disabled, select.sel:disabled, input.field:disabled {
+      opacity: 0.34;
+      cursor: not-allowed;
+    }
+
+    button.btn.active-solid {
+      background: var(--ink);
+      color: var(--page);
+      border-color: var(--ink);
+    }
+
+    button.btn.active-lime {
+      background: var(--lime);
+      color: var(--graphite);
+      border-color: var(--lime);
+      font-weight: 700;
+    }
+
+    button.btn.active-indigo {
+      background: var(--indigo);
+      color: #FFFFFF;
+      border-color: var(--indigo);
+      font-weight: 700;
+    }
+
+    #btnPickRange {
+      min-width: 114px;
+      text-align: center;
+    }
+
+    select.sel {
+      cursor: pointer;
+      font-weight: 600;
+    }
+
+    input.field.num-w {
+      width: 58px;
+      text-align: right;
+    }
+
+    input.field.search-w {
+      min-width: 195px;
+    }
+
+    input.field:focus, select.sel:focus {
+      outline: 2px solid var(--indigo);
+      outline-offset: -1px;
+      border-color: var(--indigo);
+    }
+
+    .seg-group {
+      display: inline-flex;
+    }
+
+    .seg-group button.btn + button.btn {
+      border-left: none;
+    }
+
+    /* ========================================================================
+       3. 6 CORE KPI CARDS — CSS SUBGRID HORIZONTAL BASELINE ALIGNMENT
+       ======================================================================== */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: var(--gap-seam);
+    }
+
+    @media (max-width: 1220px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 680px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .kpi-card {
+      background: var(--card);
+      padding: 13px var(--pad-x);
+      display: grid;
+      grid-row: span 3;
+      grid-template-rows: subgrid;
+      grid-template-columns: minmax(0, 1fr) 36px;
+      column-gap: 8px;
+      row-gap: 4px;
+      align-items: start;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      line-height: 1.25;
+      color: var(--muted);
+    }
+
+    .kpi-card .kpi-label {
+      grid-column: 1;
+      grid-row: 1;
+      align-self: start;
+    }
+
+    .kpi-val {
+      font-weight: 800;
+      font-size: clamp(21px, 1.85vw, 27px);
+      line-height: 1.05;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .kpi-card .kpi-val {
+      grid-column: 1;
+      grid-row: 2;
+      align-self: end;
+    }
+
+    .kpi-card .stamp-36 {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+      align-self: start;
+    }
+
+    .kpi-hint {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-card .kpi-hint {
+      grid-column: 1 / -1;
+      grid-row: 3;
+      align-self: end;
+      margin-top: 3px;
+    }
+
+    .stamp-36 {
+      width: 36px;
+      height: 36px;
+      flex-shrink: 0;
+      background: var(--stamp-bg);
+    }
+
+    /* ========================================================================
+       4. ARCHITECTURAL CARDS & DIAGNOSTIC GRIDS (10px INTRA-GROUP GUTTER)
+       ======================================================================== */
+    .card {
+      background: var(--card);
+      min-width: 0;
+    }
+
+    .card-head {
+      padding: 12px var(--pad-x) 11px;
+      border-bottom: 1px solid var(--hairline);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-weight: 800;
+      font-size: 16px;
+      line-height: 1.08;
+      text-transform: uppercase;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    .card-sub {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .card-body {
+      padding: 14px var(--pad-x) 16px;
+    }
+
+    /* 2-Column Diagnostic Grid with 10px intra-group gutter */
+    .diag-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: var(--gap-intra);
+      align-items: stretch;
+    }
+
+    .diag-col {
+      display: flex;
+      flex-direction: column;
+      gap: var(--gap-intra);
+      min-width: 0;
+    }
+
+    .diag-col > .card:last-child {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+    }
+
+    @media (max-width: 1080px) {
+      .diag-grid { grid-template-columns: 1fr; }
+      .diag-col > .card:last-child { flex: none; }
+    }
+
+    /* Speed Timeline Canvas */
+    .timeline-box {
+      position: relative;
+      width: 100%;
+      height: 220px;
+      background: var(--chart-bg);
+      cursor: crosshair;
+    }
+
+    canvas.fit {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .legend-inline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .swatch-solid {
+      display: inline-block;
+      width: 12px;
+      height: 10px;
+    }
+
+    .swatch-line {
+      display: inline-block;
+      width: 14px;
+      height: 2px;
+      background: var(--fuchsia);
+    }
+
+    .core-mini-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-left: 12px;
+      border-left: 1px solid var(--hairline);
+    }
+
+    /* ========================================================================
+       5. HIGH-DENSITY SWISS TABLES & SUBGRID-ALIGNED JIT KPI STRIP
+       ======================================================================== */
+    table.swiss {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    table.swiss th {
+      text-align: left;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--hairline);
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      background: var(--inset);
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    table.swiss th:first-child, table.swiss td:first-child {
+      padding-left: var(--pad-x);
+    }
+    table.swiss th:last-child, table.swiss td:last-child {
+      padding-right: var(--pad-x);
+    }
+
+    table.swiss th.sort {
+      cursor: pointer;
+    }
+    table.swiss th.sort:hover {
+      background: var(--lime);
+      color: var(--graphite);
+    }
+    table.swiss th.sort .sort-arrow {
+      display: inline-block;
+      margin-left: 3px;
+      font-size: 9px;
+      opacity: 0.65;
+    }
+    table.swiss th.sort.sorted {
+      color: var(--ink);
+    }
+    table.swiss th.sort.sorted .sort-arrow {
+      opacity: 1;
+      color: var(--indigo-text);
+    }
+
+    table.swiss td {
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--hairline);
+      vertical-align: middle;
+    }
+
+    table.swiss tbody tr:last-child td { border-bottom: none; }
+    table.swiss tbody tr:hover { background: var(--inset); }
+    table.swiss th.num, table.swiss td.num { text-align: right; }
+
+    /* Pure Flat Progress Bars (Intensity-Mapped Indigo -> Fuchsia) */
+    .bar-track {
+      width: 100%;
+      min-width: 78px;
+      height: 7px;
+      background: var(--inset);
+    }
+
+    .bar-fill { height: 100%; }
+
+    /* Tightly Tessellated JIT KPI Strip (2px seam + 2-Row Subgrid Alignment) */
+    .jit-kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+      gap: var(--gap-seam);
+      background: var(--card);
+      margin-bottom: 12px;
+    }
+
+    @media (max-width: 480px) {
+      .shell { padding: 12px 12px 44px; gap: 18px; }
+      .kpi-grid { grid-template-columns: 1fr; }
+      .jit-kpis { grid-template-columns: 1fr; }
+      input.field.search-w { min-width: 0; width: 100%; }
+    }
+
+    .jit-kpi {
+      background: var(--inset);
+      padding: 9px 11px;
+      min-width: 0;
+      display: grid;
+      grid-row: span 2;
+      grid-template-rows: subgrid;
+      row-gap: 4px;
+      align-items: start;
+    }
+
+    .jit-kpi .kpi-label { grid-row: 1; align-self: start; }
+    .jit-kpi .kpi-val   { grid-row: 2; align-self: end; font-size: 20px; }
+
+    /* ========================================================================
+       6. INTERACTIVE JVM CALL TREE
+       ======================================================================== */
+    .tree-header {
+      display: grid;
+      grid-template-columns: 1fr 140px 76px 76px 84px 86px;
+      gap: 8px;
+      padding: 8px var(--pad-x);
+      background: var(--inset);
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .tree-header .r { text-align: right; }
+
+    .tree-host {
+      max-height: 440px;
+      overflow-y: auto;
+      background: var(--card);
+    }
+
+    .tree-row {
+      display: grid;
+      grid-template-columns: 1fr 140px 76px 76px 84px 86px;
+      gap: 8px;
+      align-items: center;
+      padding: 5.5px var(--pad-x);
+      border-bottom: 1px solid var(--hairline);
+      font-size: 12px;
+      cursor: pointer;
+      color: var(--ink);
+    }
+
+    .tree-row:last-child { border-bottom: none; }
+    .tree-row:hover { background: var(--inset); }
+
+    .tree-row.match {
+      background: var(--match-bg);
+      box-shadow: inset 3px 0 0 var(--indigo);
+    }
+
+    .tree-frame-cell {
+      display: flex;
+      align-items: center;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .tree-indent-guides {
+      display: inline-flex;
+      align-items: stretch;
+      flex-shrink: 0;
+    }
+
+    .tree-guide {
+      width: 15px;
+      height: 20px;
+      border-left: 1px solid var(--hairline);
+      flex-shrink: 0;
+    }
+
+    .tree-twisty {
+      width: 16px;
+      flex-shrink: 0;
+      text-align: center;
+      color: var(--muted);
+      font-weight: 700;
+      user-select: none;
+    }
+
+    .subsys-dot {
+      width: 8px;
+      height: 8px;
+      flex-shrink: 0;
+      margin-right: 7px;
+    }
+
+    .tree-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    .tree-name mark {
+      background: var(--indigo);
+      color: #FFFFFF;
+      padding: 0 2px;
+    }
+
+    .dual-bar {
+      position: relative;
+      width: 100%;
+      height: 8px;
+      background: var(--inset);
+      overflow: hidden;
+    }
+
+    .dual-bar-total {
+      position: absolute;
+      top: 0; left: 0; bottom: 0;
+    }
+
+    .dual-bar-self {
+      position: absolute;
+      top: 0; left: 0; bottom: 0;
+    }
+
+    .tree-num {
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    @media (max-width: 820px) {
+      .tree-header, .tree-row {
+        grid-template-columns: 1fr 90px 64px 64px;
+      }
+      .tree-hide-sm { display: none; }
+    }
+
+    @media (max-width: 540px) {
+      .tree-header, .tree-row {
+        grid-template-columns: 1fr 60px 56px;
+      }
+      .tree-hide-xs { display: none; }
+    }
+
+    /* Floating Tooltip (Timeline-specific) */
+    #tip {
+      position: fixed;
+      pointer-events: none;
+      z-index: 9999;
+      background: #0A0A0A;
+      color: #FFFFFF;
+      border: 1px solid #363636;
+      box-shadow: 4px 4px 0px #000000;
+      padding: 8px 11px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      max-width: 420px;
+      display: none;
+      word-break: break-word;
+    }
+
+    .empty-msg {
+      padding: 20px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+
+    <!-- ======================================================================
+         BAND 1: COMMAND DECK + KPI RIBBON (COUPLED VIA 2px / 10px RHYTHM)
+         ====================================================================== -->
+    <div class="overview-band">
+      <div class="command-deck">
+        <header class="masthead">
+          <div class="masthead-main">
+            <div class="masthead-left">
+              <div class="stamp-44"><canvas id="stampHeader" class="fit"></canvas></div>
+              <div>
+                <h1 class="masthead-title">GFX100S EMULATOR PROFILER</h1>
+                <div class="masthead-meta" id="metaLine">Initializing…</div>
+              </div>
+            </div>
+            <button id="btnThemeToggle" class="theme-toggle ripple-el" title="Switch Light / Dark Theme">
+              <span id="themeIcon">☀</span>
+              <span id="themeLabel">LIGHT</span>
+            </button>
+          </div>
+
+          <!-- Dedicated Read-Only Telemetry Bar (Fixed-Width Status Slot, Zero Layout Shift) -->
+          <div class="telemetry-bar">
+            <div class="telemetry-list" id="headerTelemetry">
+              <span class="t-readout t-status t-status-live" id="liveStatusReadout"><span class="t-dot" id="liveStatusDot"></span><span id="liveStatusText">LIVE</span></span>
+              <span class="t-divider">/</span>
+              <span class="t-readout" id="realtimeStatusReadout"><span class="t-dot lime" id="realtimeStatusDot"></span><span id="realtimeStatusText">REALTIME_LOCKED</span></span>
+              <span class="t-divider">/</span>
+              <span class="t-readout muted" id="ispBackendReadout">ISP: NONE</span>
+              <span class="t-divider">/</span>
+              <span class="t-readout indigo" id="callTreeReadout" style="text-transform:none;">Jvm Call Tree: ON</span>
+            </div>
+            <div class="telemetry-list">
+              <span class="t-readout indigo" id="activeWindowText">WINDOW: ALL (0.0s)</span>
+              <span class="t-divider">/</span>
+              <span class="t-readout muted" id="pollStatus">SYNC #0</span>
+            </div>
+          </div>
+        </header>
+
+        <!-- Compact Control & Time-Window Strips (Pure Interactive Controls) -->
+        <section class="control-strip">
+          <div class="strip-row">
+            <div class="grp">
+              <label class="chk" id="lblAutoRefresh"><input type="checkbox" id="chkAutoRefresh" checked /> Auto-Refresh</label>
+              <select class="sel" id="selInterval" title="Refresh interval">
+                <option value="1000" selected>1s</option>
+                <option value="2000">2s</option>
+                <option value="5000">5s</option>
+              </select>
+              <button class="btn ripple-el" id="btnRefreshNow">Refresh Now</button>
+            </div>
+
+            <div class="grp">
+              <label class="chk" id="lblCallTree"><input type="checkbox" id="chkCallTree" checked /> JVM Call Tree</label>
+              <button class="btn ripple-el" id="btnProfStart">Start Profiler</button>
+              <button class="btn ripple-el" id="btnProfStop">Stop Profiler</button>
+              <button class="btn ripple-el" id="btnProfReset">Reset</button>
+            </div>
+          </div>
+
+          <div class="strip-row sub" id="timeWindowBar">
+            <div class="grp">
+              <span class="kpi-label" style="margin-right:2px;">Window:</span>
+              <div class="seg-group">
+                <button class="btn win-preset ripple-el" data-w="5">5s</button>
+                <button class="btn win-preset ripple-el" data-w="10">10s</button>
+                <button class="btn win-preset ripple-el" data-w="30">30s</button>
+                <button class="btn win-preset ripple-el" data-w="60">1m</button>
+                <button class="btn win-preset ripple-el" data-w="300">5m</button>
+                <button class="btn win-preset active-solid ripple-el" data-w="all">All</button>
+              </div>
+              <span class="sep"></span>
+              <input type="number" class="field num-w" id="inpCustomSec" min="1" max="300" placeholder="Sec" />
+              <button class="btn ripple-el" id="btnApplySec">Apply s</button>
+              <button class="btn hidden ripple-el" id="btnClearWindow">Reset Window ×</button>
+            </div>
+
+            <div class="grp">
+              <button class="btn ripple-el" id="btnMarkT0">Mark T0 → Latest</button>
+              <button class="btn ripple-el" id="btnPickRange">Pick [From..To]</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 6 Core KPI Cards (CSS Subgrid Auto-Aligned Across Rows) -->
+      <section class="kpi-grid">
+        <article class="kpi-card">
+          <div class="kpi-label">Actual Speed</div>
+          <div class="kpi-val" id="kpiValSpeed">0.00x</div>
+          <div class="stamp-36"><canvas id="stampKpi0" class="fit"></canvas></div>
+          <div class="kpi-hint" id="kpiHintSpeed">0% • Target 1.00x</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Max Achievable</div>
+          <div class="kpi-val" id="kpiValMax">0.00x</div>
+          <div class="stamp-36"><canvas id="stampKpi1" class="fit"></canvas></div>
+          <div class="kpi-hint" id="kpiHintMax">Headroom 0.0%</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Effective MIPS</div>
+          <div class="kpi-val" id="kpiValMips">0.0</div>
+          <div class="stamp-36"><canvas id="stampKpi2" class="fit"></canvas></div>
+          <div class="kpi-hint" id="kpiHintMips">0.00M vticks/s</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Avg Slice Length</div>
+          <div class="kpi-val" id="kpiValSlice">0 insns</div>
+          <div class="stamp-36"><canvas id="stampKpi3" class="fit"></canvas></div>
+          <div class="kpi-hint" id="kpiHintSlice">0 slices • WFI 0.0%</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">MMIO Upcall Rate</div>
+          <div class="kpi-val" id="kpiValMmio">0 / s</div>
+          <div class="stamp-36"><canvas id="stampKpi4" class="fit"></canvas></div>
+          <div class="kpi-hint" id="kpiHintMmio">R 0 / W 0</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Pacer Resyncs</div>
+          <div class="kpi-val" id="kpiValResync">0</div>
+          <div class="stamp-36"><canvas id="stampKpi5" class="fit"></canvas></div>
+          <div class="kpi-hint" id="kpiHintResync">Frames +0</div>
+        </article>
+      </section>
+    </div>
+
+    <!-- ======================================================================
+         BAND 2: LIVE EMULATION SPEED TIMELINE
+         ====================================================================== -->
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title-row">
+          <h2 class="card-title">Live Emulation Speed Timeline</h2>
+          <span class="card-sub hidden" id="timelineHint"></span>
+        </div>
+        <div class="grp">
+          <div class="legend-inline">
+            <span class="legend-item"><span class="swatch-solid" style="background:var(--lime);"></span>Max Ceiling</span>
+            <span class="legend-item"><span class="swatch-solid" style="background:var(--indigo);"></span>Actual Speed</span>
+            <span class="legend-item"><span class="swatch-line"></span>1.0x Ref</span>
+          </div>
+          <div class="core-mini-box">
+            <div style="text-align:right;">
+              <div class="kpi-label">CPU CORES</div>
+              <div class="card-sub" id="coreMiniReadout">C0:0% C1:0% C2:0% C3:0%</div>
+            </div>
+            <div class="stamp-48"><canvas id="stampCores" class="fit"></canvas></div>
+          </div>
+        </div>
+      </div>
+      <div class="timeline-box" id="timelineWrap">
+        <canvas id="speedCanvas" class="fit"></canvas>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         BAND 3: PIPELINE STAGE BREAKDOWN (FULL-WIDTH SINGLE TABLE)
+         ====================================================================== -->
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">Pipeline Stage Breakdown</h2>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="swiss" id="stageTable">
+          <thead>
+            <tr>
+              <th>Stage</th>
+              <th style="width:200px;">Share</th>
+              <th class="num">%</th>
+              <th class="num">ms / s</th>
+              <th class="num">Hz</th>
+              <th class="num">Avg µs</th>
+              <th class="num">Max µs</th>
+              <th class="num">Calls</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         BAND 4: MMIO, SLICE & JIT CACHE DIAGNOSTICS (2-COLUMN GRID)
+         ====================================================================== -->
+    <section class="diag-grid">
+      <!-- Left Column: MMIO Hotspots + Slice-Exit Reasons -->
+      <div class="diag-col">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Top 4 KiB MMIO Page Hotspots</h2>
+            <input type="search" class="field search-w" id="mmioSearch" placeholder="Filter device / 0xADDR" />
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="swiss" id="mmioTable">
+              <thead>
+                <tr>
+                  <th class="sort" data-k="pageBaseHex">Page<span class="sort-arrow">⇅</span></th>
+                  <th class="sort" data-k="device">Device<span class="sort-arrow">⇅</span></th>
+                  <th class="sort num" data-k="totalHits">Hits<span class="sort-arrow">▼</span></th>
+                  <th class="sort num" data-k="reads">R<span class="sort-arrow">⇅</span></th>
+                  <th class="sort num" data-k="writes">W<span class="sort-arrow">⇅</span></th>
+                  <th class="sort num" data-k="totalMicros">Total ms<span class="sort-arrow">⇅</span></th>
+                  <th class="sort num" data-k="avgNanos">Avg ns<span class="sort-arrow">⇅</span></th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Slice-Exit Reasons</h2>
+            <span class="card-sub" id="sliceMeta">Budget 0 • Shortened 0</span>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="swiss" id="exitTable">
+              <thead>
+                <tr>
+                  <th>Exit Reason</th>
+                  <th style="width:120px;">Share</th>
+                  <th class="num">Count</th>
+                  <th class="num">%</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Slice-Capping Devices + JIT Cache & Fastmem -->
+      <div class="diag-col">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Top Slice-Capping Devices</h2>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="swiss" id="capTable">
+              <thead>
+                <tr>
+                  <th>Device</th>
+                  <th style="width:110px;">Share</th>
+                  <th class="num">Caps</th>
+                  <th class="num">%</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="jitCacheCard">
+          <div class="card-head">
+            <h2 class="card-title">JIT Cache &amp; Fastmem Invalidations</h2>
+            <div class="telemetry-list mono" style="font-size:11px;">
+              <span class="t-readout" id="jitHealthReadout"><span class="t-dot" id="jitHealthDot"></span><span id="jitHealthText">0 FULL CLEARS</span></span>
+              <span class="t-divider">/</span>
+              <span class="card-sub" id="jitMeta">Resync 0.00 ms</span>
+            </div>
+          </div>
+          <div class="card-body" style="flex:1;display:flex;flex-direction:column;justify-content:space-between;">
+            <div class="jit-kpis" id="jitKpis"></div>
+            <div style="overflow-x:auto;">
+              <table class="swiss" id="jitReasonTable">
+                <thead>
+                  <tr>
+                    <th>ClearCache Reason</th>
+                    <th style="width:110px;">Share</th>
+                    <th class="num">Clears</th>
+                    <th class="num">%</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         BAND 5: INTERACTIVE JVM CALL TREE
+         ====================================================================== -->
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title-row">
+          <h2 class="card-title">Interactive JVM Call Tree</h2>
+          <span class="t-readout indigo mono hidden" id="matchReadout" style="font-size:11.5px;"></span>
+        </div>
+        <div class="grp">
+          <input type="search" class="field search-w" id="stackSearch" placeholder="Search frame" />
+          <button class="btn active-lime ripple-el" id="btnExpandHot">Hot Path</button>
+          <button class="btn ripple-el" id="btnExpandAll">Expand All</button>
+          <button class="btn ripple-el" id="btnCollapseAll">Collapse</button>
+          <select class="sel" id="selTreeSort" title="Sort sibling frames">
+            <option value="total" selected>Sort: Total %</option>
+            <option value="self">Sort: Self %</option>
+            <option value="name">Sort: Name A–Z</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="tree-header">
+        <div>Frame / Call Stack</div>
+        <div class="tree-hide-xs">Total / Self</div>
+        <div class="r">Total %</div>
+        <div class="r">Self %</div>
+        <div class="r tree-hide-sm">Samples</div>
+        <div class="r tree-hide-sm">Est. Time</div>
+      </div>
+      <div class="tree-host" id="callTreeHost"></div>
+    </section>
+
+  </div>
+
+  <div id="tip"></div>
+
+  <script id="fuji-profiler-data" type="application/json">__FUJI_PROFILER_JSON__</script>
+  <script>
+  (function () {
+    'use strict';
+
+    /* ========================================================================
+       1. THEME MANAGEMENT & DISCRETE 5-STEP INTENSITY SCALE
+       ======================================================================== */
+    function applyTheme(theme) {
+      const next = theme === 'light' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem('gfx100s_theme', next); } catch (_) {}
+      const iconEl = document.getElementById('themeIcon');
+      const labelEl = document.getElementById('themeLabel');
+      if (iconEl && labelEl) {
+        if (next === 'dark') {
+          iconEl.textContent = '☀';
+          labelEl.textContent = 'LIGHT';
+        } else {
+          iconEl.textContent = '☾';
+          labelEl.textContent = 'DARK';
+        }
+      }
+    }
+
+    function getThemeVars() {
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      return {
+        isDark,
+        lime: '#CFFF04',
+        indigo: '#5D00FF',
+        indigoHi: '#8A5CFF',
+        indigoSoft: isDark ? '#B294FF' : '#AE8FFF',
+        indigoLo: '#3A00A3',
+        indigoText: isDark ? '#9E7BFF' : '#5D00FF',
+        fuchsia: '#FF2E9A',
+        fuchsiaHi: '#FF6EB8',
+        fuchsiaLo: '#C81974',
+        graphite: '#1C1C1C',
+        neutralBar: isDark ? '#54534E' : '#A6A39A',
+        stampBg: isDark ? '#050508' : '#0A0A0F',
+        stampGrid: '#2B2446',
+        card: isDark ? '#151515' : '#FFFFFF',
+        inset: isDark ? '#1E1E1E' : '#F2F0E8',
+        ink: isDark ? '#FFFFFF' : '#1C1C1C',
+        muted: isDark ? '#B8B6AE' : '#525049',
+        hairline: isDark ? '#232323' : '#E3E0D6',
+        chartBg: isDark ? '#0D0D0D' : '#FFFFFF',
+        chartGrid: isDark ? '#222222' : '#E3E0D6',
+        chartInk: isDark ? '#F4F3EE' : '#1C1C1C'
+      };
+    }
+
+    // 5-Step Discrete Intensity Palette (Low = Electric Indigo -> High = Neon Fuchsia)
+    const INTENSITY_STOPS = ['#5D00FF', '#860CE6', '#AE17CC', '#D623B3', '#FF2E9A'];
+
+    function intensityColor(ratio) {
+      const t = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+      const idx = Math.min(4, Math.floor(t * 5));
+      return INTENSITY_STOPS[idx];
+    }
+
+    // High-Luminance Contrast Colors for Dark Stamp Canvases (Indigo -> Fuchsia)
+    const STAMP_BRIGHT_STOPS = ['#8E54FF', '#B54BFF', '#DB42E0', '#F538BC', '#FF2E9A'];
+
+    function stampBrightColor(ratio) {
+      const t = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+      const idx = Math.min(4, Math.floor(t * 5));
+      return STAMP_BRIGHT_STOPS[idx];
+    }
+
+    let initialTheme = 'dark';
+    try {
+      const saved = localStorage.getItem('gfx100s_theme');
+      if (saved === 'light' || saved === 'dark') initialTheme = saved;
+    } catch (_) {}
+    applyTheme(initialTheme);
+
+    /* ========================================================================
+       2. FORMATTERS, TOOLTIP & CANVAS HELPERS
+       ======================================================================== */
+    const tipEl = document.getElementById('tip');
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function fmt(n, d = 1) {
+      const v = Number(n);
+      return Number.isFinite(v) ? v.toFixed(d) : (0).toFixed(d);
+    }
+
+    function fmtCompact(n) {
+      const v = Number(n) || 0;
+      if (Math.abs(v) >= 1000) return fmt(v / 1000, 1) + 'k';
+      return Math.round(v).toLocaleString();
+    }
+
+    function fmtClock(ms) {
+      if (!ms || !Number.isFinite(Number(ms))) return '--:--:--';
+      return new Date(Number(ms)).toTimeString().slice(0, 8);
+    }
+
+    function fmtUtcClock(isoOrMs) {
+      if (typeof isoOrMs === 'string' && isoOrMs.length >= 19 && isoOrMs.includes('T')) {
+        return isoOrMs.slice(11, 19);
+      }
+      const ms = Number(isoOrMs);
+      if (Number.isFinite(ms) && ms > 0) {
+        return new Date(ms).toISOString().slice(11, 19);
+      }
+      return new Date().toISOString().slice(11, 19);
+    }
+
+    function showTip(ev, html) {
+      tipEl.innerHTML = html;
+      tipEl.style.display = 'block';
+      const x = Math.min(ev.clientX + 14, window.innerWidth - 310);
+      const y = Math.min(ev.clientY + 14, window.innerHeight - 115);
+      tipEl.style.left = Math.max(8, x) + 'px';
+      tipEl.style.top = Math.max(8, y) + 'px';
+    }
+
+    function hideTip() {
+      tipEl.style.display = 'none';
+    }
+
+    function prepCanvas(canvas) {
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = Math.round(rect.width * dpr);
+      const ch = Math.round(rect.height * dpr);
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, w: rect.width, h: rect.height };
+    }
+
+    function isIdleFrame(name) {
+      const l = String(name || '').toLowerCase();
+      return l.includes('park') || l.includes('poll') || l.includes('await');
+    }
+
+    function isIdleStageOrReason(name) {
+      const u = String(name || '').toUpperCase();
+      return u === 'PACER_IDLE' || u === 'ALL_WAITING' || u === 'WFI_WAIT' || u === 'IDLE';
+    }
+
+    /* ========================================================================
+       3. BACKEND PAYLOAD INITIALIZATION & STATE
+       ======================================================================== */
+    let embeddedPayload = {};
+    try {
+      const rawEl = document.getElementById('fuji-profiler-data');
+      embeddedPayload = JSON.parse((rawEl && rawEl.textContent) || '{}') || {};
+    } catch (_) {
+      embeddedPayload = {};
+    }
+
+    const proto = window.location.protocol;
+    const isHttpLive = (proto === 'http:' || proto === 'https:');
+
+    function parseWindowFromReport(rep) {
+      const w = (rep && rep.window) || {};
+      const m = String(w.mode || 'ALL').toUpperCase();
+      if (m === 'LAST_SECONDS' && Number(w.windowSec) > 0) {
+        return { mode: 'LAST_SECONDS', windowSec: Number(w.windowSec), sinceMs: null, fromMs: null, toMs: null };
+      }
+      if (m === 'SINCE_EPOCH' && w.sinceMs != null) {
+        return { mode: 'SINCE_EPOCH', windowSec: 30, sinceMs: Number(w.sinceMs), fromMs: null, toMs: null };
+      }
+      if (m === 'RANGE' && w.fromMs != null && w.toMs != null) {
+        return { mode: 'RANGE', windowSec: 30, sinceMs: null, fromMs: Number(w.fromMs), toMs: Number(w.toMs) };
+      }
+      return { mode: 'ALL', windowSec: 30, sinceMs: null, fromMs: null, toMs: null };
+    }
+
+    function normalizeBucket(b) {
+      return {
+        tMs: Number(b.tMs || b.timestampMs || b.endEpochMs || 0),
+        actualSpeed: Number(b.actualSpeed || 0),
+        maxAchievableSpeed: Number(b.maxAchievableSpeed ?? b.actualSpeed ?? 0),
+        targetSpeed: Number(b.targetSpeed || 1.0),
+        uncapped: !!b.uncapped,
+        core0: b.core0 != null ? Number(b.core0) : null,
+        core1: b.core1 != null ? Number(b.core1) : null,
+        core2: b.core2 != null ? Number(b.core2) : null,
+        core3: b.core3 != null ? Number(b.core3) : null
+      };
+    }
+
+    const initialReport = embeddedPayload.report || embeddedPayload || {};
+    const initialWindow = parseWindowFromReport(initialReport);
+
+    const state = {
+      isHttpLive,
+      autoRefresh: isHttpLive && initialWindow.mode !== 'RANGE',
+      refreshMs: 1000,
+      profilerActive: !!initialReport.active,
+      sampleStacks: initialReport.sampleStacks !== false,
+      sampleIntervalMs: Math.max(5, Number(initialReport.sampleIntervalMs) || 20),
+      pollCount: 0,
+      pollInFlight: false,
+      lastPollErr: false,
+      lastResyncCount: null,
+      shutterPulse: 0,
+      generatedAtUtc: embeddedPayload.generatedAtUtc || '',
+      report: initialReport,
+      allBuckets: [],
+      displayBuckets: [],
+      window: initialWindow,
+      rangePickStep: 0,
+      rangePickFirstMs: null,
+      hoverIdx: -1,
+      mmioSort: { k: 'totalHits', dir: -1 },
+      stackSearch: '',
+      treeSort: 'total',
+      treeExpanded: new Set(['root']),
+      treeAutoExpandedOnce: false,
+      live: {
+        actualSpeed: 1.0,
+        headroomPct: 0.0,
+        mips: 0.0,
+        wfiPct: 0.0,
+        mmioRate: 0.0,
+        coreWeights: [0, 0, 0, 0]
+      }
+    };
+
+    function buildWindowQueryString(win) {
+      if (!win || win.mode === 'ALL') return 'window=all';
+      if (win.mode === 'LAST_SECONDS') {
+        const sec = Math.max(1, Math.min(300, Math.round(Number(win.windowSec) || 10)));
+        return 'windowSec=' + sec;
+      }
+      if (win.mode === 'SINCE_EPOCH' && win.sinceMs != null) {
+        return 'sinceMs=' + Math.round(Number(win.sinceMs));
+      }
+      if (win.mode === 'RANGE' && win.fromMs != null && win.toMs != null) {
+        return 'fromMs=' + Math.round(Number(win.fromMs)) + '&toMs=' + Math.round(Number(win.toMs));
+      }
+      return 'window=all';
+    }
+
+    function sliceBucketsByWindow(all, win) {
+      if (!all.length) return [];
+      if (!win || win.mode === 'ALL') return all;
+      if (win.mode === 'LAST_SECONDS') {
+        const sec = Math.max(1, Math.min(300, Math.round(Number(win.windowSec) || 10)));
+        const latestMs = all[all.length - 1].tMs;
+        const cutoff = latestMs - sec * 1000;
+        const sliced = all.filter(b => b.tMs >= cutoff);
+        return sliced.length >= 2 ? sliced : all.slice(-Math.min(all.length, Math.max(2, sec)));
+      }
+      if (win.mode === 'SINCE_EPOCH' && win.sinceMs != null) {
+        const sliced = all.filter(b => b.tMs >= win.sinceMs);
+        return sliced.length >= 2 ? sliced : all.slice(-Math.min(all.length, 2));
+      }
+      if (win.mode === 'RANGE' && win.fromMs != null && win.toMs != null) {
+        const sliced = all.filter(b => b.tMs >= win.fromMs && b.tMs <= win.toMs);
+        return sliced.length >= 2 ? sliced : all.slice(-Math.min(all.length, 2));
+      }
+      return all;
+    }
+
+    function getActiveTimelineBuckets() {
+      const R = state.report || {};
+      const W = R.window || {};
+      const S = R.speedStats || {};
+      const fullRaw = Array.isArray(W.timelineBuckets) ? W.timelineBuckets.map(normalizeBucket) : [];
+      const histRaw = Array.isArray(S.history) ? S.history.map(normalizeBucket) : [];
+      const baseAll = fullRaw.length >= 2 ? fullRaw : histRaw;
+      state.allBuckets = baseAll;
+
+      if (!state.isHttpLive) {
+        state.displayBuckets = sliceBucketsByWindow(baseAll, state.window);
+        return state.displayBuckets;
+      }
+
+      if (state.window.mode === 'ALL') {
+        state.displayBuckets = baseAll;
+      } else if (histRaw.length >= 2) {
+        state.displayBuckets = histRaw;
+      } else {
+        state.displayBuckets = sliceBucketsByWindow(baseAll, state.window);
+      }
+      return state.displayBuckets;
+    }
+
+    function computeTreeTotals(node) {
+      if (!node || typeof node !== 'object') return 0;
+      const kids = Array.isArray(node.children) ? node.children : [];
+      let sum = Number(node.selfSamples || 0);
+      for (const c of kids) sum += computeTreeTotals(c);
+      if (sum === 0 && Number(node.totalSamples || 0) > 0 && kids.length === 0) {
+        sum = Number(node.totalSamples || 0);
+      }
+      node.totalSamples = sum;
+      return sum;
+    }
+
+    /* ========================================================================
+       4. HIGH-CONTRAST STEPPED ABSTRACT BRUTALIST STAMPS (8 EXACT CANVASES)
+          BALANCED 3-COLOR HIERARCHY: BRIGHT INDIGO + NEON FUCHSIA + CYBER LIME
+          (ZERO WHITE CLUTTER, PIXEL-LOCKED SEAMLESS JOINTS)
+       ======================================================================== */
+    let animPhase = 0;
+    let lastRafMs = null;
+
+    function posMod(n, m) {
+      return ((n % m) + m) % m;
+    }
+
+    function renderKineticStamps(now) {
+      if (lastRafMs === null) lastRafMs = now;
+      const rawDt = Number.isFinite(now) ? (now - lastRafMs) / 1000 : 0;
+      const dt = Math.max(0, Math.min(0.05, rawDt));
+      lastRafMs = now;
+
+      const running = state.isHttpLive
+        ? (state.profilerActive && state.window.mode !== 'RANGE')
+        : (state.window.mode !== 'RANGE');
+
+      if (running) {
+        animPhase += dt;
+        if (state.shutterPulse > 0) state.shutterPulse = Math.max(0, state.shutterPulse - dt * 1.4);
+      }
+      const t = Math.max(0, animPhase);
+      const lv = state.live;
+      const tv = getThemeVars();
+      const baseBg  = tv.stampBg;
+      const indigo  = '#8E54FF';
+      const fuchsia = '#FF2E9A';
+      const lime    = tv.lime;
+      const speedMul = Math.max(0.45, Math.min(3.5, Number.isFinite(lv.actualSpeed) && lv.actualSpeed > 0 ? lv.actualSpeed : 1.0));
+
+      // 1. Header 44x44: 3-Color Orthogonal Labyrinth
+      const sh = prepCanvas(document.getElementById('stampHeader'));
+      if (sh) {
+        const { ctx, w, h } = sh;
+        const tick = Math.floor(t * (2.2 * speedMul));
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const cols = 4, rows = 4;
+        const cw = w / cols, ch = h / rows;
+        const limeCell = posMod(tick * 3, cols * rows);
+        ctx.lineCap = 'square';
+        ctx.lineJoin = 'miter';
+        ctx.lineWidth = 3;
+
+        function strokeCell(r, c) {
+          const x = c * cw, y = r * ch;
+          const cx = x + cw * 0.5, cy = y + ch * 0.5;
+          const mode = posMod(r * 3 + c * 5 + tick, 4);
+          if (mode === 0) {
+            ctx.moveTo(cx, y); ctx.lineTo(cx, cy); ctx.lineTo(x + cw, cy);
+          } else if (mode === 1) {
+            ctx.moveTo(x, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, y + ch);
+          } else if (mode === 2) {
+            ctx.moveTo(x, cy); ctx.lineTo(x + cw, cy);
+          } else {
+            ctx.moveTo(cx, y); ctx.lineTo(cx, y + ch);
+          }
+        }
+
+        ctx.strokeStyle = indigo;
+        ctx.beginPath();
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const idx = r * cols + c;
+            if (idx === limeCell || posMod(idx + tick, 4) === 0) continue;
+            strokeCell(r, c);
+          }
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = fuchsia;
+        ctx.beginPath();
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const idx = r * cols + c;
+            if (idx === limeCell || posMod(idx + tick, 4) !== 0) continue;
+            strokeCell(r, c);
+          }
+        }
+        ctx.stroke();
+
+        const lr = Math.floor(limeCell / cols), lc = limeCell % cols;
+        ctx.strokeStyle = lime;
+        ctx.beginPath();
+        strokeCell(lr, lc);
+        ctx.stroke();
+      }
+
+      // 2. KPI 0 (36x36): Actual Speed — 3-Color Dense 6x6 Dot Matrix
+      const k0 = prepCanvas(document.getElementById('stampKpi0'));
+      if (k0) {
+        const { ctx, w, h } = k0;
+        const tick = Math.floor(t * (3.2 * speedMul));
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const n = 6;
+        const cell = w / n;
+        const scanRow = posMod(tick, n);
+        const trailRow = posMod(tick - 1, n);
+
+        const scanY = Math.round(scanRow * cell + cell / 2) - 1;
+        ctx.fillStyle = lime;
+        ctx.fillRect(2, scanY, w - 4, 2);
+
+        for (let r = 0; r < n; r++) {
+          for (let c = 0; c < n; c++) {
+            const x = Math.round(c * cell + cell / 2);
+            const y = Math.round(r * cell + cell / 2);
+            const hVal = posMod(r * 7 + c * 13 + tick * 3, 7);
+            if (hVal <= 3) {
+              if (r === scanRow || hVal === 0) ctx.fillStyle = lime;
+              else if (r === trailRow || hVal === 1) ctx.fillStyle = fuchsia;
+              else ctx.fillStyle = indigo;
+              ctx.fillRect(x - 2, y - 2, 4, 4);
+            }
+          }
+        }
+      }
+
+      // 3. KPI 1 (36x36): Max Achievable — Corner Brackets + 3 Nested Diamonds
+      const k1 = prepCanvas(document.getElementById('stampKpi1'));
+      if (k1) {
+        const { ctx, w, h } = k1;
+        const step = posMod(Math.floor(t * 2.5), 3);
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const cx = Math.round(w / 2), cy = Math.round(h / 2);
+        ctx.lineCap = 'square';
+        ctx.lineJoin = 'miter';
+
+        const b = 3, arm = 7;
+        ctx.strokeStyle = indigo;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(b, b + arm); ctx.lineTo(b, b); ctx.lineTo(b + arm, b);
+        ctx.moveTo(w - b - arm, b); ctx.lineTo(w - b, b); ctx.lineTo(w - b, b + arm);
+        ctx.moveTo(b, h - b - arm); ctx.lineTo(b, h - b); ctx.lineTo(b + arm, h - b);
+        ctx.moveTo(w - b - arm, h - b); ctx.lineTo(w - b, h - b); ctx.lineTo(w - b, h - b - arm);
+        ctx.stroke();
+
+        const radii = [5, 10, 14];
+        radii.forEach((rad, i) => {
+          ctx.strokeStyle = i === step ? lime : fuchsia;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - rad);
+          ctx.lineTo(cx + rad, cy);
+          ctx.lineTo(cx, cy + rad);
+          ctx.lineTo(cx - rad, cy);
+          ctx.closePath();
+          ctx.stroke();
+        });
+
+        ctx.fillStyle = lime;
+        ctx.fillRect(cx - 2, cy - 2, 4, 4);
+      }
+
+      // 4. KPI 2 (36x36): Effective MIPS — 6x6 Stepped Wave Marching ↘ to ↖
+      const k2 = prepCanvas(document.getElementById('stampKpi2'));
+      if (k2) {
+        const { ctx, w, h } = k2;
+        const mipsVal = Number.isFinite(lv.mips) ? Math.max(0, lv.mips) : 0;
+        const tick = Math.floor(t * (2.6 + Math.min(6.0, mipsVal / 42)));
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const cells = 6;
+        const cell = Math.round(w / cells);
+        for (let r = 0; r < cells; r++) {
+          for (let c = 0; c < cells; c++) {
+            const wave = posMod(r + c + tick, 4);
+            const x = c * cell;
+            const y = r * cell;
+            if (wave === 0) {
+              ctx.fillStyle = lime;
+              ctx.fillRect(x, y, cell, cell);
+            } else if (wave === 1) {
+              ctx.fillStyle = fuchsia;
+              ctx.fillRect(x, y, cell, cell);
+            } else if (wave === 2) {
+              ctx.fillStyle = indigo;
+              ctx.fillRect(x, y, cell, cell);
+            }
+          }
+        }
+      }
+
+      // 5. KPI 3 (36x36): Avg Slice Length — 10-PRINT Diagonal Maze
+      const k3 = prepCanvas(document.getElementById('stampKpi3'));
+      if (k3) {
+        const { ctx, w, h } = k3;
+        const tick = Math.floor(t * 2.4);
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const cell = 9;
+        const cols = 4, rows = 4;
+        ctx.lineCap = 'square';
+        ctx.lineJoin = 'miter';
+        ctx.lineWidth = 2.5;
+
+        function drawDiag(r, c, hash) {
+          const x = c * cell, y = r * cell;
+          if (hash % 2 === 0) {
+            ctx.moveTo(x, y); ctx.lineTo(x + cell, y + cell);
+          } else {
+            ctx.moveTo(x + cell, y); ctx.lineTo(x, y + cell);
+          }
+        }
+
+        ctx.strokeStyle = indigo;
+        ctx.beginPath();
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const hash = posMod(r * 7 + c * 11 + tick, 7);
+            if (hash === 0 || hash === 1 || hash === 2) continue;
+            drawDiag(r, c, hash);
+          }
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = fuchsia;
+        ctx.beginPath();
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const hash = posMod(r * 7 + c * 11 + tick, 7);
+            if (hash !== 1 && hash !== 2) continue;
+            drawDiag(r, c, hash);
+          }
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = lime;
+        ctx.beginPath();
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const hash = posMod(r * 7 + c * 11 + tick, 7);
+            if (hash !== 0) continue;
+            drawDiag(r, c, hash);
+          }
+        }
+        ctx.stroke();
+      }
+
+      // 6. KPI 4 (36x36): MMIO Upcall Rate — 6x6 Crossbar Bus
+      const k4 = prepCanvas(document.getElementById('stampKpi4'));
+      if (k4) {
+        const { ctx, w, h } = k4;
+        const mmioRate = Number.isFinite(lv.mmioRate) ? Math.max(0, lv.mmioRate) : 0;
+        const hz = 3.0 + Math.min(4.5, mmioRate / 2800);
+        const tick = Math.floor(t * hz);
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const lanes = 6;
+        const cell = 6;
+        const start = 3.5, end = w - 2.5;
+        ctx.lineCap = 'square';
+
+        ctx.strokeStyle = '#4A25A8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let i = 0; i < lanes; i++) {
+          const p = start + i * cell;
+          ctx.moveTo(start, p); ctx.lineTo(end, p);
+          ctx.moveTo(p, start); ctx.lineTo(p, end);
+        }
+        ctx.stroke();
+
+        const activeRow = posMod(tick, lanes);
+        const activeCol = posMod(tick * 2 + 1, lanes);
+        const ry = start + activeRow * cell;
+        const cx = start + activeCol * cell;
+
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = indigo;
+        ctx.beginPath();
+        ctx.moveTo(cx, start); ctx.lineTo(cx, end);
+        ctx.stroke();
+
+        ctx.strokeStyle = fuchsia;
+        ctx.beginPath();
+        ctx.moveTo(start, ry); ctx.lineTo(end, ry);
+        ctx.stroke();
+
+        ctx.fillStyle = lime;
+        ctx.fillRect(Math.round(cx - 3.5), Math.round(ry - 3.5), 7, 7);
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(Math.round(cx - 1.5), Math.round(ry - 1.5), 3, 3);
+      }
+
+      // 7. KPI 5 (36x36): Pacer Resyncs — Steady Dark Base, Mutating Borders + Clashing Block
+      const k5 = prepCanvas(document.getElementById('stampKpi5'));
+      if (k5) {
+        const { ctx, w, h } = k5;
+        const pulse = state.shutterPulse;
+        const tick = Math.floor(t * (pulse > 0 ? 5.5 : 2.4));
+
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const pad = 3, cell = 10;
+        ctx.lineCap = 'square';
+        ctx.strokeStyle = '#5229B8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let i = 1; i < 3; i++) {
+          const p = pad + i * cell + 0.5;
+          ctx.moveTo(pad, p); ctx.lineTo(w - pad, p);
+          ctx.moveTo(p, pad); ctx.lineTo(p, h - pad);
+        }
+        ctx.stroke();
+
+        const clashPalette = [lime, fuchsia, indigo];
+        const activeCell = posMod(tick * 2 + Math.floor(tick / 3), 9);
+        const ar = Math.floor(activeCell / 3), ac = activeCell % 3;
+        const ax = pad + ac * cell + 1;
+        const ay = pad + ar * cell + 1;
+        ctx.fillStyle = clashPalette[posMod(tick, 3)];
+        ctx.fillRect(ax, ay, cell - 1, cell - 1);
+        ctx.fillStyle = clashPalette[posMod(tick + 1, 3)];
+        ctx.fillRect(ax + 2, ay + 2, cell - 5, cell - 5);
+
+        ctx.lineWidth = 2;
+        const m = 2;
+        const edges = [
+          [m, m, w - m, m],
+          [w - m, m, w - m, h - m],
+          [w - m, h - m, m, h - m],
+          [m, h - m, m, m]
+        ];
+        edges.forEach((seg, sIdx) => {
+          ctx.strokeStyle = clashPalette[posMod(tick * 3 + sIdx * 2, 3)];
+          ctx.beginPath();
+          ctx.moveTo(seg[0], seg[1]);
+          ctx.lineTo(seg[2], seg[3]);
+          ctx.stroke();
+        });
+      }
+
+      // 8. 4-Core Activity Stamp (48x48) — 4 Distinct Geometric Patterns
+      const sc = prepCanvas(document.getElementById('stampCores'));
+      if (sc) {
+        const { ctx, w, h } = sc;
+        ctx.fillStyle = baseBg;
+        ctx.fillRect(0, 0, w, h);
+
+        const cw = lv.coreWeights || [0, 0, 0, 0];
+        const maxW = Math.max(0.25, ...cw);
+        const gap = 2;
+        const qSize = 21;
+        ctx.lineCap = 'square';
+        ctx.lineJoin = 'miter';
+
+        const positions = [
+          { qx: gap,              qy: gap },
+          { qx: gap * 2 + qSize,  qy: gap },
+          { qx: gap,              qy: gap * 2 + qSize },
+          { qx: gap * 2 + qSize,  qy: gap * 2 + qSize }
+        ];
+
+        positions.forEach((pos, idx) => {
+          const share = Math.max(0, cw[idx] || 0);
+          const intensity = Math.max(0, Math.min(1, share / maxW));
+          const visualLoad = Math.max(0.18, intensity);
+          const primary   = intensity > 0.65 ? fuchsia : indigo;
+          const secondary = intensity > 0.65 ? indigo : fuchsia;
+          const hz = 1.8 + visualLoad * 4.0;
+          const tick = Math.floor(t * hz) + idx * 3;
+
+          const x0 = pos.qx;
+          const y0 = pos.qy;
+          const qs = qSize;
+          const innerH = qs - 4;
+
+          ctx.strokeStyle = '#4A25A8';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x0 + 0.5, y0 + 0.5, qs - 1, qs - 1);
+
+          if (idx === 0) {
+            // C0 (Top-Left): Diagonal rail stripes
+            const shift = posMod(tick, 4);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x0 + 1, y0 + 1, qs - 2, innerH - 1);
+            ctx.clip();
+            for (let s = -2; s < 6; s++) {
+              const sx = x0 + s * 5 + shift * 2;
+              const mod = posMod(s + tick, 4);
+              ctx.strokeStyle = mod === 0 ? lime : (mod === 1 ? secondary : primary);
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.moveTo(sx, y0 + innerH);
+              ctx.lineTo(sx + 9, y0 + 1);
+              ctx.stroke();
+            }
+            ctx.restore();
+          } else if (idx === 1) {
+            // C1 (Top-Right): Concentric nested squares
+            const ringStep = posMod(tick, 3);
+            const insets = [3, 6];
+            insets.forEach((ins, rIdx) => {
+              const rw = qs - ins * 2;
+              const rh = innerH - ins * 2 + 2;
+              const baseRingCol = rIdx === 0 ? indigo : fuchsia;
+              ctx.strokeStyle = rIdx === ringStep ? lime : baseRingCol;
+              ctx.lineWidth = 2;
+              ctx.strokeRect(x0 + ins, y0 + ins, rw, rh);
+            });
+            ctx.fillStyle = ringStep === 2 ? lime : primary;
+            ctx.fillRect(x0 + 9, y0 + 8, 3, 3);
+          } else if (idx === 2) {
+            // C2 (Bottom-Left): Orthogonal crosshair + jumping corner pip
+            const mx = x0 + 10.5;
+            const my = y0 + 9.5;
+            const armStep = posMod(tick, 4);
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = primary;
+            ctx.beginPath();
+            ctx.moveTo(x0 + 3, my); ctx.lineTo(x0 + qs - 3, my);
+            ctx.stroke();
+            ctx.strokeStyle = secondary;
+            ctx.beginPath();
+            ctx.moveTo(mx, y0 + 3); ctx.lineTo(mx, y0 + innerH - 2);
+            ctx.stroke();
+            const corners = [
+              [x0 + 3, y0 + 3],
+              [x0 + qs - 6, y0 + 3],
+              [x0 + qs - 6, y0 + innerH - 4],
+              [x0 + 3, y0 + innerH - 4]
+            ];
+            const cp = corners[armStep];
+            ctx.fillStyle = lime;
+            ctx.fillRect(cp[0], cp[1], 3, 3);
+          } else {
+            // C3 (Bottom-Right): Staggered brick-shift blocks
+            const rows = 4;
+            const rowH = 4;
+            const limeRow = posMod(tick, rows);
+            for (let r = 0; r < rows; r++) {
+              const dir = r % 2 === 0 ? 1 : -1;
+              const offset = posMod(tick * dir + r * 2, 4) * 3;
+              const by = y0 + 2 + r * rowH;
+              const bw = Math.max(5, Math.round((qs - 6) * (0.35 + visualLoad * 0.45)));
+              const bx = x0 + 2 + posMod(offset, Math.max(2, qs - 4 - bw));
+              ctx.fillStyle = r === limeRow ? lime : (r % 2 === 0 ? primary : secondary);
+              ctx.fillRect(bx, by, bw, 3);
+            }
+          }
+
+          // Bottom 2px utilization bar (Indigo -> Fuchsia only, NEVER lime)
+          const barW = qs - 4;
+          const fillW = Math.max(3, Math.round(barW * visualLoad));
+          ctx.fillStyle = '#1E1A33';
+          ctx.fillRect(x0 + 2, y0 + qs - 3, barW, 2);
+          ctx.fillStyle = stampBrightColor(intensity);
+          ctx.fillRect(x0 + 2, y0 + qs - 3, fillW, 2);
+        });
+      }
+
+      requestAnimationFrame(renderKineticStamps);
+    }
+
+    /* ========================================================================
+       5. NATIVE HIGH-DPI CANVAS TIMELINE (100% SOLID OPAQUE, ZERO MID GRIDLINES)
+       ======================================================================== */
+    function drawSpeedTimeline(buckets) {
+      const p = prepCanvas(document.getElementById('speedCanvas'));
+      if (!p) return;
+      const { ctx, w, h } = p;
+      const tv = getThemeVars();
+
+      ctx.fillStyle = tv.chartBg;
+      ctx.fillRect(0, 0, w, h);
+
+      const pad = { l: 46, r: 16, t: 16, b: 30 };
+      const plotW = w - pad.l - pad.r;
+      const plotH = h - pad.t - pad.b;
+      const axisY = Math.round(pad.t + plotH) + 0.5;
+
+      if (!buckets || buckets.length < 2) {
+        ctx.strokeStyle = tv.hairline;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, axisY);
+        ctx.lineTo(w - pad.r, axisY);
+        ctx.stroke();
+
+        ctx.font = '600 12px "Inter Tight", sans-serif';
+        ctx.fillStyle = tv.muted;
+        ctx.textAlign = 'center';
+        ctx.fillText('Awaiting speed timeline buckets…', w / 2, pad.t + plotH / 2);
+        ctx.textAlign = 'left';
+        return;
+      }
+
+      const maxVal = Math.max(...buckets.map(b => Math.max(b.maxAchievableSpeed || 0, b.actualSpeed || 0)));
+      const maxY = Math.max(2.0, Math.ceil(maxVal + 0.5));
+
+      const xOf = i => pad.l + (i / (buckets.length - 1)) * plotW;
+      const yOf = v => pad.t + plotH - (Math.max(0, v) / maxY) * plotH;
+
+      // Clean Y-axis scale labels on the left margin ONLY (zero interior horizontal gridlines)
+      ctx.font = '600 10.5px "Inter Tight", sans-serif';
+      ctx.fillStyle = tv.chartInk;
+      ctx.textAlign = 'left';
+      for (let g = 0; g <= 4; g++) {
+        const val = (maxY / 4) * g;
+        const y = Math.round(yOf(val)) + 0.5;
+        ctx.fillText(val.toFixed(1) + 'x', 6, y + 3.5);
+      }
+
+      // 1) Max Achievable Ceiling — 100% SOLID OPAQUE CYBER LIME (#CFFF04)
+      ctx.beginPath();
+      ctx.moveTo(xOf(0), yOf(0));
+      buckets.forEach((b, i) => ctx.lineTo(xOf(i), yOf(b.maxAchievableSpeed)));
+      ctx.lineTo(xOf(buckets.length - 1), yOf(0));
+      ctx.closePath();
+      ctx.fillStyle = tv.lime;
+      ctx.fill();
+
+      // 2) Actual Speed — 100% SOLID OPAQUE ELECTRIC INDIGO (#5D00FF)
+      ctx.beginPath();
+      ctx.moveTo(xOf(0), yOf(0));
+      buckets.forEach((b, i) => ctx.lineTo(xOf(i), yOf(b.actualSpeed)));
+      ctx.lineTo(xOf(buckets.length - 1), yOf(0));
+      ctx.closePath();
+      ctx.fillStyle = tv.indigo;
+      ctx.fill();
+
+      // 3) 1.0x Realtime Reference Line — Sharp 1.5px SOLID Neon Fuchsia (#FF2E9A)
+      const y1 = Math.round(yOf(1.0)) + 0.5;
+      ctx.strokeStyle = tv.fuchsia;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y1);
+      ctx.lineTo(w - pad.r, y1);
+      ctx.stroke();
+
+      // Frozen [From..To] Range indicator
+      if (state.window.mode === 'RANGE') {
+        ctx.strokeStyle = tv.fuchsia;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(pad.l + 1, pad.t + 1, plotW - 2, plotH - 2);
+      }
+
+      // 4) Precision Neo-Swiss Time Axis
+      ctx.strokeStyle = tv.hairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, axisY);
+      ctx.lineTo(w - pad.r, axisY);
+      ctx.stroke();
+
+      const lastIdx = buckets.length - 1;
+      const majorCount = Math.max(2, Math.min(7, Math.floor(plotW / 120) + 1));
+
+      const minorStep = Math.max(1, Math.floor(buckets.length / 28));
+      ctx.strokeStyle = tv.chartGrid;
+      for (let i = 0; i <= lastIdx; i += minorStep) {
+        const mx = Math.round(xOf(i)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(mx, axisY);
+        ctx.lineTo(mx, axisY + 3);
+        ctx.stroke();
+      }
+
+      const labelY = h - 9;
+      const rightEdgeX = w - pad.r;
+      const latestText = fmtClock(buckets[lastIdx].tMs);
+      ctx.font = '700 10.5px "Inter Tight", sans-serif';
+      const latestTagW = Math.ceil(ctx.measureText(latestText).width) + 10;
+
+      for (let k = 0; k < majorCount; k++) {
+        const idx = k === majorCount - 1 ? lastIdx : Math.round((k / (majorCount - 1)) * lastIdx);
+        const tx = Math.round(xOf(idx)) + 0.5;
+
+        if (k > 0 && k < majorCount - 1) {
+          if (tx - pad.l < 58 || rightEdgeX - tx < latestTagW + 34) continue;
+        }
+
+        ctx.strokeStyle = k === majorCount - 1 ? tv.indigo : tv.muted;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(tx, axisY);
+        ctx.lineTo(tx, axisY + 5);
+        ctx.stroke();
+
+        if (k === 0) {
+          ctx.font = '600 10.5px "Inter Tight", sans-serif';
+          ctx.fillStyle = tv.muted;
+          ctx.textAlign = 'left';
+          ctx.fillText(fmtClock(buckets[idx].tMs), pad.l, labelY);
+        } else if (k === majorCount - 1) {
+          const tagX = rightEdgeX - latestTagW;
+          const tagY = axisY + 6;
+          ctx.fillStyle = tv.inset;
+          ctx.fillRect(tagX, tagY, latestTagW, 15);
+          ctx.fillStyle = tv.indigo;
+          ctx.fillRect(tagX, tagY, 2, 15);
+          ctx.font = '700 10.5px "Inter Tight", sans-serif';
+          ctx.fillStyle = tv.chartInk;
+          ctx.textAlign = 'right';
+          ctx.fillText(latestText, rightEdgeX - 4, labelY);
+        } else {
+          ctx.font = '600 10.5px "Inter Tight", sans-serif';
+          ctx.fillStyle = tv.muted;
+          ctx.textAlign = 'center';
+          ctx.fillText(fmtClock(buckets[idx].tMs), tx, labelY);
+        }
+      }
+      ctx.textAlign = 'left';
+
+      // Hover Crosshair, Markers & Clamped Axis Time Pill
+      if (state.hoverIdx >= 0 && state.hoverIdx < buckets.length) {
+        const hx = Math.round(xOf(state.hoverIdx)) + 0.5;
+        const b = buckets[state.hoverIdx];
+        ctx.strokeStyle = tv.fuchsia;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(hx, pad.t);
+        ctx.lineTo(hx, h - pad.b);
+        ctx.stroke();
+
+        ctx.fillStyle = tv.lime;
+        ctx.strokeStyle = '#1C1C1C';
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(hx - 4.5, yOf(b.maxAchievableSpeed) - 4.5, 9, 9);
+        ctx.strokeRect(hx - 4.5, yOf(b.maxAchievableSpeed) - 4.5, 9, 9);
+
+        ctx.fillStyle = tv.indigo;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(hx - 4.5, yOf(b.actualSpeed) - 4.5, 9, 9);
+        ctx.strokeRect(hx - 4.5, yOf(b.actualSpeed) - 4.5, 9, 9);
+
+        const hoverLabel = fmtClock(b.tMs);
+        ctx.font = '700 10.5px "Inter Tight", sans-serif';
+        const pillW = Math.ceil(ctx.measureText(hoverLabel).width) + 10;
+        const pillX = Math.max(pad.l, Math.min(rightEdgeX - pillW, Math.round(hx - pillW / 2)));
+        ctx.fillStyle = tv.fuchsia;
+        ctx.fillRect(pillX, axisY + 6, pillW, 15);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textAlign = 'center';
+        ctx.fillText(hoverLabel, pillX + pillW / 2, labelY);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    /* ========================================================================
+       6. INTERACTIVE JVM CALL TREE (DISCRETE INTENSITY COLORED BY OCCUPANCY)
+       ======================================================================== */
+    let currentCallTree = { name: 'root', totalSamples: 0, selfSamples: 0, children: [] };
+
+    function highlightName(name, q) {
+      const safe = esc(name);
+      if (!q) return safe;
+      const idx = name.toLowerCase().indexOf(q);
+      if (idx < 0) return safe;
+      return esc(name.slice(0, idx)) + '<mark>' + esc(name.slice(idx, idx + q.length)) + '</mark>' + esc(name.slice(idx + q.length));
+    }
+
+    function countMatchedSamples(node, q) {
+      if (!q || !node) return 0;
+      if (String(node.name || '').toLowerCase().includes(q)) return Number(node.totalSamples || 0);
+      let sum = 0;
+      (node.children || []).forEach(c => { sum += countMatchedSamples(c, q); });
+      return sum;
+    }
+
+    function sortSiblings(kids) {
+      const arr = (kids || []).filter(c => Number(c.totalSamples || 0) > 0);
+      if (state.treeSort === 'self') return arr.sort((a, b) => (b.selfSamples || 0) - (a.selfSamples || 0) || (b.totalSamples || 0) - (a.totalSamples || 0));
+      if (state.treeSort === 'name') return arr.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+      return arr.sort((a, b) => (b.totalSamples || 0) - (a.totalSamples || 0));
+    }
+
+    function expandHotPath(maxDepth) {
+      computeTreeTotals(currentCallTree);
+      state.treeExpanded.clear();
+      let cur = currentCallTree;
+      let path = 'root';
+      let depth = 0;
+      const limit = maxDepth || 64;
+      while (cur && cur.children && cur.children.length && depth < limit) {
+        state.treeExpanded.add(path);
+        const heaviest = cur.children.slice().sort((a, b) => (b.totalSamples || 0) - (a.totalSamples || 0))[0];
+        if (!heaviest || (heaviest.totalSamples || 0) <= 0) break;
+        path = path + '>' + heaviest.name;
+        cur = heaviest;
+        depth++;
+      }
+      renderCallTree();
+    }
+
+    function expandAllTree() {
+      function walk(node, path) {
+        if (node && node.children && node.children.length) {
+          state.treeExpanded.add(path);
+          node.children.forEach(c => walk(c, path + '>' + c.name));
+        }
+      }
+      walk(currentCallTree, 'root');
+      renderCallTree();
+    }
+
+    function collapseAllTree() {
+      state.treeExpanded.clear();
+      state.treeExpanded.add('root');
+      renderCallTree();
+    }
+
+    function renderCallTree() {
+      const host = document.getElementById('callTreeHost');
+      const mr = document.getElementById('matchReadout');
+      const tv = getThemeVars();
+
+      computeTreeTotals(currentCallTree);
+      const rootTotal = Number(currentCallTree.totalSamples || 0);
+      if (rootTotal <= 0) {
+        const msg = state.sampleStacks === false
+          ? 'JVM Call Tree is OFF.'
+          : 'No samples.';
+        host.innerHTML = `<div class="empty-msg">${msg}</div>`;
+        mr.classList.add('hidden');
+        return;
+      }
+
+      if (!state.treeAutoExpandedOnce) {
+        state.treeAutoExpandedOnce = true;
+        let cur = currentCallTree;
+        let path = 'root';
+        for (let d = 0; d < 4 && cur && cur.children && cur.children.length; d++) {
+          state.treeExpanded.add(path);
+          const heaviest = cur.children.slice().sort((a, b) => (b.totalSamples || 0) - (a.totalSamples || 0))[0];
+          if (!heaviest || (heaviest.totalSamples || 0) <= 0) break;
+          path = path + '>' + heaviest.name;
+          cur = heaviest;
+        }
+      }
+
+      const q = state.stackSearch.trim().toLowerCase();
+      if (q) {
+        const matched = countMatchedSamples(currentCallTree, q);
+        mr.classList.remove('hidden');
+        mr.textContent = `MATCHED: ${fmt((matched / rootTotal) * 100, 1)}% (${matched.toLocaleString()})`;
+      } else {
+        mr.classList.add('hidden');
+      }
+
+      const intervalMs = state.sampleIntervalMs || 20;
+      const rows = [];
+      function walk(node, pathKey, depth) {
+        const kids = sortSiblings(node.children || []);
+        const hasKids = kids.length > 0;
+        const isOpen = state.treeExpanded.has(pathKey) || (q && countMatchedSamples(node, q) > 0 && depth < 14);
+        const totSamples = Number(node.totalSamples || 0);
+        const selfSamples = Number(node.selfSamples || 0);
+        const totPct = (totSamples / rootTotal) * 100;
+        const selfPct = (selfSamples / rootTotal) * 100;
+        const idle = isIdleFrame(node.name);
+        const totalIntensity = Math.pow(Math.min(1, totPct / 40), 0.75);
+        const selfIntensity  = Math.pow(Math.min(1, selfPct / 15), 0.75);
+        const barCol  = idle ? tv.neutralBar : intensityColor(totalIntensity);
+        const selfCol = idle ? tv.neutralBar : stampBrightColor(Math.min(1, selfIntensity + 0.25));
+        const isMatch = q && String(node.name || '').toLowerCase().includes(q);
+        const estMs = Math.round(totSamples * intervalMs);
+
+        let guides = '';
+        for (let g = 0; g < depth; g++) guides += '<span class="tree-guide"></span>';
+
+        rows.push(`
+          <div class="tree-row${isMatch ? ' match' : ''}" data-path="${esc(pathKey)}">
+            <div class="tree-frame-cell">
+              <span class="tree-indent-guides">${guides}</span>
+              <span class="tree-twisty">${hasKids ? (isOpen ? '▾' : '▸') : '·'}</span>
+              <span class="subsys-dot" style="background:${barCol};"></span>
+              <span class="tree-name" title="${esc(node.name)}">${highlightName(String(node.name || ''), q)}</span>
+            </div>
+            <div class="tree-hide-xs">
+              <div class="dual-bar">
+                <div class="dual-bar-total" style="width:${Math.min(100, totPct).toFixed(1)}%;background:${barCol};"></div>
+                <div class="dual-bar-self" style="width:${Math.min(100, selfPct).toFixed(1)}%;background:${selfCol};"></div>
+              </div>
+            </div>
+            <div class="tree-num" style="font-weight:700;">${fmt(totPct, 1)}%</div>
+            <div class="tree-num" style="color:var(--muted);">${fmt(selfPct, 1)}%</div>
+            <div class="tree-num tree-hide-sm">${totSamples.toLocaleString()}</div>
+            <div class="tree-num tree-hide-sm" style="color:var(--muted);">${estMs.toLocaleString()} ms</div>
+          </div>
+        `);
+
+        if (hasKids && isOpen) kids.forEach(k => walk(k, pathKey + '>' + k.name, depth + 1));
+      }
+
+      walk(currentCallTree, 'root', 0);
+      host.innerHTML = rows.join('');
+
+      host.querySelectorAll('.tree-row').forEach(r => {
+        r.addEventListener('click', () => {
+          const p = r.dataset.path;
+          if (state.treeExpanded.has(p)) state.treeExpanded.delete(p);
+          else state.treeExpanded.add(p);
+          renderCallTree();
+        });
+      });
+    }
+
+    /* ========================================================================
+       7. MASTER UI RENDER (REAL BACKEND TELEMETRY)
+       ======================================================================== */
+    let lastMmioPages = [];
+
+    function renderMmioTable() {
+      const q = (document.getElementById('mmioSearch').value || '').trim().toLowerCase();
+      const rows = lastMmioPages.filter(r =>
+        !q ||
+        String(r.pageBaseHex || '').toLowerCase().includes(q) ||
+        String(r.device || '').toLowerCase().includes(q)
+      );
+      rows.sort((a, b) => {
+        const av = a[state.mmioSort.k], bv = b[state.mmioSort.k];
+        if (typeof av === 'string' || typeof bv === 'string') {
+          return state.mmioSort.dir * String(av || '').localeCompare(String(bv || ''));
+        }
+        return state.mmioSort.dir * ((Number(av) || 0) - (Number(bv) || 0));
+      });
+      document.querySelectorAll('#mmioTable th.sort').forEach(th => {
+        const active = th.dataset.k === state.mmioSort.k;
+        th.classList.toggle('sorted', active);
+        const arrow = th.querySelector('.sort-arrow');
+        if (arrow) arrow.textContent = active ? (state.mmioSort.dir < 0 ? '▼' : '▲') : '⇅';
+      });
+      const tbody = document.querySelector('#mmioTable tbody');
+      tbody.innerHTML = rows.length ? rows.map(r => `
+        <tr>
+          <td class="mono" style="font-weight:700;color:var(--indigo-text);">${esc(r.pageBaseHex)}</td>
+          <td class="mono">${esc(r.device)}</td>
+          <td class="num">${Number(r.totalHits || 0).toLocaleString()}</td>
+          <td class="num">${Number(r.reads || 0).toLocaleString()}</td>
+          <td class="num">${Number(r.writes || 0).toLocaleString()}</td>
+          <td class="num">${fmt(Number(r.totalMicros || 0) / 1000, 2)}</td>
+          <td class="num">${fmt(Number(r.avgNanos || 0), 0)}</td>
+        </tr>
+      `).join('') : '<tr><td colspan="7" class="empty-msg">No matches.</td></tr>';
+    }
+
+    function computeCoreWeights(R, displayBuckets) {
+      if (!state.isHttpLive && state.window.mode !== 'ALL' && displayBuckets.length) {
+        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, hasCoreFields = false;
+        for (const b of displayBuckets) {
+          if (b.core0 != null || b.core1 != null || b.core2 != null || b.core3 != null) {
+            hasCoreFields = true;
+            b0 += Number(b.core0 || 0);
+            b1 += Number(b.core1 || 0);
+            b2 += Number(b.core2 || 0);
+            b3 += Number(b.core3 || 0);
+          }
+        }
+        if (hasCoreFields) {
+          const bTot = b0 + b1 + b2 + b3;
+          return bTot > 0 ? [b0 / bTot, b1 / bTot, b2 / bTot, b3 / bTot] : [0, 0, 0, 0];
+        }
+      }
+      const cs = (R && R.coreSamples) || {};
+      const c0 = Number(cs.core0 || 0);
+      const c1 = Number(cs.core1 || 0);
+      const c2 = Number(cs.core2 || 0);
+      const c3 = Number(cs.core3 || 0);
+      const tot = c0 + c1 + c2 + c3;
+      return tot > 0 ? [c0 / tot, c1 / tot, c2 / tot, c3 / tot] : [0, 0, 0, 0];
+    }
+
+    function syncToolbarUi(wallSec) {
+      const readout = document.getElementById('liveStatusReadout');
+      const dot = document.getElementById('liveStatusDot');
+      const txt = document.getElementById('liveStatusText');
+
+      if (!state.isHttpLive) {
+        if (state.window.mode === 'RANGE') {
+          readout.className = 't-readout t-status t-status-frozen';
+          dot.className = 't-dot';
+          txt.textContent = 'FROZEN RANGE';
+        } else {
+          readout.className = 't-readout t-status t-status-paused';
+          dot.className = 't-dot';
+          txt.textContent = 'SNAPSHOT';
+        }
+        document.getElementById('pollStatus').textContent = 'OFFLINE';
+      } else {
+        if (state.lastPollErr) {
+          readout.className = 't-readout t-status t-status-stopped';
+          dot.className = 't-dot';
+          txt.textContent = 'RECONNECTING';
+        } else if (state.window.mode === 'RANGE') {
+          readout.className = 't-readout t-status t-status-frozen';
+          dot.className = 't-dot';
+          txt.textContent = 'FROZEN RANGE';
+        } else if (!state.profilerActive) {
+          readout.className = 't-readout t-status t-status-stopped';
+          dot.className = 't-dot';
+          txt.textContent = 'STOPPED';
+        } else if (!state.autoRefresh) {
+          readout.className = 't-readout t-status t-status-paused';
+          dot.className = 't-dot';
+          txt.textContent = 'MANUAL REFRESH';
+        } else {
+          readout.className = 't-readout t-status t-status-live';
+          dot.className = 't-dot';
+          txt.textContent = 'LIVE';
+        }
+        document.getElementById('pollStatus').textContent = state.lastPollErr ? 'SYNC ERR' : `SYNC #${state.pollCount}`;
+      }
+
+      document.getElementById('callTreeReadout').textContent = state.sampleStacks ? 'Jvm Call Tree: ON' : 'Jvm Call Tree: OFF';
+      document.getElementById('chkCallTree').checked = !!state.sampleStacks;
+
+      if (!state.isHttpLive) {
+        ['chkAutoRefresh', 'selInterval', 'btnRefreshNow', 'chkCallTree', 'btnProfStart', 'btnProfStop', 'btnProfReset'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.disabled = true;
+        });
+        document.getElementById('lblAutoRefresh').classList.add('disabled');
+        document.getElementById('lblCallTree').classList.add('disabled');
+
+        const canSliceOffline = state.allBuckets.length >= 2;
+        document.querySelectorAll('.win-preset, #inpCustomSec, #btnApplySec, #btnMarkT0, #btnPickRange').forEach(el => {
+          el.disabled = !canSliceOffline;
+        });
+      } else {
+        document.getElementById('btnProfStart').disabled = state.profilerActive;
+        document.getElementById('btnProfStop').disabled = !state.profilerActive;
+      }
+
+      document.querySelectorAll('.win-preset').forEach(btn => {
+        const w = btn.dataset.w;
+        const active = (state.window.mode === 'ALL' && w === 'all') ||
+          (state.window.mode === 'LAST_SECONDS' && Number(w) === Number(state.window.windowSec));
+        btn.classList.toggle('active-solid', active);
+      });
+
+      const winTxt = document.getElementById('activeWindowText');
+      const clr = document.getElementById('btnClearWindow');
+      const secLabel = fmt(wallSec, 1) + 's';
+      if (state.window.mode === 'ALL') {
+        winTxt.textContent = `WINDOW: ALL (${secLabel})`;
+        clr.classList.add('hidden');
+      } else if (state.window.mode === 'LAST_SECONDS') {
+        const sec = Number(state.window.windowSec || 10);
+        const winLabel = sec >= 60 && sec % 60 === 0 ? `${sec / 60}m` : `${sec}s`;
+        winTxt.textContent = `WINDOW: LAST ${winLabel} (${secLabel})`;
+        clr.classList.remove('hidden');
+      } else if (state.window.mode === 'SINCE_EPOCH') {
+        winTxt.textContent = `WINDOW: T0 ${fmtClock(state.window.sinceMs)} → LIVE (${secLabel})`;
+        clr.classList.remove('hidden');
+      } else if (state.window.mode === 'RANGE') {
+        winTxt.textContent = `WINDOW: ${fmtClock(state.window.fromMs)} .. ${fmtClock(state.window.toMs)} (${secLabel})`;
+        clr.classList.remove('hidden');
+      }
+    }
+
+    function renderAll() {
+      const tv = getThemeVars();
+      const R = state.report || {};
+      const S = R.speedStats || {};
+      const SL = R.sliceMetrics || {};
+      const MM = R.mmioMetrics || {};
+      const SD = R.sliceDiagnostics || {};
+      const JC = R.jitCacheMetrics || {};
+      const W = R.window || {};
+
+      state.profilerActive = !!R.active;
+      state.sampleStacks = R.sampleStacks !== false;
+      state.sampleIntervalMs = Math.max(5, Number(R.sampleIntervalMs) || 20);
+
+      const displayBuckets = getActiveTimelineBuckets();
+      lastMmioPages = Array.isArray(R.topMmioPages) ? R.topMmioPages.slice() : [];
+      currentCallTree = R.callTree || { name: 'root', totalSamples: 0, selfSamples: 0, children: [] };
+
+      const isAllMode = !state.window || state.window.mode === 'ALL';
+      const hasCum = isAllMode && Number(R.wallSeconds || 0) > 0.001 && Number(R.virtualTicksDelta || 0) > 0;
+      const actualSpeed = hasCum ? Number(R.realTimeRatio || 0) : Number(S.actualSpeed ?? R.realTimeRatio ?? 0);
+      const maxSpeed = hasCum && R.cumulativeMaxAchievableSpeed != null
+        ? Number(R.cumulativeMaxAchievableSpeed)
+        : Number(S.maxAchievableSpeed ?? actualSpeed);
+      const headroomPct = hasCum && R.cumulativeHeadroomPercent != null
+        ? Number(R.cumulativeHeadroomPercent)
+        : Number(S.headroomPercent ?? Math.max(0, Math.min(99, (1 - actualSpeed / Math.max(0.1, maxSpeed)) * 100)));
+      const mips = hasCum
+        ? Number(R.effectiveVirtualMips ?? R.avgMips ?? 0)
+        : Number(S.effectiveMips ?? R.effectiveVirtualMips ?? R.avgMips ?? 0);
+      const vticksPerSec = hasCum && Number(R.wallSeconds || 0) > 0
+        ? Number(R.virtualTicksDelta || 0) / Number(R.wallSeconds)
+        : Number(S.virtualTicksPerSec || 0);
+
+      const avgSlice = Math.round(Number(SL.avgNativeSliceInstructions || 0));
+      const sliceCount = Number(SL.sliceCount || 0);
+      const wfiPct = Number(SL.wfiRatioPct || 0);
+      const mmioRate = Number(MM.callsPerSec || 0);
+      const mmioReads = Number(MM.reads || 0);
+      const mmioWrites = Number(MM.writes || 0);
+      const resyncCount = isAllMode
+        ? Number(S.resyncCount ?? S.windowResyncCount ?? 0)
+        : Number(S.windowResyncCount ?? S.resyncCount ?? 0);
+      const framesDelta = Number(R.publishedFramesDelta || 0);
+
+      if (state.lastResyncCount !== null && resyncCount > state.lastResyncCount) {
+        state.shutterPulse = 1.0;
+      }
+      state.lastResyncCount = resyncCount;
+
+      const coreWeights = computeCoreWeights(R, displayBuckets);
+      state.live.actualSpeed = actualSpeed;
+      state.live.headroomPct = headroomPct;
+      state.live.mips = mips;
+      state.live.wfiPct = wfiPct;
+      state.live.mmioRate = mmioRate;
+      state.live.coreWeights = coreWeights;
+
+      let wallSec = Number(R.wallSeconds || 0);
+      if (!state.isHttpLive && state.window.mode !== 'ALL' && displayBuckets.length >= 2) {
+        wallSec = Math.max(0, (displayBuckets[displayBuckets.length - 1].tMs - displayBuckets[0].tMs) / 1000);
+      }
+
+      // Header meta (strictly HH:MM:SS UTC • Xs • N samples • 20ms)
+      const utcTime = fmtUtcClock(state.generatedAtUtc || W.toMs || W.serverNowMs || Date.now());
+      document.getElementById('metaLine').textContent =
+        `${utcTime} UTC • ${fmt(wallSec, 1)}s • ${Number(R.totalSamples || 0).toLocaleString()} samples • ${state.sampleIntervalMs}ms`;
+
+      // Telemetry bar: Realtime Status & ISP Backend (ISP shown ONCE here only)
+      const rtStatus = String(S.realtimeStatus || 'REALTIME_LOCKED');
+      const rtDot = document.getElementById('realtimeStatusDot');
+      const rtText = document.getElementById('realtimeStatusText');
+      rtText.textContent = rtStatus;
+      rtDot.className = 't-dot ' + (rtStatus === 'REALTIME_LOCKED' ? 'lime' : (rtStatus === 'THROTTLED_BELOW_TARGET' ? 'fuchsia' : 'indigo'));
+
+      const ispBackend = String(R.ispBackend || (S.pipelineBreakdown && S.pipelineBreakdown.ispBackend) || 'NONE');
+      document.getElementById('ispBackendReadout').textContent = `ISP: ${ispBackend}`;
+
+      // 6 Core KPI Cards
+      const tgtLabel = S.uncapped ? 'UNCAPPED' : `${fmt(S.targetSpeed || 1, 2)}x`;
+      document.getElementById('kpiValSpeed').textContent = `${fmt(actualSpeed, 2)}x`;
+      document.getElementById('kpiHintSpeed').textContent = `${Math.round(actualSpeed * 100)}% • Target ${tgtLabel}`;
+      document.getElementById('kpiValMax').textContent = `${fmt(maxSpeed, 2)}x`;
+      document.getElementById('kpiHintMax').textContent = headroomPct >= 1 ? `Headroom ${fmt(headroomPct, 1)}%` : 'CPU / Host Bound';
+      document.getElementById('kpiValMips').textContent = fmt(mips, 1);
+      document.getElementById('kpiHintMips').textContent = `${fmt(vticksPerSec / 1e6, 2)}M vticks/s`;
+      document.getElementById('kpiValSlice').textContent = `${avgSlice.toLocaleString()} insns`;
+      document.getElementById('kpiHintSlice').textContent = `${sliceCount.toLocaleString()} slices • WFI ${fmt(wfiPct, 1)}%`;
+      document.getElementById('kpiValMmio').textContent = mmioRate >= 1000 ? `${fmt(mmioRate / 1000, 1)}k / s` : `${fmt(mmioRate, 0)} / s`;
+      document.getElementById('kpiHintMmio').textContent = `R ${fmtCompact(mmioReads)} / W ${fmtCompact(mmioWrites)}`;
+      document.getElementById('kpiValResync').textContent = resyncCount.toLocaleString();
+      document.getElementById('kpiHintResync').textContent = `Frames +${framesDelta.toLocaleString()}`;
+
+      // CPU CORES Readout + Speed Timeline
+      document.getElementById('coreMiniReadout').textContent =
+        `C0:${Math.round(coreWeights[0] * 100)}% C1:${Math.round(coreWeights[1] * 100)}% C2:${Math.round(coreWeights[2] * 100)}% C3:${Math.round(coreWeights[3] * 100)}%`;
+
+      drawSpeedTimeline(displayBuckets);
+
+      // Band 3: Pipeline Stage Breakdown (Discrete 5-step Indigo -> Fuchsia intensity ramp; PACER_IDLE neutral)
+      const pb = R.pipelineBreakdown || S.pipelineBreakdown || {};
+      const stages = Array.isArray(pb.stages) ? pb.stages : [];
+      const activeStagePcts = stages.filter(s => !isIdleStageOrReason(s.id)).map(s => Number(s.pct || 0));
+      const maxActiveStagePct = Math.max(10, ...activeStagePcts);
+      const stageBody = document.querySelector('#stageTable tbody');
+      stageBody.innerHTML = stages.length ? stages.map(s => {
+        const pct = Math.max(0, Math.min(100, Number(s.pct || 0)));
+        const col = isIdleStageOrReason(s.id)
+          ? tv.neutralBar
+          : intensityColor(Math.pow(Math.min(1, pct / maxActiveStagePct), 0.85));
+        return `
+          <tr>
+            <td class="mono" style="font-weight:700;white-space:nowrap;">
+              <span style="display:inline-block;width:8px;height:8px;background:${col};margin-right:7px;vertical-align:middle;"></span>${esc(s.id)}
+            </td>
+            <td><div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${col};"></div></div></td>
+            <td class="num" style="font-weight:700;">${fmt(pct, 1)}%</td>
+            <td class="num">${fmt(s.msPerSec || 0, 1)}</td>
+            <td class="num">${fmt(s.callsPerSec || 0, 1)}</td>
+            <td class="num">${fmt(s.avgMicros || 0, 1)}</td>
+            <td class="num">${fmt(s.maxMicros || 0, 1)}</td>
+            <td class="num">${Number(s.calls || 0).toLocaleString()}</td>
+          </tr>
+        `;
+      }).join('') : '<tr><td colspan="8" class="empty-msg">No stage data recorded yet.</td></tr>';
+
+      // Band 4 Left: MMIO Hotspots + Slice-Exit Reasons
+      renderMmioTable();
+
+      document.getElementById('sliceMeta').textContent =
+        `Budget ${Math.round(Number(SD.avgBudget || 0)).toLocaleString()} • Shortened ${Number(SD.deadlineShortenedCount || 0).toLocaleString()}`;
+
+      const exits = Array.isArray(SD.exitReasons) ? SD.exitReasons : [];
+      const activeExitPcts = exits.filter(e => !isIdleStageOrReason(e.reason)).map(e => Number(e.pct || 0));
+      const maxExitPct = Math.max(50, ...activeExitPcts);
+      document.querySelector('#exitTable tbody').innerHTML = exits.length ? exits.map(e => {
+        const pct = Math.max(0, Math.min(100, Number(e.pct || 0)));
+        const col = isIdleStageOrReason(e.reason) ? tv.neutralBar : intensityColor(Math.min(1, pct / maxExitPct));
+        return `
+          <tr>
+            <td class="mono" style="font-weight:700;">${esc(e.reason)}</td>
+            <td><div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${col};"></div></div></td>
+            <td class="num">${Number(e.count || 0).toLocaleString()}</td>
+            <td class="num" style="font-weight:700;">${fmt(pct, 1)}%</td>
+          </tr>
+        `;
+      }).join('') : '<tr><td colspan="4" class="empty-msg">No slice-exit data recorded.</td></tr>';
+
+      // Band 4 Right: Top Slice-Capping Devices + JIT Cache & Fastmem Invalidations
+      const caps = Array.isArray(SD.topCapDevices) ? SD.topCapDevices : [];
+      const maxCapPct = Math.max(10, ...caps.map(c => Number(c.pct || 0)));
+      document.querySelector('#capTable tbody').innerHTML = caps.length ? caps.map(c => {
+        const pct = Math.max(0, Math.min(100, Number(c.pct || 0)));
+        const col = intensityColor(Math.min(1, pct / maxCapPct));
+        return `
+          <tr>
+            <td class="mono" style="font-size:11.5px;">${esc(c.device)}</td>
+            <td><div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${col};"></div></div></td>
+            <td class="num">${Number(c.count || 0).toLocaleString()}</td>
+            <td class="num" style="font-weight:700;">${fmt(pct, 1)}%</td>
+          </tr>
+        `;
+      }).join('') : '<tr><td colspan="4" class="empty-msg">No slice-capping device hotspots.</td></tr>';
+
+      const jitSupported = !!JC.supported;
+      const clearTotal = Number(JC.clearTotal || 0);
+      const invalidateRangeTotal = Number(JC.invalidateRangeTotal || 0);
+      const fastmemInvalidateAllTotal = Number(JC.fastmemInvalidateAllTotal || 0);
+      const fastmemMprotectCalls = Number(JC.fastmemMprotectCalls || 0);
+      const fastmemInvalidateMs = Number(JC.fastmemInvalidateMs || 0);
+      const ptWriteCodeDirtyTotal = Number(JC.ptWriteCodeDirtyTotal || 0);
+
+      const jitDot = document.getElementById('jitHealthDot');
+      const jitTxt = document.getElementById('jitHealthText');
+      const clearIntensity = Math.min(1, clearTotal / 80);
+      const msIntensity = Math.min(1, fastmemInvalidateMs / 40);
+
+      if (!jitSupported && clearTotal === 0 && invalidateRangeTotal === 0 && fastmemMprotectCalls === 0) {
+        jitDot.className = 't-dot';
+        jitDot.style.background = '';
+        jitTxt.textContent = 'COUNTER UNAVAILABLE';
+      } else if (clearTotal > 0) {
+        jitDot.className = 't-dot';
+        jitDot.style.background = intensityColor(Math.max(clearIntensity, msIntensity));
+        jitTxt.textContent = (clearIntensity >= 0.65 || msIntensity >= 0.75)
+          ? `ELEVATED CLEARS: ${clearTotal.toLocaleString()}`
+          : `INVALIDATIONS: ${clearTotal.toLocaleString()}`;
+      } else {
+        jitDot.className = 't-dot lime';
+        jitDot.style.background = '';
+        jitTxt.textContent = '0 FULL CLEARS';
+      }
+      document.getElementById('jitMeta').textContent = `Resync ${fmt(fastmemInvalidateMs, 2)} ms`;
+
+      const jitKpiItems = [
+        { l: 'Full ClearCache', v: clearTotal.toLocaleString(), accent: clearTotal > 0 ? intensityColor(clearIntensity) : '' },
+        { l: 'Range Invalidations', v: invalidateRangeTotal.toLocaleString(), accent: '' },
+        { l: 'Fastmem Inval All', v: fastmemInvalidateAllTotal.toLocaleString(), accent: fastmemInvalidateMs > 0 ? intensityColor(msIntensity) : '' },
+        { l: 'Fastmem mprotect', v: fastmemMprotectCalls.toLocaleString(), accent: '' },
+        { l: 'PT Writes → Dirty', v: ptWriteCodeDirtyTotal.toLocaleString(), accent: '' }
+      ];
+      document.getElementById('jitKpis').innerHTML = jitKpiItems.map(k => `
+        <div class="jit-kpi">
+          <div class="kpi-label">${k.l}</div>
+          <div class="kpi-val" ${k.accent ? `style="color:${k.accent};"` : ''}>${k.v}</div>
+        </div>
+      `).join('');
+
+      const cbr = JC.clearByReason || {};
+      const totalClears = Math.max(1, clearTotal);
+      const jitReasons = [
+        { label: 'ICIALLU / SMC',        count: Number(cbr.iciallu || 0) },
+        { label: 'PT Dirty',             count: Number(cbr.ptDirty || 0) },
+        { label: 'SCTLR.M / TTBR / TLB', count: Number(cbr.sctlrTlb || 0) },
+        { label: 'Cross-Core Broadcast', count: Number(cbr.xcoreApply || 0) },
+        { label: 'Host API',             count: Number(cbr.hostApi || 0) }
+      ].sort((a, b) => b.count - a.count);
+
+      const maxReasonCount = Math.max(1, jitReasons[0].count);
+      document.querySelector('#jitReasonTable tbody').innerHTML = clearTotal > 0
+        ? jitReasons.map(r => {
+            const p = (r.count / totalClears) * 100;
+            const col = intensityColor(r.count / maxReasonCount);
+            return `
+              <tr>
+                <td class="mono" style="font-size:11.5px;">${esc(r.label)}</td>
+                <td><div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, p).toFixed(1)}%;background:${col};"></div></div></td>
+                <td class="num">${r.count.toLocaleString()}</td>
+                <td class="num" style="font-weight:700;">${fmt(p, 1)}%</td>
+              </tr>
+            `;
+          }).join('')
+        : '<tr><td colspan="4" class="empty-msg">0 ClearCache events.</td></tr>';
+
+      // Band 5: Interactive JVM Call Tree
+      renderCallTree();
+      syncToolbarUi(wallSec);
+    }
+
+    /* ========================================================================
+       8. LIVE HTTP TELEMETRY POLLING & CONTROL ACTIONS
+       ======================================================================== */
+    let pollTimer = null;
+
+    async function pollReportOnce() {
+      if (!state.isHttpLive || state.pollInFlight) return;
+      state.pollInFlight = true;
+      try {
+        const qs = buildWindowQueryString(state.window);
+        const resp = await fetch('/api/profiler/report?' + qs, {
+          cache: 'no-store',
+          headers: { 'Accept': 'application/json' }
+        });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const next = await resp.json();
+        state.pollCount++;
+        state.lastPollErr = false;
+        state.report = next || {};
+        state.generatedAtUtc = new Date().toISOString();
+        renderAll();
+      } catch (_) {
+        state.lastPollErr = true;
+        syncToolbarUi(Number((state.report && state.report.wallSeconds) || 0));
+      } finally {
+        state.pollInFlight = false;
+      }
+    }
+
+    async function sendControlPost(url, bodyObj) {
+      if (!state.isHttpLive) return;
+      try {
+        const opts = { method: 'POST', headers: { 'Accept': 'application/json' } };
+        if (bodyObj !== undefined) {
+          opts.headers['Content-Type'] = 'application/json';
+          opts.body = JSON.stringify(bodyObj);
+        }
+        const resp = await fetch(url, opts);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        state.lastPollErr = false;
+        if (state.window.mode === 'ALL' && data && typeof data === 'object' && ('speedStats' in data || 'sliceMetrics' in data)) {
+          state.report = data;
+          state.generatedAtUtc = new Date().toISOString();
+          state.pollCount++;
+          renderAll();
+        } else {
+          await pollReportOnce();
+        }
+      } catch (_) {
+        state.lastPollErr = true;
+        syncToolbarUi(Number((state.report && state.report.wallSeconds) || 0));
+      }
+    }
+
+    function reschedulePolling() {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (state.isHttpLive && state.autoRefresh && state.window.mode !== 'RANGE') {
+        pollTimer = setInterval(() => {
+          if (!document.hidden) pollReportOnce();
+        }, Math.max(500, state.refreshMs));
+      }
+      renderAll();
+    }
+
+    function applyWindowUpdate(nextWin) {
+      state.window = nextWin;
+      if (state.isHttpLive) {
+        reschedulePolling();
+        pollReportOnce();
+      } else {
+        renderAll();
+      }
+    }
+
+    /* ========================================================================
+       9. INTERACTIVE CONTROLS & EVENT LISTENERS
+       ======================================================================== */
+    // Theme Toggle
+    document.getElementById('btnThemeToggle').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme');
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+      renderAll();
+    });
+
+    // Geometric Click Ripple
+    document.addEventListener('click', e => {
+      const el = e.target.closest('.ripple-el');
+      if (!el || el.disabled) return;
+      const rect = el.getBoundingClientRect();
+      const wave = document.createElement('span');
+      const size = Math.max(rect.width, rect.height);
+      wave.className = 'ripple-wave';
+      wave.style.width = wave.style.height = size + 'px';
+      wave.style.left = (e.clientX - rect.left - size / 2) + 'px';
+      wave.style.top = (e.clientY - rect.top - size / 2) + 'px';
+      el.appendChild(wave);
+      setTimeout(() => wave.remove(), 440);
+    });
+
+    // Live Profiler & Auto-Refresh Controls
+    document.getElementById('chkAutoRefresh').checked = state.autoRefresh;
+    document.getElementById('chkAutoRefresh').addEventListener('change', e => {
+      state.autoRefresh = !!e.target.checked;
+      reschedulePolling();
+      if (state.isHttpLive && state.autoRefresh && state.window.mode !== 'RANGE') {
+        pollReportOnce();
+      }
+    });
+
+    document.getElementById('selInterval').addEventListener('change', e => {
+      state.refreshMs = Number(e.target.value) || 1000;
+      reschedulePolling();
+    });
+
+    document.getElementById('btnRefreshNow').addEventListener('click', () => {
+      pollReportOnce();
+    });
+
+    document.getElementById('chkCallTree').addEventListener('change', e => {
+      const checked = !!e.target.checked;
+      state.sampleStacks = checked;
+      if (state.isHttpLive && state.profilerActive) {
+        sendControlPost('/api/profiler/start', {
+          intervalMs: state.sampleIntervalMs,
+          sampleStacks: checked
+        });
+      } else {
+        renderAll();
+      }
+    });
+
+    document.getElementById('btnProfStart').addEventListener('click', () => {
+      const checked = !!document.getElementById('chkCallTree').checked;
+      state.sampleStacks = checked;
+      sendControlPost('/api/profiler/start', {
+        intervalMs: state.sampleIntervalMs,
+        sampleStacks: checked
+      }).then(() => reschedulePolling());
+    });
+
+    document.getElementById('btnProfStop').addEventListener('click', () => {
+      sendControlPost('/api/profiler/stop').then(() => reschedulePolling());
+    });
+
+    document.getElementById('btnProfReset').addEventListener('click', () => {
+      state.window = { mode: 'ALL', windowSec: 30, sinceMs: null, fromMs: null, toMs: null };
+      state.pollCount = 0;
+      state.treeAutoExpandedOnce = false;
+      state.treeExpanded = new Set(['root']);
+      sendControlPost('/api/profiler/reset', {}).then(() => reschedulePolling());
+    });
+
+    if (state.isHttpLive) {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && state.autoRefresh && state.window.mode !== 'RANGE') {
+          pollReportOnce();
+        }
+      });
+    }
+
+    // Time Window Controls
+    document.querySelectorAll('.win-preset').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const w = btn.dataset.w;
+        applyWindowUpdate(w === 'all'
+          ? { mode: 'ALL', windowSec: 30, sinceMs: null, fromMs: null, toMs: null }
+          : { mode: 'LAST_SECONDS', windowSec: Number(w), sinceMs: null, fromMs: null, toMs: null });
+      });
+    });
+
+    function applyCustomSeconds() {
+      const inp = document.getElementById('inpCustomSec');
+      const v = Math.max(1, Math.min(300, Math.round(Number(inp.value) || 10)));
+      inp.value = String(v);
+      applyWindowUpdate({ mode: 'LAST_SECONDS', windowSec: v, sinceMs: null, fromMs: null, toMs: null });
+    }
+
+    document.getElementById('btnApplySec').addEventListener('click', applyCustomSeconds);
+    document.getElementById('inpCustomSec').addEventListener('keydown', e => {
+      if (e.key === 'Enter') applyCustomSeconds();
+    });
+
+    document.getElementById('btnMarkT0').addEventListener('click', () => {
+      const W = (state.report && state.report.window) || {};
+      const latestMs = state.isHttpLive
+        ? Number(W.serverNowMs || (state.allBuckets.length ? state.allBuckets[state.allBuckets.length - 1].tMs : Date.now()))
+        : (state.allBuckets.length ? state.allBuckets[Math.max(0, state.allBuckets.length - 2)].tMs : Date.now());
+      applyWindowUpdate({ mode: 'SINCE_EPOCH', windowSec: 30, sinceMs: latestMs, fromMs: null, toMs: null });
+    });
+
+    document.getElementById('btnClearWindow').addEventListener('click', () => {
+      applyWindowUpdate({ mode: 'ALL', windowSec: 30, sinceMs: null, fromMs: null, toMs: null });
+    });
+
+    document.getElementById('btnPickRange').addEventListener('click', () => {
+      const btn = document.getElementById('btnPickRange');
+      const hint = document.getElementById('timelineHint');
+      if (state.rangePickStep === 0) {
+        state.rangePickStep = 1;
+        state.rangePickFirstMs = null;
+        btn.classList.add('active-indigo');
+        btn.textContent = 'Picking [1/2]…';
+        hint.textContent = 'Click start point';
+        hint.classList.remove('hidden');
+      } else {
+        state.rangePickStep = 0;
+        state.rangePickFirstMs = null;
+        btn.classList.remove('active-indigo');
+        btn.textContent = 'Pick [From..To]';
+        hint.textContent = '';
+        hint.classList.add('hidden');
+      }
+    });
+
+    // Speed Timeline Hover & Click
+    const timelineWrap = document.getElementById('timelineWrap');
+    function getIdxFromTimelineEvent(ev, buckets) {
+      const rect = timelineWrap.getBoundingClientRect();
+      const relX = ev.clientX - rect.left - 46;
+      const plotW = Math.max(1, rect.width - 62);
+      return Math.max(0, Math.min(buckets.length - 1, Math.round((relX / plotW) * (buckets.length - 1))));
+    }
+
+    timelineWrap.addEventListener('mousemove', ev => {
+      const buckets = state.displayBuckets;
+      if (!buckets || buckets.length < 2) return;
+      const idx = getIdxFromTimelineEvent(ev, buckets);
+      state.hoverIdx = idx;
+      drawSpeedTimeline(buckets);
+
+      const b = buckets[idx];
+      const hr = Math.max(0, (1 - b.actualSpeed / Math.max(0.1, b.maxAchievableSpeed)) * 100);
+      showTip(ev, `
+        <div style="font-weight:700;color:#FFFFFF;margin-bottom:3px;">${fmtClock(b.tMs)}</div>
+        <div>Max Ceiling:  <b style="color:var(--lime);">${fmt(b.maxAchievableSpeed, 3)}x</b></div>
+        <div>Actual Speed: <b style="color:#9E7BFF;">${fmt(b.actualSpeed, 3)}x</b></div>
+        <div>Headroom:     <b>${fmt(hr, 1)}%</b></div>
+      `);
+    });
+
+    timelineWrap.addEventListener('mouseleave', () => {
+      state.hoverIdx = -1;
+      hideTip();
+      drawSpeedTimeline(state.displayBuckets);
+    });
+
+    timelineWrap.addEventListener('click', ev => {
+      const buckets = state.displayBuckets;
+      if (!buckets || buckets.length < 2) return;
+      const pt = buckets[getIdxFromTimelineEvent(ev, buckets)];
+      if (!pt) return;
+
+      if (state.rangePickStep === 1) {
+        state.rangePickFirstMs = pt.tMs;
+        state.rangePickStep = 2;
+        document.getElementById('btnPickRange').textContent = 'Picking [2/2]…';
+        document.getElementById('timelineHint').textContent = `Start ${fmtClock(pt.tMs)} — click end`;
+        return;
+      }
+      if (state.rangePickStep === 2) {
+        const lo = Math.min(state.rangePickFirstMs, pt.tMs);
+        const hi = Math.max(state.rangePickFirstMs + 1000, pt.tMs);
+        state.rangePickStep = 0;
+        state.rangePickFirstMs = null;
+        document.getElementById('btnPickRange').classList.remove('active-indigo');
+        document.getElementById('btnPickRange').textContent = 'Pick [From..To]';
+        const hint = document.getElementById('timelineHint');
+        hint.textContent = '';
+        hint.classList.add('hidden');
+        applyWindowUpdate({ mode: 'RANGE', windowSec: 30, sinceMs: null, fromMs: lo, toMs: hi });
+        return;
+      }
+      if (ev.shiftKey) {
+        applyWindowUpdate({ mode: 'SINCE_EPOCH', windowSec: 30, sinceMs: pt.tMs, fromMs: null, toMs: null });
+      }
+    });
+
+    // MMIO Search & Sort
+    document.getElementById('mmioSearch').addEventListener('input', renderMmioTable);
+    document.querySelectorAll('#mmioTable th.sort').forEach(th => {
+      th.addEventListener('click', () => {
+        const k = th.dataset.k;
+        if (state.mmioSort.k === k) state.mmioSort.dir *= -1;
+        else state.mmioSort = { k, dir: -1 };
+        renderMmioTable();
+      });
+    });
+
+    // Interactive JVM Call Tree Controls
+    document.getElementById('stackSearch').addEventListener('input', e => {
+      state.stackSearch = e.target.value || '';
+      renderCallTree();
+    });
+    document.getElementById('btnExpandHot').addEventListener('click', () => expandHotPath());
+    document.getElementById('btnExpandAll').addEventListener('click', expandAllTree);
+    document.getElementById('btnCollapseAll').addEventListener('click', collapseAllTree);
+    document.getElementById('selTreeSort').addEventListener('change', e => {
+      state.treeSort = e.target.value || 'total';
+      renderCallTree();
+    });
+
+    window.addEventListener('resize', renderAll);
+
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => renderAll());
+    }
+
+    // Boot
+    reschedulePolling();
+    requestAnimationFrame(renderKineticStamps);
+  })();
+  </script>
+</body>
+</html>

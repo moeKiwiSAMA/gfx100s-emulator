@@ -165,4 +165,53 @@ class RetchResamplerTest {
         words[0x10 / 4] = 0x2000L
         assertEquals(false, RetchResampler.execute(words, memory))
     }
+
+    @Test
+    fun parallelStripsNeverTouchConfinedDirectRamOffOwnerThread() {
+        val srcW = 512
+        val srcH = 256
+        val dstW = 256
+        val dstH = 192 // 49,152 pixels >= PARALLEL_PIXEL_THRESHOLD
+        val srcStride = srcW * 2
+        val dstStride = dstW * 2
+        val srcAddr = 0x1000L
+        val dstAddr = 0x10_0000L
+        java.lang.foreign.Arena.ofConfined().use { arena ->
+            val seg = arena.allocate(0x20_0000L)
+            for (y in 0 until srcH) {
+                for (x in 0 until srcW step 2) {
+                    val off = srcAddr + y.toLong() * srcStride + x * 2L
+                    seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off, ((x + y) and 255).toByte())
+                    seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 1, ((x + y + 1) and 255).toByte())
+                    seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 2, 100.toByte())
+                    seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 3, 160.toByte())
+                }
+            }
+            var notifyCount = 0
+            val memory = object : DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    require(address >= 0 && address + size <= seg.byteSize())
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("expected direct slice")
+                override fun write(address: Long, source: ByteBuffer) = error("expected direct slice")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): MemorySegment =
+                    seg.asSlice(address, size)
+                override fun notifyDirectWrite(address: Long, size: Long) { notifyCount++ }
+            }
+            val words = LongArray(0xac / 4)
+            words[0x08 / 4] = 0L
+            words[0x10 / 4] = srcAddr
+            words[0x20 / 4] = srcStride.toLong()
+            words[0x24 / 4] = (srcH.toLong() shl 16) or srcW.toLong()
+            words[0x30 / 4] = dstAddr
+            words[0x40 / 4] = dstStride.toLong()
+            words[0x44 / 4] = (dstH.toLong() shl 16) or dstW.toLong()
+            words[0x5c / 4] = 0x20000L
+            words[0x70 / 4] = 0x15555L
+            assertEquals(true, RetchResampler.execute(words, memory))
+            assertEquals(1, notifyCount)
+            assertEquals(100, seg.get(java.lang.foreign.ValueLayout.JAVA_BYTE, dstAddr + 2L).toInt() and 255)
+            assertEquals(160, seg.get(java.lang.foreign.ValueLayout.JAVA_BYTE, dstAddr + 3L).toInt() and 255)
+        }
+    }
 }

@@ -154,8 +154,10 @@ class SocJpegFactory : ComponentFactory {
 
     override val descriptor: ComponentDescriptor = DESCRIPTOR
 
-    override fun create(context: ComponentContext, config: Map<String, Any>): HardwareComponent =
-        SocJpegComponent(context, config)
+    override fun create(context: ComponentContext, config: Map<String, Any>): HardwareComponent {
+        SocJpegNativeCodec.registerHintDirectory(context.directory)
+        return SocJpegComponent(context, config)
+    }
 
     private class SocJpegComponent(
         context: ComponentContext,
@@ -526,7 +528,7 @@ class SocJpegFactory : ComponentFactory {
             // The native codec accepts contiguous UYVY. High physical RAM can be mapped as
             // individual pages without a contiguous host view. Read it directly into one
             // scoped native buffer, avoiding a full-frame heap allocation and second copy.
-            if (address + size <= 0x1_0000_0000L || !NativeCodecBridge.hasJpeg) return
+            if (address + size <= 0x1_0000_0000L || !SocJpegNativeCodec.hasJpeg) return
             Arena.ofConfined().use { arena ->
                 val staging = arena.allocate(size)
                 var done = 0L

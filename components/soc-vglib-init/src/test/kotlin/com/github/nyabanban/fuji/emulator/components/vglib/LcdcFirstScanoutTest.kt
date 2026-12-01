@@ -1042,9 +1042,10 @@ class LcdcFirstScanoutTest {
         lcdc1.beforeInstruction(ctx.tick)
         assertTrue(pulses.isEmpty(), "Expected no pulses before GIC enables IRQ 118/117, got $pulses")
 
-        // On a faster second boot (persisted NVRAM), guest enables IRQ 118 & 117 well before Boot #1's fixed ticks.
+        // When GIC enables IRQ 118 right after an unready poll on a fast persisted second boot,
+        // IRQ 118 must fire within STARTUP_POLL_TICKS rather than waiting another full 2M PERIOD.
         enabled += 118
-        ctx.tick = LcdcIrq118.PERIOD * 2
+        ctx.tick = LcdcIrq118.PERIOD + LcdcIrq118.STARTUP_POLL_TICKS
         lcdc1.beforeInstruction(ctx.tick)
         assertEquals(listOf(118), pulses)
 

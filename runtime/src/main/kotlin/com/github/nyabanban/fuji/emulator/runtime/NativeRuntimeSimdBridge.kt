@@ -20,7 +20,7 @@ import java.nio.file.Path
  * Gracefully falls back to Kotlin when the native library or symbol is unavailable or disabled via
  * `-Dfuji.isp.simd=false` / `FUJI_ISP_SIMD=0`.
  */
-internal object NativeRuntimeSimdBridge {
+object NativeRuntimeSimdBridge {
     private val libraryArena = Arena.global()
     private val loadLock = Any()
 
@@ -32,20 +32,25 @@ internal object NativeRuntimeSimdBridge {
     @Volatile private var faceIntegralsHandle: MethodHandle? = null
     @Volatile internal var forceDisabled: Boolean = false
 
-    val isPackMovieTilesAvailable: Boolean
+    internal val isPackMovieTilesAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && packMovieTilesHandle != null
 
-    val isUnpackMovieTilesAvailable: Boolean
+    internal val isUnpackMovieTilesAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && unpackMovieTilesHandle != null
 
-    val isScaleYyuv422Available: Boolean
+    internal val isScaleYyuv422Available: Boolean
         get() = !forceDisabled && ensureLoaded() && scaleYyuv422BilinearHandle != null
 
-    val isScaleFacePreviewAvailable: Boolean
+    internal val isScaleFacePreviewAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && scaleFacePreviewHandle != null
 
-    val isFaceIntegralsAvailable: Boolean
+    internal val isFaceIntegralsAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && faceIntegralsHandle != null
+
+    val isAvailable: Boolean
+        get() = !forceDisabled && ensureLoaded() &&
+            (packMovieTilesHandle != null || unpackMovieTilesHandle != null ||
+                scaleYyuv422BilinearHandle != null || scaleFacePreviewHandle != null || faceIntegralsHandle != null)
 
     fun ensureLoaded(hintDir: Path? = null): Boolean {
         if (packMovieTilesHandle != null || scaleFacePreviewHandle != null || faceIntegralsHandle != null) {
@@ -187,7 +192,7 @@ internal object NativeRuntimeSimdBridge {
         }
     }
 
-    private fun discoverLibraryPath(hintDir: Path? = null): Path? {
+    internal fun discoverLibraryPath(hintDir: Path? = null): Path? {
         val explicit = System.getProperty("fuji.isp.simd.library")?.takeIf { it.isNotBlank() }
             ?: System.getenv("FUJI_ISP_SIMD_LIBRARY")?.takeIf { it.isNotBlank() }
         if (explicit != null) {
@@ -225,7 +230,7 @@ internal object NativeRuntimeSimdBridge {
         return candidates.firstOrNull { it.isFile }?.toPath()
     }
 
-    fun packMovieTilesDirect(
+    internal fun packMovieTilesDirect(
         src: MemorySegment,
         dst: MemorySegment,
         srcStride: Int,
@@ -246,7 +251,7 @@ internal object NativeRuntimeSimdBridge {
         }
     }
 
-    fun unpackMovieTilesDirect(
+    internal fun unpackMovieTilesDirect(
         src: MemorySegment,
         dst: MemorySegment,
         srcStride: Int,
@@ -269,7 +274,7 @@ internal object NativeRuntimeSimdBridge {
         }
     }
 
-    fun scaleYyuv422Direct(
+    internal fun scaleYyuv422Direct(
         src: MemorySegment,
         srcLen: Long,
         dst: MemorySegment,
@@ -315,7 +320,7 @@ internal object NativeRuntimeSimdBridge {
         }
     }
 
-    fun scaleFacePreviewDirect(
+    internal fun scaleFacePreviewDirect(
         src: MemorySegment,
         srcStride: Int,
         dst: MemorySegment,
@@ -331,7 +336,7 @@ internal object NativeRuntimeSimdBridge {
         }
     }
 
-    fun faceIntegralsYyuv422(
+    internal fun faceIntegralsYyuv422(
         frame: MemorySegment,
         frameLen: Int,
         width: Int,

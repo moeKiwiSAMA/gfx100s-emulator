@@ -367,7 +367,7 @@ class DmaSnapshotTest {
         fixture.setupSpi(Spi2Dma.RX)
         assertFails { fixture.writeChannel(5, 0x28, 0x10201011) }
         fixture.context.claims[Spi2Dma.PORT] = ByteFifo()
-        for ((offset, invalid) in listOf(0x10 to 4L, 0x18 to 0x13fffeL, 0x1c to 0x20004L, 0x20 to 4L)) {
+        for ((offset, invalid) in listOf(0x10 to Spi2Dma.MAX_SIZE.toLong(), 0x18 to 0x13fffeL, 0x1c to 0x20004L, 0x20 to 4L)) {
             fixture.setupSpi(Spi2Dma.RX)
             fixture.writeChannel(5, offset, invalid)
             val before = fixture.component.saveSnapshot()
@@ -377,6 +377,61 @@ class DmaSnapshotTest {
         fixture.setupSpi(Spi2Dma.TX)
         fixture.routeMux(6, 4)
         assertFails { fixture.writeChannel(6, 0x28, 0x10201011) }
+    }
+
+    @Test
+    fun spi2StreamsVariableLengthBulkTransferWithoutOverflowingFifo() {
+        val fixture = Fixture(spi2Enabled = true)
+        val rxQueue = ArrayDeque<Byte>()
+        val txLog = java.io.ByteArrayOutputStream()
+        fixture.context.claims[Spi2Dma.PORT] = object : SpiDmaFifo {
+            override fun readableBytes(): Int = rxQueue.size
+            override fun writableBytes(): Int = 8 - rxQueue.size
+            override fun read(destination: ByteBuffer) {
+                while (destination.hasRemaining()) destination.put(rxQueue.removeFirst())
+            }
+            override fun write(source: ByteBuffer) {
+                while (source.hasRemaining()) {
+                    val b = source.get()
+                    txLog.write(b.toInt() and 0xff)
+                    rxQueue.addLast((b.toInt() xor 0xA5).toByte())
+                }
+            }
+        }
+        val len = 2051
+        for (i in 0 until len) fixture.ram.bytes[0x100 + i] = ((i * 7 + 3) and 0xff).toByte()
+
+        fixture.routeMux(5, Spi2Dma.RX.request.toInt())
+        fixture.writeChannel(5, 0x10, (len - 1).toLong())
+        fixture.writeChannel(5, 0x14, Spi2Dma.DATA)
+        fixture.writeChannel(5, 0x18, 0x101000L)
+        fixture.writeChannel(5, 0x1c, 4L)
+        fixture.writeChannel(5, 0x20, 0L)
+        fixture.writeChannel(5, 0x28, 0x10201011L)
+
+        fixture.routeMux(6, Spi2Dma.TX.request.toInt())
+        fixture.writeChannel(6, 0x10, (len - 1).toLong())
+        fixture.writeChannel(6, 0x14, 0x100100L)
+        fixture.writeChannel(6, 0x18, Spi2Dma.DATA)
+        fixture.writeChannel(6, 0x1c, 0L)
+        fixture.writeChannel(6, 0x20, 4L)
+        fixture.writeChannel(6, 0x28, 0x10201011L)
+
+        var tick = 0L
+        var steps = 0
+        while ((fixture.context.irqLines[212] != true || fixture.context.irqLines[213] != true) && steps < 2500) {
+            tick += 17L
+            fixture.advanceTo(tick)
+            assertTrue(rxQueue.size <= 8, "SPI2 RX FIFO overflowed: ${rxQueue.size}")
+            steps++
+        }
+        assertEquals(true, fixture.context.irqLines[213], "SPI2 TX DMA did not complete")
+        assertEquals(true, fixture.context.irqLines[212], "SPI2 RX DMA did not complete")
+        val expectedTx = fixture.ram.bytes.copyOfRange(0x100, 0x100 + len)
+        assertContentEquals(expectedTx, txLog.toByteArray())
+        val expectedRx = ByteArray(len) { i -> (expectedTx[i].toInt() xor 0xA5).toByte() }
+        assertContentEquals(expectedRx, fixture.ram.bytes.copyOfRange(0x1000, 0x1000 + len))
+        fixture.component.close()
     }
 
     @Suppress("UNCHECKED_CAST")

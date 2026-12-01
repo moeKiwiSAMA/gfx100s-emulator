@@ -38,7 +38,7 @@ class VglibInitFactory:ComponentFactory {
     }
     override val descriptor=DESCRIPTOR
     override fun create(context:ComponentContext,config:Map<String,Any>):HardwareComponent=Sequence(context,config)
-    private class Sequence(context:ComponentContext,config:Map<String,Any>):ScalarComponent("soc-vglib-init",context,config),StatefulComponent {
+    private class Sequence(context:ComponentContext,config:Map<String,Any>):ScalarComponent("soc-vglib-init",context,config),StatefulComponent,NativeMmioMirrorPort {
         private val active=config["profile"] in listOf(PROFILE,UNREADY_PROFILE,FUNCTIONAL_PROFILE)
         private val continuousScanout = (config.getOrDefault("continuousScanout", false) as? Boolean)
             ?: throw IllegalArgumentException("continuousScanout requires boolean")
@@ -230,9 +230,35 @@ class VglibInitFactory:ComponentFactory {
         }
         override fun start() { irq?.bind(); phase?.bind(); lcdc0Irqs?.bind(); scanout?.bind(); evfScanout?.bind(); fillIrq?.bind() }
         override fun close() {
+            detachMmioMirrors()
             scanout?.close()
             evfScanout?.close()
             super<ScalarComponent>.close()
+        }
+        override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = buildList {
+            for (bank in functional) {
+                addAll(bank.describeMmioMirrorWindows())
+            }
+            if (active && fill != null) {
+                addAll(fill.describeMmioMirrorWindows("$id.registers"))
+            }
+        }
+        override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+            val bank = functional.firstOrNull { it.port == portName }
+            if (bank != null) {
+                bank.attachMmioMirror(handle)
+                return
+            }
+            if (portName == "$id.registers" && fill != null) {
+                fill.attachMmioMirror(handle)
+                fill.setPrefixComplete(position == 36)
+            }
+        }
+        override fun detachMmioMirrors() {
+            for (bank in functional) {
+                bank.detachMmioMirrors()
+            }
+            fill?.detachMmioMirrors()
         }
         override fun interruptRoutes() = listOfNotNull(
             lcdc0Irqs?.let { InterruptRoute(Lcdc0ContinuousIrqs.SINK, Lcdc0ContinuousIrqs.LINE_0..Lcdc0ContinuousIrqs.LINE_1) },
@@ -254,6 +280,7 @@ class VglibInitFactory:ComponentFactory {
             val location=context.ports.find("cpu.execution-location",ExecutionLocationSource::class.java)?.current()
             logValues[position]=value;logTicks[position]=tick;logCores[position]=location?.core?:-1;logPcs[position]=location?.pcVirtual?:-1
             position++
+            if (position == 36) fill?.setPrefixComplete(true)
         }
         override fun additionalMmioPorts()=(if(active)listOf("$id.registers")else emptyList())+(if(mode==null)emptyList()else listOf(ModeWordInput.PORT))+(snapshot?.let{listOf(it.port)}?:emptyList())+functional.map{it.port}
         override fun state():Map<String,Any?> = ((if(mode==null)super.state()-"controlWordInputFile" else super.state()).let{if(snapshot==null)it-"lcdcSnapshotInputFile" else it}).let {
@@ -538,6 +565,7 @@ class VglibInitFactory:ComponentFactory {
             if (syncHistory != null) irq.restoreSync(syncHistory)
             lcdc0Irqs?.resetSchedule(context.clock.ticks())
             position = parsedSequence.position
+            fill?.setPrefixComplete(position == 36)
             parsedSequence.logValues.copyInto(logValues)
             parsedSequence.logTicks.copyInto(logTicks)
             parsedSequence.logCores.copyInto(logCores)

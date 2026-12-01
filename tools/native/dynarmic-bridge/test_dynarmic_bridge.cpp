@@ -3191,6 +3191,124 @@ static void test_mmio_rw_mirror_passive_writes_and_timed_busy_reads(FujiDynEngin
     std::printf("  [PASS] 29. RW_MMIO passive writes (0 upcalls, dirty_mask, max/subword/trigger fallthrough) + timed-busy reads (auto-expire=0 upcalls, expire-upcall=1)\n");
 }
 
+struct MtLockFreeMmioCtx {
+    volatile uint32_t* mirror_slot0_ptr = nullptr;
+    uint32_t target_val = 0u;
+    std::atomic<bool> observed_concurrent_progress{false};
+    std::atomic<uint32_t> owner_writes{0u};
+};
+
+static uint64_t mt_lockfree_mmio_read(void* /*user*/, uint32_t /*addr*/, uint32_t /*size*/) {
+    return 0u;
+}
+
+static void mt_lockfree_mmio_write(void* user, uint32_t addr, uint32_t /*size*/, uint64_t /*val*/) {
+    auto* ctx = static_cast<MtLockFreeMmioCtx*>(user);
+    ctx->owner_writes.fetch_add(1u, std::memory_order_relaxed);
+    if (addr == 0x40008000u && ctx->mirror_slot0_ptr != nullptr) {
+        /* While Core 0 is inside mmio_write_cb holding gic_lock, Core 1 must still execute
+         * non-GIC passive RW mirror reads & writes completely lock-free! */
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(ctx->mirror_slot0_ptr))
+                    .load(std::memory_order_acquire) >= ctx->target_val) {
+                ctx->observed_concurrent_progress.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+}
+
+static void test_smp_mt_non_gic_mmio_mirror_lock_free(FujiDynEngine* eng, TestMmioState* orig_mmio) {
+    /* Verify that under SMP-MT, a worker core executing passive RW MMIO mirror reads & writes
+     * to a non-GIC address never contends on gic_lock even while Core 0 is inside a slow MMIO upcall. */
+    constexpr uint32_t CODE_C0 = 0x001D0000u;
+    constexpr uint32_t CODE_C1 = 0x001D0100u;
+    constexpr uint32_t OWNER_MMIO = 0x40008000u;
+    constexpr uint32_t MIRROR_BASE = 0x40009000u;
+    constexpr uint32_t TARGET_ITERS = 2000u;
+
+    alignas(16) struct {
+        FujiDynMmioMirrorHeader hdr;
+        FujiDynMmioMirrorSlot slots[2];
+    } block{};
+    block.hdr.valid_mask = 0x3u;
+    block.hdr.slot_count = 2u;
+    block.slots[0] = {0u, 4u, 0u, 0u};
+    block.slots[1] = {4u, 4u, 0x12345678u, 0u};
+
+    alignas(16) FujiDynMmioRwControl ctrl{};
+    ctrl.writable_mask = 0x1u; /* slot 0 passive RW; slot 1 passive RO */
+    ctrl.dirty_mask = 0u;
+    ctrl.write_value_max = 0u;
+
+    CHECK(fuji_dyn_register_mmio_rw_mirror(eng, MIRROR_BASE, 16u, &block, &ctrl) == 0,
+          "register rw mirror t30");
+
+    /* Core 0: str r1, [r0] (triggers slow owner MMIO callback); wfi */
+    const uint32_t prog0[] = {
+        0xE5801000u, /* str r1, [r0] */
+        0xE320F003u, /* wfi */
+    };
+    /* Core 1: loop TARGET_ITERS times: add r1, r1, #1; str r1, [r0]; ldr r2, [r0, #4]; cmp r1, r3; bne loop; wfi */
+    const uint32_t prog1[] = {
+        0xE2811001u, /* add r1, r1, #1 */
+        0xE5801000u, /* str r1, [r0] (passive RW mirror write) */
+        0xE5902004u, /* ldr r2, [r0, #4] (passive RO mirror read) */
+        0xE1510003u, /* cmp r1, r3 */
+        0x1AFFFFFAu, /* bne loop */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, CODE_C0, prog0, sizeof(prog0)) == 0, "write prog0 t30");
+    CHECK(fuji_dyn_mem_write(eng, CODE_C1, prog1, sizeof(prog1)) == 0, "write prog1 t30");
+
+    MtLockFreeMmioCtx ctx{};
+    ctx.mirror_slot0_ptr = &block.slots[0].value;
+    ctx.target_val = TARGET_ITERS;
+
+    fuji_dyn_set_mmio_callbacks(eng, mt_lockfree_mmio_read, mt_lockfree_mmio_write, &ctx);
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_reset_mmio_stats(eng);
+
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_set_reg(eng, 0u, 0u, OWNER_MMIO);
+    fuji_dyn_set_reg(eng, 0u, 1u, 1u);
+    fuji_dyn_set_reg(eng, 0u, 15u, CODE_C0);
+
+    fuji_dyn_set_reg(eng, 1u, 0u, MIRROR_BASE);
+    fuji_dyn_set_reg(eng, 1u, 1u, 0u);
+    fuji_dyn_set_reg(eng, 1u, 3u, TARGET_ITERS);
+    fuji_dyn_set_reg(eng, 1u, 15u, CODE_C1);
+
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 200000u;
+    creq.start_vtick = 0u;
+    creq.runnable_mask = 0x3u;
+    creq.irq_pending_mask = 0u;
+    creq.start_core = 0u;
+    creq.start_used = 0u;
+    creq.quantum = 1024u;
+    creq.wfe_waiting_mask = (0xCu << 4);
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "cluster_run t30");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t30 both cores must reach WFI");
+    CHECK(ctx.observed_concurrent_progress.load(std::memory_order_acquire),
+          "Core 1 passive RW mirror must progress lock-free while Core 0 holds gic_lock in mmio_write_cb");
+    CHECK(ctx.owner_writes.load(std::memory_order_relaxed) == 1u, "only Core 0 write should upcall");
+    CHECK(block.slots[0].value == TARGET_ITERS, "slot 0 must equal TARGET_ITERS");
+    CHECK((ctrl.dirty_mask & 1u) == 1u, "dirty_mask bit 0 must be set");
+    CHECK(fuji_dyn_get_reg(eng, 1u, 2u) == 0x12345678u, "Core 1 RO mirror readback must match");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    fuji_dyn_set_mmio_callbacks(eng, test_mmio_read, test_mmio_write, orig_mmio);
+    CHECK(fuji_dyn_unregister_mmio_mirror(eng, MIRROR_BASE) == 0, "unregister rw mirror t30");
+    fuji_dyn_clear_mmio_mirrors(eng);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    std::printf("  [PASS] 30. SMP-MT lock-free non-GIC RW/RO MMIO mirror concurrency while owner holds gic_lock\n");
+}
+
 int main() {
     CHECK(fuji_dyn_abi_version() == FUJI_DYN_ABI_VERSION, "ABI version mismatch");
     FujiDynEngine* eng = fuji_dyn_create(4, 0xFFFF0000u);
@@ -3234,9 +3352,10 @@ int main() {
     test_jit_cache_and_fastmem_invalidation_stats(eng);
     test_tlbiallis_no_dirty_pt_zero_mprotect_and_zero_jit_clear(eng);
     test_mmio_rw_mirror_passive_writes_and_timed_busy_reads(eng, &mmio);
+    test_smp_mt_non_gic_mmio_mirror_lock_free(eng, &mmio);
     bench_mips(eng);
 
     fuji_dyn_destroy(eng);
-    std::printf("[DYNARMIC-BRIDGE] ALL 30/30 SELF-TESTS PASSED!\n");
+    std::printf("[DYNARMIC-BRIDGE] ALL 31/31 SELF-TESTS PASSED!\n");
     return 0;
 }

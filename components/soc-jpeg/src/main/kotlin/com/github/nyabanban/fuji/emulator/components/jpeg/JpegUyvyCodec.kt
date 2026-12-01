@@ -112,7 +112,7 @@ internal object JpegUyvyCodec {
         cropYEnd: Int,
         yyuv422: Boolean = true,
     ): DecodeDirectResult? {
-        if (!NativeCodecBridge.hasJpeg) return null
+        if (!SocJpegNativeCodec.hasJpeg) return null
         if (memJpegSize < 4) return DecodeDirectResult.Error("Missing JPEG SOI marker")
         val srcSeg = ram.sliceDirect(memJpegAddr, memJpegSize.toLong(), write = false) ?: return null
         if (srcSeg.get(ValueLayout.JAVA_BYTE, 0L) != 0xFF.toByte() ||
@@ -121,7 +121,7 @@ internal object JpegUyvyCodec {
             return DecodeDirectResult.Error("Missing JPEG SOI marker")
         }
         val shift = downscaleShift and 0x3
-        val (probeRc, probe) = NativeCodecBridge.jpegProbeHeaderSegment(
+        val (probeRc, probe) = SocJpegNativeCodec.jpegProbeHeaderSegment(
             srcJpeg = srcSeg,
             srcJpegLen = memJpegSize,
             downscaleShift = shift,
@@ -152,7 +152,7 @@ internal object JpegUyvyCodec {
         }
         val dstSeg = ram.sliceDirect(memYcAddr, totalBytes, write = true) ?: return null
         return when (
-            val outcome = NativeCodecBridge.jpegDecodeToUyvySegment(
+            val outcome = SocJpegNativeCodec.jpegDecodeToUyvySegment(
                 srcJpeg = srcSeg,
                 srcJpegLen = memJpegSize,
                 downscaleShift = shift,
@@ -203,7 +203,7 @@ internal object JpegUyvyCodec {
         yyuv422: Boolean = true,
         directDstWriter: (nativeJpeg: MemorySegment, actualBytes: Int) -> Boolean,
     ): EncodeDirectResult? {
-        if (!NativeCodecBridge.hasJpeg) return null
+        if (!SocJpegNativeCodec.hasJpeg) return null
         if (width <= 0 || height <= 0 || width > MAX_OUTPUT_DIMENSION || height > MAX_OUTPUT_DIMENSION) {
             return EncodeDirectResult.Error("Invalid encode dimensions: ${width}x$height")
         }
@@ -219,7 +219,7 @@ internal object JpegUyvyCodec {
         val qualityF = (qualityOverride ?: qualityFromQscale(qscale)).coerceIn(0.05f, 0.98f)
         val qualityInt = (qualityF * 100.0f).roundToInt().coerceIn(5, 98)
         return when (
-            val outcome = NativeCodecBridge.jpegEncodeUyvySegmentDirect(
+            val outcome = SocJpegNativeCodec.jpegEncodeUyvySegmentDirect(
                 srcUyvy = srcUyvy,
                 width = width,
                 height = height,
@@ -262,7 +262,7 @@ internal object JpegUyvyCodec {
         val subsample = 1 shl shift
 
         if (useNative) {
-            if (NativeCodecBridge.hasJpeg) {
+            if (SocJpegNativeCodec.hasJpeg) {
                 val nativeRes = decodeToMemYcNative(
                     jpegBytes = jpegBytes,
                     memYcSize = memYcSize,
@@ -276,7 +276,7 @@ internal object JpegUyvyCodec {
                 )
                 if (nativeRes != null) return nativeRes
             } else {
-                NativeCodecBridge.warnJpegFallbackOnce()
+                SocJpegNativeCodec.warnJpegFallbackOnce()
             }
         }
 
@@ -388,7 +388,7 @@ internal object JpegUyvyCodec {
         cropYEnd: Int,
         yyuv422: Boolean,
     ): DecodeResult? {
-        val (probeRc, probe) = NativeCodecBridge.jpegProbeHeader(
+        val (probeRc, probe) = SocJpegNativeCodec.jpegProbeHeader(
             jpegBytes = jpegBytes,
             downscaleShift = shift,
             cropEnabled = cropEnabled,
@@ -415,7 +415,7 @@ internal object JpegUyvyCodec {
         }
 
         return when (
-            val outcome = NativeCodecBridge.jpegDecodeToUyvy(
+            val outcome = SocJpegNativeCodec.jpegDecodeToUyvy(
                 jpegBytes = jpegBytes,
                 downscaleShift = shift,
                 cropEnabled = cropEnabled,
@@ -729,9 +729,9 @@ internal object JpegUyvyCodec {
 
         val qualityF = (qualityOverride ?: qualityFromQscale(qscale)).coerceIn(0.05f, 0.98f)
         if (useNative) {
-            if (NativeCodecBridge.hasJpeg) {
+            if (SocJpegNativeCodec.hasJpeg) {
                 val qualityInt = (qualityF * 100.0f).roundToInt().coerceIn(5, 98)
-                when (val outcome = NativeCodecBridge.jpegEncodeUyvy(uyvyBytes, width, height, pitch, qualityInt, maxBytes, yyuv422 = yyuv422)) {
+                when (val outcome = SocJpegNativeCodec.jpegEncodeUyvy(uyvyBytes, width, height, pitch, qualityInt, maxBytes, yyuv422 = yyuv422)) {
                     is NativeCodecBridge.JpegEncodeOutcome.Success ->
                         return EncodeResult.Success(outcome.jpegBytes, width, height)
                     is NativeCodecBridge.JpegEncodeOutcome.Overflow ->
@@ -743,7 +743,7 @@ internal object JpegUyvyCodec {
                     }
                 }
             } else {
-                NativeCodecBridge.warnJpegFallbackOnce()
+                SocJpegNativeCodec.warnJpegFallbackOnce()
             }
         }
 
@@ -1145,10 +1145,10 @@ internal object JpegUyvyCodec {
             val cropY = ((srcH - cropH) / 2).coerceIn(0, srcH - cropH)
 
             val qualityF = (qualityOverride ?: qualityFromQscale(qscale)).coerceIn(0.05f, 0.98f)
-            if (useNative && NativeCodecBridge.hasJpeg) {
+            if (useNative && SocJpegNativeCodec.hasJpeg) {
                 val qualityInt = (qualityF * 100.0f).roundToInt().coerceIn(5, 98)
                 when (
-                    val outcome = NativeCodecBridge.jpegEncodeScaledBgr24(
+                    val outcome = SocJpegNativeCodec.jpegEncodeScaledBgr24(
                         srcBgr = srcBgr,
                         srcWidth = srcW,
                         srcHeight = srcH,
@@ -1173,7 +1173,7 @@ internal object JpegUyvyCodec {
                     }
                 }
             } else if (useNative) {
-                NativeCodecBridge.warnJpegFallbackOnce()
+                SocJpegNativeCodec.warnJpegFallbackOnce()
             }
 
             val fallbackImg = BufferedImage(width, height, BufferedImage.TYPE_3BYTE_BGR)

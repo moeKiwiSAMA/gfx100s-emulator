@@ -407,4 +407,62 @@ class UartFactoryTest {
         comp.close()
         comp2.close()
     }
+
+    @Test
+    fun uart0SerialPortDrivesIrq254AndRoundTripsPendingRxSnapshot() {
+        val ctx = TestContext()
+        val irqState = linkedMapOf<Int, Boolean>()
+        ctx.claims["soc-gic.lines"] = object : InterruptSink {
+            override fun setLine(irq: Int, high: Boolean) {
+                irqState[irq] = high
+            }
+        }
+        val cfg = mapOf(
+            "profile" to UartFactory.PL011_MULTI_UART_PROFILE,
+            "initialFill" to 0L,
+            "uart0IrqEnabled" to true,
+            "uart1IrqEnabled" to true,
+        )
+        val comp = UartFactory().create(ctx, cfg) as StatefulComponent
+        assertEquals(
+            listOf(
+                InterruptRoute("soc-gic.lines", UartFactory.UART0_GIC_IRQ..UartFactory.UART0_GIC_IRQ),
+                InterruptRoute("soc-gic.lines", UartFactory.UART1_GIC_IRQ..UartFactory.UART1_GIC_IRQ),
+            ),
+            comp.interruptRoutes(),
+        )
+        comp.start()
+        val u0 = port(ctx, UartFactory.PORT_UART0)
+        val serial0 = ctx.ports.find(UartFactory.PORT_UART0_SERIAL, UartSerialPort::class.java)
+            ?: error("Missing ${UartFactory.PORT_UART0_SERIAL}")
+        val peer = object : UartSerialPeer {
+            override fun onHostTx(byte: Byte) {
+                serial0.pushRxBytes(byteArrayOf(((byte.toInt() + 1) and 0xff).toByte()))
+            }
+        }
+        serial0.attachPeer(peer)
+        assertEquals(true, comp.state()["uart0IrqEnabled"])
+        assertEquals(true, comp.state()["uart0PeerAttached"])
+
+        u0.write(0x38, 4, 0x50L) // RXIM | RTIM
+        assertEquals(false, irqState[UartFactory.UART0_GIC_IRQ])
+        u0.write(0x00, 4, 0x41L)
+        assertEquals(true, irqState[UartFactory.UART0_GIC_IRQ])
+        assertEquals(1, serial0.rxPendingBytes())
+
+        val snap = comp.saveSnapshot()
+        assertEquals(0x42L, u0.read(0x00, 4))
+        assertEquals(false, irqState[UartFactory.UART0_GIC_IRQ])
+
+        val ctx2 = TestContext()
+        ctx2.claims["soc-gic.lines"] = ctx.claims["soc-gic.lines"]!!
+        val comp2 = UartFactory().create(ctx2, cfg) as StatefulComponent
+        comp2.start()
+        comp2.restoreSnapshot(snap)
+        val u0b = port(ctx2, UartFactory.PORT_UART0)
+        assertEquals(0x42L, u0b.read(0x00, 4))
+        serial0.detachPeer(peer)
+        comp.close()
+        comp2.close()
+    }
 }

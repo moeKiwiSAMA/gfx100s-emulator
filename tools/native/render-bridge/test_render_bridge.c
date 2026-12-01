@@ -870,6 +870,171 @@ static int test_movie_fastpath_and_nt_fill(void) {
     return 0;
 }
 
+static int test_phase8_mt_pillarbox_and_stroke_stress(void) {
+    /* 1. Full 1024x768 (triggers 4-thread pool) letterboxed + pillarboxed YYUV422 + sparse HUD OSD */
+    const int32_t w = 1024, h = 768;
+    const int32_t p1x = 128, p1y = 96, p1w = 768, p1h = 576, p1_stride = p1w * 2 + 64;
+    uint8_t* osd = (uint8_t*)calloc((size_t)(w * h * 4), 1);
+    uint8_t* pic1 = (uint8_t*)malloc((size_t)(p1h * p1_stride));
+    uint32_t* got = (uint32_t*)calloc((size_t)(w * h), sizeof(uint32_t));
+    if (!osd || !pic1 || !got) return 1;
+    uint32_t rng = 0x2468ace1u;
+    for (int32_t y = 0; y < p1h; ++y) {
+        for (int32_t x = 0; x < p1w; x += 2) {
+            uint8_t* p = pic1 + (size_t)y * (size_t)p1_stride + (size_t)x * 2u;
+            rng = rng * 1664525u + 1013904223u;
+            p[0] = (uint8_t)(rng >> 24); p[1] = (uint8_t)(rng >> 16);
+            p[2] = (uint8_t)(rng >> 8);  p[3] = (uint8_t)rng;
+        }
+    }
+    /* Paint HUD blocks in top bar, left/right margins, and active picture */
+    for (int32_t y = 0; y < h; y += 64) {
+        for (int32_t x = 16; x < 48; ++x) {
+            uint8_t* o = osd + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            o[0] = 0xff; o[1] = 0x10; o[2] = 0x20; o[3] = 0xe0;
+        }
+        for (int32_t x = 200; x < 240; ++x) {
+            uint8_t* o = osd + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            o[0] = 0x80; o[1] = 0x40; o[2] = 0x90; o[3] = 0xf0;
+        }
+        for (int32_t x = 920; x < 960; ++x) {
+            uint8_t* o = osd + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+            o[0] = 0x55; o[1] = 0xaa; o[2] = 0x33; o[3] = 0x77;
+        }
+    }
+    const int32_t cfg[20] = {
+        0, w * 4,
+        0, 0, 0, 0, 0,
+        p1x, p1y, p1w, p1h, p1_stride,
+        255, 0, (int32_t)0xff123456u,
+        w, h, w, h, 0 | FUJI_RENDER_CFG_FLAG_YYUV422
+    };
+    fuji_render_composite_planes_matrix(osd, NULL, pic1, NULL, NULL, NULL, cfg, got);
+    for (int32_t y = 0; y < h; ++y) {
+        const int in_y = (y >= p1y && y < p1y + p1h);
+        for (int32_t x = 0; x < w; ++x) {
+            uint32_t bg = 0xff123456u;
+            if (in_y && x >= p1x && x < p1x + p1w) {
+                int32_t lx = x - p1x;
+                bg = 0xff000000u | ref_yyuv_to_rgb(pic1 + (size_t)(y - p1y) * (size_t)p1_stride + (size_t)(lx & ~1) * 2u, lx & 1);
+            }
+            uint32_t argb = ref_ror32_8(ref_load_u32(osd + ((size_t)y * (size_t)w + (size_t)x) * 4u));
+            uint32_t a = argb >> 24;
+            uint32_t exp = bg;
+            if (a == 255u) exp = argb;
+            else if (a != 0u) {
+                uint32_t inv = 255u - a;
+                uint32_t r = ref_div255_rounded(((argb >> 16) & 0xffu) * a + ((bg >> 16) & 0xffu) * inv);
+                uint32_t g = ref_div255_rounded(((argb >> 8) & 0xffu) * a + ((bg >> 8) & 0xffu) * inv);
+                uint32_t b = ref_div255_rounded((argb & 0xffu) * a + (bg & 0xffu) * inv);
+                exp = 0xff000000u | (r << 16) | (g << 8) | b;
+            }
+            if (got[(size_t)y * (size_t)w + (size_t)x] != exp) {
+                fprintf(stderr, "FAIL test_phase8_mt_pillarbox (%d,%d) got=0x%08x exp=0x%08x\n",
+                        x, y, got[(size_t)y * (size_t)w + (size_t)x], exp);
+                free(osd); free(pic1); free(got);
+                return 1;
+            }
+        }
+    }
+    /* 1b. EVF 8-thread scaled 1024x768 -> 1600x1200 linear-compose + L1-stretch + duplicate-srow memcpy parity */
+    const int32_t evf_w = 1600, evf_h = 1200;
+    int32_t* srows = (int32_t*)malloc((size_t)evf_h * sizeof(int32_t));
+    int32_t* scols = (int32_t*)malloc((size_t)evf_w * sizeof(int32_t));
+    uint32_t* evf_got = (uint32_t*)calloc((size_t)evf_w * (size_t)evf_h, sizeof(uint32_t));
+    if (!srows || !scols || !evf_got) {
+        free(srows); free(scols); free(evf_got); free(osd); free(pic1); free(got);
+        return 1;
+    }
+    for (int32_t r = 0; r < evf_h; ++r) srows[r] = (r * h) / evf_h;
+    for (int32_t c = 0; c < evf_w; ++c) scols[c] = (c * w) / evf_w;
+    const int32_t evf_cfg[20] = {
+        0, w * 4,
+        0, 0, 0, 0, 0,
+        p1x, p1y, p1w, p1h, p1_stride,
+        255, 0, (int32_t)0xff123456u,
+        w, h, evf_w, evf_h, 0 | FUJI_RENDER_CFG_FLAG_YYUV422
+    };
+    fuji_render_composite_planes_matrix(osd, NULL, pic1, srows, scols, NULL, evf_cfg, evf_got);
+    for (int32_t r = 0; r < evf_h; ++r) {
+        const int32_t sr = srows[r];
+        for (int32_t c = 0; c < evf_w; ++c) {
+            const uint32_t exp = got[(size_t)sr * (size_t)w + (size_t)scols[c]];
+            const uint32_t actual = evf_got[(size_t)r * (size_t)evf_w + (size_t)c];
+            if (actual != exp) {
+                fprintf(stderr, "FAIL test_phase8_evf_scaled (%d,%d) got=0x%08x exp=0x%08x\n", c, r, actual, exp);
+                free(srows); free(scols); free(evf_got); free(osd); free(pic1); free(got);
+                return 1;
+            }
+        }
+    }
+    free(srows); free(scols); free(evf_got);
+    free(osd); free(pic1); free(got);
+
+    /* 2. Large diagonal / horizontal / vertical / point stroke parity vs exact scalar reference */
+    const int32_t sw = 256, sh = 256;
+    const size_t snbytes = (size_t)sw * (size_t)sh * 4u;
+    uint8_t* sgot = (uint8_t*)calloc(snbytes, 1);
+    uint8_t* sref = (uint8_t*)calloc(snbytes, 1);
+    uint8_t* scov = (uint8_t*)calloc((size_t)sw * (size_t)sh, 1);
+    if (!sgot || !sref || !scov) return 1;
+    const int32_t nseg = 12;
+    const double sx0[12] = { 10.2, 240.7, 15.0, 200.5, 128.0, 50.3, 180.1, 20.0, 220.0, 5.5, 100.0, 60.2 };
+    const double sy0[12] = { 12.4, 20.3, 128.0, 10.0, 128.0, 240.0, 60.5, 220.0, 220.0, 100.5, 5.0, 190.8 };
+    const double sx1[12] = { 235.8, 18.2, 230.0, 200.5, 128.0, 210.7, 40.9, 230.0, 20.0, 250.5, 100.0, 195.4 };
+    const double sy1[12] = { 242.1, 235.6, 128.0, 245.0, 128.0, 30.2, 215.3, 220.0, 40.0, 101.2, 250.0, 65.1 };
+    const double rx = 4.25, ry = 3.75;
+    const uint32_t scolor = 0xb83399eeu;
+    for (int src_over = 0; src_over <= 1; ++src_over) {
+        memset(sgot, 0x22, snbytes);
+        memset(sref, 0x22, snbytes);
+        memset(scov, 0, (size_t)sw * (size_t)sh);
+        fuji_render_stroke_path_rgba(sgot, sw, sx0, sy0, sx1, sy1, nseg, rx, ry, 8, 8, 248, 248, scolor, src_over);
+        const double inv_rx = 1.0 / rx, inv_ry = 1.0 / ry;
+        for (int32_t s = 0; s < nseg; ++s) {
+            const double ax = sx0[s] * inv_rx, ay = sy0[s] * inv_ry;
+            const double bx = sx1[s] * inv_rx, by = sy1[s] * inv_ry;
+            const double dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+            for (int32_t r = 8; r < 248; ++r) {
+                const double py = ((double)r + 0.5) * inv_ry;
+                for (int32_t c = 8; c < 248; ++c) {
+                    const double px = ((double)c + 0.5) * inv_rx;
+                    double t = 0.0;
+                    if (len2 > 1e-18) {
+                        t = ((px - ax) * dx + (py - ay) * dy) / len2;
+                        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+                    }
+                    double qx = ax + t * dx - px, qy = ay + t * dy - py;
+                    if (qx * qx + qy * qy <= 1.0) scov[r * sw + c] = 1;
+                }
+            }
+        }
+        const uint32_t a = (scolor >> 24) & 0xffu, b = (scolor >> 16) & 0xffu, g = (scolor >> 8) & 0xffu, red = scolor & 0xffu;
+        for (int32_t r = 8; r < 248; ++r) {
+            for (int32_t c = 8; c < 248; ++c) {
+                if (!scov[r * sw + c]) continue;
+                uint8_t* d = sref + ((size_t)r * (size_t)sw + (size_t)c) * 4u;
+                if (!src_over) {
+                    d[0] = (uint8_t)a; d[1] = (uint8_t)b; d[2] = (uint8_t)g; d[3] = (uint8_t)red;
+                } else {
+                    uint32_t oa = d[0], covg = a * 255u + oa * (255u - a);
+                    d[0] = (uint8_t)ref_div255_rounded(covg);
+                    d[1] = (uint8_t)((b * a * 255u + d[1] * oa * (255u - a) + covg / 2u) / covg);
+                    d[2] = (uint8_t)((g * a * 255u + d[2] * oa * (255u - a) + covg / 2u) / covg);
+                    d[3] = (uint8_t)((red * a * 255u + d[3] * oa * (255u - a) + covg / 2u) / covg);
+                }
+            }
+        }
+        if (memcmp(sgot, sref, snbytes) != 0) {
+            fprintf(stderr, "FAIL test_phase8_stroke_stress src_over=%d\n", src_over);
+            free(sgot); free(sref); free(scov);
+            return 1;
+        }
+    }
+    free(sgot); free(sref); free(scov);
+    return 0;
+}
+
 int main(void) {
     printf("[test_render_bridge] abi=%d simd=%d backend=%s\n",
            fuji_render_abi_version(), fuji_render_simd_level(), fuji_render_backend_name());
@@ -887,6 +1052,7 @@ int main(void) {
     if (test_isp_bayer_to_yuv_peaking_v2() != 0) return 1;
     if (test_isp_bayer_border_cfa_parity() != 0) return 1;
     if (test_stroke_path_rgba() != 0) return 1;
+    if (test_phase8_mt_pillarbox_and_stroke_stress() != 0) return 1;
     printf("[test_render_bridge] ALL PASS\n");
     return 0;
 }

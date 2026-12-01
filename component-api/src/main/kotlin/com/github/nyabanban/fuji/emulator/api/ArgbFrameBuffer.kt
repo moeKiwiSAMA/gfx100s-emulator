@@ -3,7 +3,37 @@ package com.github.nyabanban.fuji.emulator.api
 /** Presentation and copies never share mutable arrays across threads; supports optional async scanout fence hook. */
 class ArgbFrameBuffer(override val width: Int, override val height: Int) : DisplayPort {
     private val lock = Any()
-    private val pixels = IntArray(Math.multiplyExact(width, height))
+    private val pixelCount = Math.multiplyExact(width, height)
+    private var pixels = IntArray(pixelCount)
+    private var backPixels: IntArray? = null
+    private var lastDiffIndex = 0
+    private val probeIndices: IntArray = run {
+        if (pixelCount <= 0) {
+            IntArray(0)
+        } else {
+            val midRow = height ushr 1
+            val q1Row = height ushr 2
+            val q3Row = (height * 3) ushr 2
+            val topHudRow = (height / 16).coerceIn(0, height - 1)
+            val botHudRow = (height - 1 - height / 16).coerceIn(0, height - 1)
+            val midCol = width ushr 1
+            val t1Col = width / 3
+            val t2Col = (width * 2) / 3
+            val leftCol = (width / 12).coerceIn(0, width - 1)
+            val rightCol = (width - 1 - width / 12).coerceIn(0, width - 1)
+            intArrayOf(
+                midRow * width + midCol,
+                q1Row * width + midCol,
+                q3Row * width + midCol,
+                midRow * width + t1Col,
+                midRow * width + t2Col,
+                topHudRow * width + leftCol,
+                topHudRow * width + rightCol,
+                botHudRow * width + midCol,
+                botHudRow * width + leftCol,
+            )
+        }
+    }
     @Volatile
     var beforeCopyHook: (() -> Unit)? = null
     @Volatile
@@ -23,41 +53,89 @@ class ArgbFrameBuffer(override val width: Int, override val height: Int) : Displ
             pixels.copyInto(target); return true
         }
     }
+    private fun findQuickMismatch(a: IntArray, b: IntArray): Int {
+        val last = lastDiffIndex
+        if (last in a.indices && a[last] != b[last]) return last
+        for (idx in probeIndices) {
+            if (a[idx] != b[idx]) {
+                lastDiffIndex = idx
+                return idx
+            }
+        }
+        return -1
+    }
     override fun presentArgb(pixels: IntArray, width: Int, height: Int) {
         synchronized(lock) {
             require(width == this.width && height == this.height && pixels.size == this.pixels.size)
             val dst = this.pixels
             if (sequence > 0L) {
-                // O(1) active-picture quick-probe before full-frame Arrays.equals: rejects animated
-                // frames (including letterboxed 16:9 movie frames with 96 static black top rows) in
-                // ~5 ns while preserving 100% exact skip-on-identical semantics when all probes match.
-                val midRow = height ushr 1
-                val q1Row = height ushr 2
-                val q3Row = (height * 3) ushr 2
-                val midCol = width ushr 1
-                val t1Col = width / 3
-                val t2Col = (width * 2) / 3
-                val p0 = midRow * width + midCol
-                val p1 = q1Row * width + midCol
-                val p2 = q3Row * width + midCol
-                val p3 = midRow * width + t1Col
-                val p4 = midRow * width + t2Col
-                if (
-                    dst[p0] == pixels[p0] &&
-                    dst[p1] == pixels[p1] &&
-                    dst[p2] == pixels[p2] &&
-                    dst[p3] == pixels[p3] &&
-                    dst[p4] == pixels[p4] &&
-                    java.util.Arrays.equals(dst, pixels)
-                ) {
+                val quickDiff = findQuickMismatch(dst, pixels)
+                if (quickDiff < 0) {
+                    val diff = java.util.Arrays.mismatch(dst, pixels)
+                    if (diff < 0) {
+                        sequence++
+                        skippedIdenticalFrames++
+                        return
+                    }
+                    lastDiffIndex = diff
+                    pixels.copyInto(dst, diff, diff, pixels.size)
                     sequence++
-                    skippedIdenticalFrames++
+                    contentSequence++
                     return
                 }
             }
             pixels.copyInto(dst)
             sequence++
             contentSequence++
+        }
+    }
+    /**
+     * Zero-copy double-buffered presentation: invokes [writer] outside the display lock with a
+     * reusable scratch buffer of size `width * height`, then atomically swaps front/back buffers.
+     *
+     * When [detectIdentical] is `false` (default for high-rate LCDC scanouts), skips full-buffer
+     * pixel comparison and performs a pure O(1) pointer swap. When `true`, preserves exact
+     * `skippedIdenticalFrames` / unchanged `contentSequence` semantics.
+     */
+    fun presentInPlace(width: Int, height: Int, detectIdentical: Boolean = false, writer: (IntArray) -> Unit) {
+        require(width == this.width && height == this.height)
+        val scratch = synchronized(lock) {
+            val recycled = backPixels
+            backPixels = null
+            recycled ?: IntArray(pixelCount)
+        }
+        var committed = false
+        try {
+            writer(scratch)
+            synchronized(lock) {
+                if (detectIdentical && sequence > 0L) {
+                    val dst = this.pixels
+                    val quickDiff = findQuickMismatch(dst, scratch)
+                    if (quickDiff < 0) {
+                        val diff = java.util.Arrays.mismatch(dst, scratch)
+                        if (diff < 0) {
+                            sequence++
+                            skippedIdenticalFrames++
+                            backPixels = scratch
+                            committed = true
+                            return
+                        }
+                        lastDiffIndex = diff
+                    }
+                }
+                val old = this.pixels
+                this.pixels = scratch
+                backPixels = old
+                sequence++
+                contentSequence++
+                committed = true
+            }
+        } finally {
+            if (!committed) {
+                synchronized(lock) {
+                    if (backPixels == null) backPixels = scratch
+                }
+            }
         }
     }
     fun saveSnapshot(): Map<String, Any?> {
@@ -93,6 +171,7 @@ class ArgbFrameBuffer(override val width: Int, override val height: Int) : Displ
                 sequence = 0L
                 contentSequence = 0L
                 skippedIdenticalFrames = 0L
+                lastDiffIndex = 0
             } else {
                 require(encoded != null) { "Non-zero ArgbFrameBuffer snapshot requires pixel payload" }
                 val raw = java.util.Base64.getDecoder().decode(encoded)
@@ -101,6 +180,7 @@ class ArgbFrameBuffer(override val width: Int, override val height: Int) : Displ
                 sequence = nextSequence
                 contentSequence = nextSequence
                 skippedIdenticalFrames = 0L
+                lastDiffIndex = 0
             }
         }
     }

@@ -4,6 +4,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+#else
+  #include <pthread.h>
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
   #include <cpuid.h>
   #include <immintrin.h>
@@ -17,6 +26,204 @@
 #else
   #define FUJI_X86_64 0
   #define FUJI_HAS_AVX512_TARGET 0
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Zero-dependency 8-thread persistent pool for LCDC frame compositing       */
+/* ------------------------------------------------------------------------- */
+
+#define FUJI_RENDER_MAX_THREADS 8
+
+typedef void (*fuji_render_task_fn)(int32_t task_idx, int32_t num_tasks, void* ctx);
+
+typedef struct {
+#if defined(_WIN32)
+    CRITICAL_SECTION submit_cs;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE start_cv;
+    CONDITION_VARIABLE done_cv;
+    HANDLE workers[FUJI_RENDER_MAX_THREADS - 1];
+#else
+    pthread_mutex_t submit_mu;
+    pthread_mutex_t mu;
+    pthread_cond_t start_cv;
+    pthread_cond_t done_cv;
+    pthread_t workers[FUJI_RENDER_MAX_THREADS - 1];
+#endif
+    int num_workers;
+    int shutdown;
+    uint64_t generation;
+    fuji_render_task_fn fn;
+    void* ctx;
+    int32_t active_tasks;
+    int32_t remaining;
+} fuji_render_pool;
+
+static fuji_render_pool g_render_pool;
+
+#if defined(_WIN32)
+static INIT_ONCE g_render_pool_once = INIT_ONCE_STATIC_INIT;
+
+static DWORD WINAPI render_pool_worker_main(LPVOID arg) {
+    int32_t slot = (int32_t)(intptr_t)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        EnterCriticalSection(&g_render_pool.cs);
+        while (!g_render_pool.shutdown && g_render_pool.generation == seen) {
+            SleepConditionVariableCS(&g_render_pool.start_cv, &g_render_pool.cs, INFINITE);
+        }
+        if (g_render_pool.shutdown) {
+            LeaveCriticalSection(&g_render_pool.cs);
+            return 0;
+        }
+        seen = g_render_pool.generation;
+        fuji_render_task_fn fn = g_render_pool.fn;
+        void* ctx = g_render_pool.ctx;
+        int32_t ntasks = g_render_pool.active_tasks;
+        LeaveCriticalSection(&g_render_pool.cs);
+
+        if (slot < ntasks && fn != NULL) {
+            fn(slot, ntasks, ctx);
+        }
+
+        EnterCriticalSection(&g_render_pool.cs);
+        g_render_pool.remaining--;
+        if (g_render_pool.remaining == 0) {
+            WakeConditionVariable(&g_render_pool.done_cv);
+        }
+        LeaveCriticalSection(&g_render_pool.cs);
+    }
+}
+
+static BOOL CALLBACK render_pool_init_cb(PINIT_ONCE once, PVOID param, PVOID* context) {
+    (void)once; (void)param; (void)context;
+    InitializeCriticalSection(&g_render_pool.submit_cs);
+    InitializeCriticalSection(&g_render_pool.cs);
+    InitializeConditionVariable(&g_render_pool.start_cv);
+    InitializeConditionVariable(&g_render_pool.done_cv);
+    g_render_pool.shutdown = 0;
+    g_render_pool.generation = 0;
+    g_render_pool.num_workers = FUJI_RENDER_MAX_THREADS - 1;
+    for (int i = 0; i < g_render_pool.num_workers; ++i) {
+        g_render_pool.workers[i] = CreateThread(NULL, 0, render_pool_worker_main, (LPVOID)(intptr_t)(i + 1), 0, NULL);
+        if (g_render_pool.workers[i] == NULL) {
+            g_render_pool.num_workers = i;
+            break;
+        }
+    }
+    return TRUE;
+}
+
+static void render_pool_run(int32_t num_tasks, fuji_render_task_fn fn, void* ctx) {
+    if (num_tasks <= 1) {
+        fn(0, 1, ctx);
+        return;
+    }
+    InitOnceExecuteOnce(&g_render_pool_once, render_pool_init_cb, NULL, NULL);
+    if (g_render_pool.num_workers <= 0 || !TryEnterCriticalSection(&g_render_pool.submit_cs)) {
+        for (int32_t i = 0; i < num_tasks; ++i) fn(i, num_tasks, ctx);
+        return;
+    }
+    int32_t clamped = num_tasks;
+    if (clamped > g_render_pool.num_workers + 1) clamped = g_render_pool.num_workers + 1;
+    EnterCriticalSection(&g_render_pool.cs);
+    g_render_pool.fn = fn;
+    g_render_pool.ctx = ctx;
+    g_render_pool.active_tasks = clamped;
+    g_render_pool.remaining = g_render_pool.num_workers;
+    g_render_pool.generation++;
+    WakeAllConditionVariable(&g_render_pool.start_cv);
+    LeaveCriticalSection(&g_render_pool.cs);
+
+    fn(0, clamped, ctx);
+
+    EnterCriticalSection(&g_render_pool.cs);
+    while (g_render_pool.remaining > 0) {
+        SleepConditionVariableCS(&g_render_pool.done_cv, &g_render_pool.cs, INFINITE);
+    }
+    LeaveCriticalSection(&g_render_pool.cs);
+    LeaveCriticalSection(&g_render_pool.submit_cs);
+}
+#else
+static pthread_once_t g_render_pool_once = PTHREAD_ONCE_INIT;
+
+static void* render_pool_worker_main(void* arg) {
+    int32_t slot = (int32_t)(intptr_t)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_render_pool.mu);
+        while (!g_render_pool.shutdown && g_render_pool.generation == seen) {
+            pthread_cond_wait(&g_render_pool.start_cv, &g_render_pool.mu);
+        }
+        if (g_render_pool.shutdown) {
+            pthread_mutex_unlock(&g_render_pool.mu);
+            return NULL;
+        }
+        seen = g_render_pool.generation;
+        fuji_render_task_fn fn = g_render_pool.fn;
+        void* ctx = g_render_pool.ctx;
+        int32_t ntasks = g_render_pool.active_tasks;
+        pthread_mutex_unlock(&g_render_pool.mu);
+
+        if (slot < ntasks && fn != NULL) {
+            fn(slot, ntasks, ctx);
+        }
+
+        pthread_mutex_lock(&g_render_pool.mu);
+        g_render_pool.remaining--;
+        if (g_render_pool.remaining == 0) {
+            pthread_cond_signal(&g_render_pool.done_cv);
+        }
+        pthread_mutex_unlock(&g_render_pool.mu);
+    }
+}
+
+static void render_pool_init_cb(void) {
+    pthread_mutex_init(&g_render_pool.submit_mu, NULL);
+    pthread_mutex_init(&g_render_pool.mu, NULL);
+    pthread_cond_init(&g_render_pool.start_cv, NULL);
+    pthread_cond_init(&g_render_pool.done_cv, NULL);
+    g_render_pool.shutdown = 0;
+    g_render_pool.generation = 0;
+    g_render_pool.num_workers = FUJI_RENDER_MAX_THREADS - 1;
+    for (int i = 0; i < g_render_pool.num_workers; ++i) {
+        if (pthread_create(&g_render_pool.workers[i], NULL, render_pool_worker_main, (void*)(intptr_t)(i + 1)) != 0) {
+            g_render_pool.num_workers = i;
+            break;
+        }
+    }
+}
+
+static void render_pool_run(int32_t num_tasks, fuji_render_task_fn fn, void* ctx) {
+    if (num_tasks <= 1) {
+        fn(0, 1, ctx);
+        return;
+    }
+    pthread_once(&g_render_pool_once, render_pool_init_cb);
+    if (g_render_pool.num_workers <= 0 || pthread_mutex_trylock(&g_render_pool.submit_mu) != 0) {
+        for (int32_t i = 0; i < num_tasks; ++i) fn(i, num_tasks, ctx);
+        return;
+    }
+    int32_t clamped = num_tasks;
+    if (clamped > g_render_pool.num_workers + 1) clamped = g_render_pool.num_workers + 1;
+    pthread_mutex_lock(&g_render_pool.mu);
+    g_render_pool.fn = fn;
+    g_render_pool.ctx = ctx;
+    g_render_pool.active_tasks = clamped;
+    g_render_pool.remaining = g_render_pool.num_workers;
+    g_render_pool.generation++;
+    pthread_cond_broadcast(&g_render_pool.start_cv);
+    pthread_mutex_unlock(&g_render_pool.mu);
+
+    fn(0, clamped, ctx);
+
+    pthread_mutex_lock(&g_render_pool.mu);
+    while (g_render_pool.remaining > 0) {
+        pthread_cond_wait(&g_render_pool.done_cv, &g_render_pool.mu);
+    }
+    pthread_mutex_unlock(&g_render_pool.mu);
+    pthread_mutex_unlock(&g_render_pool.submit_mu);
+}
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -1372,6 +1579,15 @@ FUJI_RENDER_EXPORT void fuji_render_fill_rect_rgba(
 /* Kernel 6b: fuji_render_fill_polygon_rgba (Exact PolygonFill.paint)        */
 /* ------------------------------------------------------------------------- */
 
+typedef struct {
+    double ymin;
+    double ymax;
+    double x0;
+    double y0;
+    double dx;
+    double dy;
+} poly_edge_t;
+
 FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
     uint8_t* frame,
     int32_t canvas_width,
@@ -1403,22 +1619,68 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
     const uint32_t red_w   = red * alpha_weight;
     const size_t row_stride = (size_t)canvas_width << 2;
 
+    const double top_yc = (double)top + 0.5;
+    const double bot_yc = (double)(bottom - 1) + 0.5;
+
+    poly_edge_t stack_edges[256];
+    poly_edge_t* edges = stack_edges;
     double stack_xs[256];
     double* xs = stack_xs;
     if (edge_count > 256) {
+        edges = (poly_edge_t*)malloc((size_t)edge_count * sizeof(poly_edge_t));
         xs = (double*)malloc((size_t)edge_count * sizeof(double));
-        if (xs == NULL) return;
+        if (edges == NULL || xs == NULL) {
+            if (edges != NULL && edges != stack_edges) free(edges);
+            if (xs != NULL && xs != stack_xs) free(xs);
+            return;
+        }
     }
 
+    int32_t active_total = 0;
+    for (int32_t e = 0; e < edge_count; ++e) {
+        const double y0 = edge_y0[e];
+        const double y1 = edge_y1[e];
+        if (y0 == y1) continue;
+        const double ymin = (y0 < y1) ? y0 : y1;
+        const double ymax = (y0 < y1) ? y1 : y0;
+        if (ymax <= top_yc || ymin > bot_yc) continue;
+        poly_edge_t pe;
+        pe.ymin = ymin;
+        pe.ymax = ymax;
+        pe.x0 = edge_x0[e];
+        pe.y0 = y0;
+        pe.dx = edge_x1[e] - pe.x0;
+        pe.dy = y1 - y0;
+        edges[active_total++] = pe;
+    }
+    if (active_total < 2) {
+        if (edges != stack_edges) free(edges);
+        if (xs != stack_xs) free(xs);
+        return;
+    }
+
+    /* Sort filtered edges by ymin (insertion sort: O(N) on nearly-ordered path contours) */
+    for (int32_t i = 1; i < active_total; ++i) {
+        const poly_edge_t key = edges[i];
+        int32_t j = i - 1;
+        while (j >= 0 && edges[j].ymin > key.ymin) {
+            edges[j + 1] = edges[j];
+            --j;
+        }
+        edges[j + 1] = key;
+    }
+
+    int32_t live_start = 0;
     for (int32_t row = top; row < bottom; ++row) {
         const double yc = (double)row + 0.5;
+        while (live_start < active_total && edges[live_start].ymax <= yc) {
+            ++live_start;
+        }
         int32_t n = 0;
-        for (int32_t e = 0; e < edge_count; ++e) {
-            const double y0 = edge_y0[e];
-            const double y1 = edge_y1[e];
-            if ((y0 <= yc && y1 > yc) || (y1 <= yc && y0 > yc)) {
-                const double x0 = edge_x0[e];
-                xs[n++] = x0 + (yc - y0) * (edge_x1[e] - x0) / (y1 - y0);
+        for (int32_t e = live_start; e < active_total; ++e) {
+            if (edges[e].ymin > yc) break;
+            if (edges[e].ymax > yc) {
+                xs[n++] = edges[e].x0 + (yc - edges[e].y0) * edges[e].dx / edges[e].dy;
             }
         }
         if (n < 2) continue;
@@ -1473,9 +1735,8 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
         }
     }
 
-    if (xs != stack_xs) {
-        free(xs);
-    }
+    if (edges != stack_edges) free(edges);
+    if (xs != stack_xs) free(xs);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2341,27 +2602,32 @@ static int32_t composite_planes_matrix_avx2_impl(
     const uint8_t* pic1_bytes, int32_t p1x, int32_t p1y, int32_t p1r, int32_t p1b, int32_t p1s, int32_t p1_alpha, int32_t p1_active,
     uint32_t backdrop_argb,
     int32_t native_1to1, const int32_t* source_rows, const int32_t* source_cols,
-    int32_t out_width, int32_t out_height,
+    int32_t canvas_width, int32_t out_width, int32_t out_height,
+    int32_t row_start, int32_t row_end,
     const int32_t* cmat, int32_t mmode,
     uint32_t* output_argb,
     int32_t to_argb_pre,
     int32_t pic_yyuv422
 ) {
+    (void)out_height;
+    (void)canvas_width;
     const __m256i shuf = _mm256_setr_epi8(
         1, 2, 3, 0,  5, 6, 7, 4,  9, 10, 11, 8,  13, 14, 15, 12,
         1, 2, 3, 0,  5, 6, 7, 4,  9, 10, 11, 8,  13, 14, 15, 12
     );
     const __m256i alpha_mask = _mm256_set1_epi32((int)0xff000000u);
+    const __m256i low_alpha_mask = _mm256_set1_epi32(0x000000ff);
     const __m256i v_backdrop = _mm256_set1_epi32((int)backdrop_argb);
     const __m256i v_p1_alpha_hi = _mm256_set1_epi32((int)((uint32_t)p1_alpha << 24));
     const int32_t need_premul = (to_argb_pre != 0 && mmode == 0 && (backdrop_argb & 0xff000000u) != 0xff000000u);
     const uint32_t backdrop_mat = apply_color_matrix_scalar(backdrop_argb, cmat, mmode);
     const uint32_t backdrop_fill = need_premul ? argb_to_pre_scalar(backdrop_mat) : backdrop_mat;
+    const __m256i v_backdrop_fill = _mm256_set1_epi32((int)backdrop_fill);
     int32_t all_opaque = 1;
 
     if (native_1to1) {
         const int32_t lim8 = out_width & ~7;
-        for (int32_t row = 0; row < out_height; ++row) {
+        for (int32_t row = row_start; row < row_end; ++row) {
             uint32_t* drow = output_argb + (size_t)row * (size_t)out_width;
             const uint8_t* osd_row = (osd_base != NULL) ? (osd_base + (size_t)row * (size_t)osd_stride) : NULL;
             const int in_p0_y = p0_active && (row >= p0y && row < p0b);
@@ -2377,17 +2643,21 @@ static int32_t composite_planes_matrix_avx2_impl(
                 }
                 int32_t col = 0;
                 for (; col < lim8; col += 8) {
-                    __m256i argb = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(osd_row + (col << 2))), shuf);
+                    __m256i raw = _mm256_loadu_si256((const __m256i*)(osd_row + (col << 2)));
+                    if (_mm256_testz_si256(raw, low_alpha_mask)) {
+                        _mm256_storeu_si256((__m256i*)(drow + col), v_backdrop_fill);
+                        if (need_premul) all_opaque = 0;
+                        continue;
+                    }
+                    __m256i argb = _mm256_shuffle_epi8(raw, shuf);
                     __m256i am = _mm256_and_si256(argb, alpha_mask);
                     __m256i out;
                     if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(am, alpha_mask)) == -1) {
                         out = argb;
-                    } else if (_mm256_testz_si256(am, am)) {
-                        out = v_backdrop;
                     } else {
                         out = blend8_argb_over_bg_avx2(argb, v_backdrop);
                     }
-                    __m256i res = apply_color_matrix_8_avx2(out, cmat, mmode);
+                    __m256i res = (mmode == 0) ? out : apply_color_matrix_8_avx2(out, cmat, mmode);
                     if (__builtin_expect(need_premul, 0)) res = premul_if_needed_8_avx2(res, &all_opaque);
                     _mm256_storeu_si256((__m256i*)(drow + col), res);
                 }
@@ -2400,22 +2670,66 @@ static int32_t composite_planes_matrix_avx2_impl(
                 continue;
             }
 
-            /* Hot 16-pixel Movie/LiveView/Playback fastpath: full-row opaque YYUV422 PIC1 or PIC0 */
+            /* Hot 16-pixel Movie/LiveView/Playback fastpath: opaque YYUV422 PIC1 or PIC0 (full or pillarboxed) */
             const uint8_t* fast_yyuv_row = NULL;
+            int32_t fast_x0 = 0, fast_x1 = 0;
             if (pic_yyuv422 && !need_premul) {
-                if (in_p1_y && p1_alpha >= 255 && p1x == 0 && p1r == out_width) {
+                if (in_p1_y && p1_alpha >= 255 && (!in_p0_y || (p1x <= p0x && p1r >= p0r)) && ((p1x & 1) == 0)) {
                     fast_yyuv_row = p1_row;
-                } else if (in_p0_y && !in_p1_y && p0x == 0 && p0r == out_width) {
+                    fast_x0 = p1x;
+                    fast_x1 = p1r;
+                } else if (in_p0_y && !in_p1_y && ((p0x & 1) == 0)) {
                     fast_yyuv_row = p0_row;
+                    fast_x0 = p0x;
+                    fast_x1 = p0r;
                 }
             }
             if (fast_yyuv_row != NULL) {
-                const int32_t lim16 = out_width & ~15;
                 int32_t col = 0;
+                /* Left margin before fast_x0 (OSD over backdrop) */
+                if (fast_x0 > 0) {
+                    if (osd_row == NULL) {
+                        fill_u32_avx2((uint8_t*)drow, fast_x0 * 4, backdrop_fill);
+                        col = fast_x0;
+                    } else {
+                        const int32_t l_lim8 = fast_x0 & ~7;
+                        for (; col < l_lim8; col += 8) {
+                            __m256i raw = _mm256_loadu_si256((const __m256i*)(osd_row + (col << 2)));
+                            if (_mm256_testz_si256(raw, low_alpha_mask)) {
+                                _mm256_storeu_si256((__m256i*)(drow + col), v_backdrop_fill);
+                                continue;
+                            }
+                            __m256i argb = _mm256_shuffle_epi8(raw, shuf);
+                            __m256i am = _mm256_and_si256(argb, alpha_mask);
+                            __m256i out = (_mm256_movemask_epi8(_mm256_cmpeq_epi32(am, alpha_mask)) == -1)
+                                ? argb : blend8_argb_over_bg_avx2(argb, v_backdrop);
+                            if (mmode != 0) out = apply_color_matrix_8_avx2(out, cmat, mmode);
+                            _mm256_storeu_si256((__m256i*)(drow + col), out);
+                        }
+                        for (; col < fast_x0; ++col) {
+                            uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                            drow[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                        }
+                    }
+                }
+                const int32_t fast_lim16 = fast_x0 + ((fast_x1 - fast_x0) & ~15);
                 if (osd_row != NULL) {
-                    for (; col < lim16; col += 16) {
-                        __m256i osd0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(osd_row + (col << 2))), shuf);
-                        __m256i osd1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(osd_row + ((col + 8) << 2))), shuf);
+                    for (; col < fast_lim16; col += 16) {
+                        __m256i raw0 = _mm256_loadu_si256((const __m256i*)(osd_row + (col << 2)));
+                        __m256i raw1 = _mm256_loadu_si256((const __m256i*)(osd_row + ((col + 8) << 2)));
+                        if (_mm256_testz_si256(_mm256_or_si256(raw0, raw1), low_alpha_mask)) {
+                            __m256i bg0, bg1;
+                            yyuv8_to_argb16_avx2(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                            if (mmode != 0) {
+                                bg0 = apply_color_matrix_8_avx2(bg0, cmat, mmode);
+                                bg1 = apply_color_matrix_8_avx2(bg1, cmat, mmode);
+                            }
+                            _mm256_storeu_si256((__m256i*)(drow + col), bg0);
+                            _mm256_storeu_si256((__m256i*)(drow + col + 8), bg1);
+                            continue;
+                        }
+                        __m256i osd0 = _mm256_shuffle_epi8(raw0, shuf);
+                        __m256i osd1 = _mm256_shuffle_epi8(raw1, shuf);
                         __m256i am0 = _mm256_and_si256(osd0, alpha_mask);
                         __m256i am1 = _mm256_and_si256(osd1, alpha_mask);
                         int op0 = (_mm256_movemask_epi8(_mm256_cmpeq_epi32(am0, alpha_mask)) == -1);
@@ -2428,7 +2742,7 @@ static int32_t composite_planes_matrix_avx2_impl(
                             continue;
                         }
                         __m256i bg0, bg1;
-                        yyuv8_to_argb16_avx2(fast_yyuv_row + (col << 1), &bg0, &bg1);
+                        yyuv8_to_argb16_avx2(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
                         __m256i out0 = op0 ? osd0 : (_mm256_testz_si256(am0, am0) ? bg0 : blend8_argb_over_bg_avx2(osd0, bg0));
                         __m256i out1 = op1 ? osd1 : (_mm256_testz_si256(am1, am1) ? bg1 : blend8_argb_over_bg_avx2(osd1, bg1));
                         if (mmode != 0) {
@@ -2439,9 +2753,9 @@ static int32_t composite_planes_matrix_avx2_impl(
                         _mm256_storeu_si256((__m256i*)(drow + col + 8), out1);
                     }
                 } else {
-                    for (; col < lim16; col += 16) {
+                    for (; col < fast_lim16; col += 16) {
                         __m256i bg0, bg1;
-                        yyuv8_to_argb16_avx2(fast_yyuv_row + (col << 1), &bg0, &bg1);
+                        yyuv8_to_argb16_avx2(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
                         if (mmode != 0) {
                             bg0 = apply_color_matrix_8_avx2(bg0, cmat, mmode);
                             bg1 = apply_color_matrix_8_avx2(bg1, cmat, mmode);
@@ -2450,7 +2764,7 @@ static int32_t composite_planes_matrix_avx2_impl(
                         _mm256_storeu_si256((__m256i*)(drow + col + 8), bg1);
                     }
                 }
-                for (; col < out_width; ++col) {
+                for (; col < fast_x1; ++col) {
                     uint32_t osd_argb = 0u;
                     uint32_t osd_a = 0u;
                     if (osd_row != NULL) {
@@ -2461,9 +2775,34 @@ static int32_t composite_planes_matrix_avx2_impl(
                             continue;
                         }
                     }
-                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((col & ~1) * 2), col & 1);
+                    int32_t lx = col - fast_x0;
+                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1);
                     uint32_t out = (osd_a == 0u) ? bg : blend_osd_over_bg(osd_argb, bg);
                     drow[col] = apply_color_matrix_scalar(out, cmat, mmode);
+                }
+                /* Right margin after fast_x1 (OSD over backdrop) */
+                if (col < out_width) {
+                    if (osd_row == NULL) {
+                        fill_u32_avx2((uint8_t*)(drow + col), (out_width - col) * 4, backdrop_fill);
+                    } else {
+                        for (; col + 8 <= out_width; col += 8) {
+                            __m256i raw = _mm256_loadu_si256((const __m256i*)(osd_row + (col << 2)));
+                            if (_mm256_testz_si256(raw, low_alpha_mask)) {
+                                _mm256_storeu_si256((__m256i*)(drow + col), v_backdrop_fill);
+                                continue;
+                            }
+                            __m256i argb = _mm256_shuffle_epi8(raw, shuf);
+                            __m256i am = _mm256_and_si256(argb, alpha_mask);
+                            __m256i out = (_mm256_movemask_epi8(_mm256_cmpeq_epi32(am, alpha_mask)) == -1)
+                                ? argb : blend8_argb_over_bg_avx2(argb, v_backdrop);
+                            if (mmode != 0) out = apply_color_matrix_8_avx2(out, cmat, mmode);
+                            _mm256_storeu_si256((__m256i*)(drow + col), out);
+                        }
+                        for (; col < out_width; ++col) {
+                            uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                            drow[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                        }
+                    }
                 }
                 continue;
             }
@@ -2592,9 +2931,15 @@ static int32_t composite_planes_matrix_avx2_impl(
         }
     }
 
-    for (int32_t row = 0; row < out_height; ++row) {
+    int32_t prev_srow = -1;
+    for (int32_t row = row_start; row < row_end; ++row) {
         const int32_t srow = source_rows[row];
         uint32_t* drow = output_argb + (size_t)row * (size_t)out_width;
+        if (row > row_start && srow == prev_srow) {
+            memcpy(drow, drow - out_width, (size_t)out_width * 4u);
+            continue;
+        }
+        prev_srow = srow;
         const int32_t* osd_row32 = (osd_base != NULL) ? (const int32_t*)(osd_base + (size_t)srow * (size_t)osd_stride) : NULL;
         const int in_p0_y = p0_active && (srow >= p0y && srow < p0b);
         const int in_p1_y = p1_active && (srow >= p1y && srow < p1b);
@@ -2911,24 +3256,29 @@ static int32_t composite_planes_matrix_avx512_impl(
     const uint8_t* pic1_bytes, int32_t p1x, int32_t p1y, int32_t p1r, int32_t p1b, int32_t p1s, int32_t p1_alpha, int32_t p1_active,
     uint32_t backdrop_argb,
     int32_t native_1to1, const int32_t* source_rows, const int32_t* source_cols,
-    int32_t out_width, int32_t out_height,
+    int32_t canvas_width, int32_t out_width, int32_t out_height,
+    int32_t row_start, int32_t row_end,
     const int32_t* cmat, int32_t mmode,
     uint32_t* output_argb,
     int32_t to_argb_pre,
     int32_t pic_yyuv422
 ) {
+    (void)out_height;
     const __m512i alpha_mask = _mm512_set1_epi32((int)0xff000000u);
+    const __m512i low_alpha_mask = _mm512_set1_epi32(0x000000ff);
     const __m512i zero = _mm512_setzero_si512();
     const __m512i v_backdrop = _mm512_set1_epi32((int)backdrop_argb);
     const __m512i v_p1_alpha_hi = _mm512_set1_epi32((int)((uint32_t)p1_alpha << 24));
     const int32_t need_premul = (to_argb_pre != 0 && mmode == 0 && (backdrop_argb & 0xff000000u) != 0xff000000u);
     const uint32_t backdrop_mat = apply_color_matrix_scalar(backdrop_argb, cmat, mmode);
     const uint32_t backdrop_fill = need_premul ? argb_to_pre_scalar(backdrop_mat) : backdrop_mat;
+    const __m512i v_backdrop_fill = _mm512_set1_epi32((int)backdrop_fill);
     int32_t all_opaque = 1;
 
     if (native_1to1) {
         const int32_t lim16 = out_width & ~15;
-        for (int32_t row = 0; row < out_height; ++row) {
+        const int32_t lim32 = out_width & ~31;
+        for (int32_t row = row_start; row < row_end; ++row) {
             uint32_t* drow = output_argb + (size_t)row * (size_t)out_width;
             const uint8_t* osd_row = (osd_base != NULL) ? (osd_base + (size_t)row * (size_t)osd_stride) : NULL;
             const int in_p0_y = p0_active && (row >= p0y && row < p0b);
@@ -2943,18 +3293,54 @@ static int32_t composite_planes_matrix_avx512_impl(
                     continue;
                 }
                 int32_t col = 0;
-                for (; col < lim16; col += 16) {
-                    __m512i argb = _mm512_ror_epi32(_mm512_loadu_si512((const void*)(osd_row + (col << 2))), 8);
-                    __m512i am = _mm512_and_si512(argb, alpha_mask);
-                    __m512i out;
-                    if (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu) {
-                        out = argb;
-                    } else if (_mm512_cmpeq_epi32_mask(am, zero) == 0xffffu) {
-                        out = v_backdrop;
-                    } else {
-                        out = blend16_argb_over_bg_avx512(argb, v_backdrop);
+                for (; col < lim32; col += 32) {
+                    __m512i raw0 = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                    __m512i raw1 = _mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2)));
+                    if (_mm512_test_epi32_mask(_mm512_or_si512(raw0, raw1), low_alpha_mask) == 0) {
+                        _mm512_storeu_si512((void*)(drow + col), v_backdrop_fill);
+                        _mm512_storeu_si512((void*)(drow + col + 16), v_backdrop_fill);
+                        if (need_premul) all_opaque = 0;
+                        continue;
                     }
-                    __m512i res = apply_color_matrix_16_avx512(out, cmat, mmode);
+                    __m512i res0;
+                    if (_mm512_test_epi32_mask(raw0, low_alpha_mask) == 0) {
+                        res0 = v_backdrop_fill;
+                        if (need_premul) all_opaque = 0;
+                    } else {
+                        __m512i argb0 = _mm512_ror_epi32(raw0, 8);
+                        __m512i am0 = _mm512_and_si512(argb0, alpha_mask);
+                        __m512i out0 = (_mm512_cmpeq_epi32_mask(am0, alpha_mask) == 0xffffu)
+                            ? argb0 : blend16_argb_over_bg_avx512(argb0, v_backdrop);
+                        res0 = (mmode == 0) ? out0 : apply_color_matrix_16_avx512(out0, cmat, mmode);
+                        if (__builtin_expect(need_premul, 0)) res0 = premul_if_needed_16_avx512(res0, &all_opaque);
+                    }
+                    __m512i res1;
+                    if (_mm512_test_epi32_mask(raw1, low_alpha_mask) == 0) {
+                        res1 = v_backdrop_fill;
+                        if (need_premul) all_opaque = 0;
+                    } else {
+                        __m512i argb1 = _mm512_ror_epi32(raw1, 8);
+                        __m512i am1 = _mm512_and_si512(argb1, alpha_mask);
+                        __m512i out1 = (_mm512_cmpeq_epi32_mask(am1, alpha_mask) == 0xffffu)
+                            ? argb1 : blend16_argb_over_bg_avx512(argb1, v_backdrop);
+                        res1 = (mmode == 0) ? out1 : apply_color_matrix_16_avx512(out1, cmat, mmode);
+                        if (__builtin_expect(need_premul, 0)) res1 = premul_if_needed_16_avx512(res1, &all_opaque);
+                    }
+                    _mm512_storeu_si512((void*)(drow + col), res0);
+                    _mm512_storeu_si512((void*)(drow + col + 16), res1);
+                }
+                for (; col < lim16; col += 16) {
+                    __m512i raw = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                    if (_mm512_test_epi32_mask(raw, low_alpha_mask) == 0) {
+                        _mm512_storeu_si512((void*)(drow + col), v_backdrop_fill);
+                        if (need_premul) all_opaque = 0;
+                        continue;
+                    }
+                    __m512i argb = _mm512_ror_epi32(raw, 8);
+                    __m512i am = _mm512_and_si512(argb, alpha_mask);
+                    __m512i out = (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu)
+                        ? argb : blend16_argb_over_bg_avx512(argb, v_backdrop);
+                    __m512i res = (mmode == 0) ? out : apply_color_matrix_16_avx512(out, cmat, mmode);
                     if (__builtin_expect(need_premul, 0)) res = premul_if_needed_16_avx512(res, &all_opaque);
                     _mm512_storeu_si512((void*)(drow + col), res);
                 }
@@ -2967,22 +3353,66 @@ static int32_t composite_planes_matrix_avx512_impl(
                 continue;
             }
 
-            /* Hot 32-pixel Movie/LiveView/Playback fastpath: full-row opaque YYUV422 PIC1 or PIC0 */
+            /* Hot 32-pixel Movie/LiveView/Playback fastpath: opaque YYUV422 PIC1 or PIC0 (full or pillarboxed) */
             const uint8_t* fast_yyuv_row = NULL;
+            int32_t fast_x0 = 0, fast_x1 = 0;
             if (pic_yyuv422 && !need_premul) {
-                if (in_p1_y && p1_alpha >= 255 && p1x == 0 && p1r == out_width) {
+                if (in_p1_y && p1_alpha >= 255 && (!in_p0_y || (p1x <= p0x && p1r >= p0r)) && ((p1x & 1) == 0)) {
                     fast_yyuv_row = p1_row;
-                } else if (in_p0_y && !in_p1_y && p0x == 0 && p0r == out_width) {
+                    fast_x0 = p1x;
+                    fast_x1 = p1r;
+                } else if (in_p0_y && !in_p1_y && ((p0x & 1) == 0)) {
                     fast_yyuv_row = p0_row;
+                    fast_x0 = p0x;
+                    fast_x1 = p0r;
                 }
             }
             if (fast_yyuv_row != NULL) {
-                const int32_t lim32 = out_width & ~31;
                 int32_t col = 0;
+                /* Left margin before fast_x0 */
+                if (fast_x0 > 0) {
+                    if (osd_row == NULL) {
+                        fill_u32_avx512((uint8_t*)drow, fast_x0 * 4, backdrop_fill);
+                        col = fast_x0;
+                    } else {
+                        const int32_t l_lim16 = fast_x0 & ~15;
+                        for (; col < l_lim16; col += 16) {
+                            __m512i raw = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                            if (_mm512_test_epi32_mask(raw, low_alpha_mask) == 0) {
+                                _mm512_storeu_si512((void*)(drow + col), v_backdrop_fill);
+                                continue;
+                            }
+                            __m512i argb = _mm512_ror_epi32(raw, 8);
+                            __m512i am = _mm512_and_si512(argb, alpha_mask);
+                            __m512i out = (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu)
+                                ? argb : blend16_argb_over_bg_avx512(argb, v_backdrop);
+                            if (mmode != 0) out = apply_color_matrix_16_avx512(out, cmat, mmode);
+                            _mm512_storeu_si512((void*)(drow + col), out);
+                        }
+                        for (; col < fast_x0; ++col) {
+                            uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                            drow[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                        }
+                    }
+                }
+                const int32_t fast_lim32 = fast_x0 + ((fast_x1 - fast_x0) & ~31);
                 if (osd_row != NULL) {
-                    for (; col < lim32; col += 32) {
-                        __m512i osd0 = _mm512_ror_epi32(_mm512_loadu_si512((const void*)(osd_row + (col << 2))), 8);
-                        __m512i osd1 = _mm512_ror_epi32(_mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2))), 8);
+                    for (; col < fast_lim32; col += 32) {
+                        __m512i raw0 = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                        __m512i raw1 = _mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2)));
+                        if (_mm512_test_epi32_mask(_mm512_or_si512(raw0, raw1), low_alpha_mask) == 0) {
+                            __m512i bg0, bg1;
+                            yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                            if (mmode != 0) {
+                                bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
+                                bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
+                            }
+                            _mm512_storeu_si512((void*)(drow + col), bg0);
+                            _mm512_storeu_si512((void*)(drow + col + 16), bg1);
+                            continue;
+                        }
+                        __m512i osd0 = _mm512_ror_epi32(raw0, 8);
+                        __m512i osd1 = _mm512_ror_epi32(raw1, 8);
                         __m512i am0 = _mm512_and_si512(osd0, alpha_mask);
                         __m512i am1 = _mm512_and_si512(osd1, alpha_mask);
                         __mmask16 op0 = _mm512_cmpeq_epi32_mask(am0, alpha_mask);
@@ -2995,9 +3425,9 @@ static int32_t composite_planes_matrix_avx512_impl(
                             continue;
                         }
                         __m512i bg0, bg1;
-                        yyuv16_to_argb32_avx512(fast_yyuv_row + (col << 1), &bg0, &bg1);
-                        __m512i out0 = (op0 == 0xffffu) ? osd0 : ((_mm512_cmpeq_epi32_mask(am0, zero) == 0xffffu) ? bg0 : blend16_argb_over_bg_avx512(osd0, bg0));
-                        __m512i out1 = (op1 == 0xffffu) ? osd1 : ((_mm512_cmpeq_epi32_mask(am1, zero) == 0xffffu) ? bg1 : blend16_argb_over_bg_avx512(osd1, bg1));
+                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        __m512i out0 = (op0 == 0xffffu) ? osd0 : ((_mm512_test_epi32_mask(raw0, low_alpha_mask) == 0) ? bg0 : blend16_argb_over_bg_avx512(osd0, bg0));
+                        __m512i out1 = (op1 == 0xffffu) ? osd1 : ((_mm512_test_epi32_mask(raw1, low_alpha_mask) == 0) ? bg1 : blend16_argb_over_bg_avx512(osd1, bg1));
                         if (mmode != 0) {
                             out0 = apply_color_matrix_16_avx512(out0, cmat, mmode);
                             out1 = apply_color_matrix_16_avx512(out1, cmat, mmode);
@@ -3006,9 +3436,9 @@ static int32_t composite_planes_matrix_avx512_impl(
                         _mm512_storeu_si512((void*)(drow + col + 16), out1);
                     }
                 } else {
-                    for (; col < lim32; col += 32) {
+                    for (; col < fast_lim32; col += 32) {
                         __m512i bg0, bg1;
-                        yyuv16_to_argb32_avx512(fast_yyuv_row + (col << 1), &bg0, &bg1);
+                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
                         if (mmode != 0) {
                             bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
                             bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
@@ -3017,7 +3447,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                         _mm512_storeu_si512((void*)(drow + col + 16), bg1);
                     }
                 }
-                for (; col < out_width; ++col) {
+                for (; col < fast_x1; ++col) {
                     uint32_t osd_argb = 0u;
                     uint32_t osd_a = 0u;
                     if (osd_row != NULL) {
@@ -3028,9 +3458,34 @@ static int32_t composite_planes_matrix_avx512_impl(
                             continue;
                         }
                     }
-                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((col & ~1) * 2), col & 1);
+                    int32_t lx = col - fast_x0;
+                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1);
                     uint32_t out = (osd_a == 0u) ? bg : blend_osd_over_bg(osd_argb, bg);
                     drow[col] = apply_color_matrix_scalar(out, cmat, mmode);
+                }
+                /* Right margin after fast_x1 */
+                if (col < out_width) {
+                    if (osd_row == NULL) {
+                        fill_u32_avx512((uint8_t*)(drow + col), (out_width - col) * 4, backdrop_fill);
+                    } else {
+                        for (; col + 16 <= out_width; col += 16) {
+                            __m512i raw = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                            if (_mm512_test_epi32_mask(raw, low_alpha_mask) == 0) {
+                                _mm512_storeu_si512((void*)(drow + col), v_backdrop_fill);
+                                continue;
+                            }
+                            __m512i argb = _mm512_ror_epi32(raw, 8);
+                            __m512i am = _mm512_and_si512(argb, alpha_mask);
+                            __m512i out = (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu)
+                                ? argb : blend16_argb_over_bg_avx512(argb, v_backdrop);
+                            if (mmode != 0) out = apply_color_matrix_16_avx512(out, cmat, mmode);
+                            _mm512_storeu_si512((void*)(drow + col), out);
+                        }
+                        for (; col < out_width; ++col) {
+                            uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                            drow[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                        }
+                    }
                 }
                 continue;
             }
@@ -3109,7 +3564,247 @@ static int32_t composite_planes_matrix_avx512_impl(
         return all_opaque;
     }
 
-    /* Scaled nearest-neighbor AVX-512 path (16 pixels/iter gather + blend + fused color matrix) */
+    /* Scaled nearest-neighbor AVX-512 path.
+     * Fast path for EVF upscaling (e.g. 1024x768 or 1280x960 -> 1600x1200): linearly composite each
+     * unique source row at canvas_width (32px/iter yyuv16_to_argb32 + zero-alpha OSD skip) into an L1
+     * stack line, then stretch via L1-cached AVX-512 gather + memcpy duplicate source rows. */
+    int can_linear_stretch = (canvas_width > 0 && canvas_width <= 2048 && out_width >= canvas_width && !need_premul && pic_yyuv422);
+    if (can_linear_stretch) {
+        for (int32_t c = 0; c < out_width; ++c) {
+            if ((uint32_t)source_cols[c] >= (uint32_t)canvas_width) {
+                can_linear_stretch = 0;
+                break;
+            }
+        }
+    }
+    if (can_linear_stretch) {
+        uint32_t src_line[2048];
+        const int32_t cw = canvas_width;
+        const int32_t cw_lim32 = cw & ~31;
+        const int32_t cw_lim16 = cw & ~15;
+        const int32_t ow_lim32 = out_width & ~31;
+        const int32_t ow_lim16 = out_width & ~15;
+        int32_t prev_srow = -1;
+        int fallback_needed = 0;
+        for (int32_t row = row_start; row < row_end; ++row) {
+            const int32_t srow = source_rows[row];
+            uint32_t* drow = output_argb + (size_t)row * (size_t)out_width;
+            if (row > row_start && srow == prev_srow) {
+                memcpy(drow, drow - out_width, (size_t)out_width * 4u);
+                continue;
+            }
+            const uint8_t* osd_row = (osd_base != NULL) ? (osd_base + (size_t)srow * (size_t)osd_stride) : NULL;
+            const int in_p0_y = p0_active && (srow >= p0y && srow < p0b);
+            const int in_p1_y = p1_active && (srow >= p1y && srow < p1b);
+            const uint8_t* p0_row = in_p0_y ? (pic0_bytes + (size_t)(srow - p0y) * (size_t)p0s) : NULL;
+            const uint8_t* p1_row = in_p1_y ? (pic1_bytes + (size_t)(srow - p1y) * (size_t)p1s) : NULL;
+            if (!in_p0_y && !in_p1_y && osd_row == NULL) {
+                fill_u32_avx512((uint8_t*)drow, out_width * 4, backdrop_fill);
+                prev_srow = srow;
+                continue;
+            }
+            const uint8_t* fast_yyuv_row = NULL;
+            int32_t fast_x0 = 0, fast_x1 = 0;
+            if (!in_p0_y && !in_p1_y) {
+                /* OSD-only row into src_line */
+                int32_t col = 0;
+                for (; col < cw_lim32; col += 32) {
+                    __m512i raw0 = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                    __m512i raw1 = _mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2)));
+                    if (_mm512_test_epi32_mask(_mm512_or_si512(raw0, raw1), low_alpha_mask) == 0) {
+                        _mm512_storeu_si512((void*)(src_line + col), v_backdrop_fill);
+                        _mm512_storeu_si512((void*)(src_line + col + 16), v_backdrop_fill);
+                        continue;
+                    }
+                    __m512i r0 = v_backdrop_fill;
+                    if (_mm512_test_epi32_mask(raw0, low_alpha_mask) != 0) {
+                        __m512i argb0 = _mm512_ror_epi32(raw0, 8);
+                        __m512i am0 = _mm512_and_si512(argb0, alpha_mask);
+                        __m512i out0 = (_mm512_cmpeq_epi32_mask(am0, alpha_mask) == 0xffffu)
+                            ? argb0 : blend16_argb_over_bg_avx512(argb0, v_backdrop);
+                        r0 = (mmode == 0) ? out0 : apply_color_matrix_16_avx512(out0, cmat, mmode);
+                    }
+                    __m512i r1 = v_backdrop_fill;
+                    if (_mm512_test_epi32_mask(raw1, low_alpha_mask) != 0) {
+                        __m512i argb1 = _mm512_ror_epi32(raw1, 8);
+                        __m512i am1 = _mm512_and_si512(argb1, alpha_mask);
+                        __m512i out1 = (_mm512_cmpeq_epi32_mask(am1, alpha_mask) == 0xffffu)
+                            ? argb1 : blend16_argb_over_bg_avx512(argb1, v_backdrop);
+                        r1 = (mmode == 0) ? out1 : apply_color_matrix_16_avx512(out1, cmat, mmode);
+                    }
+                    _mm512_storeu_si512((void*)(src_line + col), r0);
+                    _mm512_storeu_si512((void*)(src_line + col + 16), r1);
+                }
+                for (; col < cw_lim16; col += 16) {
+                    __m512i raw = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                    if (_mm512_test_epi32_mask(raw, low_alpha_mask) == 0) {
+                        _mm512_storeu_si512((void*)(src_line + col), v_backdrop_fill);
+                        continue;
+                    }
+                    __m512i argb = _mm512_ror_epi32(raw, 8);
+                    __m512i am = _mm512_and_si512(argb, alpha_mask);
+                    __m512i out = (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu)
+                        ? argb : blend16_argb_over_bg_avx512(argb, v_backdrop);
+                    _mm512_storeu_si512((void*)(src_line + col), (mmode == 0) ? out : apply_color_matrix_16_avx512(out, cmat, mmode));
+                }
+                for (; col < cw; ++col) {
+                    uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                    src_line[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                }
+            } else {
+                if (in_p1_y && p1_alpha >= 255 && (!in_p0_y || (p1x <= p0x && p1r >= p0r)) && p1x >= 0 && p1r <= cw && ((p1x & 1) == 0)) {
+                    fast_yyuv_row = p1_row;
+                    fast_x0 = p1x;
+                    fast_x1 = p1r;
+                } else if (in_p0_y && !in_p1_y && p0x >= 0 && p0r <= cw && ((p0x & 1) == 0)) {
+                    fast_yyuv_row = p0_row;
+                    fast_x0 = p0x;
+                    fast_x1 = p0r;
+                } else {
+                    fallback_needed = 1;
+                    break;
+                }
+                int32_t col = 0;
+                if (fast_x0 > 0) {
+                    if (osd_row == NULL) {
+                        fill_u32_avx512((uint8_t*)src_line, fast_x0 * 4, backdrop_fill);
+                        col = fast_x0;
+                    } else {
+                        const int32_t l_lim16 = fast_x0 & ~15;
+                        for (; col < l_lim16; col += 16) {
+                            __m512i raw = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                            if (_mm512_test_epi32_mask(raw, low_alpha_mask) == 0) {
+                                _mm512_storeu_si512((void*)(src_line + col), v_backdrop_fill);
+                                continue;
+                            }
+                            __m512i argb = _mm512_ror_epi32(raw, 8);
+                            __m512i am = _mm512_and_si512(argb, alpha_mask);
+                            __m512i out = (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu)
+                                ? argb : blend16_argb_over_bg_avx512(argb, v_backdrop);
+                            if (mmode != 0) out = apply_color_matrix_16_avx512(out, cmat, mmode);
+                            _mm512_storeu_si512((void*)(src_line + col), out);
+                        }
+                        for (; col < fast_x0; ++col) {
+                            uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                            src_line[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                        }
+                    }
+                }
+                const int32_t fast_lim32 = fast_x0 + ((fast_x1 - fast_x0) & ~31);
+                if (osd_row != NULL) {
+                    for (; col < fast_lim32; col += 32) {
+                        __m512i raw0 = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                        __m512i raw1 = _mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2)));
+                        if (_mm512_test_epi32_mask(_mm512_or_si512(raw0, raw1), low_alpha_mask) == 0) {
+                            __m512i bg0, bg1;
+                            yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                            if (mmode != 0) {
+                                bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
+                                bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
+                            }
+                            _mm512_storeu_si512((void*)(src_line + col), bg0);
+                            _mm512_storeu_si512((void*)(src_line + col + 16), bg1);
+                            continue;
+                        }
+                        __m512i osd0 = _mm512_ror_epi32(raw0, 8);
+                        __m512i osd1 = _mm512_ror_epi32(raw1, 8);
+                        __m512i am0 = _mm512_and_si512(osd0, alpha_mask);
+                        __m512i am1 = _mm512_and_si512(osd1, alpha_mask);
+                        __mmask16 op0 = _mm512_cmpeq_epi32_mask(am0, alpha_mask);
+                        __mmask16 op1 = _mm512_cmpeq_epi32_mask(am1, alpha_mask);
+                        if (op0 == 0xffffu && op1 == 0xffffu) {
+                            __m512i r0 = (mmode == 0) ? osd0 : apply_color_matrix_16_avx512(osd0, cmat, mmode);
+                            __m512i r1 = (mmode == 0) ? osd1 : apply_color_matrix_16_avx512(osd1, cmat, mmode);
+                            _mm512_storeu_si512((void*)(src_line + col), r0);
+                            _mm512_storeu_si512((void*)(src_line + col + 16), r1);
+                            continue;
+                        }
+                        __m512i bg0, bg1;
+                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        __m512i out0 = (op0 == 0xffffu) ? osd0 : ((_mm512_test_epi32_mask(raw0, low_alpha_mask) == 0) ? bg0 : blend16_argb_over_bg_avx512(osd0, bg0));
+                        __m512i out1 = (op1 == 0xffffu) ? osd1 : ((_mm512_test_epi32_mask(raw1, low_alpha_mask) == 0) ? bg1 : blend16_argb_over_bg_avx512(osd1, bg1));
+                        if (mmode != 0) {
+                            out0 = apply_color_matrix_16_avx512(out0, cmat, mmode);
+                            out1 = apply_color_matrix_16_avx512(out1, cmat, mmode);
+                        }
+                        _mm512_storeu_si512((void*)(src_line + col), out0);
+                        _mm512_storeu_si512((void*)(src_line + col + 16), out1);
+                    }
+                } else {
+                    for (; col < fast_lim32; col += 32) {
+                        __m512i bg0, bg1;
+                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        if (mmode != 0) {
+                            bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
+                            bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
+                        }
+                        _mm512_storeu_si512((void*)(src_line + col), bg0);
+                        _mm512_storeu_si512((void*)(src_line + col + 16), bg1);
+                    }
+                }
+                for (; col < fast_x1; ++col) {
+                    uint32_t osd_argb = 0u, osd_a = 0u;
+                    if (osd_row != NULL) {
+                        osd_argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                        osd_a = osd_argb >> 24;
+                        if (osd_a == 255u) {
+                            src_line[col] = apply_color_matrix_scalar(osd_argb, cmat, mmode);
+                            continue;
+                        }
+                    }
+                    int32_t lx = col - fast_x0;
+                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1);
+                    src_line[col] = apply_color_matrix_scalar((osd_a == 0u) ? bg : blend_osd_over_bg(osd_argb, bg), cmat, mmode);
+                }
+                if (col < cw) {
+                    if (osd_row == NULL) {
+                        fill_u32_avx512((uint8_t*)(src_line + col), (cw - col) * 4, backdrop_fill);
+                    } else {
+                        for (; col + 16 <= cw; col += 16) {
+                            __m512i raw = _mm512_loadu_si512((const void*)(osd_row + (col << 2)));
+                            if (_mm512_test_epi32_mask(raw, low_alpha_mask) == 0) {
+                                _mm512_storeu_si512((void*)(src_line + col), v_backdrop_fill);
+                                continue;
+                            }
+                            __m512i argb = _mm512_ror_epi32(raw, 8);
+                            __m512i am = _mm512_and_si512(argb, alpha_mask);
+                            __m512i out = (_mm512_cmpeq_epi32_mask(am, alpha_mask) == 0xffffu)
+                                ? argb : blend16_argb_over_bg_avx512(argb, v_backdrop);
+                            if (mmode != 0) out = apply_color_matrix_16_avx512(out, cmat, mmode);
+                            _mm512_storeu_si512((void*)(src_line + col), out);
+                        }
+                        for (; col < cw; ++col) {
+                            uint32_t argb = ror32_8(load_u32_le(osd_row + (col << 2)));
+                            src_line[col] = apply_color_matrix_scalar(blend_osd_over_bg(argb, backdrop_argb), cmat, mmode);
+                        }
+                    }
+                }
+            }
+            /* L1-cached AVX-512 horizontal stretch src_line[cw] -> drow[out_width] */
+            int32_t c = 0;
+            for (; c < ow_lim32; c += 32) {
+                __m512i idx0 = _mm512_loadu_si512((const void*)(source_cols + c));
+                __m512i idx1 = _mm512_loadu_si512((const void*)(source_cols + c + 16));
+                __m512i p0 = _mm512_i32gather_epi32(idx0, (const void*)src_line, 4);
+                __m512i p1 = _mm512_i32gather_epi32(idx1, (const void*)src_line, 4);
+                _mm512_storeu_si512((void*)(drow + c), p0);
+                _mm512_storeu_si512((void*)(drow + c + 16), p1);
+            }
+            for (; c < ow_lim16; c += 16) {
+                __m512i idx = _mm512_loadu_si512((const void*)(source_cols + c));
+                _mm512_storeu_si512((void*)(drow + c), _mm512_i32gather_epi32(idx, (const void*)src_line, 4));
+            }
+            for (; c < out_width; ++c) {
+                drow[c] = src_line[source_cols[c]];
+            }
+            prev_srow = srow;
+        }
+        if (!fallback_needed) {
+            return all_opaque;
+        }
+    }
+
+    /* General scaled nearest-neighbor AVX-512 path (16 pixels/iter gather + blend + fused color matrix) */
     const __m512i mask_ff = _mm512_set1_epi32(0xff);
     const __m512i c128 = _mm512_set1_epi32(128);
     const __m512i shuf_yyuv_512 = _mm512_broadcast_i32x4(_mm_setr_epi8(
@@ -3155,9 +3850,15 @@ static int32_t composite_planes_matrix_avx512_impl(
         }
     }
 
-    for (int32_t row = 0; row < out_height; ++row) {
+    int32_t prev_srow = -1;
+    for (int32_t row = row_start; row < row_end; ++row) {
         const int32_t srow = source_rows[row];
         uint32_t* drow = output_argb + (size_t)row * (size_t)out_width;
+        if (row > row_start && srow == prev_srow) {
+            memcpy(drow, drow - out_width, (size_t)out_width * 4u);
+            continue;
+        }
+        prev_srow = srow;
         const int32_t* osd_row32 = (osd_base != NULL) ? (const int32_t*)(osd_base + (size_t)srow * (size_t)osd_stride) : NULL;
         const int in_p0_y = p0_active && (srow >= p0y && srow < p0b);
         const int in_p1_y = p1_active && (srow >= p1y && srow < p1b);
@@ -3304,11 +4005,69 @@ static void composite_planes_matrix_avx512(
         pic0_bytes, p0x, p0y, p0r, p0b, p0s, p0_active,
         pic1_bytes, p1x, p1y, p1r, p1b, p1s, p1_alpha, p1_active,
         backdrop_argb, native_1to1, source_rows, source_cols,
-        out_width, out_height, cmat, mmode, output_argb, 0, 0
+        out_width, out_width, out_height, 0, out_height, cmat, mmode, output_argb, 0, 0
     );
 }
 #endif
 #endif
+
+typedef struct {
+    const uint8_t* osd_base;
+    int32_t osd_stride;
+    const uint8_t* pic0_bytes;
+    int32_t p0x, p0y, p0r, p0b, p0s, p0_active;
+    const uint8_t* pic1_bytes;
+    int32_t p1x, p1y, p1r, p1b, p1s, p1_alpha, p1_active;
+    uint32_t backdrop_argb;
+    int32_t native_1to1;
+    const int32_t* source_rows;
+    const int32_t* source_cols;
+    int32_t canvas_width, out_width, out_height;
+    const int32_t* cmat;
+    int32_t mmode;
+    uint32_t* output_argb;
+    int32_t to_argb_pre;
+    int32_t pic_yyuv422;
+    int32_t simd_level;
+    int32_t task_all_opaque[FUJI_RENDER_MAX_THREADS];
+} composite_mt_ctx;
+
+static void composite_planes_matrix_worker(int32_t task_idx, int32_t num_tasks, void* vctx) {
+    composite_mt_ctx* c = (composite_mt_ctx*)vctx;
+    const int32_t r0 = (int32_t)(((int64_t)task_idx * (int64_t)c->out_height) / (int64_t)num_tasks);
+    const int32_t r1 = (int32_t)(((int64_t)(task_idx + 1) * (int64_t)c->out_height) / (int64_t)num_tasks);
+    if (r0 >= r1) {
+        c->task_all_opaque[task_idx] = 1;
+        return;
+    }
+#if FUJI_X86_64
+#if FUJI_HAS_AVX512_TARGET
+    if (c->simd_level >= FUJI_RENDER_SIMD_AVX512) {
+        c->task_all_opaque[task_idx] = composite_planes_matrix_avx512_impl(
+            c->osd_base, c->osd_stride,
+            c->pic0_bytes, c->p0x, c->p0y, c->p0r, c->p0b, c->p0s, c->p0_active,
+            c->pic1_bytes, c->p1x, c->p1y, c->p1r, c->p1b, c->p1s, c->p1_alpha, c->p1_active,
+            c->backdrop_argb, c->native_1to1, c->source_rows, c->source_cols,
+            c->canvas_width, c->out_width, c->out_height, r0, r1, c->cmat, c->mmode,
+            c->output_argb, c->to_argb_pre, c->pic_yyuv422
+        );
+        return;
+    }
+#endif
+    if (c->simd_level >= FUJI_RENDER_SIMD_AVX2) {
+        c->task_all_opaque[task_idx] = composite_planes_matrix_avx2_impl(
+            c->osd_base, c->osd_stride,
+            c->pic0_bytes, c->p0x, c->p0y, c->p0r, c->p0b, c->p0s, c->p0_active,
+            c->pic1_bytes, c->p1x, c->p1y, c->p1r, c->p1b, c->p1s, c->p1_alpha, c->p1_active,
+            c->backdrop_argb, c->native_1to1, c->source_rows, c->source_cols,
+            c->canvas_width, c->out_width, c->out_height, r0, r1, c->cmat, c->mmode,
+            c->output_argb, c->to_argb_pre, c->pic_yyuv422
+        );
+        return;
+    }
+#endif
+    c->task_all_opaque[task_idx] = 1;
+}
 
 static int32_t composite_planes_matrix_dispatch(
     const uint8_t* osd_bytes,
@@ -3358,24 +4117,45 @@ static int32_t composite_planes_matrix_dispatch(
 
 #if FUJI_X86_64
     int level = get_simd_level();
-#if FUJI_HAS_AVX512_TARGET
-    if (level >= FUJI_RENDER_SIMD_AVX512) {
-        return composite_planes_matrix_avx512_impl(
-            osd_base, osd_stride_bytes,
-            pic0_bytes, pic0_x, pic0_y, p0_right, p0_bottom, pic0_stride_bytes, p0_active,
-            pic1_bytes, pic1_x, pic1_y, p1_right, p1_bottom, pic1_stride_bytes, pic1_alpha, p1_active,
-            backdrop_argb, native_1to1, source_rows, source_cols,
-            out_width, out_height, color_matrix_q10, matrix_mode, output_argb, to_argb_pre, pic_yyuv422
-        );
-    }
-#endif
     if (level >= FUJI_RENDER_SIMD_AVX2) {
+        const int64_t total_px = (int64_t)out_width * (int64_t)out_height;
+        if (total_px >= 262144 && out_height >= 64) {
+            composite_mt_ctx ctx;
+            ctx.osd_base = osd_base; ctx.osd_stride = osd_stride_bytes;
+            ctx.pic0_bytes = pic0_bytes; ctx.p0x = pic0_x; ctx.p0y = pic0_y; ctx.p0r = p0_right; ctx.p0b = p0_bottom; ctx.p0s = pic0_stride_bytes; ctx.p0_active = p0_active;
+            ctx.pic1_bytes = pic1_bytes; ctx.p1x = pic1_x; ctx.p1y = pic1_y; ctx.p1r = p1_right; ctx.p1b = p1_bottom; ctx.p1s = pic1_stride_bytes; ctx.p1_alpha = pic1_alpha; ctx.p1_active = p1_active;
+            ctx.backdrop_argb = backdrop_argb; ctx.native_1to1 = native_1to1;
+            ctx.source_rows = source_rows; ctx.source_cols = source_cols;
+            ctx.canvas_width = canvas_width; ctx.out_width = out_width; ctx.out_height = out_height;
+            ctx.cmat = color_matrix_q10; ctx.mmode = matrix_mode;
+            ctx.output_argb = output_argb; ctx.to_argb_pre = to_argb_pre;
+            ctx.pic_yyuv422 = pic_yyuv422; ctx.simd_level = level;
+            const int32_t ntasks = (total_px >= 1000000 && out_height >= 512)
+                ? FUJI_RENDER_MAX_THREADS
+                : ((out_height >= 256) ? 4 : 2);
+            for (int32_t i = 0; i < ntasks; ++i) ctx.task_all_opaque[i] = 1;
+            render_pool_run(ntasks, composite_planes_matrix_worker, &ctx);
+            int32_t combined_opaque = 1;
+            for (int32_t i = 0; i < ntasks; ++i) combined_opaque &= ctx.task_all_opaque[i];
+            return combined_opaque;
+        }
+#if FUJI_HAS_AVX512_TARGET
+        if (level >= FUJI_RENDER_SIMD_AVX512) {
+            return composite_planes_matrix_avx512_impl(
+                osd_base, osd_stride_bytes,
+                pic0_bytes, pic0_x, pic0_y, p0_right, p0_bottom, pic0_stride_bytes, p0_active,
+                pic1_bytes, pic1_x, pic1_y, p1_right, p1_bottom, pic1_stride_bytes, pic1_alpha, p1_active,
+                backdrop_argb, native_1to1, source_rows, source_cols,
+                canvas_width, out_width, out_height, 0, out_height, color_matrix_q10, matrix_mode, output_argb, to_argb_pre, pic_yyuv422
+            );
+        }
+#endif
         return composite_planes_matrix_avx2_impl(
             osd_base, osd_stride_bytes,
             pic0_bytes, pic0_x, pic0_y, p0_right, p0_bottom, pic0_stride_bytes, p0_active,
             pic1_bytes, pic1_x, pic1_y, p1_right, p1_bottom, pic1_stride_bytes, pic1_alpha, p1_active,
             backdrop_argb, native_1to1, source_rows, source_cols,
-            out_width, out_height, color_matrix_q10, matrix_mode, output_argb, to_argb_pre, pic_yyuv422
+            canvas_width, out_width, out_height, 0, out_height, color_matrix_q10, matrix_mode, output_argb, to_argb_pre, pic_yyuv422
         );
     }
 #endif
@@ -4419,6 +5199,176 @@ FUJI_RENDER_EXPORT int32_t fuji_render_isp_bayer_to_yuv_peaking(
 /* Kernel 6c: fuji_render_stroke_path_rgba (Exact StrokePath.paint)          */
 /* ------------------------------------------------------------------------- */
 
+static inline int stroke_capsule_contains(
+    double px, double py,
+    double ax, double ay, double dx, double dy, double len2, int is_point
+) {
+    double t = 0.0;
+    if (!is_point) {
+        t = ((px - ax) * dx + (py - ay) * dy) / len2;
+        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+    }
+    const double qx = ax + t * dx - px;
+    const double qy = ay + t * dy - py;
+    return (qx * qx + qy * qy <= 1.0);
+}
+
+typedef struct {
+    double ax, ay, bx, by, dx, dy, len2, seg_len;
+    double dx_over_dy, hw_seg, dy_over_dx;
+    double y_lo, y_hi, x_lo, x_hi;
+    int is_point, is_vert, is_horiz;
+    int32_t shaft_l, shaft_r;
+} stroke_seg_prep_t;
+
+static inline void stroke_prep_segment(
+    stroke_seg_prep_t* p,
+    double x0, double y0, double x1, double y1,
+    double rx, double inv_rx, double inv_ry,
+    int32_t seg_l, int32_t seg_r
+) {
+    p->ax = x0 * inv_rx;
+    p->ay = y0 * inv_ry;
+    p->bx = x1 * inv_rx;
+    p->by = y1 * inv_ry;
+    p->dx = p->bx - p->ax;
+    p->dy = p->by - p->ay;
+    p->len2 = p->dx * p->dx + p->dy * p->dy;
+    p->is_point = (p->len2 <= 1e-18);
+    p->seg_len = p->is_point ? 0.0 : sqrt(p->len2);
+    p->y_lo = (p->ay < p->by) ? p->ay : p->by;
+    p->y_hi = (p->ay > p->by) ? p->ay : p->by;
+    p->x_lo = (p->ax < p->bx) ? p->ax : p->bx;
+    p->x_hi = (p->ax > p->bx) ? p->ax : p->bx;
+    const double abs_dx = fabs(p->dx);
+    const double abs_dy = fabs(p->dy);
+    p->is_vert = (!p->is_point && abs_dx <= 1e-12 && abs_dy > 1e-12);
+    p->is_horiz = (!p->is_point && abs_dy <= 1e-12 && abs_dx > 1e-12);
+    p->dx_over_dy = (abs_dy > 1e-12) ? (p->dx / p->dy) : 0.0;
+    p->hw_seg = (abs_dy > 1e-12) ? (p->seg_len / abs_dy) : 0.0;
+    p->dy_over_dx = (abs_dx > 1e-12) ? (p->dy / p->dx) : 0.0;
+    p->shaft_l = 0;
+    p->shaft_r = 0;
+    if (p->is_vert) {
+        const double mid_py = 0.5 * (p->y_lo + p->y_hi);
+        int32_t c_lo = (int32_t)floor((p->ax - 1.0) * rx - 0.5) - 1;
+        int32_t c_hi = (int32_t)ceil((p->ax + 1.0) * rx - 0.5) + 2;
+        if (c_lo < seg_l) c_lo = seg_l;
+        if (c_hi > seg_r) c_hi = seg_r;
+        while (c_lo < c_hi && !stroke_capsule_contains(((double)c_lo + 0.5) * inv_rx, mid_py, p->ax, p->ay, p->dx, p->dy, p->len2, 0)) {
+            ++c_lo;
+        }
+        while (c_hi > c_lo && !stroke_capsule_contains(((double)(c_hi - 1) + 0.5) * inv_rx, mid_py, p->ax, p->ay, p->dx, p->dy, p->len2, 0)) {
+            --c_hi;
+        }
+        p->shaft_l = c_lo;
+        p->shaft_r = c_hi;
+    }
+}
+
+/* Computes exact contiguous covered column span [out_l, out_r) for convex capsule on scanline py. */
+static inline int stroke_capsule_row_span(
+    double py, const stroke_seg_prep_t* p,
+    double rx, double inv_rx, int32_t seg_l, int32_t seg_r,
+    int32_t* out_l, int32_t* out_r
+) {
+    if (p->is_vert && py >= p->y_lo && py <= p->y_hi) {
+        if (p->shaft_l >= p->shaft_r) return 0;
+        *out_l = p->shaft_l;
+        *out_r = p->shaft_r;
+        return 1;
+    }
+    if (p->is_horiz) {
+        const double dy_a = py - p->ay;
+        const double dy_a2 = dy_a * dy_a;
+        if (dy_a2 > 1.0) return 0;
+        const double hw = sqrt(1.0 - dy_a2);
+        int32_t c_lo = (int32_t)floor((p->x_lo - hw) * rx - 0.5) - 1;
+        int32_t c_hi = (int32_t)ceil((p->x_hi + hw) * rx - 0.5) + 2;
+        if (c_lo < seg_l) c_lo = seg_l;
+        if (c_hi > seg_r) c_hi = seg_r;
+        while (c_lo < c_hi && !stroke_capsule_contains(((double)c_lo + 0.5) * inv_rx, py, p->ax, p->ay, p->dx, p->dy, p->len2, 0)) {
+            ++c_lo;
+        }
+        while (c_hi > c_lo && !stroke_capsule_contains(((double)(c_hi - 1) + 0.5) * inv_rx, py, p->ax, p->ay, p->dx, p->dy, p->len2, 0)) {
+            --c_hi;
+        }
+        if (c_lo >= c_hi) return 0;
+        *out_l = c_lo;
+        *out_r = c_hi;
+        return 1;
+    }
+
+    int has_span = 0;
+    double u_lo = 0.0, u_hi = 0.0;
+
+    const double dy_a = py - p->ay;
+    const double dy_a2 = dy_a * dy_a;
+    if (dy_a2 <= 1.0) {
+        const double hw = sqrt(1.0 - dy_a2);
+        u_lo = p->ax - hw;
+        u_hi = p->ax + hw;
+        has_span = 1;
+    }
+
+    if (!p->is_point) {
+        const double dy_b = py - p->by;
+        const double dy_b2 = dy_b * dy_b;
+        if (dy_b2 <= 1.0) {
+            const double hw = sqrt(1.0 - dy_b2);
+            const double lo = p->bx - hw;
+            const double hi = p->bx + hw;
+            if (!has_span) { u_lo = lo; u_hi = hi; has_span = 1; }
+            else { if (lo < u_lo) u_lo = lo; if (hi > u_hi) u_hi = hi; }
+        }
+        if (p->hw_seg > 0.0) {
+            const double px_c = p->ax + dy_a * p->dx_over_dy;
+            double s_lo = px_c - p->hw_seg;
+            double s_hi = px_c + p->hw_seg;
+            if (p->dy_over_dx != 0.0) {
+                const double px_t0 = p->ax - dy_a * p->dy_over_dx;
+                const double px_t1 = p->bx - dy_b * p->dy_over_dx;
+                const double t_lo = (px_t0 < px_t1) ? px_t0 : px_t1;
+                const double t_hi = (px_t0 > px_t1) ? px_t0 : px_t1;
+                if (t_lo > s_lo) s_lo = t_lo;
+                if (t_hi < s_hi) s_hi = t_hi;
+                if (s_lo <= s_hi) {
+                    if (!has_span) { u_lo = s_lo; u_hi = s_hi; has_span = 1; }
+                    else { if (s_lo < u_lo) u_lo = s_lo; if (s_hi > u_hi) u_hi = s_hi; }
+                }
+            } else {
+                const double t_v = dy_a / p->dy;
+                if (t_v >= 0.0 && t_v <= 1.0) {
+                    if (!has_span) { u_lo = p->ax - 1.0; u_hi = p->ax + 1.0; has_span = 1; }
+                    else { if (p->ax - 1.0 < u_lo) u_lo = p->ax - 1.0; if (p->ax + 1.0 > u_hi) u_hi = p->ax + 1.0; }
+                }
+            }
+        } else if (dy_a2 <= 1.0) {
+            if (!has_span) { u_lo = p->x_lo; u_hi = p->x_hi; has_span = 1; }
+            else { if (p->x_lo < u_lo) u_lo = p->x_lo; if (p->x_hi > u_hi) u_hi = p->x_hi; }
+        }
+    }
+
+    if (!has_span) return 0;
+
+    int32_t c_lo = (int32_t)floor(u_lo * rx - 0.5) - 1;
+    int32_t c_hi = (int32_t)ceil(u_hi * rx - 0.5) + 2;
+    if (c_lo < seg_l) c_lo = seg_l;
+    if (c_hi > seg_r) c_hi = seg_r;
+    if (c_lo >= c_hi) return 0;
+
+    while (c_lo < c_hi && !stroke_capsule_contains(((double)c_lo + 0.5) * inv_rx, py, p->ax, p->ay, p->dx, p->dy, p->len2, p->is_point)) {
+        ++c_lo;
+    }
+    while (c_hi > c_lo && !stroke_capsule_contains(((double)(c_hi - 1) + 0.5) * inv_rx, py, p->ax, p->ay, p->dx, p->dy, p->len2, p->is_point)) {
+        --c_hi;
+    }
+    if (c_lo >= c_hi) return 0;
+    *out_l = c_lo;
+    *out_r = c_hi;
+    return 1;
+}
+
 FUJI_RENDER_EXPORT void fuji_render_stroke_path_rgba(
     uint8_t* frame,
     int32_t canvas_width,
@@ -4516,77 +5466,52 @@ FUJI_RENDER_EXPORT void fuji_render_stroke_path_rgba(
         if (seg_b > bottom) seg_b = bottom;
         if (seg_l >= seg_r || seg_t >= seg_b) continue;
 
-        const double ax = x0 * inv_rx;
-        const double ay = y0 * inv_ry;
-        const double bx = x1 * inv_rx;
-        const double by = y1 * inv_ry;
-        const double dx = bx - ax;
-        const double dy = by - ay;
-        const double len2 = dx * dx + dy * dy;
-        const int is_point = (len2 <= 1e-18);
+        stroke_seg_prep_t seg_prep;
+        stroke_prep_segment(&seg_prep, x0, y0, x1, y1, rx, inv_rx, inv_ry, seg_l, seg_r);
 
         if (opaque_write) {
             for (int32_t row = seg_t; row < seg_b; ++row) {
                 const double py = ((double)row + 0.5) * inv_ry;
-                uint8_t* row_ptr = frame + (size_t)row * row_stride;
-                const double py_minus_ay = py - ay;
-                if (is_point) {
-                    const double qy2 = py_minus_ay * py_minus_ay;
-                    if (qy2 > 1.0) continue;
-                    for (int32_t col = seg_l; col < seg_r; ++col) {
-                        const double px = ((double)col + 0.5) * inv_rx;
-                        const double qx = ax - px;
-                        if (qx * qx + qy2 <= 1.0) {
-                            store_u32_le(row_ptr + ((size_t)col << 2), packed_le);
-                        }
-                    }
+                int32_t c_lo, c_hi;
+                if (!stroke_capsule_row_span(py, &seg_prep, rx, inv_rx, seg_l, seg_r, &c_lo, &c_hi)) {
+                    continue;
+                }
+                const int32_t span = c_hi - c_lo;
+                uint8_t* d = frame + (size_t)row * row_stride + ((size_t)c_lo << 2);
+                if (span >= 8) {
+                    fuji_render_fill_u32(d, span << 2, packed_le);
                 } else {
-                    const double y_proj = py_minus_ay * dy;
-                    for (int32_t col = seg_l; col < seg_r; ++col) {
-                        const double px = ((double)col + 0.5) * inv_rx;
-                        double t = ((px - ax) * dx + y_proj) / len2;
-                        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
-                        const double qx = ax + t * dx - px;
-                        const double qy = ay + t * dy - py;
-                        if (qx * qx + qy * qy <= 1.0) {
-                            store_u32_le(row_ptr + ((size_t)col << 2), packed_le);
-                        }
+                    for (int32_t i = 0; i < span; ++i, d += 4) {
+                        store_u32_le(d, packed_le);
                     }
                 }
             }
         } else {
             for (int32_t row = seg_t; row < seg_b; ++row) {
                 const double py = ((double)row + 0.5) * inv_ry;
+                int32_t c_lo, c_hi;
+                if (!stroke_capsule_row_span(py, &seg_prep, rx, inv_rx, seg_l, seg_r, &c_lo, &c_hi)) {
+                    continue;
+                }
                 const size_t row_idx_base = (size_t)(row - top) * (size_t)box_w;
                 uint8_t* row_ptr = frame + (size_t)row * row_stride;
-                const double y_proj = (py - ay) * dy;
-                for (int32_t col = seg_l; col < seg_r; ++col) {
+                for (int32_t col = c_lo; col < c_hi; ++col) {
                     const size_t idx = row_idx_base + (size_t)(col - left);
                     const uint64_t mask = 1ull << (idx & 63u);
                     if ((bits[idx >> 6] & mask) != 0ull) continue;
-                    const double px = ((double)col + 0.5) * inv_rx;
-                    double t = 0.0;
-                    if (!is_point) {
-                        t = ((px - ax) * dx + y_proj) / len2;
-                        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
-                    }
-                    const double qx = ax + t * dx - px;
-                    const double qy = ay + t * dy - py;
-                    if (qx * qx + qy * qy <= 1.0) {
-                        bits[idx >> 6] |= mask;
-                        uint8_t* d = row_ptr + ((size_t)col << 2);
-                        const uint32_t old_alpha = d[0];
-                        if (old_alpha == 0u) {
-                            store_u32_le(d, packed_le);
-                        } else {
-                            const uint32_t old_weight = old_alpha * inv_alpha;
-                            const uint32_t coverage = alpha_weight + old_weight;
-                            const uint32_t half_cov = coverage >> 1;
-                            d[0] = (uint8_t)div255_rounded_u32(coverage);
-                            d[1] = (uint8_t)((blue_w  + d[1] * old_weight + half_cov) / coverage);
-                            d[2] = (uint8_t)((green_w + d[2] * old_weight + half_cov) / coverage);
-                            d[3] = (uint8_t)((red_w   + d[3] * old_weight + half_cov) / coverage);
-                        }
+                    bits[idx >> 6] |= mask;
+                    uint8_t* d = row_ptr + ((size_t)col << 2);
+                    const uint32_t old_alpha = d[0];
+                    if (old_alpha == 0u) {
+                        store_u32_le(d, packed_le);
+                    } else {
+                        const uint32_t old_weight = old_alpha * inv_alpha;
+                        const uint32_t coverage = alpha_weight + old_weight;
+                        const uint32_t half_cov = coverage >> 1;
+                        d[0] = (uint8_t)div255_rounded_u32(coverage);
+                        d[1] = (uint8_t)((blue_w  + d[1] * old_weight + half_cov) / coverage);
+                        d[2] = (uint8_t)((green_w + d[2] * old_weight + half_cov) / coverage);
+                        d[3] = (uint8_t)((red_w   + d[3] * old_weight + half_cov) / coverage);
                     }
                 }
             }

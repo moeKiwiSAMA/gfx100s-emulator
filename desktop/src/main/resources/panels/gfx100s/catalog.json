@@ -611,16 +611,16 @@
           }
         },
         {
-          "id": "rear-playback",
-          "physicalPartId": "playback",
-          "label": "PLAY",
-          "labelZh": "回放",
+          "id": "rear-disp-back",
+          "physicalPartId": "disp-back",
+          "label": "DISP/BACK",
+          "labelZh": "显示/返回",
           "x": 750,
           "y": 599,
           "width": 52,
           "height": 52,
           "kind": "button",
-          "buttonKey": "play",
+          "buttonKey": "back",
           "componentId": null,
           "settingKey": null,
           "basis": [
@@ -641,16 +641,16 @@
           }
         },
         {
-          "id": "rear-disp-back",
-          "physicalPartId": "disp-back",
-          "label": "DISP/BACK",
-          "labelZh": "显示/返回",
+          "id": "rear-playback",
+          "physicalPartId": "playback",
+          "label": "PLAY",
+          "labelZh": "回放",
           "x": 750,
           "y": 669,
           "width": 52,
           "height": 52,
           "kind": "button",
-          "buttonKey": "back",
+          "buttonKey": "play",
           "componentId": null,
           "settingKey": null,
           "basis": [

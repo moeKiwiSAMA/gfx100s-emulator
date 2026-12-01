@@ -30,6 +30,7 @@ class UartFactory : ComponentFactory {
         const val PL011_INT_RX = 0x10L // RXRIS (bit 4)
         const val PL011_INT_TX = 0x20L // TXRIS (bit 5)
         const val PL011_INT_RT = 0x40L // RTRIS (bit 6)
+        const val UART0_GIC_IRQ = 254 // DAT section4 0x015A7D6C (ch=0, 4 slots @ 0x015A7D6C): lid 0x28..0x2B -> GIC IRQ 254..257 (ISR 0x011DB31C)
         const val UART1_GIC_IRQ = 258 // DAT section4 0x015A7D8C (ch=1, 4 slots @ 0x015A7D6C+ch*32): lid 0x2C..0x2F -> GIC IRQ 258..261 (ISR 0x011DB330)
         const val UARTCR_UARTEN_BIT = 1L
         const val POLICY_ALLOW_WARN = "allow-warn"
@@ -66,18 +67,19 @@ class UartFactory : ComponentFactory {
                 Setting("logTx", ValueKind.BOOLEAN, false, live = false),
                 Setting("initiallyClocked", ValueKind.BOOLEAN, true, live = false),
                 Setting("unclockedAccessPolicy", ValueKind.TEXT, POLICY_ALLOW_WARN, choices = listOf(POLICY_ALLOW_WARN, POLICY_ABORT), live = false),
+                Setting("uart0IrqEnabled", ValueKind.BOOLEAN, false, live = false),
                 Setting("uart1IrqEnabled", ValueKind.BOOLEAN, false, live = false),
             ),
         )
 
         private val LEGACY_SCALAR_KEYS = setOf("profile", "initialFill")
-        private val OPTIONAL_SCALAR_KEYS = setOf("logTx", "initiallyClocked", "unclockedAccessPolicy", "uart1IrqEnabled")
+        private val OPTIONAL_SCALAR_KEYS = setOf("logTx", "initiallyClocked", "unclockedAccessPolicy", "uart0IrqEnabled", "uart1IrqEnabled")
         private val SNAPSHOT_KEYS = setOf(
             "schema", "componentId", "scalars", "enabled", "words", "readCount", "writeCount",
         )
         private val OPTIONAL_SNAPSHOT_KEYS = setOf(
             "txRingBase64", "txTotalBytes", "clocked", "unclockedTxAttempts", "unclockedReadAttempts", "channelWords",
-            "uart1RxBase64",
+            "uart0RxBase64", "uart1RxBase64",
         )
 
         private data class RegisterSlot(val index: Int, val canRead: Boolean, val canWrite: Boolean, val absOffset: Long)
@@ -141,6 +143,7 @@ class UartFactory : ComponentFactory {
         private val logTx = (config["logTx"] as? Boolean) ?: false
         private val initiallyClocked = (config["initiallyClocked"] as? Boolean) ?: true
         private val unclockedAccessPolicy = (config["unclockedAccessPolicy"] as? String) ?: POLICY_ALLOW_WARN
+        private val uart0IrqEnabled = (config["uart0IrqEnabled"] as? Boolean) ?: false
         private val uart1IrqEnabled = (config["uart1IrqEnabled"] as? Boolean) ?: false
         private val channelRxFifos = Array(MULTI_CHANNEL_COUNT) { ArrayDeque<Byte>() }
         private val channelPeers = arrayOfNulls<UartSerialPeer>(MULTI_CHANNEL_COUNT)
@@ -271,15 +274,19 @@ class UartFactory : ComponentFactory {
             if (fifo.isNotEmpty()) {
                 channelWords[channel][8] = channelWords[channel][8] or PL011_INT_RX or PL011_INT_RT
             }
-            if (channel == 1) {
-                syncUart1Irq()
+            if (channel == 0 || channel == 1) {
+                syncChannelIrq(channel)
             }
             syncChannelMirror(channel)
         }
 
         private fun effectiveRis(channel: Int): Long {
             var ris = channelWords[channel][8]
-            val irqActive = multiUart && (channel == 1 && (uart1IrqEnabled || channelPeers[1] != null) || channelPeers[channel] != null)
+            val irqActive = multiUart && (
+                (channel == 0 && (uart0IrqEnabled || channelPeers[0] != null)) ||
+                    (channel == 1 && (uart1IrqEnabled || channelPeers[1] != null)) ||
+                    channelPeers[channel] != null
+                )
             if (irqActive) {
                 ris = ris or PL011_INT_TX
                 if (channelRxFifos[channel].isNotEmpty()) {
@@ -291,13 +298,18 @@ class UartFactory : ComponentFactory {
             return ris
         }
 
-        private fun syncUart1Irq() {
-            if (!multiUart || !uart1IrqEnabled) return
-            val ris = effectiveRis(1)
-            val imsc = channelWords[1][7]
+        private fun syncChannelIrq(channel: Int) {
+            if (!multiUart) return
+            val gicIrq = when (channel) {
+                0 -> if (uart0IrqEnabled) UART0_GIC_IRQ else return
+                1 -> if (uart1IrqEnabled) UART1_GIC_IRQ else return
+                else -> return
+            }
+            val ris = effectiveRis(channel)
+            val imsc = channelWords[channel][7]
             val asserted = (ris and imsc) != 0L
             val gic = cachedGic ?: context.ports.find("soc-gic.lines", InterruptSink::class.java)?.also { cachedGic = it }
-            gic?.setLine(UART1_GIC_IRQ, asserted)
+            gic?.setLine(gicIrq, asserted)
         }
 
         private fun usesClockGateConfig(): Boolean =
@@ -355,7 +367,7 @@ class UartFactory : ComponentFactory {
                         lcrH = regs[4],
                         uartCr = regs[5],
                     )
-                    if (channel == 1) syncUart1Irq()
+                    if (channel == 0 || channel == 1) syncChannelIrq(channel)
                     syncChannelMirror(channel)
                 }
 
@@ -538,7 +550,7 @@ class UartFactory : ComponentFactory {
                             if (fifo.isEmpty()) {
                                 regs[8] = regs[8] and (PL011_INT_RX or PL011_INT_RT).inv()
                             }
-                            if (channel == 1) syncUart1Irq()
+                            if (channel == 0 || channel == 1) syncChannelIrq(channel)
                             syncChannelMirror(channel)
                             b
                         } else {
@@ -589,29 +601,33 @@ class UartFactory : ComponentFactory {
                             uartCr = regs[5],
                         )
                     }
-                    if (channel == 1 && uart1IrqEnabled && slot.index in setOf(0, 5, 7, 10)) {
-                        syncUart1Irq()
+                    if (((channel == 0 && uart0IrqEnabled) || (channel == 1 && uart1IrqEnabled)) && slot.index in setOf(0, 5, 7, 10)) {
+                        syncChannelIrq(channel)
                     }
                     syncChannelMirror(channel)
                 }
             })
         }
 
-        override fun interruptRoutes(): List<InterruptRoute> =
-            if (multiUart && uart1IrqEnabled) listOf(InterruptRoute("soc-gic.lines", UART1_GIC_IRQ..UART1_GIC_IRQ)) else emptyList()
+        override fun interruptRoutes(): List<InterruptRoute> = buildList {
+            if (multiUart && uart0IrqEnabled) add(InterruptRoute("soc-gic.lines", UART0_GIC_IRQ..UART0_GIC_IRQ))
+            if (multiUart && uart1IrqEnabled) add(InterruptRoute("soc-gic.lines", UART1_GIC_IRQ..UART1_GIC_IRQ))
+        }
 
         override fun start() {
             check(!closed) { "soc-uart controller closed" }
-            if (multiUart && uart1IrqEnabled) {
+            if (multiUart && (uart0IrqEnabled || uart1IrqEnabled)) {
                 cachedGic = context.ports.find("soc-gic.lines", InterruptSink::class.java)
-                syncUart1Irq()
+                if (uart0IrqEnabled) syncChannelIrq(0)
+                if (uart1IrqEnabled) syncChannelIrq(1)
             }
         }
 
         override fun close() {
             if (!closed && logTx) flushTxLogLine()
-            if (!closed && multiUart && uart1IrqEnabled) {
-                cachedGic?.setLine(UART1_GIC_IRQ, false)
+            if (!closed && multiUart) {
+                if (uart0IrqEnabled) cachedGic?.setLine(UART0_GIC_IRQ, false)
+                if (uart1IrqEnabled) cachedGic?.setLine(UART1_GIC_IRQ, false)
             }
             channelPeers.fill(null)
             cachedGic = null
@@ -627,7 +643,7 @@ class UartFactory : ComponentFactory {
 
         override fun state(): Map<String, Any?> {
             val txBytes = txRingBytes()
-            val base = (super.state() - "uart1IrqEnabled") + mapOf(
+            val base = (super.state() - "uart0IrqEnabled" - "uart1IrqEnabled") + mapOf(
                 "enabled" to active,
                 "ports" to additionalMmioPorts(),
                 "words" to if (active) words.toList() else emptyList<Long>(),
@@ -642,6 +658,7 @@ class UartFactory : ComponentFactory {
                 "unclockedReadAttempts" to unclockedReadAttempts,
                 "basis" to "DAT section4/native-uart-03 aligned 32-bit PL011 word offsets & RW/RO/WO directions; generic PL011 FIFO/IRQ/serial-port controller with zero external chip coupling",
             ) + (if (multiUart) mapOf("channelWords" to channelWords.map { it.toList() }) else emptyMap()) +
+                (if (uart0IrqEnabled) mapOf("uart0IrqEnabled" to true, "uart0PeerAttached" to (channelPeers[0] != null), "uart0RxPendingBytes" to channelRxFifos[0].size) else emptyMap()) +
                 (if (uart1IrqEnabled) mapOf("uart1IrqEnabled" to true, "uart1PeerAttached" to (channelPeers[1] != null), "uart1RxPendingBytes" to channelRxFifos[1].size) else emptyMap())
             return if (!usesClockGateConfig()) {
                 base
@@ -659,6 +676,7 @@ class UartFactory : ComponentFactory {
                 var out = if (logTx) raw else raw - "logTx"
                 if (initiallyClocked) out = out - "initiallyClocked"
                 if (unclockedAccessPolicy == POLICY_ALLOW_WARN) out = out - "unclockedAccessPolicy"
+                if (!uart0IrqEnabled) out = out - "uart0IrqEnabled"
                 if (!uart1IrqEnabled) out = out - "uart1IrqEnabled"
                 out
             }
@@ -677,6 +695,9 @@ class UartFactory : ComponentFactory {
             if (txTotalBytes > 0L) {
                 out["txTotalBytes"] = txTotalBytes
                 out["txRingBase64"] = Base64.getEncoder().encodeToString(txRingBytes())
+            }
+            if (uart0IrqEnabled && channelRxFifos[0].isNotEmpty()) {
+                out["uart0RxBase64"] = Base64.getEncoder().encodeToString(channelRxFifos[0].toByteArray())
             }
             if (uart1IrqEnabled && channelRxFifos[1].isNotEmpty()) {
                 out["uart1RxBase64"] = Base64.getEncoder().encodeToString(channelRxFifos[1].toByteArray())
@@ -722,12 +743,27 @@ class UartFactory : ComponentFactory {
             require(savedPolicy == unclockedAccessPolicy || (unclockedAccessPolicy != POLICY_ALLOW_WARN && "unclockedAccessPolicy" !in scalarsRaw)) {
                 "Snapshot unclockedAccessPolicy differs for $id"
             }
+            val savedUart0Irq = if ("uart0IrqEnabled" in scalarsRaw) {
+                snapshotBoolean(scalarsRaw["uart0IrqEnabled"], "scalars.uart0IrqEnabled")
+            } else false
+            require(savedUart0Irq == uart0IrqEnabled || (uart0IrqEnabled && "uart0IrqEnabled" !in scalarsRaw)) {
+                "Snapshot uart0IrqEnabled differs for $id"
+            }
             val savedUart1Irq = if ("uart1IrqEnabled" in scalarsRaw) {
                 snapshotBoolean(scalarsRaw["uart1IrqEnabled"], "scalars.uart1IrqEnabled")
             } else false
             require(savedUart1Irq == uart1IrqEnabled || (uart1IrqEnabled && "uart1IrqEnabled" !in scalarsRaw)) {
                 "Snapshot uart1IrqEnabled differs for $id"
             }
+            val nextUart0RxBytes: ByteArray = if ("uart0RxBase64" in data) {
+                val enc = data["uart0RxBase64"] as? String
+                    ?: throw IllegalArgumentException("Snapshot field uart0RxBase64 requires string")
+                try {
+                    Base64.getDecoder().decode(enc)
+                } catch (e: IllegalArgumentException) {
+                    throw IllegalArgumentException("Invalid base64 in uart0RxBase64 for $id", e)
+                }
+            } else ByteArray(0)
             val nextUart1RxBytes: ByteArray = if ("uart1RxBase64" in data) {
                 val enc = data["uart1RxBase64"] as? String
                     ?: throw IllegalArgumentException("Snapshot field uart1RxBase64 requires string")
@@ -876,8 +912,10 @@ class UartFactory : ComponentFactory {
             txTotalBytes = nextTxTotalBytes
             txLineBuf.reset()
             for (ch in 0 until MULTI_CHANNEL_COUNT) channelRxFifos[ch].clear()
+            for (b in nextUart0RxBytes) channelRxFifos[0].addLast(b)
             for (b in nextUart1RxBytes) channelRxFifos[1].addLast(b)
-            syncUart1Irq()
+            syncChannelIrq(0)
+            syncChannelIrq(1)
             syncAllMirrors()
         }
     }

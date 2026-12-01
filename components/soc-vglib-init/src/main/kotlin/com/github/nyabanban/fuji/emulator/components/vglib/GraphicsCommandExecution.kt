@@ -5,6 +5,8 @@ import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.GraphicsMode2Workspace
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.VarHandle
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -41,6 +43,7 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             md.update(bytes, 0, length)
             return HexFormat.of().formatHex(md.digest())
         }
+        private val INT_LE_HANDLE: VarHandle = MethodHandles.byteArrayViewVarHandle(IntArray::class.java, ByteOrder.LITTLE_ENDIAN)
         private val MORTON_X = IntArray(8) { x -> (x and 1) or ((x and 2) shl 1) or ((x and 4) shl 2) }
         private val MORTON_Y = IntArray(8) { y -> ((y and 1) shl 1) or ((y and 2) shl 2) or ((y and 4) shl 3) }
         internal fun headersMatch(packets: List<Packet>, expected: List<Int>): Boolean {
@@ -50,6 +53,19 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             }
             return true
         }
+    }
+
+    private class SingleIntList(private val v: Int) : AbstractList<Int>(), RandomAccess {
+        override val size: Int get() = 1
+        override fun get(index: Int): Int {
+            if (index != 0) throw IndexOutOfBoundsException("Index $index out of bounds for length 1")
+            return v
+        }
+    }
+
+    private class IntArrayList(private val arr: IntArray) : AbstractList<Int>(), RandomAccess {
+        override val size: Int get() = arr.size
+        override fun get(index: Int): Int = arr[index]
     }
 
     private var frameScratch: ByteArray? = null
@@ -62,7 +78,21 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         require(target + BYTES <= heap.base || heap.base + heap.bytes <= target)
     }
 
-    internal data class Packet(val header: Int, val data: List<Int>)
+    internal data class Packet(val header: Int, val data: List<Int>) {
+        val wordCount: Int get() = data.size
+        fun singleWord(): Int {
+            val d = data
+            return if (d is SingleIntList) d[0] else d.single()
+        }
+        fun singleWordOrNull(): Int? {
+            val d = data
+            return when {
+                d is SingleIntList -> d[0]
+                d.size == 1 -> d[0]
+                else -> null
+            }
+        }
+    }
     private data class Draw(
         val width: Int,
         val height: Int,
@@ -90,21 +120,59 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         val linearFilter: Boolean,
     )
 
+    private var lastGroupsExceededLcd: Boolean = false
+
     private fun groups(bytes: ByteArray, marker: Int, terminalPadding: Boolean = false, maxGroups: Int = 128, length: Int = bytes.size): Map<Int,List<Packet>> {
-        val buffer = ByteBuffer.wrap(bytes, 0, length).order(ByteOrder.LITTLE_ENDIAN)
         val result = linkedMapOf<Int,MutableList<Packet>>()
         var current: MutableList<Packet>? = null
-        while (buffer.hasRemaining()) {
-            val header = buffer.int
-            if (terminalPadding && header == 0 && !buffer.hasRemaining() && (extended || current?.isEmpty() == true)) break
+        var pos = 0
+        var exceededLcd = false
+        val checkViewport = (marker == 0x85f004)
+        val checkScissor = (marker == 0xa6f004)
+        while (pos + 4 <= length) {
+            val header = INT_LE_HANDLE.get(bytes, pos) as Int
+            pos += 4
+            if (terminalPadding && header == 0 && pos == length && (extended || current?.isEmpty() == true)) break
             val count = 1 + ((header and 0xfff) ushr 3)
-            require(buffer.remaining() >= count * 4) { "Truncated graphics packet" }
-            val data = List(count) { buffer.int }
+            val byteLen = count shl 2
+            require(length - pos >= byteLen) { "Truncated graphics packet" }
             if (header == marker) {
-                current = mutableListOf()
-                require(result.size < maxGroups && result.put(data.single(),current) == null) { "Duplicate or excess graphics sequence" }
-            } else current?.add(Packet(header,data))
+                require(count == 1) { "Duplicate or excess graphics sequence" }
+                val groupId = INT_LE_HANDLE.get(bytes, pos) as Int
+                pos += 4
+                val list = ArrayList<Packet>(16)
+                current = list
+                require(result.size < maxGroups && result.put(groupId, list) == null) { "Duplicate or excess graphics sequence" }
+            } else {
+                val cur = current
+                if (cur != null) {
+                    val data: List<Int> = if (count == 1) {
+                        val w0 = INT_LE_HANDLE.get(bytes, pos) as Int
+                        if (checkViewport && header == 0x40f004 && w0 == 0x0f001400) exceededLcd = true
+                        SingleIntList(w0)
+                    } else {
+                        val arr = IntArray(count)
+                        var k = 0
+                        var p = pos
+                        while (k < count) {
+                            arr[k] = INT_LE_HANDLE.get(bytes, p) as Int
+                            k++
+                            p += 4
+                        }
+                        if (checkScissor && header == 0xc0f00e && count == 2 &&
+                            ((((arr[0] ushr 16) and 0xffff) + 1 > WIDTH) || (((arr[1] ushr 16) and 0xffff) + 1 > HEIGHT))
+                        ) {
+                            exceededLcd = true
+                        }
+                        IntArrayList(arr)
+                    }
+                    cur.add(Packet(header, data))
+                }
+                pos += byteLen
+            }
         }
+        require(pos == length) { "Truncated graphics packet" }
+        lastGroupsExceededLcd = exceededLcd
         return result
     }
 
@@ -827,22 +895,14 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         val datePage = first["countWord"] == 1724L
         val maxGroups = if (extended) 16384 else 128
         val vertices = groups(geometry,0x85f004,extended || datePage || first["countWord"] == 1578L,maxGroups,geometryBytes)
+        val vertExceedsLcd = lastGroupsExceededLcd
         val materials = groups(bindings,0xa6f004,extended,maxGroups = maxGroups,length = materialBytes)
+        val matExceedsLcd = lastGroupsExceededLcd
         var effWidth = canvasWidth
         var effHeight = canvasHeight
-        if (extended && effWidth == WIDTH && effHeight == HEIGHT) {
-            val exceedsLcd = materials.values.any { pkts ->
-                pkts.any { p ->
-                    p.header == 0xc0f00e && p.data.size == 2 &&
-                        ((((p.data[0] ushr 16) and 0xffff) + 1 > WIDTH) || (((p.data[1] ushr 16) and 0xffff) + 1 > HEIGHT))
-                }
-            } || vertices.values.any { pkts ->
-                pkts.any { p -> p.header == 0x40f004 && p.data.size == 1 && p.data[0] == 0x0f001400 }
-            }
-            if (exceedsLcd) {
-                effWidth = 1280
-                effHeight = 960
-            }
+        if (extended && effWidth == WIDTH && effHeight == HEIGHT && (vertExceedsLcd || matExceedsLcd)) {
+            effWidth = 1280
+            effHeight = 960
         }
         val pairGroupZero = extended &&
             vertices.keys.firstOrNull() == 0xffff &&
@@ -850,21 +910,38 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             0 !in vertices &&
             0xffff !in materials
         fun materialKey(vertexId: Int): Int = if (pairGroupZero && vertexId == 0xffff) 0 else vertexId
-        val candidates = vertices.filterValues { packets -> packets.any { it.header == 0x22 } }
-        require(candidates.size in drawCounts(datePage) &&
-            materials.keys.filter { it in candidates || (pairGroupZero && it == 0 && 0xffff in candidates) } == candidates.keys.map(::materialKey)) {
-            "Draw candidate/material mismatch candidates=${candidates.size}"
-        }
         val areaPage = first["countWord"] == 1751L || first["countWord"] == 1598L
         val draws: Map<Int, Draw>
         val solids: Map<Int, SolidCommandRects.Shape>
         if (extended) {
-            if (solidRects) {
-                val matchedVertexIds = vertices.keys.filterTo(linkedSetOf()) { materialKey(it) in materials }
-                val matchedMaterialIds = matchedVertexIds.map(::materialKey)
-                require(materials.keys.filter { it in matchedMaterialIds } == matchedMaterialIds) {
-                    "Solid vertex/material key order mismatch"
+            // Single-pass candidate & material key-order validation (zero temporary List/Set/Map allocations)
+            var candidateCount = 0
+            val matKeyIter = materials.keys.iterator()
+            var curMatKey = if (matKeyIter.hasNext()) matKeyIter.next() else null
+            for ((vid, pkts) in vertices) {
+                var isCand = false
+                for (i in 0 until pkts.size) {
+                    if (pkts[i].header == 0x22) { isCand = true; break }
                 }
+                if (isCand) candidateCount++
+                val mKey = materialKey(vid)
+                val inMat = materials.containsKey(mKey)
+                if (isCand) {
+                    require(inMat) { "Draw candidate/material mismatch candidates=$candidateCount" }
+                }
+                if (inMat && (isCand || solidRects)) {
+                    while (curMatKey != null && curMatKey != mKey) {
+                        curMatKey = if (matKeyIter.hasNext()) matKeyIter.next() else null
+                    }
+                    require(curMatKey == mKey) {
+                        if (isCand) "Draw candidate/material mismatch candidates=$candidateCount"
+                        else "Solid vertex/material key order mismatch"
+                    }
+                    curMatKey = if (matKeyIter.hasNext()) matKeyIter.next() else null
+                }
+            }
+            require(candidateCount in drawCounts(datePage)) {
+                "Draw candidate/material mismatch candidates=$candidateCount"
             }
             var streamState = SolidCommandRects.StreamState()
             var texStorage: Int? = null
@@ -880,46 +957,84 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             val extSolids = linkedMapOf<Int, SolidCommandRects.Shape>()
             for ((id, packets) in vertices) {
                 val material = materials[materialKey(id)]
-                val matrixPacket = packets.lastOrNull { it.header == 0x41f046 }
-                val targetPacket = material?.lastOrNull { it.header == 0x1a4f004 }
-                val scissorPacket = material?.lastOrNull { it.header == 0xc0f00e }
-                val storagePacket = material?.lastOrNull { it.header == 0x152f004 }
-                val texSizePacket = material?.lastOrNull { it.header == 0x158f004 }
-                val texAddrPacket = material?.lastOrNull { it.header == 0x155f004 }
-                val uvPacket = material?.lastOrNull { it.header == 0x10c7046 }
+                var matrixPacket: Packet? = null
+                var hasRect0x22 = false
+                for (i in 0 until packets.size) {
+                    val p = packets[i]
+                    val h = p.header
+                    if (h == 0x41f046) matrixPacket = p
+                    else if (h == 0x22) hasRect0x22 = true
+                }
+                var targetPacket: Packet? = null
+                var scissorPacket: Packet? = null
+                var storagePacket: Packet? = null
+                var texSizePacket: Packet? = null
+                var texAddrPacket: Packet? = null
+                var uvPacket: Packet? = null
+                var texEnablePacket: Packet? = null
+                var hasTexStatePacket = false
+                var hasSolidOrGradPacket = false
+                if (material != null) {
+                    for (i in 0 until material.size) {
+                        val p = material[i]
+                        val h = p.header
+                        when (h) {
+                            0x1a4f004 -> targetPacket = p
+                            0xc0f00e -> scissorPacket = p
+                            0x152f004 -> { storagePacket = p; hasTexStatePacket = true }
+                            0x158f004 -> { texSizePacket = p; hasTexStatePacket = true }
+                            0x155f004 -> { texAddrPacket = p; hasTexStatePacket = true }
+                            0x10c7046 -> { uvPacket = p; hasTexStatePacket = true }
+                            0x185f004 -> { p.singleWordOrNull()?.let { solidColor = it }; hasSolidOrGradPacket = true }
+                            0x16cf3fc -> hasSolidOrGradPacket = true
+                            else -> {
+                                val reg = h ushr 16
+                                if (reg == 0x184 && (h and 0x1000) != 0) {
+                                    p.singleWordOrNull()?.let { blendWord = it }
+                                } else if (reg == 0x1a0 && (h and 0x4000) != 0) {
+                                    p.singleWordOrNull()?.let { ropEnableWord = it }
+                                } else if (reg == 0x140 && (h and 0x1000) != 0) {
+                                    texEnablePacket = p
+                                } else if (reg == TEXTURE_FILTER_REG) {
+                                    p.singleWordOrNull()?.let { textureFilter = it }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (matrixPacket != null || targetPacket != null || scissorPacket != null) {
+                    val nextMat = if (matrixPacket != null && matrixPacket.data.size == 9) {
+                        val md = matrixPacket.data
+                        ArrayList<Double>(9).apply {
+                            for (k in 0 until 9) add(Float.fromBits(md[k]).toDouble())
+                        }
+                    } else streamState.matrix
                     streamState = SolidCommandRects.StreamState(
-                        matrix = matrixPacket?.data?.takeIf { it.size == 9 }?.map { Float.fromBits(it).toDouble() } ?: streamState.matrix,
-                        target = targetPacket?.data?.singleOrNull()?.toUInt()?.toLong() ?: streamState.target,
+                        matrix = nextMat,
+                        target = targetPacket?.singleWordOrNull()?.toUInt()?.toLong() ?: streamState.target,
                         scissor = scissorPacket?.data ?: streamState.scissor,
                     )
                 }
-                if (storagePacket != null) texStorage = storagePacket.data.singleOrNull() ?: texStorage
+                if (storagePacket != null) texStorage = storagePacket.singleWordOrNull() ?: texStorage
                 if (texSizePacket != null) {
-                    texSize = texSizePacket.data.singleOrNull() ?: texSize
+                    texSize = texSizePacket.singleWordOrNull() ?: texSize
                 } else if (storagePacket != null || texAddrPacket != null) {
                     texSize = null
                 }
-                if (texAddrPacket != null) texAddr = texAddrPacket.data.singleOrNull()?.toUInt()?.toLong() ?: texAddr
+                if (texAddrPacket != null) texAddr = texAddrPacket.singleWordOrNull()?.toUInt()?.toLong() ?: texAddr
                 if (uvPacket != null) {
                     uvMatrix = uvPacket.data
                 } else if (matrixPacket != null || texAddrPacket != null) {
                     uvMatrix = null
                 }
                 if (material == null) continue
-                material.lastOrNull { it.header == 0x185f004 }?.data?.singleOrNull()?.let { solidColor = it }
-                material.lastOrNull { (it.header ushr 16) == 0x184 && (it.header and 0x1000) != 0 }?.data?.singleOrNull()?.let { blendWord = it }
-                material.lastOrNull { (it.header ushr 16) == 0x1a0 && (it.header and 0x4000) != 0 }?.data?.singleOrNull()?.let { ropEnableWord = it }
-                val texEnablePacket = material.lastOrNull { (it.header ushr 16) == 0x140 && (it.header and 0x1000) != 0 }
                 imagePaintActive = when {
-                    texEnablePacket != null -> (texEnablePacket.data.singleOrNull()?.and(0xff) == 2)
-                    material.any { it.header == 0x155f004 || it.header == 0x152f004 || it.header == 0x158f004 || it.header == 0x10c7046 } -> true
-                    material.any { it.header == 0x185f004 || it.header == 0x16cf3fc } -> false
+                    texEnablePacket != null -> (texEnablePacket.singleWordOrNull()?.and(0xff) == 2)
+                    hasTexStatePacket -> true
+                    hasSolidOrGradPacket -> false
                     else -> imagePaintActive
                 }
-                // The image texture unit retains its sampler across delta command groups (0x1531004 / 0x153f004).
-                material.lastOrNull { (it.header ushr 16) == TEXTURE_FILTER_REG }?.data?.singleOrNull()?.let { textureFilter = it }
-                if (id in candidates) {
+                if (hasRect0x22) {
                     if (imagePaintActive) {
                         decodeExtended(
                             packets, material, streamState, texStorage, texSize, texAddr, uvMatrix,
@@ -942,6 +1057,11 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             draws = extDraws
             solids = extSolids
         } else {
+            val candidates = vertices.filterValues { packets -> packets.any { it.header == 0x22 } }
+            require(candidates.size in drawCounts(datePage) &&
+                materials.keys.filter { it in candidates || (pairGroupZero && it == 0 && 0xffff in candidates) } == candidates.keys.map(::materialKey)) {
+                "Draw candidate/material mismatch candidates=${candidates.size}"
+            }
             draws = candidates.mapValues { (id, packets) -> decode(packets, materials.getValue(materialKey(id)), areaPage, effWidth, effHeight) }
             solids = if (solidRects) {
                 val matchedVertexIds = vertices.keys.filterTo(linkedSetOf()) { materialKey(it) in materials }

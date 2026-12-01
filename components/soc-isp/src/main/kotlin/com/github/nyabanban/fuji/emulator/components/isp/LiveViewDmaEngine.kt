@@ -266,6 +266,7 @@ internal class LiveViewDmaEngine {
         var peakingCacheKey: Long = 0L
         var cropCacheKey: Long = 0L
         var fusedStateKey: Long = -1L
+        var contentVersion: Long = 0L
         var lastUsedSeq: Long = 0L
         var yuvBytes: ByteArray? = null
         var uvBytes: ByteArray? = null
@@ -354,6 +355,23 @@ internal class LiveViewDmaEngine {
     private var lastAeFusedKey: Long = -1L
     private var lastStatsConfig: StatsConfig? = null
     private var lastStatsCropKey = -1L
+    private class WrittenRingEntry {
+        var memory: DmaMemory? = null
+        var baseAddr: Long = -1L
+        var totalSpan: Long = 0L
+        var bytes: ByteArray? = null
+        var contentVersion: Long = 0L
+        var rowBytes: Int = 0
+        var stride: Int = 0
+        var height: Int = 0
+        var writeSeq: Long = 0L
+    }
+    private val writtenRingEntries = Array(12) { WrittenRingEntry() }
+    private var ringWriteSeq: Long = 0L
+    private var nextSlotContentVersion: Long = 1L
+    internal var redundantRingCopiesSkipped: Long = 0L
+        private set
+
     private var slotAccessSeq: Long = 0L
     private val yuvSlots = Array(YUV_CACHE_SLOTS) { CachedYuvSlot() }
     private var srcXMapScratch: IntArray? = null
@@ -857,6 +875,54 @@ internal class LiveViewDmaEngine {
         return map
     }
 
+    private fun invalidateWrittenRings(memory: DmaMemory, baseAddr: Long, totalSpan: Long) {
+        val endAddr = baseAddr + totalSpan
+        for (e in writtenRingEntries) {
+            if (e.memory === memory && e.baseAddr < endAddr && (e.baseAddr + e.totalSpan) > baseAddr) {
+                e.contentVersion = 0L
+                e.memory = null
+            }
+        }
+    }
+
+    private fun readLeLong(bytes: ByteArray, offset: Int): Long =
+        (bytes[offset].toLong() and 0xFFL) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFFL) shl 24) or
+            ((bytes[offset + 4].toLong() and 0xFFL) shl 32) or
+            ((bytes[offset + 5].toLong() and 0xFFL) shl 40) or
+            ((bytes[offset + 6].toLong() and 0xFFL) shl 48) or
+            ((bytes[offset + 7].toLong() and 0xFFL) shl 56)
+
+    private fun spotCheckMatches(bytes: ByteArray, directDst: MemorySegment, rowBytes: Int, stride: Int, height: Int): Boolean {
+        if (rowBytes < 8 || height <= 0) return false
+        val layout = ValueLayout.JAVA_LONG_UNALIGNED
+        val r0 = 0
+        val r1 = height ushr 2
+        val r2 = height ushr 1
+        val r3 = (height * 3) ushr 2
+        val r4 = height - 1
+        val cMid = ((rowBytes - 8) ushr 1).coerceAtLeast(0)
+        val cEnd = rowBytes - 8
+        val o0 = r0 * stride
+        val o1 = r0 * stride + cEnd
+        val o2 = r1 * stride + cMid
+        val o3 = r2 * stride
+        val o4 = r2 * stride + cMid
+        val o5 = r2 * stride + cEnd
+        val o6 = r3 * stride + cMid
+        val o7 = r4 * stride + cEnd
+        return directDst.get(layout, o0.toLong()) == readLeLong(bytes, o0) &&
+            directDst.get(layout, o1.toLong()) == readLeLong(bytes, o1) &&
+            directDst.get(layout, o2.toLong()) == readLeLong(bytes, o2) &&
+            directDst.get(layout, o3.toLong()) == readLeLong(bytes, o3) &&
+            directDst.get(layout, o4.toLong()) == readLeLong(bytes, o4) &&
+            directDst.get(layout, o5.toLong()) == readLeLong(bytes, o5) &&
+            directDst.get(layout, o6.toLong()) == readLeLong(bytes, o6) &&
+            directDst.get(layout, o7.toLong()) == readLeLong(bytes, o7)
+    }
+
     private fun writeStrided2D(
         memory: DmaMemory,
         baseAddr: Long,
@@ -864,12 +930,33 @@ internal class LiveViewDmaEngine {
         rowBytes: Int,
         stride: Int,
         height: Int,
+        contentVersion: Long = 0L,
     ) {
         if (height <= 0 || rowBytes <= 0) return
         val totalSpan = (height - 1).toLong() * stride.toLong() + rowBytes.toLong()
         if (memory is DirectGuestRamPort) {
             val directDst = memory.sliceDirect(baseAddr, totalSpan, write = true)
             if (directDst != null) {
+                if (contentVersion > 0L && totalSpan >= 65536L) {
+                    for (e in writtenRingEntries) {
+                        if (
+                            e.memory === memory &&
+                            e.baseAddr == baseAddr &&
+                            e.contentVersion == contentVersion &&
+                            e.bytes === bytes &&
+                            e.rowBytes == rowBytes &&
+                            e.stride == stride &&
+                            e.height == height &&
+                            (ringWriteSeq - e.writeSeq) <= 16L &&
+                            spotCheckMatches(bytes, directDst, rowBytes, stride, height)
+                        ) {
+                            e.writeSeq = ++ringWriteSeq
+                            directRamFramesWritten++
+                            redundantRingCopiesSkipped++
+                            return
+                        }
+                    }
+                }
                 if (stride == rowBytes && totalSpan < 262144L) {
                     MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
                 } else if (!NativeIspSimdBridge.copyStrided2dDirect(bytes, directDst, rowBytes, stride, height)) {
@@ -884,6 +971,29 @@ internal class LiveViewDmaEngine {
                 }
                 memory.notifyDirectWrite(baseAddr, totalSpan)
                 directRamFramesWritten++
+                if (contentVersion > 0L && totalSpan >= 65536L) {
+                    var target: WrittenRingEntry? = null
+                    var lru = writtenRingEntries[0]
+                    for (e in writtenRingEntries) {
+                        if (e.memory === memory && e.baseAddr == baseAddr) {
+                            target = e
+                            break
+                        }
+                        if (e.writeSeq < lru.writeSeq) lru = e
+                    }
+                    val slotEntry = target ?: lru
+                    slotEntry.memory = memory
+                    slotEntry.baseAddr = baseAddr
+                    slotEntry.totalSpan = totalSpan
+                    slotEntry.bytes = bytes
+                    slotEntry.contentVersion = contentVersion
+                    slotEntry.rowBytes = rowBytes
+                    slotEntry.stride = stride
+                    slotEntry.height = height
+                    slotEntry.writeSeq = ++ringWriteSeq
+                } else {
+                    invalidateWrittenRings(memory, baseAddr, totalSpan)
+                }
                 return
             }
         }
@@ -1119,8 +1229,8 @@ internal class LiveViewDmaEngine {
                 return false
             }
         }
-        fun deliver(frame: ByteArray) {
-            if (consumePacked == null) writeStrided2D(memory, addr, frame, rowBytes, stride, height)
+        fun deliver(frame: ByteArray, contentVersion: Long = 0L) {
+            if (consumePacked == null) writeStrided2D(memory, addr, frame, rowBytes, stride, height, contentVersion)
             else consumePacked(frame)
         }
 
@@ -1170,7 +1280,7 @@ internal class LiveViewDmaEngine {
                 )
                 if (fusedHit != null) {
                     cacheHits++
-                    deliver(checkNotNull(fusedHit.yuvBytes))
+                    deliver(checkNotNull(fusedHit.yuvBytes), fusedHit.contentVersion)
                     return true
                 }
             }
@@ -1219,8 +1329,9 @@ internal class LiveViewDmaEngine {
                 slot.peakingCacheKey = peaking.cacheKey
                 slot.cropCacheKey = cropKey
                 slot.fusedStateKey = fusedKey
+                slot.contentVersion = ++nextSlotContentVersion
                 slot.lastUsedSeq = ++slotAccessSeq
-                deliver(frameBytes)
+                deliver(frameBytes, slot.contentVersion)
                 return true
             }
             }
@@ -1242,13 +1353,13 @@ internal class LiveViewDmaEngine {
         val hit = findCachedSlot(gainSig, srcW, srcH, is16Bit, width, height, stride, false, false, yyuv422, peaking.cacheKey, cropKey, byteCount, 0)
         if (hit != null && (statsConfig == null || statsConfig.engine.histFramesUpdated > 0L)) {
             cacheHits++
-            deliver(checkNotNull(hit.yuvBytes))
+            deliver(checkNotNull(hit.yuvBytes), hit.contentVersion)
             return true
         }
 
         cacheMisses++
         // True zero-copy direct demosaic into guest RAM on streaming dynamic scenes where consecutive
-        // sensor frames change (skips intermediate ByteArray write + post-demosaic copy completely).
+        // sensor frames change (avoids double-demosaicing when CMOS updates slower than LV DMA).
         if (consumePacked == null && consecutiveRawChanges >= 2 && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
             val directDst = memory.sliceDirect(addr, byteCountLong, write = true)
             if (directDst != null && tryNativeIspPipelineDirect(
@@ -1272,6 +1383,7 @@ internal class LiveViewDmaEngine {
                 ) == NATIVE_ISP_DONE_COMPLETE
             ) {
                 memory.notifyDirectWrite(addr, byteCountLong)
+                invalidateWrittenRings(memory, addr, byteCountLong)
                 activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
                 directRamFramesWritten++
                 return true
@@ -1343,9 +1455,10 @@ internal class LiveViewDmaEngine {
         slot.peakingCacheKey = peaking.cacheKey
         slot.cropCacheKey = cropKey
         slot.fusedStateKey = -1L
+        slot.contentVersion = ++nextSlotContentVersion
         slot.lastUsedSeq = ++slotAccessSeq
 
-        deliver(frameBytes)
+        deliver(frameBytes, slot.contentVersion)
         return true
     }
 
@@ -1846,8 +1959,8 @@ internal class LiveViewDmaEngine {
                 )
                 if (fusedHit != null) {
                     cacheHits++
-                    writeStrided2D(memory, yAddr, checkNotNull(fusedHit.yuvBytes), width, stride, height)
-                    writeStrided2D(memory, uvAddr, checkNotNull(fusedHit.uvBytes), width, stride, uvHeight)
+                    writeStrided2D(memory, yAddr, checkNotNull(fusedHit.yuvBytes), width, stride, height, fusedHit.contentVersion)
+                    writeStrided2D(memory, uvAddr, checkNotNull(fusedHit.uvBytes), width, stride, uvHeight, fusedHit.contentVersion)
                     return true
                 }
             }
@@ -1898,9 +2011,10 @@ internal class LiveViewDmaEngine {
                 slot.peakingCacheKey = peaking.cacheKey
                 slot.cropCacheKey = cropKey
                 slot.fusedStateKey = fusedKey
+                slot.contentVersion = ++nextSlotContentVersion
                 slot.lastUsedSeq = ++slotAccessSeq
-                writeStrided2D(memory, yAddr, yBytes, width, stride, height)
-                writeStrided2D(memory, uvAddr, uvBytes, width, stride, uvHeight)
+                writeStrided2D(memory, yAddr, yBytes, width, stride, height, slot.contentVersion)
+                writeStrided2D(memory, uvAddr, uvBytes, width, stride, uvHeight, slot.contentVersion)
                 return true
             }
             }
@@ -1922,8 +2036,8 @@ internal class LiveViewDmaEngine {
         val hit = findCachedSlot(gainSig, srcW, srcH, is16Bit, width, height, stride, true, isNv12, false, peaking.cacheKey, cropKey, yByteCount, uvByteCount)
         if (hit != null && (statsConfig == null || statsConfig.engine.histFramesUpdated > 0L)) {
             cacheHits++
-            writeStrided2D(memory, yAddr, checkNotNull(hit.yuvBytes), width, stride, height)
-            writeStrided2D(memory, uvAddr, checkNotNull(hit.uvBytes), width, stride, uvHeight)
+            writeStrided2D(memory, yAddr, checkNotNull(hit.yuvBytes), width, stride, height, hit.contentVersion)
+            writeStrided2D(memory, uvAddr, checkNotNull(hit.uvBytes), width, stride, uvHeight, hit.contentVersion)
             return true
         }
 
@@ -1952,6 +2066,8 @@ internal class LiveViewDmaEngine {
             ) {
                 memory.notifyDirectWrite(yAddr, yByteCountLong)
                 memory.notifyDirectWrite(uvAddr, uvByteCountLong)
+                invalidateWrittenRings(memory, yAddr, yByteCountLong)
+                invalidateWrittenRings(memory, uvAddr, uvByteCountLong)
                 activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
                 directRamFramesWritten++
                 return true
@@ -2019,10 +2135,11 @@ internal class LiveViewDmaEngine {
         slot.peakingCacheKey = peaking.cacheKey
         slot.cropCacheKey = cropKey
         slot.fusedStateKey = -1L
+        slot.contentVersion = ++nextSlotContentVersion
         slot.lastUsedSeq = ++slotAccessSeq
 
-        writeStrided2D(memory, yAddr, yBytes, width, stride, height)
-        writeStrided2D(memory, uvAddr, uvBytes, width, stride, uvHeight)
+        writeStrided2D(memory, yAddr, yBytes, width, stride, height, slot.contentVersion)
+        writeStrided2D(memory, uvAddr, uvBytes, width, stride, uvHeight, slot.contentVersion)
         return true
     }
 

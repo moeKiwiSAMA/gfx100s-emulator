@@ -229,4 +229,75 @@ class BiscomIbisAndPixelShiftTest {
         assertEquals(0x8123, peer2.pixelShiftTargetX)
         assertEquals(snap, peer2.snapshot())
     }
+
+    @Test
+    fun bulkRead0x0C0AndBulkWrite0x018CompleteHandshakesAndRoundTripSnapshots() {
+        val peer = Frame32SpiPeer()
+
+        fun exchangeBulk(tx: ByteArray): ByteArray = ByteArray(tx.size) { i ->
+            peer.exchange(8, tx[i].toInt() and 0xff, 0L).toByte()
+        }
+
+        // 1) 0x0C0 mode=4 Bulk Read: 4-word burst -> enters BULK_MODE_READ (8 data blocks + END)
+        sendWord(peer, frame(0x0C0L, frameType = 0L, payload16 = 4L))
+        sendWord(peer, frame(0x0C0L, frameType = 1L, payload16 = 0x0800L))
+        val dataC0 = sendWord(peer, 0L) // flush word clocks out DATA(0x0C0)
+        assertEquals(0x0C0L, (dataC0 ushr 6) and 0x1ffL)
+        assertEquals(8L, (dataC0 ushr 16) and 0xffffL)
+        sendWord(peer, frame(0L, frameType = 1L, payload16 = 0x0800L)) // final Phase-2 ACK enters Bulk Read
+
+        val reqOrder = intArrayOf(1, 2, 3, 4, 5, 6, 7, 0xFFFF, 0xFF00)
+        for ((pass, nextReq) in reqOrder.withIndex()) {
+            val tx = ByteArray(2051)
+            tx[0] = ((nextReq ushr 8) and 0xff).toByte()
+            tx[1] = (nextReq and 0xff).toByte()
+            tx[2050] = 0x5a.toByte()
+            val rx = exchangeBulk(tx)
+            val rxIdx = ((rx[0].toInt() and 0xff) shl 8) or (rx[1].toInt() and 0xff)
+            if (pass < 8) {
+                assertEquals(pass, rxIdx, "Expected block $pass")
+                var sum = 0
+                for (i in 0 until 2050) sum = (sum + (rx[i].toInt() and 0xff)) and 0xff
+                assertEquals(sum, rx[2050].toInt() and 0xff, "Checksum mismatch on block $pass")
+            } else {
+                assertEquals(0xFFFF, rxIdx)
+                assertEquals(0xFE, rx[2050].toInt() and 0xff)
+            }
+        }
+        // Back in Frame32 mode cleanly after END packet
+        assertEquals(0x0120L, runCommand(peer, 0x014L, 0L))
+
+        // 2) 0x018 + 0x0C8 + 0x0C9 Bulk Write: 3 packets of 2048B (lenShift=11, isWrite=1)
+        val payload018 = (1L shl 15) or (11L shl 11) or 3L
+        sendWord(peer, frame(0x018L, frameType = 0L, payload16 = payload018))
+        sendWord(peer, frame(0x018L, frameType = 1L, payload16 = 0x0800L))
+        sendWord(peer, frame(0x0C8L, frameType = 0L, payload16 = 0x0000L))
+        sendWord(peer, frame(0x0C8L, frameType = 1L, payload16 = 0x0800L))
+        sendWord(peer, frame(0x0C9L, frameType = 0L, payload16 = 0x0000L))
+        sendWord(peer, frame(0x0C9L, frameType = 1L, payload16 = 0x0800L))
+        sendWord(peer, 0L)
+        sendWord(peer, frame(0L, frameType = 1L, payload16 = 0x0800L))
+
+        // Transfer packet 0 -> expects next=1, ack=0x5A
+        val rx0 = exchangeBulk(ByteArray(2051))
+        assertEquals(0x0001, ((rx0[0].toInt() and 0xff) shl 8) or (rx0[1].toInt() and 0xff))
+        assertEquals(0x5A, rx0[2050].toInt() and 0xff)
+
+        // Snapshot round-trip mid-Bulk Write (before packet 1)
+        val midSnap = peer.snapshot()
+        val restored = Frame32SpiPeer()
+        restored.restore(restored.parse(midSnap))
+
+        // Transfer packet 1 -> expects next=2, ack=0x5A; packet 2 -> expects next=0xFF00, ack=0x5A
+        val rx1 = ByteArray(2051) { restored.exchange(8, 0, 0L).toByte() }
+        assertEquals(0x0002, ((rx1[0].toInt() and 0xff) shl 8) or (rx1[1].toInt() and 0xff))
+        assertEquals(0x5A, rx1[2050].toInt() and 0xff)
+
+        val rx2 = ByteArray(2051) { restored.exchange(8, 0, 0L).toByte() }
+        assertEquals(0xFF00, ((rx2[0].toInt() and 0xff) shl 8) or (rx2[1].toInt() and 0xff))
+        assertEquals(0x5A, rx2[2050].toInt() and 0xff)
+
+        // Back in Frame32 mode cleanly after 0xFF00 final packet
+        assertEquals(0x0120L, runCommand(restored, 0x014L, 0L))
+    }
 }

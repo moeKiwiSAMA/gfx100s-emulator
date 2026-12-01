@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
+import com.github.nyabanban.fuji.emulator.api.ArgbFrameBuffer
 import com.github.nyabanban.fuji.emulator.api.ComponentContext
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DisplayPort
@@ -922,59 +923,66 @@ internal class LcdcFirstScanout(
             }
         }
         if (!presentedViaDirectSink || mirrorDirectSinkToDisplayPort) {
-            var compositedDirect = false
-            if (anyDirectPlane) {
-                val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                val osdBaseOff = if (osdDirectSeg != null) 0 else (osdPayload?.arrayOffset() ?: 0)
-                val cfg = populateCompositeCfg(
-                    osdBaseOff, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
-                    pic0X, pic0Y, pic0Width, pic0Height, pic0StrideBytes,
-                    pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
-                    pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
-                )
-                compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
-                    osdSegment = osdSeg,
-                    pic0Segment = pic0Seg,
-                    pic1Segment = pic1Seg,
-                    sourceRows = sourceRows,
-                    sourceCols = sourceCols,
-                    colorMatrixQ10 = activeMatrix,
-                    cfg = cfg,
-                    output = pixels,
-                )
+            fun renderInto(outPixels: IntArray) {
+                var compositedDirect = false
+                if (anyDirectPlane) {
+                    val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                    val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                    val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                    val osdBaseOff = if (osdDirectSeg != null) 0 else (osdPayload?.arrayOffset() ?: 0)
+                    val cfg = populateCompositeCfg(
+                        osdBaseOff, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
+                        pic0X, pic0Y, pic0Width, pic0Height, pic0StrideBytes,
+                        pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
+                        pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
+                    )
+                    compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
+                        osdSegment = osdSeg,
+                        pic0Segment = pic0Seg,
+                        pic1Segment = pic1Seg,
+                        sourceRows = sourceRows,
+                        sourceCols = sourceCols,
+                        colorMatrixQ10 = activeMatrix,
+                        cfg = cfg,
+                        output = outPixels,
+                    )
+                }
+                if (!compositedDirect) {
+                    materializeDirectPlanesForScalarFallback()
+                    compositePlanesAndMatrix(
+                        osdPayload = osdPayload,
+                        osdStrideBytes = effectiveOsdStrideBytes,
+                        canvasWidth = canvasWidth,
+                        canvasHeight = canvasHeight,
+                        pic0Bytes = pic0Bytes,
+                        pic0X = pic0X,
+                        pic0Y = pic0Y,
+                        pic0Width = pic0Width,
+                        pic0Height = pic0Height,
+                        pic0StrideBytes = pic0StrideBytes,
+                        pic1Bytes = pic1Bytes,
+                        pic1X = pic1X,
+                        pic1Y = pic1Y,
+                        pic1Width = pic1Width,
+                        pic1Height = pic1Height,
+                        pic1StrideBytes = pic1StrideBytes,
+                        pic1Alpha = pic1Alpha,
+                        opaqueOsdBackdrop = opaqueOsdBackdrop,
+                        backdropArgb = backdropArgb,
+                        colorMatrixQ10 = activeMatrix,
+                        matrixMode = matrixMode,
+                        output = outPixels,
+                        allowNative = true,
+                    )
+                }
+                if (hasWindows) paintWindows(java.nio.IntBuffer.wrap(outPixels))
             }
-            if (!compositedDirect) {
-                materializeDirectPlanesForScalarFallback()
-                compositePlanesAndMatrix(
-                    osdPayload = osdPayload,
-                    osdStrideBytes = effectiveOsdStrideBytes,
-                    canvasWidth = canvasWidth,
-                    canvasHeight = canvasHeight,
-                    pic0Bytes = pic0Bytes,
-                    pic0X = pic0X,
-                    pic0Y = pic0Y,
-                    pic0Width = pic0Width,
-                    pic0Height = pic0Height,
-                    pic0StrideBytes = pic0StrideBytes,
-                    pic1Bytes = pic1Bytes,
-                    pic1X = pic1X,
-                    pic1Y = pic1Y,
-                    pic1Width = pic1Width,
-                    pic1Height = pic1Height,
-                    pic1StrideBytes = pic1StrideBytes,
-                    pic1Alpha = pic1Alpha,
-                    opaqueOsdBackdrop = opaqueOsdBackdrop,
-                    backdropArgb = backdropArgb,
-                    colorMatrixQ10 = activeMatrix,
-                    matrixMode = matrixMode,
-                    output = pixels,
-                    allowNative = true,
-                )
+            if (main is ArgbFrameBuffer) {
+                main.presentInPlace(targetWidth, targetHeight, detectIdentical = false, writer = ::renderInto)
+            } else {
+                renderInto(pixels)
+                main.presentArgb(pixels, targetWidth, targetHeight)
             }
-            if (hasWindows) paintWindows(java.nio.IntBuffer.wrap(pixels))
-            main.presentArgb(pixels, targetWidth, targetHeight)
         }
         outputActive = true
         blankReason = null

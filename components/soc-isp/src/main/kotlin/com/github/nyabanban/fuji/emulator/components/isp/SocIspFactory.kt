@@ -165,23 +165,92 @@ class SocIspFactory : ComponentFactory {
         private const val POLL_READY_WORD = 0x10000L
         private const val IRQ106_VALID_MASK = 0x3ffL
 
-        private val CORE_MIRROR_OFFSETS: IntArray = (
-            (0x000..0x0ec step 4).toList() + listOf(0x124, 0x128, 0x12c, 0x2e8)
-            ).toIntArray()
-        private val BANK_50000_MIRROR_OFFSETS: IntArray =
-            IspCoreOffsets.BANK_50000_READ_OFFSETS.sorted().toIntArray()
-        private val BANK_6E000_MIRROR_OFFSETS: IntArray = IspCoreOffsets.BANK_6E000_OFFSETS
+        private data class MirrorChunk(
+            val addressOffset: Int,
+            val windowSize: Int,
+            val offsets: IntArray,
+            val wordIndices: IntArray,
+            val validMask: Long,
+            val writableMask: Long,
+        )
 
-        private fun buildMirrorSlotLut(offsets: IntArray): IntArray {
-            val maxWord = (offsets.maxOrNull() ?: 0) ushr 2
-            return IntArray(maxWord + 1) { -1 }.also { lut ->
-                for (i in offsets.indices) lut[offsets[i] ushr 2] = i
+        private fun buildMirrorChunks(
+            offsets: IntArray,
+            wordLut: IntArray,
+            isReadable: (Int) -> Boolean,
+            isWritable: (Int) -> Boolean,
+        ): List<MirrorChunk> {
+            val chunks = ArrayList<MirrorChunk>((offsets.size + MmioMirrorWindowSpec.MAX_SLOTS - 1) / MmioMirrorWindowSpec.MAX_SLOTS)
+            var start = 0
+            while (start < offsets.size) {
+                val end = minOf(offsets.size, start + MmioMirrorWindowSpec.MAX_SLOTS)
+                val count = end - start
+                val baseOff = offsets[start]
+                val chunkOffsets = IntArray(count)
+                val wordIndices = IntArray(count)
+                var validMask = 0L
+                var writableMask = 0L
+                for (i in 0 until count) {
+                    val off = offsets[start + i]
+                    chunkOffsets[i] = off
+                    wordIndices[i] = IspCoreOffsets.lookupWord(wordLut, off)
+                    val bit = 1L shl i
+                    if (isReadable(off)) validMask = validMask or bit
+                    if (isWritable(off)) writableMask = writableMask or bit
+                }
+                val windowSize = (chunkOffsets[count - 1] - baseOff) + 4
+                chunks.add(MirrorChunk(baseOff, windowSize, chunkOffsets, wordIndices, validMask, writableMask))
+                start = end
             }
+            return chunks
         }
 
-        private val CORE_MIRROR_SLOT_LUT: IntArray = buildMirrorSlotLut(CORE_MIRROR_OFFSETS)
-        private val BANK_50000_MIRROR_SLOT_LUT: IntArray = buildMirrorSlotLut(BANK_50000_MIRROR_OFFSETS)
-        private val BANK_6E000_MIRROR_SLOT_LUT: IntArray = buildMirrorSlotLut(BANK_6E000_MIRROR_OFFSETS)
+        private val CORE_MIRROR_CHUNKS: List<MirrorChunk> = buildMirrorChunks(
+            offsets = IspCoreOffsets.CORE_70000_OFFSETS,
+            wordLut = IspCoreOffsets.CORE_70000_WORD_LUT,
+            isReadable = { true },
+            isWritable = { off -> off != 0x000 && off != 0x004 && off != 0x008 && off != 0x00c && off != 0x2e8 },
+        )
+        private val BANK_50000_MIRROR_CHUNKS: List<MirrorChunk> = buildMirrorChunks(
+            offsets = IspCoreOffsets.BANK_50000_OFFSETS,
+            wordLut = IspCoreOffsets.BANK_50000_WORD_LUT,
+            isReadable = { off -> IspCoreOffsets.hasWord(IspCoreOffsets.BANK_50000_READ_BITS, off) },
+            isWritable = { off -> off != 0x000 && off in IspCoreOffsets.BANK_50000_WRITE_OFFSETS },
+        )
+        private val BANK_68000_MIRROR_CHUNKS: List<MirrorChunk> = buildMirrorChunks(
+            offsets = IspCoreOffsets.BANK_68000_OFFSETS,
+            wordLut = IspCoreOffsets.BANK_68000_WORD_LUT,
+            isReadable = { false }, // write-only bank: reads still trap to Java error
+            isWritable = { true },
+        )
+        private val BANK_6E000_MIRROR_CHUNKS: List<MirrorChunk> = buildMirrorChunks(
+            offsets = IspCoreOffsets.BANK_6E000_OFFSETS,
+            wordLut = IspCoreOffsets.BANK_6E000_WORD_LUT,
+            isReadable = { true },
+            isWritable = { off ->
+                off != 0x000 && off != 0x008 && off != 0x014 && off != 0x018 &&
+                    off != 0x020 && off != 0x024 && off != 0x040 && off != 0x06c
+            },
+        )
+
+        private fun buildChunkLookup(chunks: List<MirrorChunk>): Pair<IntArray, IntArray> {
+            val maxWord = chunks.maxOfOrNull { it.offsets.last() ushr 2 } ?: 0
+            val chunkIdxLut = IntArray(maxWord + 1) { -1 }
+            val slotIdxLut = IntArray(maxWord + 1) { -1 }
+            for (c in chunks.indices) {
+                val offs = chunks[c].offsets
+                for (s in offs.indices) {
+                    val w = offs[s] ushr 2
+                    chunkIdxLut[w] = c
+                    slotIdxLut[w] = s
+                }
+            }
+            return chunkIdxLut to slotIdxLut
+        }
+
+        private val CORE_CHUNK_LUT = buildChunkLookup(CORE_MIRROR_CHUNKS)
+        private val BANK_50000_CHUNK_LUT = buildChunkLookup(BANK_50000_MIRROR_CHUNKS)
+        private val BANK_6E000_CHUNK_LUT = buildChunkLookup(BANK_6E000_MIRROR_CHUNKS)
 
         val ALL_MMIO_PORTS: List<String> = listOf(
             PORT_CORE,
@@ -364,9 +433,56 @@ class SocIspFactory : ComponentFactory {
         context: ComponentContext,
         config: Map<String, Any>,
     ) : ScalarComponent(COMPONENT_ID, context, mapOf("autoFrameIrqs" to false, "slvsEcSilicon" to false) + config), StatefulComponent, NativeMmioMirrorPort {
-        private var coreMirror: MmioMirrorHandle? = null
-        private var bank50000Mirror: MmioMirrorHandle? = null
-        private var bank6e000Mirror: MmioMirrorHandle? = null
+        private val coreMirrors = arrayOfNulls<MmioMirrorHandle>(CORE_MIRROR_CHUNKS.size)
+        private val bank50000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_50000_MIRROR_CHUNKS.size)
+        private val bank68000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_68000_MIRROR_CHUNKS.size)
+        private val bank6e000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_6E000_MIRROR_CHUNKS.size)
+
+        private fun pullDirtyChunkArray(
+            handles: Array<MmioMirrorHandle?>,
+            chunks: List<MirrorChunk>,
+            target: LongArray,
+        ) {
+            for (c in handles.indices) {
+                val h = handles[c] ?: continue
+                var dirty = h.consumeDirtyMask()
+                if (dirty == 0L) continue
+                val wordIndices = chunks[c].wordIndices
+                while (dirty != 0L) {
+                    val slot = java.lang.Long.numberOfTrailingZeros(dirty)
+                    dirty = dirty and (dirty - 1L)
+                    if (slot < wordIndices.size) {
+                        val idx = wordIndices[slot]
+                        if (idx >= 0) {
+                            target[idx] = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun pullDirtyCoreFromMirrors() {
+            if (active) pullDirtyChunkArray(coreMirrors, CORE_MIRROR_CHUNKS, coreWords)
+        }
+
+        private fun pullDirtyBank50000FromMirrors() {
+            if (active) pullDirtyChunkArray(bank50000Mirrors, BANK_50000_MIRROR_CHUNKS, bank50000Words)
+        }
+
+        private fun pullDirtyBank68000FromMirrors() {
+            if (active) pullDirtyChunkArray(bank68000Mirrors, BANK_68000_MIRROR_CHUNKS, bank68000Words)
+        }
+
+        private fun pullDirtyBank6e000FromMirrors() {
+            if (active) pullDirtyChunkArray(bank6e000Mirrors, BANK_6E000_MIRROR_CHUNKS, bank6e000Words)
+        }
+
+        private fun pullAllDirtyMirrors() {
+            pullDirtyCoreFromMirrors()
+            pullDirtyBank50000FromMirrors()
+            pullDirtyBank68000FromMirrors()
+            pullDirtyBank6e000FromMirrors()
+        }
 
         private fun coreReadableWord(off: Int): Long {
             val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.CORE_70000_WORD_LUT, off)
@@ -380,100 +496,172 @@ class SocIspFactory : ComponentFactory {
         }
 
         private fun syncCoreMirrorSlot(off: Int) {
-            val h = coreMirror ?: return
             val w = off ushr 2
-            if (w in CORE_MIRROR_SLOT_LUT.indices) {
-                val slot = CORE_MIRROR_SLOT_LUT[w]
-                if (slot >= 0) h.writeSlot(slot, coreReadableWord(off).toInt())
+            val chunkLut = CORE_CHUNK_LUT.first
+            if (w in chunkLut.indices) {
+                val c = chunkLut[w]
+                if (c >= 0) {
+                    val h = coreMirrors[c] ?: return
+                    val slot = CORE_CHUNK_LUT.second[w]
+                    if (slot >= 0) h.writeSlot(slot, coreReadableWord(off).toInt())
+                }
             }
         }
 
         private fun syncBank50000MirrorSlot(off: Int) {
-            val h = bank50000Mirror ?: return
             val w = off ushr 2
-            if (w in BANK_50000_MIRROR_SLOT_LUT.indices) {
-                val slot = BANK_50000_MIRROR_SLOT_LUT[w]
-                if (slot >= 0) {
-                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
-                    val v = if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
-                    h.writeSlot(slot, v.toInt())
+            val chunkLut = BANK_50000_CHUNK_LUT.first
+            if (w in chunkLut.indices) {
+                val c = chunkLut[w]
+                if (c >= 0) {
+                    val h = bank50000Mirrors[c] ?: return
+                    val slot = BANK_50000_CHUNK_LUT.second[w]
+                    if (slot >= 0) {
+                        val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
+                        val v = if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
+                        h.writeSlotRaw(slot, v.toInt())
+                    }
                 }
             }
         }
 
         private fun syncBank6e000MirrorSlot(off: Int) {
-            val h = bank6e000Mirror ?: return
             val w = off ushr 2
-            if (w in BANK_6E000_MIRROR_SLOT_LUT.indices) {
-                val slot = BANK_6E000_MIRROR_SLOT_LUT[w]
-                if (slot >= 0) {
-                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
-                    val v = if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
-                    h.writeSlot(slot, v.toInt())
+            val chunkLut = BANK_6E000_CHUNK_LUT.first
+            if (w in chunkLut.indices) {
+                val c = chunkLut[w]
+                if (c >= 0) {
+                    val h = bank6e000Mirrors[c] ?: return
+                    val slot = BANK_6E000_CHUNK_LUT.second[w]
+                    if (slot >= 0) {
+                        val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
+                        val v = if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
+                        h.writeSlot(slot, v.toInt())
+                    }
                 }
             }
         }
 
+        private fun syncChunkMirror(
+            h: MmioMirrorHandle,
+            chunk: MirrorChunk,
+            readWordFn: (Int) -> Long,
+        ) {
+            h.consumeDirtyMask()
+            val offs = chunk.offsets
+            for (i in offs.indices) {
+                h.writeSlotRaw(i, readWordFn(offs[i]).toInt())
+            }
+            if (h.hasRwControl) h.setWritableMask(chunk.writableMask)
+            h.setValidMask(chunk.validMask)
+        }
+
         private fun syncAllMirrors() {
-            coreMirror?.let { h ->
-                for (i in CORE_MIRROR_OFFSETS.indices) {
-                    h.writeSlotRaw(i, coreReadableWord(CORE_MIRROR_OFFSETS[i]).toInt())
-                }
-                h.setValidMask(h.allSlotsMask)
+            for (c in coreMirrors.indices) {
+                val h = coreMirrors[c] ?: continue
+                syncChunkMirror(h, CORE_MIRROR_CHUNKS[c], ::coreReadableWord)
             }
-            bank50000Mirror?.let { h ->
-                for (i in BANK_50000_MIRROR_OFFSETS.indices) {
-                    val off = BANK_50000_MIRROR_OFFSETS[i]
+            for (c in bank50000Mirrors.indices) {
+                val h = bank50000Mirrors[c] ?: continue
+                syncChunkMirror(h, BANK_50000_MIRROR_CHUNKS[c]) { off ->
                     val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
-                    val v = if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
-                    h.writeSlotRaw(i, v.toInt())
+                    if (off == 0x000) bank50000Words[idx] or 1L else bank50000Words[idx]
                 }
-                h.setValidMask(h.allSlotsMask)
             }
-            bank6e000Mirror?.let { h ->
-                for (i in BANK_6E000_MIRROR_OFFSETS.indices) {
-                    val off = BANK_6E000_MIRROR_OFFSETS[i]
-                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
-                    val v = if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
-                    h.writeSlotRaw(i, v.toInt())
+            for (c in bank68000Mirrors.indices) {
+                val h = bank68000Mirrors[c] ?: continue
+                syncChunkMirror(h, BANK_68000_MIRROR_CHUNKS[c]) { off ->
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_68000_WORD_LUT, off)
+                    bank68000Words[idx]
                 }
-                h.setValidMask(h.allSlotsMask)
+            }
+            for (c in bank6e000Mirrors.indices) {
+                val h = bank6e000Mirrors[c] ?: continue
+                syncChunkMirror(h, BANK_6E000_MIRROR_CHUNKS[c]) { off ->
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
+                    if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
+                }
             }
         }
 
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
             if (!active) return emptyList()
-            return listOf(
-                MmioMirrorWindowSpec(PORT_CORE, CORE_SIZE, CORE_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }),
-                MmioMirrorWindowSpec(PORT_BANK_50000, BANK_50000_SIZE, BANK_50000_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }),
-                MmioMirrorWindowSpec(PORT_BANK_6E000, BANK_6E000_SIZE, BANK_6E000_MIRROR_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) }),
-            )
+            fun addChunks(portName: String, chunks: List<MirrorChunk>, dst: MutableList<MmioMirrorWindowSpec>) {
+                for (ch in chunks) {
+                    val base = ch.addressOffset
+                    dst.add(
+                        MmioMirrorWindowSpec(
+                            portName = portName,
+                            windowSize = ch.windowSize.toLong(),
+                            slots = ch.offsets.map { MmioMirrorSlotSpec((it - base).toLong(), 4) },
+                            addressOffset = base.toLong(),
+                            writableMask = ch.writableMask,
+                        ),
+                    )
+                }
+            }
+            return buildList {
+                addChunks(PORT_CORE, CORE_MIRROR_CHUNKS, this)
+                addChunks(PORT_BANK_50000, BANK_50000_MIRROR_CHUNKS, this)
+                addChunks(PORT_BANK_68000, BANK_68000_MIRROR_CHUNKS, this)
+                addChunks(PORT_BANK_6E000, BANK_6E000_MIRROR_CHUNKS, this)
+                pdafEngine?.let { addAll(it.describeMmioMirrorWindows()) }
+            }
         }
 
         override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+            val addrOff = handle.spec.addressOffset.toInt()
             when (portName) {
+                PdafHardwareEngine.PORT_ID -> {
+                    pdafEngine?.attachMmioMirror(handle)
+                }
                 PORT_CORE -> {
-                    coreMirror = handle
-                    syncAllMirrors()
+                    val idx = CORE_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        coreMirrors[idx] = handle
+                        syncChunkMirror(handle, CORE_MIRROR_CHUNKS[idx], ::coreReadableWord)
+                    }
                 }
                 PORT_BANK_50000 -> {
-                    bank50000Mirror = handle
-                    syncAllMirrors()
+                    val idx = BANK_50000_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        bank50000Mirrors[idx] = handle
+                        syncChunkMirror(handle, BANK_50000_MIRROR_CHUNKS[idx]) { off ->
+                            val wIdx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_50000_WORD_LUT, off)
+                            if (off == 0x000) bank50000Words[wIdx] or 1L else bank50000Words[wIdx]
+                        }
+                    }
+                }
+                PORT_BANK_68000 -> {
+                    val idx = BANK_68000_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        bank68000Mirrors[idx] = handle
+                        syncChunkMirror(handle, BANK_68000_MIRROR_CHUNKS[idx]) { off ->
+                            val wIdx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_68000_WORD_LUT, off)
+                            bank68000Words[wIdx]
+                        }
+                    }
                 }
                 PORT_BANK_6E000 -> {
-                    bank6e000Mirror = handle
-                    syncAllMirrors()
+                    val idx = BANK_6E000_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        bank6e000Mirrors[idx] = handle
+                        syncChunkMirror(handle, BANK_6E000_MIRROR_CHUNKS[idx]) { off ->
+                            val wIdx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_6E000_WORD_LUT, off)
+                            if (off == 0x000) bank6e000Words[wIdx] or 1L else bank6e000Words[wIdx]
+                        }
+                    }
                 }
             }
         }
 
         override fun detachMmioMirrors() {
-            coreMirror?.invalidateAll()
-            coreMirror = null
-            bank50000Mirror?.invalidateAll()
-            bank50000Mirror = null
-            bank6e000Mirror?.invalidateAll()
-            bank6e000Mirror = null
+            pullAllDirtyMirrors()
+            pdafEngine?.detachMmioMirrors()
+            for (i in coreMirrors.indices) { coreMirrors[i]?.invalidateAll(); coreMirrors[i] = null }
+            for (i in bank50000Mirrors.indices) { bank50000Mirrors[i]?.invalidateAll(); bank50000Mirrors[i] = null }
+            for (i in bank68000Mirrors.indices) { bank68000Mirrors[i]?.invalidateAll(); bank68000Mirrors[i] = null }
+            for (i in bank6e000Mirrors.indices) { bank6e000Mirrors[i]?.invalidateAll(); bank6e000Mirrors[i] = null }
         }
         private var started = false
         private var closed = false
@@ -687,6 +875,7 @@ class SocIspFactory : ComponentFactory {
                 }
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(PORT_CORE, offset, size, CORE_SIZE)
+                    pullDirtyCoreFromMirrors()
                     val off = offset.toInt()
                     val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.CORE_70000_WORD_LUT, off)
                     if (idx < 0) error("$PORT_CORE unmodeled offset 0x${off.toString(16)}")
@@ -734,6 +923,7 @@ class SocIspFactory : ComponentFactory {
                 override val clockOrder = 80
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(PORT_BANK_50000, offset, size, BANK_50000_SIZE)
+                    pullDirtyBank50000FromMirrors()
                     val off = offset.toInt()
                     require(IspCoreOffsets.hasWord(IspCoreOffsets.BANK_50000_READ_BITS, off)) {
                         "$PORT_BANK_50000 read refused at offset 0x${off.toString(16)}"
@@ -830,11 +1020,13 @@ class SocIspFactory : ComponentFactory {
                 IspStillReadoutPort { currentColorReadout() })
             context.ports.register(id, IspColorStatePort.PORT_ID, IspColorStatePort::class.java, object : IspColorStatePort {
                 private fun refresh(): IspColorPipeline {
+                    pullDirtyBank68000FromMirrors()
                     colorPipeline.updateFromBank68000(bank68000Words)
                     return colorPipeline
                 }
 
                 private fun rawGains(): Triple<Int, Int, Int> {
+                    pullDirtyBank68000FromMirrors()
                     val lvGain0 = bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x108)]
                     val lvGain1 = bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x10c)]
                     val rawR = (lvGain0 and 0x7FFFL).toInt()
@@ -1077,6 +1269,7 @@ class SocIspFactory : ComponentFactory {
                     if (!movieCaptureV3 || closed) return
                     val due = bank6e000PendingTick ?: return
                     if (tick < due) return
+                    pullDirtyBank6e000FromMirrors()
                     bank6e000PendingTick = null
                     val idx40 = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x040)
                     val idx68 = IspCoreOffsets.BANK_6E000_INDEX.getValue(0x068)
@@ -1099,6 +1292,7 @@ class SocIspFactory : ComponentFactory {
 
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(PORT_BANK_6E000, offset, size, BANK_6E000_SIZE)
+                    pullDirtyBank6e000FromMirrors()
                     val off = offset.toInt()
                     val idx = IspCoreOffsets.BANK_6E000_INDEX[off]
                         ?: error("$PORT_BANK_6E000 unmodeled offset 0x${off.toString(16)}")
@@ -1499,6 +1693,7 @@ class SocIspFactory : ComponentFactory {
                 } else {
                     computeLiveExposureParams()
                 }
+                pullDirtyBank68000FromMirrors()
                 if (realSiliconLayout && words[0x06c / 4] == 3L && words[0x008 / 4] == 0x410100L) {
                     val firstRow = ((w54 ushr 16) and 0x3fffL).toInt()
                     // RECC_S requests an upper and lower strip. Only the second request gives
@@ -1612,6 +1807,7 @@ class SocIspFactory : ComponentFactory {
             // Real IMX461 CFA daylight WB ratio in GFX100S 2.13 is (R:G:B) ~= (919:512:972) at unity exposure;
             // since synthetic CMOS already outputs white-balanced linear RGB, divide out the CFA baseline
             // so neutral daylight WB renders color-neutral while WB shifts and exposure-sim scaling apply cleanly.
+            pullDirtyBank68000FromMirrors()
             val lvGain0 = bank68000Words[IDX_68000_108]
             val lvGain1 = bank68000Words[IDX_68000_10C]
             val rawR = (lvGain0 and 0x7FFFL).toInt()
@@ -1636,6 +1832,9 @@ class SocIspFactory : ComponentFactory {
 
         private fun buildStatsConfig(): LiveViewDmaEngine.StatsConfig? {
             val engine = liveStatsEngine ?: return null
+            pullDirtyCoreFromMirrors()
+            pullDirtyBank50000FromMirrors()
+            pullDirtyBank6e000FromMirrors()
             val optics = context.ports.find("lens", LensPort::class.java) as? OpticalSceneFilter
             val blackLevel16 = optics?.sensorBlackLevelAdu(16) ?: 0
             for (window in 0 until IspStatsSramEngine.BLACK_REFERENCE_WINDOWS) {
@@ -1731,6 +1930,7 @@ class SocIspFactory : ComponentFactory {
             val uvAddr = words[IDX_LV_0CC]
             val uvHigh = words[IDX_LV_0C8]
             val stride = words[IDX_LV_0D0]
+            pullDirtyBank68000FromMirrors()
             val peaking = MfAssistPeakingFilter.fromBank68000(bank68000Words)
             val exposure = computeLiveExposureParams()
             val statsConfig = buildStatsConfig()
@@ -2051,6 +2251,7 @@ class SocIspFactory : ComponentFactory {
 
             // Both the hardware DMA and its completion interrupt follow the frame boundary.
             // Masking the GIC interrupt leaves the programmed statistics destination active.
+            pullDirtyCoreFromMirrors()
             if (extendedResultSurface) liveStatsEngine?.publishCompletedFrame(coreWords)
             // 3. Core ISP frame-completion IRQ 106 (W1C 0xfff7000c, armed one frame after enable)
             if (!enabledSink.lineEnabled(IRQ_106)) {
@@ -2112,6 +2313,7 @@ class SocIspFactory : ComponentFactory {
                         "GIC lacks CoupledEdgeInterruptSink for IRQ 106"
                     }
                     coupled.pulseWithDevice(IRQ_106, 2) {
+                        pullDirtyCoreFromMirrors()
                         if (extendedResultSurface) liveStatsEngine?.publishCompletedFrame(coreWords)
                         irq106Mask = statusMask
                         syncCoreMirrorSlot(0x00c)
@@ -2258,7 +2460,9 @@ class SocIspFactory : ComponentFactory {
             )
         }
 
-        override fun state(): Map<String, Any?> = super.state() + mapOf(
+        override fun state(): Map<String, Any?> {
+            pullAllDirtyMirrors()
+            return super.state() + mapOf(
             "enabled" to active,
             "ports" to additionalMmioPorts(),
             "irq106" to irq106Receipt(),
@@ -2307,9 +2511,11 @@ class SocIspFactory : ComponentFactory {
         } else {
             emptyMap()
         })
+        }
 
         override fun saveSnapshot(): Map<String, Any?> {
             check(!closed) { "soc-isp closed" }
+            pullAllDirtyMirrors()
             val result = linkedMapOf<String, Any?>(
                 "schema" to snapshotSchemaVersion,
                 "componentId" to id,

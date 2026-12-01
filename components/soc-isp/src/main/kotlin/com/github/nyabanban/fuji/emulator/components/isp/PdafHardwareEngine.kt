@@ -4,6 +4,9 @@ import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.InterruptSink
 import com.github.nyabanban.fuji.emulator.api.LensParameters
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
 import com.github.nyabanban.fuji.emulator.api.SceneDepthPort
 import com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice
 import java.lang.foreign.MemorySegment
@@ -130,6 +133,115 @@ internal class PdafHardwareEngine(
             "words", "running", "pendingCompletionTick", "irqStatus", "irqAsserted",
             "startCount", "completionCount",
         )
+        private const val MIRROR_WINDOW_COUNT = 3
+        private const val WIN0_WRITABLE_MASK = -1L and 1L.inv() // all except 0x000 CTRL
+        private const val WIN1_WRITABLE_MASK = -1L // 0x100..0x1FC pure passive RW
+        private const val WIN2_SLOTS = WORD_COUNT - 128 // 6 slots: 0x200..0x214
+        // Exclude 0x200 (slot 0), 0x204 (slot 1), 0x208 (slot 2), 0x210 (slot 4)
+        private const val WIN2_WRITABLE_MASK = (1L shl 3) or (1L shl 5)
+    }
+
+    private val mirrors = arrayOfNulls<MmioMirrorHandle>(MIRROR_WINDOW_COUNT)
+
+    private fun observableWord(slot: Int): Long = when (slot) {
+        0 -> {
+            val base = words[0] and 0x0000_FFFFL
+            if (running) base else (base or CTRL_IDLE_READY_BIT)
+        }
+        OFF_IRQ_STATUS / 4 -> irqStatus and 0xFFFFL
+        else -> words[slot]
+    }
+
+    private fun pullDirtyWindow(winIdx: Int) {
+        val h = mirrors[winIdx] ?: return
+        var rem = h.consumeDirtyMask()
+        if (rem == 0L) return
+        val baseSlot = winIdx shl 6
+        while (rem != 0L) {
+            val local = java.lang.Long.numberOfTrailingZeros(rem)
+            rem = rem and (rem - 1L)
+            val slot = baseSlot + local
+            if (slot in words.indices) {
+                words[slot] = h.readSlot(local).toLong() and 0xFFFF_FFFFL
+            }
+        }
+    }
+
+    fun pullDirtyMirrors() {
+        for (w in mirrors.indices) pullDirtyWindow(w)
+    }
+
+    private fun syncStatusSlots() {
+        mirrors[0]?.writeSlotRaw(0, observableWord(0).toInt())
+        mirrors[2]?.let { h2 ->
+            h2.writeSlotRaw(0, (irqStatus and 0xFFFFL).toInt())
+            h2.writeSlotRaw(1, words[OFF_IRQ_MASK / 4].toInt())
+            h2.writeSlotRaw(2, words[OFF_IRQ_GLOBAL_0 / 4].toInt())
+            h2.writeSlotRaw(4, words[OFF_IRQ_GLOBAL_1 / 4].toInt())
+        }
+    }
+
+    private fun syncWindowMirror(winIdx: Int) {
+        val h = mirrors[winIdx] ?: return
+        h.consumeDirtyMask()
+        val baseSlot = winIdx shl 6
+        val count = minOf(64, WORD_COUNT - baseSlot)
+        for (local in 0 until count) {
+            h.writeSlotRaw(local, observableWord(baseSlot + local).toInt())
+        }
+        if (h.hasRwControl) {
+            val wMask = when (winIdx) {
+                0 -> WIN0_WRITABLE_MASK
+                1 -> WIN1_WRITABLE_MASK
+                else -> WIN2_WRITABLE_MASK
+            }
+            h.setWritableMask(wMask)
+        }
+        h.setValidMask(h.allSlotsMask)
+    }
+
+    fun syncAllMirrors() {
+        for (w in mirrors.indices) syncWindowMirror(w)
+    }
+
+    fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = listOf(
+        MmioMirrorWindowSpec(
+            portName = PORT_ID,
+            windowSize = 0x100L,
+            slots = List(64) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+            addressOffset = 0x000L,
+            writableMask = WIN0_WRITABLE_MASK,
+        ),
+        MmioMirrorWindowSpec(
+            portName = PORT_ID,
+            windowSize = 0x100L,
+            slots = List(64) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+            addressOffset = 0x100L,
+            writableMask = WIN1_WRITABLE_MASK,
+        ),
+        MmioMirrorWindowSpec(
+            portName = PORT_ID,
+            windowSize = (WINDOW_SIZE - 0x200L),
+            slots = List(WIN2_SLOTS) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+            addressOffset = 0x200L,
+            writableMask = WIN2_WRITABLE_MASK,
+        ),
+    )
+
+    fun attachMmioMirror(handle: MmioMirrorHandle) {
+        val w = (handle.spec.addressOffset ushr 8).toInt()
+        if (w in mirrors.indices) {
+            mirrors[w] = handle
+            syncWindowMirror(w)
+        }
+    }
+
+    fun detachMmioMirrors() {
+        pullDirtyMirrors()
+        for (w in mirrors.indices) {
+            mirrors[w]?.invalidateAll()
+            mirrors[w] = null
+        }
     }
 
     private val words = LongArray(WORD_COUNT)
@@ -332,6 +444,7 @@ internal class PdafHardwareEngine(
     }
 
     private fun completeRun() {
+        pullDirtyMirrors()
         val numBlocks = ((words[OFF_NUM_BLOCKS / 4] and 0xFL).toInt() + 1).coerceIn(1, 16)
         val numSubBlocks = ((words[OFF_SUB_BLOCKS / 4] and 0x7L).toInt() + 1).coerceIn(1, 8)
         val sadAddr = ((words[OFF_SAD_HI / 4] and 3L) shl 32) or (words[OFF_SAD_LO / 4] and 0xFFFF_FFFFL)
@@ -432,6 +545,7 @@ internal class PdafHardwareEngine(
         words[OFF_CTRL / 4] = words[OFF_CTRL / 4] and CTRL_START_BIT.inv()
         completionCount++
         updateIrq()
+        syncStatusSlots()
     }
 
     fun createMmioDevice(isClosed: () -> Boolean): TickAwareMmioDevice = object : TickAwareMmioDevice {
@@ -455,6 +569,7 @@ internal class PdafHardwareEngine(
             require(size == 4 && offset in 0L until WINDOW_SIZE && offset % 4L == 0L) {
                 "$PORT_ID requires aligned 32-bit access within [0, 0x${WINDOW_SIZE.toString(16)}): off=0x${offset.toString(16)} size=$size"
             }
+            pullDirtyMirrors()
             val off = offset.toInt()
             return when (off) {
                 OFF_CTRL -> {
@@ -472,6 +587,7 @@ internal class PdafHardwareEngine(
                 "$PORT_ID requires aligned 32-bit access within [0, 0x${WINDOW_SIZE.toString(16)}): off=0x${offset.toString(16)} size=$size"
             }
             require(value in 0L..0xFFFF_FFFFL) { "$PORT_ID write value outside u32: $value" }
+            pullDirtyMirrors()
             val off = offset.toInt()
             when (off) {
                 OFF_CTRL -> {
@@ -484,17 +600,24 @@ internal class PdafHardwareEngine(
                         running = false
                         pendingCompletionTick = null
                     }
+                    syncStatusSlots()
                 }
                 OFF_IRQ_STATUS -> {
                     // 16-bit W1C status (S5 0x021E7E48..50 writes 1 << blockIdx)
                     irqStatus = irqStatus and (value and 0xFFFFL).inv()
                     updateIrq()
+                    syncStatusSlots()
                 }
                 OFF_IRQ_MASK, OFF_IRQ_GLOBAL_0, OFF_IRQ_GLOBAL_1 -> {
                     words[off / 4] = value
                     updateIrq()
+                    syncStatusSlots()
                 }
-                else -> words[off / 4] = value
+                else -> {
+                    val slot = off ushr 2
+                    words[slot] = value
+                    mirrors[slot ushr 6]?.writeSlotRaw(slot and 63, value.toInt())
+                }
             }
         }
     }
@@ -516,15 +639,18 @@ internal class PdafHardwareEngine(
         "lastRoiNormX" to lastRoiNormX,
     )
 
-    fun saveSnapshot(): Map<String, Any?> = linkedMapOf(
-        "words" to words.toList(),
-        "running" to running,
-        "pendingCompletionTick" to pendingCompletionTick,
-        "irqStatus" to irqStatus,
-        "irqAsserted" to irqAsserted,
-        "startCount" to startCount,
-        "completionCount" to completionCount,
-    )
+    fun saveSnapshot(): Map<String, Any?> {
+        pullDirtyMirrors()
+        return linkedMapOf(
+            "words" to words.toList(),
+            "running" to running,
+            "pendingCompletionTick" to pendingCompletionTick,
+            "irqStatus" to irqStatus,
+            "irqAsserted" to irqAsserted,
+            "startCount" to startCount,
+            "completionCount" to completionCount,
+        )
+    }
 
     fun restoreSnapshot(raw: Any?) {
         val map = raw as? Map<*, *> ?: throw IllegalArgumentException("Invalid pdaf snapshot")
@@ -546,6 +672,7 @@ internal class PdafHardwareEngine(
         irqAsserted = nextIrqAsserted
         startCount = nextStart
         completionCount = nextComp
+        syncAllMirrors()
     }
 
     private fun reqLong(value: Any?, field: String, min: Long, max: Long): Long {

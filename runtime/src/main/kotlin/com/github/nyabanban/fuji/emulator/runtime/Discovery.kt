@@ -595,12 +595,75 @@ class DiscoveryBus(
             current.attachMmioMirror(portName, handle)
         }
     }
-    fun nativeMmioMirrorPorts(): List<Pair<Long, com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort>> =
-        if (relaxedContinuous && face7c000FastIndex >= 0 && face7c000 != null) {
-            listOf(ImageFace7c000.BASE to face7c000MirrorDelegate)
-        } else {
-            emptyList()
+    private val scalerF000FastIndex: Int = this.regions.indexOfFirst { r ->
+        r.strategy == DiscoveryStrategy.IMAGE_SCALER_F000 &&
+            r.base == ImageScalerF000.BASE &&
+            r.length == ImageScalerF000.SIZE &&
+            r.alignment == 4 &&
+            r.readAllowed == null &&
+            r.writeAllowed == null
+    }.let { idx -> if (idx >= 0 && regionKnownFree[idx] && scalerF000 != null) idx else -1 }
+    private val attachedScalerF000Mirrors = LinkedHashMap<String, com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle>()
+    private val scalerF000MirrorDelegate = object : com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort {
+        override fun describeMmioMirrorWindows(): List<com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec> =
+            scalerF000?.describeMmioMirrorWindows().orEmpty()
+        override fun attachMmioMirror(portName: String, handle: com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle) {
+            attachedScalerF000Mirrors[portName] = handle
+            scalerF000?.attachMmioMirror(portName, handle)
         }
+        override fun detachMmioMirrors() {
+            attachedScalerF000Mirrors.clear()
+            scalerF000?.detachMmioMirrors()
+        }
+    }
+    private fun reattachScalerF000Mirrors() {
+        val current = scalerF000 ?: return
+        for ((portName, handle) in attachedScalerF000Mirrors) {
+            current.attachMmioMirror(portName, handle)
+        }
+    }
+    private val scalerE000FastIndex: Int = this.regions.indexOfFirst { r ->
+        r.strategy == DiscoveryStrategy.IMAGE_SCALER_E000 &&
+            r.base == ImageScalerE000.BASE &&
+            r.length == ImageScalerE000.SIZE &&
+            r.alignment == 4 &&
+            r.prohibited.isEmpty() &&
+            r.readAllowed == null &&
+            r.writeAllowed == null
+    }.let { idx -> if (idx >= 0 && regionKnownFree[idx] && scalerE000 != null) idx else -1 }
+    private val attachedScalerE000Mirrors = LinkedHashMap<String, com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle>()
+    private val scalerE000MirrorDelegate = object : com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort {
+        override fun describeMmioMirrorWindows(): List<com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec> =
+            scalerE000?.describeMmioMirrorWindows().orEmpty()
+        override fun attachMmioMirror(portName: String, handle: com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle) {
+            attachedScalerE000Mirrors[portName] = handle
+            scalerE000?.attachMmioMirror(portName, handle)
+        }
+        override fun detachMmioMirrors() {
+            attachedScalerE000Mirrors.clear()
+            scalerE000?.detachMmioMirrors()
+        }
+    }
+    private fun reattachScalerE000Mirrors() {
+        val current = scalerE000 ?: return
+        for ((portName, handle) in attachedScalerE000Mirrors) {
+            current.attachMmioMirror(portName, handle)
+        }
+    }
+    fun nativeMmioMirrorPorts(): List<Pair<Long, com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort>> {
+        if (!relaxedContinuous) return emptyList()
+        return buildList {
+            if (face7c000FastIndex >= 0 && face7c000 != null) {
+                add(ImageFace7c000.BASE to face7c000MirrorDelegate)
+            }
+            if (scalerF000FastIndex >= 0 && scalerF000 != null) {
+                add(ImageScalerF000.BASE to scalerF000MirrorDelegate)
+            }
+            if (scalerE000FastIndex >= 0 && scalerE000 != null) {
+                add(ImageScalerE000.BASE to scalerE000MirrorDelegate)
+            }
+        }
+    }
     private val assertScalerF000Irq: () -> Unit = {
         checkNotNull(context.interruptSink()) { "ImageScalerF000 IRQ 133 requires InterruptSink" }
             .setLine(ImageScalerF000.IRQ_LINE, true)
@@ -2173,11 +2236,15 @@ class DiscoveryBus(
                     restoredScaler.armPendingKickOnRestore(context.tick())
                 }
                 scalerF000 = restoredScaler
+                reattachScalerF000Mirrors()
             }
         } else if (scalerF000 != null) {
             require(allowPromotedRegions) { "ImageScalerF000 requires explicit promotion" }
             val targetScalerProfile = requireNotNull(configuredScalerProfile)
-            commit.add { scalerF000 = ImageScalerF000(targetScalerProfile) }
+            commit.add {
+                scalerF000 = ImageScalerF000(targetScalerProfile)
+                reattachScalerF000Mirrors()
+            }
         }
         val savedFace = savedRegions[ImageFace7c000.REGION] as? Map<*, *>
         if (savedFace != null && savedFace["strategy"] == DiscoveryStrategy.IMAGE_FACE_7C000.id) {
@@ -2258,11 +2325,15 @@ class DiscoveryBus(
                     restoredScalerE000.armPendingKickOnRestore(context.tick())
                 }
                 scalerE000 = restoredScalerE000
+                reattachScalerE000Mirrors()
             }
         } else if (scalerE000 != null) {
             require(allowPromotedRegions) { "ImageScalerE000 requires explicit promotion" }
             val targetScalerE000Profile = requireNotNull(configuredScalerE000Profile)
-            commit.add { scalerE000 = ImageScalerE000(targetScalerE000Profile) }
+            commit.add {
+                scalerE000 = ImageScalerE000(targetScalerE000Profile)
+                reattachScalerE000Mirrors()
+            }
         }
         if (IspAutoSync.KEY in data) {
             val targetAutoSync = requireNotNull(configuredIspAutoSyncProfile) {

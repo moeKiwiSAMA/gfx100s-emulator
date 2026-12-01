@@ -89,4 +89,34 @@ class ScriptedRtcReadPortTest {
         assertEquals(state, p.state()); assertTrue(contracts.take(2).all { it.readable && it.writable })
         assertEquals(listOf("reg.rtc.stage-low", "reg.rtc.stage-high", "reg.rtc.counter-low", "reg.rtc.counter-high", "reg.rtc.control"), contracts.map { it.registerId })
     }
+    @Test fun repeatLastModeRepeatsFinalSampleWithoutOverflowingJournalAndRoundTripsSnapshots() {
+        val b = bank()
+        val p = ScriptedRtcReadPort(b, mapOf(29 to intArrayOf(0x1234), 30 to intArrayOf(0x5678)), repeatLast = true)
+        assertEquals("repeat-last", p.state()["exhaustion"])
+        connection(p).use { c ->
+            c.prepareRead(29, 1).also { assertEquals(0x1234, it.value); it.commit(2) }
+            assertEquals(1, next(p, 29))
+            assertEquals(1, p.state()["commitCount"])
+            // Repeated reads past exhaustion return the last value cleanly and keep commit journal bounded
+            c.prepareRead(29, 3).also { assertEquals(0x1234, it.value); it.commit(4) }
+            c.prepareRead(29, 5).also { assertEquals(0x1234, it.value); it.commit(6) }
+            assertEquals(1, next(p, 29))
+            assertEquals(1, p.state()["commitCount"])
+            assertEquals(3L, p.state()["completedReads"])
+            // Snapshot round-trip with a pending repeated read past exhaustion
+            val pending = c.prepareRead(29, 7)
+            assertEquals(0x1234, pending.value)
+            val snap = p.saveSnapshot()
+            val b2 = bank()
+            val p2 = ScriptedRtcReadPort(b2, mapOf(29 to intArrayOf(0x1234), 30 to intArrayOf(0x5678)), repeatLast = true)
+            p2.applySnapshot(p2.parseSnapshot(snap, b2.parseSnapshot(b.saveSnapshot())))
+            connection(p2).use { c2 ->
+                val reclaimed = c2.prepareRead(29, 7)
+                assertEquals(0x1234, reclaimed.value)
+                reclaimed.commit(8)
+                assertEquals(4L, p2.state()["completedReads"])
+            }
+            pending.cancel()
+        }
+    }
 }

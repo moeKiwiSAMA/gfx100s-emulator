@@ -6,6 +6,9 @@ import com.github.nyabanban.fuji.emulator.api.GraphicsSuccessors
 import com.github.nyabanban.fuji.emulator.api.GraphicsMode2Workspace
 import com.github.nyabanban.fuji.emulator.api.ExecutionLocationSource
 import com.github.nyabanban.fuji.emulator.api.MmioDevice
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
 
 internal class GraphicsFillTail(private val context: ComponentContext, val continuous: Boolean = false) : MmioDevice {
     companion object {
@@ -15,6 +18,43 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         private val copyOffsets = listOf(0xc00L, 0xc04L, 0xc08L, 0xc0cL, 0xc10L, 0xc18L, 0xc20L, 0xc24L, 0xc28L)
         private val commandOffsets = listOf(0x1214L, 0x1298L, 0x10d4L, 0x10dcL, 0x10d0L, 0x10e4L, 0x10ecL, 0x10e0L)
         private const val STATUS = 52L
+        private const val MIRROR_FILL_BASE = 0x010L
+        private const val MIRROR_COPY_BASE = 0xc00L
+        private const val MIRROR_CMD_BASE = 0x10d4L
+        private val MIRROR_COPY_REL_OFFSETS = longArrayOf(0x00L, 0x04L, 0x08L, 0x0cL, 0x10L, 0x20L, 0x24L, 0x28L)
+        private val MIRROR_COPY_WORD_INDEX = intArrayOf(0, 1, 2, 3, 4, 6, 7, 8)
+        private val MIRROR_CMD_REL_OFFSETS = longArrayOf(0x00L, 0x08L, 0x10L, 0x18L)
+        private val MIRROR_CMD_WORD_INDEX = intArrayOf(2, 3, 5, 6)
+        private fun fillIndex(offset: Long): Int = when (offset) {
+            16L -> 0
+            20L -> 1
+            24L -> 2
+            28L -> 3
+            else -> -1
+        }
+        private fun copyIndex(offset: Long): Int = when (offset) {
+            0xc00L -> 0
+            0xc04L -> 1
+            0xc08L -> 2
+            0xc0cL -> 3
+            0xc10L -> 4
+            0xc18L -> 5
+            0xc20L -> 6
+            0xc24L -> 7
+            0xc28L -> 8
+            else -> -1
+        }
+        private fun commandIndex(offset: Long): Int = when (offset) {
+            0x1214L -> 0
+            0x1298L -> 1
+            0x10d4L -> 2
+            0x10dcL -> 3
+            0x10d0L -> 4
+            0x10e4L -> 5
+            0x10ecL -> 6
+            0x10e0L -> 7
+            else -> -1
+        }
         private fun integer(raw: Any?, range: LongRange): Long {
             require(raw is Int || raw is Long) { "Graphics fill input requires an integer" }
             return (raw as Number).toLong().also { require(it in range) }
@@ -97,7 +137,7 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         fun renderTick(index: Int): Long? = if (index in commandReadbacks.indices) commandStarts[2*index+1].getValue("tick") else null
         val copies = mutableListOf<List<Long>>()
         val copyReadbacks = mutableListOf<Map<String, Any>>()
-        val accesses = mutableListOf<Access>()
+        val accesses = ArrayDeque<Access>()
         val submissions = mutableListOf<Map<String,Long>>()
         val readbacks = mutableListOf<Map<String, Any>>()
         var statusCursor = 0
@@ -105,6 +145,160 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         var activeCanvasHeight = 768
     }
     private var ledger = Ledger(initial, copyInitial, commandInitial, initialIrqDeadlines)
+    private var cachedExecLocation: ExecutionLocationSource? = null
+    private var cachedDmaMemory: DmaMemory? = null
+    private var fillMirror: MmioMirrorHandle? = null
+    private var copyMirror: MmioMirrorHandle? = null
+    private var commandMirror: MmioMirrorHandle? = null
+    private var mirrorsArmed: Boolean = false
+
+    private fun resolveDmaMemory(): DmaMemory =
+        cachedDmaMemory ?: requireNotNull(context.ports.find("cpu.memory", DmaMemory::class.java)).also { cachedDmaMemory = it }
+
+    private fun resolveExecLocation(): ExecutionLocationSource =
+        cachedExecLocation ?: requireNotNull(context.ports.find("cpu.execution-location", ExecutionLocationSource::class.java)).also { cachedExecLocation = it }
+
+    internal fun describeMmioMirrorWindows(portName: String): List<MmioMirrorWindowSpec> {
+        if (!continuous) return emptyList()
+        return buildList {
+            add(
+                MmioMirrorWindowSpec(
+                    portName = portName,
+                    windowSize = 0x0cL,
+                    slots = List(3) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+                    addressOffset = MIRROR_FILL_BASE,
+                    writableMask = 0L,
+                ),
+            )
+            if (copyInitial.isNotEmpty()) {
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = portName,
+                        windowSize = 0x2cL,
+                        slots = MIRROR_COPY_REL_OFFSETS.map { MmioMirrorSlotSpec(it, 4) },
+                        addressOffset = MIRROR_COPY_BASE,
+                        writableMask = 0L,
+                    ),
+                )
+            }
+            if (commandInitial.isNotEmpty()) {
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = portName,
+                        windowSize = 0x1cL,
+                        slots = MIRROR_CMD_REL_OFFSETS.map { MmioMirrorSlotSpec(it, 4) },
+                        addressOffset = MIRROR_CMD_BASE,
+                        writableMask = 0L,
+                    ),
+                )
+            }
+        }
+    }
+
+    internal fun attachMmioMirror(handle: MmioMirrorHandle) {
+        when (handle.spec.addressOffset) {
+            MIRROR_FILL_BASE -> fillMirror = handle
+            MIRROR_COPY_BASE -> copyMirror = handle
+            MIRROR_CMD_BASE -> commandMirror = handle
+        }
+        mirrorsArmed = false
+        populateMirrors()
+    }
+
+    internal fun detachMmioMirrors() {
+        syncDirtyMirrors()
+        fillMirror?.invalidateAll(); fillMirror = null
+        copyMirror?.invalidateAll(); copyMirror = null
+        commandMirror?.invalidateAll(); commandMirror = null
+        mirrorsArmed = false
+    }
+
+    internal fun setPrefixComplete(complete: Boolean) {
+        if (!continuous || (fillMirror == null && copyMirror == null && commandMirror == null)) return
+        if (complete == mirrorsArmed) return
+        if (!complete) syncDirtyMirrors()
+        mirrorsArmed = complete
+        if (complete) {
+            populateMirrors()
+            fillMirror?.let { h -> h.consumeDirtyMask(); h.setValidMask(h.allSlotsMask); h.setWritableMask(h.allSlotsMask) }
+            copyMirror?.let { h -> h.consumeDirtyMask(); h.setValidMask(h.allSlotsMask); h.setWritableMask(h.allSlotsMask) }
+            commandMirror?.let { h -> h.consumeDirtyMask(); h.setValidMask(h.allSlotsMask); h.setWritableMask(h.allSlotsMask) }
+        } else {
+            fillMirror?.invalidateAll()
+            copyMirror?.invalidateAll()
+            commandMirror?.invalidateAll()
+        }
+    }
+
+    private fun populateMirrors() {
+        fillMirror?.let { h ->
+            for (i in 0 until 3) h.writeSlotRaw(i, ledger.words[i].toInt())
+        }
+        copyMirror?.let { h ->
+            if (ledger.copyWords.isNotEmpty()) {
+                for (i in MIRROR_COPY_WORD_INDEX.indices) {
+                    h.writeSlotRaw(i, ledger.copyWords[MIRROR_COPY_WORD_INDEX[i]].toInt())
+                }
+            }
+        }
+        commandMirror?.let { h ->
+            if (ledger.commandWords.isNotEmpty()) {
+                for (i in MIRROR_CMD_WORD_INDEX.indices) {
+                    h.writeSlotRaw(i, ledger.commandWords[MIRROR_CMD_WORD_INDEX[i]].toInt())
+                }
+            }
+        }
+    }
+
+    internal fun syncDirtyMirrors() {
+        if (!mirrorsArmed) return
+        val fm = fillMirror
+        val cm = copyMirror
+        val gm = commandMirror
+        val fd = fm?.consumeDirtyMask() ?: 0L
+        val cd = cm?.consumeDirtyMask() ?: 0L
+        val gd = gm?.consumeDirtyMask() ?: 0L
+        if ((fd or cd or gd) == 0L) return
+        val tick = context.clock.ticks()
+        val loc = context.ports.find("cpu.execution-location", ExecutionLocationSource::class.java)?.current()
+        val core = loc?.core ?: 0
+        val pc = loc?.pcVirtual ?: 0L
+        fun appendAccess(offset: Long, value: Long) {
+            if (ledger.accesses.size >= limit) ledger.accesses.removeFirst()
+            ledger.accesses.addLast(Access(offset, true, value, tick, core, pc))
+        }
+        var bits = fd
+        while (bits != 0L) {
+            val slot = java.lang.Long.numberOfTrailingZeros(bits)
+            bits = bits and (bits - 1L)
+            val value = fm!!.readSlot(slot).toLong() and 0xffffffffL
+            ledger.words[slot] = value
+            appendAccess(MIRROR_FILL_BASE + slot * 4L, value)
+        }
+        bits = cd
+        while (bits != 0L) {
+            val slot = java.lang.Long.numberOfTrailingZeros(bits)
+            bits = bits and (bits - 1L)
+            val value = cm!!.readSlot(slot).toLong() and 0xffffffffL
+            ledger.copyWords[MIRROR_COPY_WORD_INDEX[slot]] = value
+            appendAccess(MIRROR_COPY_BASE + MIRROR_COPY_REL_OFFSETS[slot], value)
+        }
+        bits = gd
+        while (bits != 0L) {
+            val slot = java.lang.Long.numberOfTrailingZeros(bits)
+            bits = bits and (bits - 1L)
+            val value = gm!!.readSlot(slot).toLong() and 0xffffffffL
+            val off = MIRROR_CMD_BASE + MIRROR_CMD_REL_OFFSETS[slot]
+            if (off == 0x10dcL || off == 0x10ecL) {
+                require(value <= 0x7fffffffL) {
+                    "Unsupported graphics command count word at 0x${off.toString(16)}: 0x${value.toString(16)}"
+                }
+            }
+            ledger.commandWords[MIRROR_CMD_WORD_INDEX[slot]] = value
+            appendAccess(off, value)
+        }
+    }
+
     val renderedAt get() = ledger.renderTick(irqIndex)
     val completedFills get() = ledger.readbacks.size
     val completedCopies get() = ledger.copyReadbacks.size
@@ -114,9 +308,15 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
 
     private fun readValue(state: Ledger, offset: Long): Long {
         if (offset == STATUS) return statuses.getOrNull(state.statusCursor) ?: error("Graphics status input exhausted")
-        if (offset in copyOffsets && state.copyWords.isNotEmpty()) return state.copyWords[copyOffsets.indexOf(offset)]
-        if (offset in commandOffsets && state.commandWords.isNotEmpty()) return state.commandWords[commandOffsets.indexOf(offset)]
-        val index = offsets.indexOf(offset)
+        if (state.copyWords.isNotEmpty()) {
+            val ci = copyIndex(offset)
+            if (ci >= 0) return state.copyWords[ci]
+        }
+        if (state.commandWords.isNotEmpty()) {
+            val gi = commandIndex(offset)
+            if (gi >= 0) return state.commandWords[gi]
+        }
+        val index = fillIndex(offset)
         require(index >= 0) { "Undeclared graphics fill register" }
         return state.words[index]
     }
@@ -131,7 +331,8 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
             "Non-monotonic graphics fill access tick: ${access.tick} < ${state.accesses.lastOrNull()?.tick}"
         }
         if (access.write) {
-            if (access.offset in commandOffsets && state.commandWords.isNotEmpty()) {
+            val cmdIdx = if (state.commandWords.isNotEmpty()) commandIndex(access.offset) else -1
+            if (cmdIdx >= 0) {
                 val value = access.value
                 require(value in 0..0xffffffffL) { "Graphics command value out of u32 range: 0x${value.toString(16)}" }
                 when (access.offset) {
@@ -146,9 +347,8 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
                         require(value == 1L) {
                             "Unsupported graphics command start value at 0x${access.offset.toString(16)}: 0x${value.toString(16)}"
                         }
-                        val start = commandOffsets.indexOf(access.offset)
-                        val submission = mapOf("offset" to access.offset, "address" to state.commandWords[start-2],
-                            "countWord" to state.commandWords[start-1], "control" to state.commandWords[0],
+                        val submission = mapOf("offset" to access.offset, "address" to state.commandWords[cmdIdx-2],
+                            "countWord" to state.commandWords[cmdIdx-1], "control" to state.commandWords[0],
                             "tick" to access.tick, "pcVirtual" to access.pc, "core" to access.core.toLong())
                         if (commandExecution != null) {
                             val pair = state.commandStarts.size / 2
@@ -156,7 +356,7 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
                             if (live && pair > 0) require(commandIrqs.getOrNull(pair-1)?.complete != false) { "Previous command IRQ92 incomplete" }
                             if (access.offset == 0x10e0L && live) {
                                 state.commandReadbacks += commandExecution.execute(
-                                    requireNotNull(context.ports.find("cpu.memory", DmaMemory::class.java)),
+                                    resolveDmaMemory(),
                                     state.commandStarts.last(),
                                     submission,
                                     pair > 0,
@@ -187,34 +387,40 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
                         state.commandStarts += submission
                     }
                 }
-                state.commandWords[commandOffsets.indexOf(access.offset)] = value
-                state.accesses += access
+                state.commandWords[cmdIdx] = value
+                if (live && mirrorsArmed) {
+                    val mSlot = MIRROR_CMD_WORD_INDEX.indexOf(cmdIdx)
+                    if (mSlot >= 0) commandMirror?.writeSlotRaw(mSlot, value.toInt())
+                }
+                state.accesses.addLast(access)
                 return
             }
-            if (access.offset in copyOffsets && state.copyWords.isNotEmpty()) {
+            val copyIdx = if (state.copyWords.isNotEmpty()) copyIndex(access.offset) else -1
+            if (copyIdx >= 0) {
                 require(access.value in 0..0xffffffffL)
-                val index = copyOffsets.indexOf(access.offset)
                 if (access.offset == 0xc18L && access.value == 1L) {
-                    val submitted = state.copyWords.copyOf().also { it[index] = access.value }
+                    val submitted = state.copyWords.copyOf().also { it[copyIdx] = access.value }
                     if (copyExecution != null) {
                         if (!continuous) check(state.copies.size < copyExecution.submissionLimit) { "Graphics copy execution limit exhausted" }
-                        if (live) state.copyReadbacks += copyExecution.execute(
-                            requireNotNull(context.ports.find("cpu.memory", DmaMemory::class.java)), submitted)
+                        if (live) state.copyReadbacks += copyExecution.execute(resolveDmaMemory(), submitted)
                     }
                     state.copies += submitted.toList()
                 }
-                state.copyWords[index] = access.value
-                state.accesses += access
+                state.copyWords[copyIdx] = access.value
+                if (live && mirrorsArmed) {
+                    val mSlot = MIRROR_COPY_WORD_INDEX.indexOf(copyIdx)
+                    if (mSlot >= 0) copyMirror?.writeSlotRaw(mSlot, access.value.toInt())
+                }
+                state.accesses.addLast(access)
                 return
             }
-            val index = offsets.indexOf(access.offset)
+            val index = fillIndex(access.offset)
             require(index >= 0 && access.value in 0..0xffffffffL) { "Invalid graphics fill WRITE4" }
             if (index == 3 && access.value and 1L != 0L) {
                 if (execution != null) {
                     if (!continuous) check(state.submissions.size < execution.submissionLimit) { "Graphics fill execution limit exhausted" }
                     if (live) {
-                        state.readbacks += execution.execute(
-                            requireNotNull(context.ports.find("cpu.memory", DmaMemory::class.java)), state.words, access.value)
+                        state.readbacks += execution.execute(resolveDmaMemory(), state.words, access.value)
                     }
                     if (continuous && state.words[0] == (copyExecution?.settings()?.get("sourceBase") as? Long)) {
                         when (state.words[1] - state.words[0]) {
@@ -233,25 +439,30 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
                     "start" to state.words[0], "end" to state.words[1], "packed" to state.words[2], "control" to access.value)
             }
             state.words[index] = access.value
+            if (live && mirrorsArmed && index in 0..2) {
+                fillMirror?.writeSlotRaw(index, access.value.toInt())
+            }
         } else {
             require(access.value == readValue(state,access.offset)) { "Saved graphics read differs from retained word or input" }
             if (access.offset == STATUS) state.statusCursor++
         }
-        state.accesses += access
+        state.accesses.addLast(access)
     }
 
     private fun observe(offset: Long, write: Boolean, value: Long) {
-        val location = requireNotNull(context.ports.find("cpu.execution-location",ExecutionLocationSource::class.java)?.current())
+        val location = requireNotNull(resolveExecLocation().current())
         require(location.core in 0..3 && location.pcVirtual in 0..0xffffffffL) {
             "Invalid execution location core=${location.core} pc=0x${location.pcVirtual.toString(16)}"
         }
         record(ledger, Access(offset,write,value,context.clock.ticks(),location.core,location.pcVirtual), live = true)
     }
     override fun read(offset: Long, size: Int): Long {
+        syncDirtyMirrors()
         require(size == 4) { "Graphics fill read requires 4-byte access at 0x${offset.toString(16)} (size=$size)" }
         return readValue(ledger,offset).also { observe(offset,false,it) }
     }
     override fun write(offset: Long, size: Int, value: Long) {
+        syncDirtyMirrors()
         require(size == 4) { "Graphics fill write requires 4-byte access at 0x${offset.toString(16)} (size=$size)" }
         observe(offset,true,value)
     }
@@ -259,7 +470,9 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
     private fun settings() = mapOf("profile" to PROFILE, "initialWords" to initial, "statusReads" to statuses, "accessLimit" to limit) +
         (if (copyInitial.isEmpty()) emptyMap() else mapOf("copyInitialWords" to copyInitial)) +
         (if (commandInitial.isEmpty()) emptyMap() else mapOf("commandInitialWords" to commandInitial))
-    fun snapshot() = settings() + ("accesses" to ledger.accesses.map(Access::fields)) +
+    fun snapshot(): Map<String, Any?> {
+        syncDirtyMirrors()
+        return settings() + ("accesses" to ledger.accesses.map(Access::fields)) +
         (if ("commandPairLimit" in input) mapOf("commandPairLimit" to pairLimit) else emptyMap()) +
         (if (autoIrqDelayTicks != null) mapOf("commandIrq92AutoDelayTicks" to autoIrqDelayTicks) else emptyMap()) +
         (commandIrqs.firstOrNull()?.let { mapOf(GraphicsCommandCompletion.SETTING to it.deadline,"commandIrq92History" to it.snapshot()) } ?: emptyMap()) +
@@ -268,6 +481,7 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         (commandExecution?.let { mapOf("commandExecution" to input.getValue("commandExecution"), "commandReadbacks" to ledger.commandReadbacks.toList()) } ?: emptyMap()) +
         (execution?.let { mapOf("execution" to it.settings(), "readbacks" to ledger.readbacks.toList()) } ?: emptyMap()) +
         (copyExecution?.let { mapOf("copyExecution" to it.settings(), "copyReadbacks" to ledger.copyReadbacks.toList()) } ?: emptyMap())
+    }
     fun parse(raw: Any?, prefix: Int): Ledger {
         require(raw is Map<*,*>)
         val savedExecution = "execution" in raw
@@ -416,6 +630,12 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         val deadlines = parsed?.commandIrqDeadlines ?: initialIrqDeadlines
         deadlines.forEach { commandIrqs += GraphicsCommandCompletion(it, continuous = continuous) }
         commandIrqs.forEachIndexed { index, irq -> irq.restore(ledger.commandHistories.getOrNull(index).orEmpty()) }
+        if (mirrorsArmed) {
+            populateMirrors()
+            fillMirror?.consumeDirtyMask()
+            copyMirror?.consumeDirtyMask()
+            commandMirror?.consumeDirtyMask()
+        }
     }
     fun state() = snapshot() + mapOf("offsets" to offsets, "statusOffset" to STATUS, "readConfidence" to "HYPOTHESIS",
         "retainedWords" to ledger.words.toList(), "statusCursor" to ledger.statusCursor, "submissions" to ledger.submissions.toList(),

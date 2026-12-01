@@ -1,6 +1,8 @@
 package com.github.nyabanban.fuji.emulator.components.method4
 
 import com.github.nyabanban.fuji.emulator.api.*
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -14,6 +16,7 @@ class Method4Factory : ComponentFactory {
         const val V1_PROFILE="method4-functional-experimental-v1"
         const val V2_PROFILE="method4-ring-input-experimental-v2"
         private val HEX = HexFormat.of()
+        private val EMPTY_BYTES = ByteArray(0)
         val DESCRIPTOR=ComponentDescriptor("soc-method4","0.0.1",settings=listOf(
             Setting("profile",ValueKind.TEXT,V1_PROFILE,choices=listOf(V1_PROFILE,V2_PROFILE),live=false),
             Setting("memoryPort",ValueKind.TEXT,"cpu.memory",live=false),Setting("interruptPort",ValueKind.TEXT,"",live=false),
@@ -38,10 +41,12 @@ class Method4Factory : ComponentFactory {
         private var completedSha: String?=null
         private val events=ArrayDeque<Map<String,Any?>>()
         private var eventCount=0L
-        private val pageDigest = MessageDigest.getInstance("SHA-256")
-        private val streamDigest = MessageDigest.getInstance("SHA-256")
+        private val strictVerification = !context.relaxedMode
+        private val pageDigest by lazy { MessageDigest.getInstance("SHA-256") }
+        private val streamDigest by lazy { MessageDigest.getInstance("SHA-256") }
         private var streamDigestValid = false
-        private var readbackScratch = ByteArray(65536)
+        private var readbackScratch = ByteArray(0)
+        private var inputScratch = ByteArray(0)
         // Explicit finite P207 caller geometry; all other streams retain the linear v1 law.
         private fun ring(base:Long)=values["profile"]=="method4-ring-input-experimental-v2" && base==0x1c08000L
         private fun expectedSource(base:Long,consumed:Int)=base+if(ring(base))consumed%0x40000 else consumed
@@ -59,12 +64,32 @@ class Method4Factory : ComponentFactory {
         private fun memory()=context.ports.find(values.getValue("memoryPort") as String,DmaMemory::class.java) ?: error("method-4 RAM peer missing")
         private fun readRam(address: Long,size: Int): ByteArray {
             require(size>0); val memory=memory(); memory.check(address,size.toLong(),false)
+            val direct = (memory as? DirectGuestRamPort)?.sliceDirect(address, size.toLong(), false)
+            if (direct != null) {
+                val out = ByteArray(size)
+                MemorySegment.copy(direct, ValueLayout.JAVA_BYTE, 0L, out, 0, size)
+                return out
+            }
             val b=ByteBuffer.allocate(size); memory.read(address,b); require(!b.hasRemaining()) { "short method-4 RAM peer read" }; return b.array()
+        }
+        private fun readRamIntoScratch(memory: DmaMemory, address: Long, size: Int): ByteArray {
+            require(size > 0)
+            memory.check(address, size.toLong(), false)
+            if (inputScratch.size < size) inputScratch = ByteArray(maxOf(size, 0x4000))
+            val direct = (memory as? DirectGuestRamPort)?.sliceDirect(address, size.toLong(), false)
+            if (direct != null) {
+                MemorySegment.copy(direct, ValueLayout.JAVA_BYTE, 0L, inputScratch, 0, size)
+                return inputScratch
+            }
+            val b = ByteBuffer.wrap(inputScratch, 0, size)
+            memory.read(address, b)
+            require(!b.hasRemaining()) { "short method-4 RAM peer read" }
+            return inputScratch
         }
         private fun verifyRamReadback(memory: DmaMemory, address: Long, expected: ByteArray) {
             val size = expected.size
             memory.check(address, size.toLong(), false)
-            if (readbackScratch.size < size) readbackScratch = ByteArray(size)
+            if (readbackScratch.size < size) readbackScratch = ByteArray(maxOf(size, 65536))
             val b = ByteBuffer.wrap(readbackScratch, 0, size)
             memory.read(address, b)
             require(!b.hasRemaining()) { "short method-4 RAM peer read" }
@@ -76,6 +101,7 @@ class Method4Factory : ComponentFactory {
         }
         private fun hashRam(address: Long,size: Int): String {
             val memory = memory()
+            if (readbackScratch.size < 65536) readbackScratch = ByteArray(65536)
             pageDigest.reset(); var done=0
             while(done<size) {
                 val count=minOf(readbackScratch.size,size-done)
@@ -87,6 +113,16 @@ class Method4Factory : ComponentFactory {
                 done+=count
             }
             return HEX.formatHex(pageDigest.digest())
+        }
+        private fun resolveCompletedSha(): String? {
+            completedSha?.let { return it }
+            val h = stream.header ?: return null
+            if (stream.page == h[2] && stream.produced > 0) {
+                val computed = hashRam(stream.destination, stream.produced)
+                completedSha = computed
+                return computed
+            }
+            return null
         }
         private fun check(offset: Long,size: Int) { require(size==4 && offset in 0..0x68 && offset%4==0L && offset.toInt() in offsets) { "unmodeled method-4 register/width" } }
         override fun read(offset: Long,size: Int): Long {
@@ -130,38 +166,66 @@ class Method4Factory : ComponentFactory {
             val expected=minOf(h[1]-next.page*0x4000,0x4000)
             require(r[3]==expected.toLong()) { "method-4 page length differs" }
             val count=expected-if(next.page==0) 20 else 0
-            val input=if(count==0) ByteArray(0) else readRam(source,count)
-            val offset=next.produced; val output=next.feed(input) // validate entire page before any output mutation
-            if(output.isNotEmpty()) {
-                val b=ByteBuffer.wrap(output); memory.check(destination+offset,output.size.toLong(),true); memory.write(destination+offset,b)
-                require(!b.hasRemaining()) { "short method-4 RAM peer write" }
-                verifyRamReadback(memory, destination+offset, output)
-            }
-            if (startingFresh) {
-                streamDigest.reset()
-                streamDigestValid = true
-            }
-            if (streamDigestValid && output.isNotEmpty()) {
-                streamDigest.update(output)
-            }
-            next.page++
-            val finalHash=if(next.page==h[2]) {
-                if (streamDigestValid) {
-                    streamDigestValid = false
-                    HEX.formatHex(streamDigest.digest())
-                } else {
-                    hashRam(destination, next.produced)
+            val offset=next.produced
+            val input: ByteArray
+            val output: ByteArray
+            if (strictVerification) {
+                input = if (count == 0) ByteArray(0) else readRam(source, count)
+                output = next.feed(input) // validate entire page before any output mutation
+                if (output.isNotEmpty()) {
+                    val b = ByteBuffer.wrap(output)
+                    memory.check(destination + offset, output.size.toLong(), true)
+                    memory.write(destination + offset, b)
+                    require(!b.hasRemaining()) { "short method-4 RAM peer write" }
+                    verifyRamReadback(memory, destination + offset, output)
                 }
-            } else null
-            stream=next; r[10]=r[10] or 1; pending=true; completedSha=finalHash
-            if(events.size==4096) events.removeFirst()
-            events.addLast(mapOf("tick" to context.clock.ticks(),"source" to source,"destination" to destination+offset,"inputSize" to input.size,"outputSize" to output.size,
-                "page" to next.page,"consumed" to next.consumed,"produced" to next.produced,"inputSha256" to hash(input),"outputSha256" to hash(output),"completedSha256" to finalHash)); eventCount++
+                if (startingFresh) {
+                    streamDigest.reset()
+                    streamDigestValid = true
+                }
+                if (streamDigestValid && output.isNotEmpty()) {
+                    streamDigest.update(output)
+                }
+                next.page++
+                val finalHash = if (next.page == h[2]) {
+                    if (streamDigestValid) {
+                        streamDigestValid = false
+                        HEX.formatHex(streamDigest.digest())
+                    } else {
+                        hashRam(destination, next.produced)
+                    }
+                } else null
+                stream = next; r[10] = r[10] or 1; pending = true; completedSha = finalHash
+                if (events.size == 4096) events.removeFirst()
+                events.addLast(mapOf("tick" to context.clock.ticks(),"source" to source,"destination" to destination+offset,"inputSize" to input.size,"outputSize" to output.size,
+                    "page" to next.page,"consumed" to next.consumed,"produced" to next.produced,"inputSha256" to hash(input),"outputSha256" to hash(output),"completedSha256" to finalHash))
+                eventCount++
+            } else {
+                val srcArr = if (count == 0) EMPTY_BYTES else readRamIntoScratch(memory, source, count)
+                output = next.feed(srcArr, count)
+                if (output.isNotEmpty()) {
+                    val dstAddr = destination + offset
+                    val dstLen = output.size.toLong()
+                    memory.check(dstAddr, dstLen, true)
+                    val directDst = (memory as? DirectGuestRamPort)?.sliceDirect(dstAddr, dstLen, true)
+                    if (directDst != null) {
+                        MemorySegment.copy(output, 0, directDst, ValueLayout.JAVA_BYTE, 0L, output.size)
+                        memory.notifyDirectWrite(dstAddr, dstLen)
+                    } else {
+                        val b = ByteBuffer.wrap(output)
+                        memory.write(dstAddr, b)
+                        require(!b.hasRemaining()) { "short method-4 RAM peer write" }
+                    }
+                }
+                next.page++
+                stream = next; r[10] = r[10] or 1; pending = true; completedSha = null
+                eventCount++
+            }
         }
         override fun state()=super.state()+mapOf("registers" to offsets.sorted().associate { "0x${it.toString(16)}" to r[it/4] },"configured" to configured,"irqPending" to pending,
             "header" to stream.header?.toList(),"consumed" to stream.consumed,"produced" to stream.produced,"page" to stream.page,"literalRemaining" to stream.literal,"matchFirst" to stream.matchFirst,
             "sourceMode" to if(ring(stream.sourceBase))"ring" else "linear","sourceBase" to stream.sourceBase,"sourceCapacity" to if(ring(stream.sourceBase))0x40000 else null,
-            "completedSha256" to completedSha,"outputBase" to stream.destination,"outputReadbackSize" to stream.produced,"outputReadbackSha256" to if(stream.produced>0) hashRam(stream.destination,stream.produced) else null,
+            "completedSha256" to resolveCompletedSha(),"outputBase" to stream.destination,"outputReadbackSize" to stream.produced,"outputReadbackSha256" to if(stream.produced>0) hashRam(stream.destination,stream.produced) else null,
             "events" to events.toList(),"eventCount" to eventCount,"eventLogTruncated" to (eventCount>events.size),
             "basis" to "Mode-0 method-4 streaming actual RAM/readback; zero reset/ready constants/instant page completion/IRQ route HYPOTHESIS; no OSD codec")
         override fun saveSnapshot(): Map<String,Any?> = linkedMapOf(
@@ -171,7 +235,7 @@ class Method4Factory : ComponentFactory {
             "registers" to Method4SnapshotCodec.encodeRegisters(r),
             "configured" to configured,
             "irqPending" to pending,
-            "completedSha256" to completedSha,
+            "completedSha256" to resolveCompletedSha(),
             "stream" to linkedMapOf(
                 "header" to stream.header?.toList(),
                 "sourceBase" to stream.sourceBase,

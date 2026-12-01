@@ -24,13 +24,13 @@ build_linux() {
     local src_sha
     src_sha="$(compute_source_sha)"
     echo "[render-bridge] Building Linux x86_64 libfuji_render.so (SSE2 baseline + runtime AVX2/AVX-512 dispatch)..."
-    gcc -O3 -std=c11 -msse2 -fPIC -shared -Wall -Wextra -Werror \
+    gcc -O3 -std=c11 -msse2 -fPIC -shared -pthread -Wall -Wextra -Werror \
         -fvisibility=hidden \
         "${SCRIPT_DIR}/fuji_render.c" \
         -o "${OUT_LINUX}/libfuji_render.so" -lm
 
     # Run native C parity self-test
-    gcc -O2 -std=c11 -Wall -Wextra -Werror \
+    gcc -O2 -std=c11 -pthread -Wall -Wextra -Werror \
         "${SCRIPT_DIR}/test_render_bridge.c" \
         -L"${OUT_LINUX}" -lfuji_render -Wl,-rpath,"${OUT_LINUX}" \
         -o "${OUT_LINUX}/test_render_bridge" -lm

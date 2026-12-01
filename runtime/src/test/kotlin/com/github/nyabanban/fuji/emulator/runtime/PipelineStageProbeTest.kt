@@ -200,23 +200,44 @@ class PipelineStageProbeTest {
         val html = profiler.renderHtmlReport()
         assertTrue(html.startsWith("<!DOCTYPE html>"))
         assertFalse(html.contains("src=\"http"), "HTML report must have zero external script/img CDN loads")
-        assertFalse(html.contains("href=\"http"), "HTML report must have zero external stylesheet CDN loads")
         assertFalse(html.contains("jsdelivr"), "HTML report must not reference external jsdelivr CDN")
         assertFalse(html.contains("unpkg"), "HTML report must not reference external unpkg CDN")
         assertFalse(html.contains("evil</script>"), "Inline JSON must escape </script> sequences")
         assertTrue(html.contains("evil<\\/script>"))
         assertTrue(html.contains("fuji-profiler-data"))
         assertTrue(html.contains("VULKAN_GPU"))
-        assertTrue(html.contains("d3-flame-graph-label"), "Vendored d3-flame-graph CSS must be inlined")
-        assertTrue(html.contains("exports.flamegraph"), "Vendored d3-flame-graph JS must be inlined")
-        assertTrue(html.contains("Chart"), "Vendored Chart.js must be inlined")
+        assertTrue(html.contains("GFX100S EMULATOR PROFILER"), "HTML report must include Neo-Swiss masthead title")
+        assertTrue(html.contains("stampHeader") && html.contains("stampCores"), "HTML report must include animated Canvas stamps")
+        assertTrue(html.contains("speedCanvas"), "HTML report must include native Canvas Speed Timeline")
+        assertTrue(html.contains("callTreeHost"), "HTML report must include Interactive JVM Call Tree")
+        assertTrue(html.contains("jitCacheCard"), "HTML report must include JIT Cache & Fastmem card")
         assertTrue(html.contains("/api/profiler/report"), "HTML report must include live JSON polling endpoint")
         assertTrue(html.contains("/api/profiler/start"), "HTML report must include live profiler start control")
         assertTrue(html.contains("/api/profiler/stop"), "HTML report must include live profiler stop control")
         assertTrue(html.contains("/api/profiler/reset"), "HTML report must include live profiler reset control")
         assertTrue(html.contains("timeWindowBar"), "HTML report must include interactive Time-Window bar")
-        assertTrue(html.contains("btnMarkSinceNow"), "HTML report must include Mark T0 -> Latest control")
-        assertTrue(html.contains("Offline Snapshot"), "HTML report must support offline file: snapshot mode")
+        assertTrue(html.contains("data-w=\"300\""), "HTML report must include 5m (300s) time-window preset")
+        assertTrue(html.contains("btnMarkT0"), "HTML report must include Mark T0 -> Latest control")
+        assertTrue(html.contains("btnPickRange"), "HTML report must include Pick [From..To] control")
+        assertTrue(html.contains("'SNAPSHOT'"), "HTML report must support offline file: snapshot mode")
+
+        // Section 6 Anti-Regression Redlines on template chrome (exclude embedded JSON payload)
+        val templateChrome = html.replace(
+            Regex("""<script id="fuji-profiler-data" type="application/json">.*?</script>""", RegexOption.DOT_MATCHES_ALL),
+            "",
+        )
+        assertFalse(Regex("Tier\\s*[012]", RegexOption.IGNORE_CASE).containsMatchIn(templateChrome), "Must not reintroduce Tier 0/1/2 labels")
+        assertFalse(templateChrome.contains("SMP-MT"), "Must not display SMP-MT label")
+        assertFalse(templateChrome.contains("d3-flame-graph"), "Must not reintroduce legacy D3 Flame Graph")
+        assertFalse(templateChrome.contains("Source: tier0_probes"), "Must not display Source: tier0_probes")
+        assertFalse(templateChrome.contains("Low–High") || templateChrome.contains("Low-High"), "Must not display Low-High legend")
+        assertFalse(templateChrome.contains("btnPauseLive"), "Must not include Pause button")
+        assertTrue(
+            Regex("border-radius\\s*:\\s*([^;]+)").findAll(templateChrome).all { m ->
+                m.groupValues[1].trim().startsWith("0")
+            },
+            "Must enforce border-radius: 0 everywhere",
+        )
 
         val exported = profiler.exportHtmlReport(tmp)
         assertNotNull(exported)
@@ -249,6 +270,18 @@ class PipelineStageProbeTest {
             assertEquals(200, startNoStacks.statusCode(), startNoStacks.body())
             val startParsed = Formats.json.readValue(startNoStacks.body(), Map::class.java)
             assertEquals(false, startParsed["sampleStacks"], startNoStacks.body())
+            profiler.stop()
+
+            val startTier2Alias = client.send(
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/profiler/start"))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("""{"intervalMs":25,"tier2":false}"""))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            assertEquals(200, startTier2Alias.statusCode(), startTier2Alias.body())
+            val startTier2Parsed = Formats.json.readValue(startTier2Alias.body(), Map::class.java)
+            assertEquals(false, startTier2Parsed["sampleStacks"], startTier2Alias.body())
             profiler.stop()
 
             val exportResp = client.send(

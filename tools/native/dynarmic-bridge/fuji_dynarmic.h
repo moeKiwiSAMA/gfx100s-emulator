@@ -102,7 +102,7 @@ _Static_assert(sizeof(FujiDynRunResult) == 64, "FujiDynRunResult must be 64 byte
 #define FUJI_DYN_TIMER_CHANNELS 8u
 #define FUJI_DYN_RO_MMIO_SLOTS  512u
 #define FUJI_DYN_RO_MMIO_RANGES 16u
-#define FUJI_DYN_MMIO_MIRROR_MAX_BANKS 256u
+#define FUJI_DYN_MMIO_MIRROR_MAX_BANKS 512u
 #define FUJI_DYN_MMIO_MIRROR_MAX_SLOTS 64u
 
 /* Generic declarative per-peripheral live MMIO read-mirror block (ABI v1 backward-compatible extension).

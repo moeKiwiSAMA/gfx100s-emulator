@@ -3,7 +3,11 @@ package com.github.nyabanban.fuji.emulator.components.rtc
 import com.github.nyabanban.fuji.emulator.api.*
 
 /** Explicit finite HYP inputs; these are not reset values or readback of the staged write latches. */
-internal class ScriptedRtcReadPort(private val bank: RtcBank, inputs: Map<Int, IntArray>) : DescribedPowerRegisterPort {
+internal class ScriptedRtcReadPort(
+    private val bank: RtcBank,
+    inputs: Map<Int, IntArray>,
+    private val repeatLast: Boolean = false,
+) : DescribedPowerRegisterPort {
     private val samples: Array<IntArray>
     private val consumed = IntArray(2)
     private val commitSelectors = IntArray(128)
@@ -61,8 +65,12 @@ internal class ScriptedRtcReadPort(private val bank: RtcBank, inputs: Map<Int, I
                 val script = if (register in 0x1d..0x1e) register - 0x1d else -1
                 val index = if (script >= 0) consumed[script] else -1
                 val value = if (script >= 0) {
-                    require(index < samples[script].size) { "RTC scripted input exhausted for selector$register" }
-                    samples[script][index]
+                    if (index >= samples[script].size) {
+                        require(repeatLast) { "RTC scripted input exhausted for selector$register" }
+                        samples[script].last()
+                    } else {
+                        samples[script][index]
+                    }
                 } else delegate.read(register, tick)
                 val reservation = Reservation(register, script, index, value, tick, ::live)
                 pending = reservation
@@ -93,13 +101,14 @@ internal class ScriptedRtcReadPort(private val bank: RtcBank, inputs: Map<Int, I
             bank.checkReadTime(tick)
             require(tick >= sampledAt && lastCommittedReadTick?.let { tick >= it } != false) { "RTC read commit moved backwards" }
             require(script < 0 || consumed[script] == sampleIndex) { "RTC sample cursor changed before commit" }
-            require(script < 0 || commitCount < commitSelectors.size) { "RTC complete input journal capacity exhausted" }
+            val repeated = script >= 0 && sampleIndex >= samples[script].size
+            require(script < 0 || repeated || commitCount < commitSelectors.size) { "RTC complete input journal capacity exhausted" }
             Math.addExact(completedReads, 1L)
         }
         override fun commit(tick: Long) {
             checkCommit(tick)
             val nextCount = Math.addExact(completedReads, 1L)
-            if (script >= 0) {
+            if (script >= 0 && sampleIndex < samples[script].size) {
                 commitSelectors[commitCount] = selector; commitIndices[commitCount] = sampleIndex; commitValues[commitCount] = value
                 prepareTicks[commitCount] = sampledAt; commitTicks[commitCount] = tick
                 commitCount++; consumed[script]++
@@ -245,10 +254,12 @@ internal class ScriptedRtcReadPort(private val bank: RtcBank, inputs: Map<Int, I
             if (selector in 0x1d..0x1e) {
                 val scriptIndex = selector - 0x1d
                 val expectedIndex = if (scriptIndex == 0) nextConsumedLow else nextConsumedHigh
-                require(expectedIndex < samples[scriptIndex].size) { "Pending RTC scripted read on exhausted selector $selector" }
-                val sampleIndex = snapshotInt(pendingMap["sampleIndex"], "pending.sampleIndex", 0, samples[scriptIndex].size - 1)
+                val maxSampleIndex = if (repeatLast) samples[scriptIndex].size else samples[scriptIndex].size - 1
+                require(expectedIndex <= maxSampleIndex) { "Pending RTC scripted read on exhausted selector $selector" }
+                val sampleIndex = snapshotInt(pendingMap["sampleIndex"], "pending.sampleIndex", 0, maxSampleIndex)
                 require(sampleIndex == expectedIndex) { "Pending RTC sampleIndex disagrees with consumed cursor" }
-                require(sampleValue == samples[scriptIndex][sampleIndex]) { "Pending RTC sample value mismatches declared input" }
+                val expectedSample = samples[scriptIndex][minOf(sampleIndex, samples[scriptIndex].lastIndex)]
+                require(sampleValue == expectedSample) { "Pending RTC sample value mismatches declared input" }
                 PendingEntry(selector, scriptIndex, sampleIndex, sampleValue, sampledAt)
             } else {
                 require(pendingMap["sampleIndex"] == null) { "Non-scripted pending RTC read must have null sampleIndex" }
@@ -334,7 +345,7 @@ internal class ScriptedRtcReadPort(private val bank: RtcBank, inputs: Map<Int, I
         snapshotLong(value, field, min.toLong(), max.toLong()).toInt()
 
     fun state(): Map<String, Any?> = mapOf(
-        "confidence" to "HYPOTHESIS", "strategy" to "scripted-read", "exhaustion" to "refuse",
+        "confidence" to "HYPOTHESIS", "strategy" to "scripted-read", "exhaustion" to if (repeatLast) "repeat-last" else "refuse",
         "commitBoundary" to "complete checksum-qualified four-byte read frame",
         "completedReads" to completedReads, "lastCommittedReadTick" to lastCommittedReadTick,
         "commitCount" to commitCount, "cancelCount" to cancelCount,

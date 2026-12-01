@@ -188,6 +188,7 @@ class EmulatorRuntime @JvmOverloads constructor(
         CatalogRuntime.load(home, bootPlan.effectiveConfig)
     }
     private val osSchedulerReady = NativeOsScheduler.initialize(home)
+    private val runtimeSimdReady = NativeRuntimeSimdBridge.ensureLoaded(home)
     val owner = OwnerLoop()
     val host = ComponentHost(
         owner,

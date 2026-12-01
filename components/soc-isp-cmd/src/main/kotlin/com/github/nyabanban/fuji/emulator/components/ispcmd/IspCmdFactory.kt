@@ -154,11 +154,18 @@ class IspCmdFactory : ComponentFactory {
         private val C000_WRITABLE = BooleanArray(C000_SIZE).apply {
             for (run in C000_WORD_RUNS) if (run.write) for (off in run.first..run.last step 4) this[off] = true
         }
-        // Include offset 0x000 in the low mirror window (81 total readable slots: 64 low + 17 high)
-        // and mask slot 0 out dynamically ONLY while c000Phase == StopPhase.REQUESTED so all other
-        // reads of 0xFFF6C000 bypass JVM MMIO exits with zero semantic drift.
+        // Include all readable and writable offsets (82 total: 64 low + 18 high, including write-only 0x144).
+        // Mask slot 0 valid out dynamically ONLY while c000Phase == StopPhase.REQUESTED, keep write-only
+        // offsets invalid for reads (valid=0), and allow native RW/WO mirroring for all non-side-effect
+        // writable registers so passive parameter programming never crosses FFM.
+        private val C000_WRITE_SIDE_EFFECT_OFFSETS = setOf(
+            0x000, 0x008, 0x024,
+            CH2_START_OFF, CH2_MASK_OFF, CH2_STATUS_OFF,
+            CH3_START_OFF, CH3_MASK_OFF, CH3_STATUS_OFF,
+            0x184, 0x194,
+        )
         private val C000_ALL_MIRROR_OFFSETS: IntArray = (0 until C000_SIZE step 4)
-            .filter { C000_READABLE[it] }
+            .filter { C000_READABLE[it] || C000_WRITABLE[it] }
             .toIntArray()
         private val C000_MIRROR_LOW_OFFSETS: IntArray = C000_ALL_MIRROR_OFFSETS
             .take(MmioMirrorWindowSpec.MAX_SLOTS)
@@ -171,6 +178,27 @@ class IspCmdFactory : ComponentFactory {
         private val C000_MIRROR_HIGH_OFFSETS: IntArray = C000_ALL_MIRROR_OFFSETS
             .drop(MmioMirrorWindowSpec.MAX_SLOTS)
             .toIntArray()
+        private fun computeC000ValidMask(offsets: IntArray): Long {
+            var mask = 0L
+            for (i in offsets.indices) {
+                if (C000_READABLE[offsets[i]]) mask = mask or (1L shl i)
+            }
+            return mask
+        }
+        private fun computeC000WritableMask(offsets: IntArray): Long {
+            var mask = 0L
+            for (i in offsets.indices) {
+                val off = offsets[i]
+                if (C000_WRITABLE[off] && off !in C000_WRITE_SIDE_EFFECT_OFFSETS) {
+                    mask = mask or (1L shl i)
+                }
+            }
+            return mask
+        }
+        private val C000_MIRROR_LOW_VALID_MASK: Long = computeC000ValidMask(C000_MIRROR_LOW_OFFSETS)
+        private val C000_MIRROR_LOW_WRITABLE_MASK: Long = computeC000WritableMask(C000_MIRROR_LOW_OFFSETS)
+        private val C000_MIRROR_HIGH_VALID_MASK: Long = computeC000ValidMask(C000_MIRROR_HIGH_OFFSETS)
+        private val C000_MIRROR_HIGH_WRITABLE_MASK: Long = computeC000WritableMask(C000_MIRROR_HIGH_OFFSETS)
         private val C000_MIRROR_LOW_SLOT_LUT: IntArray = IntArray(C000_SIZE ushr 2) { -1 }.also { lut ->
             for (i in C000_MIRROR_LOW_OFFSETS.indices) lut[C000_MIRROR_LOW_OFFSETS[i] ushr 2] = i
         }
@@ -224,6 +252,7 @@ class IspCmdFactory : ComponentFactory {
         private var c000MirrorHigh: MmioMirrorHandle? = null
         private var c204Mirror: MmioMirrorHandle? = null
         private var c20cMirror: MmioMirrorHandle? = null
+        private var replyMirror: MmioMirrorHandle? = null
         private val configBankMirrors = arrayOfNulls<MmioMirrorHandle>(7)
 
         private fun c000ReadableWord(off: Int): Long {
@@ -232,6 +261,97 @@ class IspCmdFactory : ComponentFactory {
             }
             val buf = c000Bytes ?: return 0L
             return readWord(buf, off)
+        }
+
+        private fun pullDirtyC000Handle(h: MmioMirrorHandle?, offsets: IntArray) {
+            if (h == null) return
+            var rem = h.consumeDirtyMask()
+            if (rem == 0L) return
+            val buf = c000Bytes ?: return
+            while (rem != 0L) {
+                val slot = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                if (slot < offsets.size) {
+                    writeWord(buf, offsets[slot], h.readSlot(slot).toLong() and 0xFFFF_FFFFL)
+                }
+            }
+        }
+
+        private fun pullDirtyC000FromMirrors() {
+            pullDirtyC000Handle(c000MirrorLow, C000_MIRROR_LOW_OFFSETS)
+            pullDirtyC000Handle(c000MirrorHigh, C000_MIRROR_HIGH_OFFSETS)
+        }
+
+        private fun pullDirtyC204FromMirror() {
+            val h = c204Mirror ?: return
+            var rem = h.consumeDirtyMask()
+            while (rem != 0L) {
+                val slot = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                if (slot in c204Words.indices) {
+                    c204Words[slot] = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+                }
+            }
+        }
+
+        private fun pullDirtyC20cFromMirror() {
+            val h = c20cMirror ?: return
+            var rem = h.consumeDirtyMask()
+            while (rem != 0L) {
+                val slot = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                if (slot in c20cWords.indices) {
+                    c20cWords[slot] = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+                }
+            }
+        }
+
+        private fun pullDirtyConfigBankFromMirror(bank: Int) {
+            if (bank !in 0 until 6) return
+            val h = configBankMirrors[bank] ?: return
+            var rem = h.consumeDirtyMask()
+            if (rem == 0L) return
+            val words = configBankWords[bank]
+            while (rem != 0L) {
+                val slot = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                if (slot in words.indices) {
+                    words[slot] = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+                }
+            }
+        }
+
+        private fun pullAllDirtyMirrors() {
+            pullDirtyC000FromMirrors()
+            pullDirtyC204FromMirror()
+            pullDirtyC20cFromMirror()
+            for (bank in 0 until 6) pullDirtyConfigBankFromMirror(bank)
+        }
+
+        private fun syncC000LowMirror() {
+            val h = c000MirrorLow ?: return
+            h.consumeDirtyMask()
+            val hasReadSideEffect = c000StopProfile.isNotEmpty() && c000Phase == StopPhase.REQUESTED
+            if (hasReadSideEffect) h.setSlotValid(0, false)
+            for (i in C000_MIRROR_LOW_OFFSETS.indices) {
+                h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_LOW_OFFSETS[i]).toInt())
+            }
+            if (h.hasRwControl) {
+                h.setWritableMask(C000_MIRROR_LOW_WRITABLE_MASK)
+            }
+            h.setValidMask(if (hasReadSideEffect) (C000_MIRROR_LOW_VALID_MASK and 1L.inv()) else C000_MIRROR_LOW_VALID_MASK)
+        }
+
+        private fun syncC000HighMirror() {
+            val h = c000MirrorHigh ?: return
+            h.consumeDirtyMask()
+            for (i in C000_MIRROR_HIGH_OFFSETS.indices) {
+                h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_HIGH_OFFSETS[i]).toInt())
+            }
+            if (h.hasRwControl) {
+                h.setWritableMask(C000_MIRROR_HIGH_WRITABLE_MASK)
+            }
+            h.setValidMask(C000_MIRROR_HIGH_VALID_MASK)
         }
 
         private fun syncC000Offset0Valid() {
@@ -249,7 +369,11 @@ class IspCmdFactory : ComponentFactory {
 
         private fun syncC204Mirror() {
             val h = c204Mirror ?: return
+            h.consumeDirtyMask()
             val observeActive = programmedReply != null && reply01Position == 8
+            if (h.hasRwControl) {
+                h.setWritableMask(if (programmedReply == null) 0x2L else 0L)
+            }
             if (observeActive) {
                 h.setValidMask(0L)
                 h.writeSlotRaw(0, c204Words[0].toInt())
@@ -270,6 +394,31 @@ class IspCmdFactory : ComponentFactory {
             }
         }
 
+        private fun syncC20cMirror() {
+            val h = c20cMirror ?: return
+            h.consumeDirtyMask()
+            for (i in c20cWords.indices) h.writeSlotRaw(i, c20cWords[i].toInt())
+            if (h.hasRwControl) {
+                h.setWritableMask(if (programmedReply == null) h.allSlotsMask else 0L)
+            }
+            h.setValidMask(h.allSlotsMask)
+        }
+
+        private fun syncConfigBankMirror(bank: Int) {
+            if (bank == 6) {
+                syncPiezoMirror()
+                return
+            }
+            val h = configBankMirrors[bank] ?: return
+            h.consumeDirtyMask()
+            val words = configBankWords[bank]
+            for (i in words.indices) h.writeSlotRaw(i, words[i].toInt())
+            if (h.hasRwControl) {
+                h.setWritableMask(h.allSlotsMask and 3L.inv())
+            }
+            h.setValidMask(h.allSlotsMask)
+        }
+
         private fun syncPiezoMirror() {
             val h = configBankMirrors[6] ?: return
             val piezo = piezoController ?: return
@@ -287,44 +436,49 @@ class IspCmdFactory : ComponentFactory {
             }
             val w = off ushr 2
             if (w !in C000_MIRROR_LOW_SLOT_LUT.indices) return
+            val readable = C000_READABLE[off]
             val lowSlot = C000_MIRROR_LOW_SLOT_LUT[w]
             if (lowSlot >= 0) {
-                c000MirrorLow?.writeSlot(lowSlot, c000ReadableWord(off).toInt())
+                val h = c000MirrorLow ?: return
+                val value = c000ReadableWord(off).toInt()
+                if (readable) h.writeSlot(lowSlot, value) else h.writeSlotRaw(lowSlot, value)
                 return
             }
             val highSlot = C000_MIRROR_HIGH_SLOT_LUT[w]
             if (highSlot >= 0) {
-                c000MirrorHigh?.writeSlot(highSlot, c000ReadableWord(off).toInt())
+                val h = c000MirrorHigh ?: return
+                val value = c000ReadableWord(off).toInt()
+                if (readable) h.writeSlot(highSlot, value) else h.writeSlotRaw(highSlot, value)
+            }
+        }
+
+        private fun syncReplyMirror() {
+            val h = replyMirror ?: return
+            if (replyProfile != REPLY_IMX461_SILICON && replyProfile != REPLY_STATEFUL) {
+                h.setValidMask(0L)
+                return
+            }
+            val ptr = if (replyProfile == REPLY_IMX461_SILICON) imx461LastReadPtr else REQUEST_ADDR
+            val validHeader = runCatching {
+                readRequestHeader(ptr)[0] == 0x82.toByte()
+            }.getOrDefault(false)
+            if (validHeader) {
+                for (i in 0 until 7) h.writeSlotRaw(i, 0)
+                // Keep slot 7 (0x1C) invalid so the final word always traps to JVM to read
+                // the shadowed IMX461/stateful register and preserve readOps / gate accounting.
+                h.setValidMask(0x7FL)
+            } else {
+                h.setValidMask(0L)
             }
         }
 
         private fun syncAllMirrors() {
-            c000MirrorLow?.let { h ->
-                val hasReadSideEffect = c000StopProfile.isNotEmpty() && c000Phase == StopPhase.REQUESTED
-                if (hasReadSideEffect) h.setSlotValid(0, false)
-                for (i in C000_MIRROR_LOW_OFFSETS.indices) {
-                    h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_LOW_OFFSETS[i]).toInt())
-                }
-                h.setValidMask(if (hasReadSideEffect) (h.allSlotsMask and 1L.inv()) else h.allSlotsMask)
-            }
-            c000MirrorHigh?.let { h ->
-                for (i in C000_MIRROR_HIGH_OFFSETS.indices) {
-                    h.writeSlotRaw(i, c000ReadableWord(C000_MIRROR_HIGH_OFFSETS[i]).toInt())
-                }
-                h.setValidMask(h.allSlotsMask)
-            }
+            syncC000LowMirror()
+            syncC000HighMirror()
             syncC204Mirror()
-            c20cMirror?.let { h ->
-                for (i in c20cWords.indices) h.writeSlotRaw(i, c20cWords[i].toInt())
-                h.setValidMask(h.allSlotsMask)
-            }
-            for (bank in 0 until 6) {
-                val h = configBankMirrors[bank] ?: continue
-                val words = configBankWords[bank]
-                for (i in words.indices) h.writeSlotRaw(i, words[i].toInt())
-                h.setValidMask(h.allSlotsMask)
-            }
-            syncPiezoMirror()
+            syncC20cMirror()
+            syncReplyMirror()
+            for (bank in 0 until 7) syncConfigBankMirror(bank)
         }
 
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
@@ -336,6 +490,7 @@ class IspCmdFactory : ComponentFactory {
                         windowSize = C000_MIRROR_HIGH_BASE.toLong(),
                         slots = C000_MIRROR_LOW_OFFSETS.map { MmioMirrorSlotSpec(it.toLong(), 4) },
                         addressOffset = 0L,
+                        writableMask = C000_MIRROR_LOW_WRITABLE_MASK,
                     ),
                 )
                 if (C000_MIRROR_HIGH_OFFSETS.isNotEmpty()) {
@@ -347,19 +502,45 @@ class IspCmdFactory : ComponentFactory {
                                 MmioMirrorSlotSpec((it - C000_MIRROR_HIGH_BASE).toLong(), 4)
                             },
                             addressOffset = C000_MIRROR_HIGH_BASE.toLong(),
+                            writableMask = C000_MIRROR_HIGH_WRITABLE_MASK,
                         ),
                     )
                 }
-                add(MmioMirrorWindowSpec(PORT_C204, C204_SIZE.toLong(), listOf(MmioMirrorSlotSpec(0L, 4), MmioMirrorSlotSpec(4L, 4))))
-                add(MmioMirrorWindowSpec(PORT_C20C, C20C_SIZE.toLong(), (0 until 5).map { MmioMirrorSlotSpec(it * 4L, 4) }))
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = PORT_C204,
+                        windowSize = C204_SIZE.toLong(),
+                        slots = listOf(MmioMirrorSlotSpec(0L, 4), MmioMirrorSlotSpec(4L, 4)),
+                        writableMask = if (programmedReply == null) 0x2L else 0L,
+                    ),
+                )
+                add(
+                    MmioMirrorWindowSpec(
+                        portName = PORT_C20C,
+                        windowSize = C20C_SIZE.toLong(),
+                        slots = (0 until 5).map { MmioMirrorSlotSpec(it * 4L, 4) },
+                        writableMask = if (programmedReply == null) 0x1FL else 0L,
+                    ),
+                )
+                if (replyProfile == REPLY_IMX461_SILICON || replyProfile == REPLY_STATEFUL) {
+                    add(
+                        MmioMirrorWindowSpec(
+                            portName = PORT_REPLY,
+                            windowSize = REPLY_SIZE.toLong(),
+                            slots = (0 until 8).map { MmioMirrorSlotSpec(it * 4L, 4) },
+                        ),
+                    )
+                }
                 for (bank in 0 until 7) {
                     val wordCount = (CONFIG_BANK_SIZES[bank] / 4L).toInt()
                     if (wordCount in 1..MmioMirrorWindowSpec.MAX_SLOTS) {
+                        val allMask = if (wordCount == 64) -1L else (1L shl wordCount) - 1L
                         add(
                             MmioMirrorWindowSpec(
-                                CONFIG_BANK_PORTS[bank],
-                                CONFIG_BANK_SIZES[bank].toLong(),
-                                (0 until wordCount).map { MmioMirrorSlotSpec(it * 4L, 4) },
+                                portName = CONFIG_BANK_PORTS[bank],
+                                windowSize = CONFIG_BANK_SIZES[bank].toLong(),
+                                slots = (0 until wordCount).map { MmioMirrorSlotSpec(it * 4L, 4) },
+                                writableMask = if (bank < 6) (allMask and 3L.inv()) else 0L,
                             ),
                         )
                     }
@@ -372,10 +553,11 @@ class IspCmdFactory : ComponentFactory {
                 PORT_C000 -> {
                     if (handle.spec.addressOffset == 0L) {
                         c000MirrorLow = handle
+                        syncC000LowMirror()
                     } else if (handle.spec.addressOffset == C000_MIRROR_HIGH_BASE.toLong()) {
                         c000MirrorHigh = handle
+                        syncC000HighMirror()
                     }
-                    syncAllMirrors()
                 }
                 PORT_C204 -> {
                     c204Mirror = handle
@@ -383,19 +565,24 @@ class IspCmdFactory : ComponentFactory {
                 }
                 PORT_C20C -> {
                     c20cMirror = handle
-                    syncAllMirrors()
+                    syncC20cMirror()
+                }
+                PORT_REPLY -> {
+                    replyMirror = handle
+                    syncReplyMirror()
                 }
                 else -> {
                     val bank = CONFIG_BANK_PORTS.indexOf(portName)
                     if (bank in 0 until 7) {
                         configBankMirrors[bank] = handle
-                        syncAllMirrors()
+                        syncConfigBankMirror(bank)
                     }
                 }
             }
         }
 
         override fun detachMmioMirrors() {
+            pullAllDirtyMirrors()
             c000MirrorLow?.invalidateAll()
             c000MirrorLow = null
             c000MirrorHigh?.invalidateAll()
@@ -404,6 +591,8 @@ class IspCmdFactory : ComponentFactory {
             c204Mirror = null
             c20cMirror?.invalidateAll()
             c20cMirror = null
+            replyMirror?.invalidateAll()
+            replyMirror = null
             for (b in 0 until 7) {
                 configBankMirrors[b]?.invalidateAll()
                 configBankMirrors[b] = null
@@ -734,6 +923,7 @@ class IspCmdFactory : ComponentFactory {
                     }
                     val off = offset.toInt()
                     require(C000_READABLE[off]) { "$PORT_C000 refused read at 0x${off.toString(16)}" }
+                    pullDirtyC000FromMirrors()
                     if (channelIrqsEnabled && (off == CH2_STATUS_OFF || off == CH3_STATUS_OFF)) {
                         val ch = if (off == CH2_STATUS_OFF) 0 else 1
                         return channelStatus[ch]
@@ -756,6 +946,7 @@ class IspCmdFactory : ComponentFactory {
                     require(value in 0L..0xffffffffL) { "$PORT_C000 write outside u32" }
                     val off = offset.toInt()
                     require(C000_WRITABLE[off]) { "$PORT_C000 refused write at 0x${off.toString(16)}" }
+                    pullDirtyC000FromMirrors()
                     val buf = checkNotNull(c000Bytes)
                     // DAT section4 0x011b2348 / 0x011b257c / 0x011b2458:
                     // 0xFFF6C064 (ch2 -> GIC IRQ 97) and 0xFFF6C0E4 (ch3 -> GIC IRQ 98) are W1C status registers.
@@ -857,6 +1048,7 @@ class IspCmdFactory : ComponentFactory {
                     require(size == 4 && (offset == 0L || offset == 4L)) {
                         "$PORT_C204 requires aligned 32-bit word at offset 0 or 4"
                     }
+                    pullDirtyC204FromMirror()
                     val slot = (offset / 4L).toInt()
                     val before = c204Words[slot]
                     val model = programmedReply
@@ -876,6 +1068,7 @@ class IspCmdFactory : ComponentFactory {
                         "$PORT_C204 requires aligned 32-bit word at offset 0 or 4"
                     }
                     require(value in 0L..0xffffffffL) { "$PORT_C204 write outside u32" }
+                    pullDirtyC204FromMirror()
                     val slot = (offset / 4L).toInt()
                     val before = c204Words[slot]
                     val model = programmedReply
@@ -900,6 +1093,7 @@ class IspCmdFactory : ComponentFactory {
                     require(size == 4 && offset >= 0L && offset < C20C_SIZE && offset % 4L == 0L) {
                         "$PORT_C20C requires aligned 32-bit word within [0, $C20C_SIZE)"
                     }
+                    pullDirtyC20cFromMirror()
                     return c20cWords[(offset / 4L).toInt()]
                 }
 
@@ -909,6 +1103,7 @@ class IspCmdFactory : ComponentFactory {
                         "$PORT_C20C requires aligned 32-bit word within [0, $C20C_SIZE)"
                     }
                     require(value in 0L..0xffffffffL) { "$PORT_C20C write outside u32" }
+                    pullDirtyC20cFromMirror()
                     val slot = (offset / 4L).toInt()
                     val before = c20cWords[slot]
                     val model = programmedReply
@@ -949,6 +1144,7 @@ class IspCmdFactory : ComponentFactory {
                         require(size == 4 && offset >= 0L && offset < bankSize && offset % 4L == 0L) {
                             "$portName requires aligned 32-bit word within [0, $bankSize)"
                         }
+                        pullDirtyConfigBankFromMirror(bank)
                         return words[(offset / 4L).toInt()]
                     }
 
@@ -958,6 +1154,7 @@ class IspCmdFactory : ComponentFactory {
                             "$portName requires aligned 32-bit word within [0, $bankSize)"
                         }
                         require(value in 0L..0xffffffffL) { "$portName write outside u32" }
+                        pullDirtyConfigBankFromMirror(bank)
                         val slot = (offset / 4L).toInt()
                         words[slot] = value
                         configBankMirrors[bank]?.writeSlot(slot, value.toInt())
@@ -1096,6 +1293,8 @@ class IspCmdFactory : ComponentFactory {
 
         private fun observeImx461Start() {
             val shadow = imx461Shadow ?: return
+            pullDirtyC204FromMirror()
+            pullDirtyC20cFromMirror()
             val mode = c204Words[1]
             val modeOp = (mode ushr 16) and 0x3L
             val count = (mode and 0xffL).toInt()
@@ -1125,10 +1324,13 @@ class IspCmdFactory : ComponentFactory {
                 observeCurrentExposureLatch(commitFrameRows = true)
             } else if (modeOp == 3L && pointer != 0L) {
                 imx461LastReadPtr = pointer
+                syncReplyMirror()
             }
         }
 
         private fun observeStatefulStart() {
+            pullDirtyC204FromMirror()
+            pullDirtyC20cFromMirror()
             val mode = c204Words[1]
             val count = (mode and 0xffL).toInt()
             val pointer = c20cWords[1]
@@ -1268,28 +1470,32 @@ class IspCmdFactory : ComponentFactory {
             if (active && channelIrqsEnabled) add(InterruptRoute("soc-gic.lines", CH2_IRQ..CH3_IRQ))
         }
 
-        override fun state(): Map<String, Any?> = super.state() + mapOf(
-            "enabled" to active,
-            "ports" to additionalMmioPorts(),
-            "c000Phase" to c000Phase.name,
-            "channelIrqsEnabled" to channelIrqsEnabled,
-            "channelStatus" to channelStatus.toList(),
-            "channelIrqCount" to channelIrqCount.toList(),
-            "c204Words" to c204Words.toList(),
-            "c20cWords" to c20cWords.toList(),
-            "pairPosition" to pairPosition,
-            "reply01Position" to reply01Position,
-            "programmedReply" to when (replyProfile) {
-                REPLY_STATEFUL -> linkedMapOf("profile" to REPLY_STATEFUL, "registers" to statefulRegisters.size)
-                REPLY_IMX461_SILICON -> imx461Shadow?.state()
-                else -> programmedReply?.receipt()
-            },
-            "piezo" to piezoController?.state(),
-            "basis" to "DAT section4/5 addresses, wordRuns & ultrasonic piezo controller (0xFFF6C400..0xFFF6C42B, IRQ 104); C000StopReply, clearC204Start, ch2/ch3 IRQ 97/98 W1C, ProgrammedCommandReply, Imx461SpiShadow DmaMemory readback, and config banks are HYPOTHESIS; physical identity/timing UNKNOWN",
-        )
+        override fun state(): Map<String, Any?> {
+            pullAllDirtyMirrors()
+            return super.state() + mapOf(
+                "enabled" to active,
+                "ports" to additionalMmioPorts(),
+                "c000Phase" to c000Phase.name,
+                "channelIrqsEnabled" to channelIrqsEnabled,
+                "channelStatus" to channelStatus.toList(),
+                "channelIrqCount" to channelIrqCount.toList(),
+                "c204Words" to c204Words.toList(),
+                "c20cWords" to c20cWords.toList(),
+                "pairPosition" to pairPosition,
+                "reply01Position" to reply01Position,
+                "programmedReply" to when (replyProfile) {
+                    REPLY_STATEFUL -> linkedMapOf("profile" to REPLY_STATEFUL, "registers" to statefulRegisters.size)
+                    REPLY_IMX461_SILICON -> imx461Shadow?.state()
+                    else -> programmedReply?.receipt()
+                },
+                "piezo" to piezoController?.state(),
+                "basis" to "DAT section4/5 addresses, wordRuns & ultrasonic piezo controller (0xFFF6C400..0xFFF6C42B, IRQ 104); C000StopReply, clearC204Start, ch2/ch3 IRQ 97/98 W1C, ProgrammedCommandReply, Imx461SpiShadow DmaMemory readback, and config banks are HYPOTHESIS; physical identity/timing UNKNOWN",
+            )
+        }
 
         override fun saveSnapshot(): Map<String, Any?> {
             check(!closed) { "soc-isp-cmd closed" }
+            pullAllDirtyMirrors()
             val result = linkedMapOf<String, Any?>(
                 "schema" to snapshotSchemaVersion,
                 "componentId" to id,

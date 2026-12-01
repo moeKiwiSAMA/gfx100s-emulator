@@ -23,6 +23,14 @@ internal class LcdcIrq118(
         /** Legacy default HYPOTHESIS frame-sync period (`27.0 Hz` at `54 MHz`). */
         const val PERIOD = 2000000L
         /**
+         * Sub-frame readiness poll interval used in continuous mode ONLY before the first IRQ 118
+         * fires (`firedAt == null`). Eliminates the 0..`periodTicks` blind-spot race on fast
+         * persisted second boots where GIC enables IRQ 118 shortly after a coarse `2M`-tick poll
+         * and Core 0 reaches `0x03C016BC` (which dereferences `*(0x01A30370)` initialized by the
+         * IRQ 118 callback chain) before the next coarse tick arrives.
+         */
+        const val STARTUP_POLL_TICKS = 200_000L
+        /**
          * Exact `59.94005994... Hz` NTSC frame-sync period at the `DAT`-proven `54,000,000 Hz`
          * hardware timer base (`54,000,000 * 1001 / 60,000 = 900,900` exact zero remainder,
          * matching `soc-timer` ch1 reload `900,899 + 1`).
@@ -100,7 +108,7 @@ internal class LcdcIrq118(
             val enabled = (target as? EnabledEdgeInterruptSink)?.lineEnabled(LINE) != false
             val ready = line.edge && !line.high && (firedAt != null || (!line.pending && enabled))
             if (!ready) {
-                nextAutoTick = tick + periodTicks
+                nextAutoTick = tick + if (firedAt == null) minOf(periodTicks, STARTUP_POLL_TICKS) else periodTicks
                 return
             }
             target.setLine(LINE, true)

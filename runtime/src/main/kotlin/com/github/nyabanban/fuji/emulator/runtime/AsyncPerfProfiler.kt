@@ -1816,6 +1816,10 @@ class AsyncPerfProfiler(
                     "maxAchievableSpeed" to round3(bm.maxAchievableSpeed),
                     "targetSpeed" to round3(b.targetSpeed),
                     "uncapped" to b.uncapped,
+                    "core0" to b.coreSamples[0],
+                    "core1" to b.coreSamples[1],
+                    "core2" to b.coreSamples[2],
+                    "core3" to b.coreSamples[3],
                 ),
             )
         }

@@ -3202,9 +3202,65 @@ static void pack_y0l2_row_1to1_sse2(const uint8_t* s_top, const uint8_t* s_bot, 
     }
 }
 
+#if FUJI_HAS_AVX512_TARGET
+FUJI_AVX512_TARGET
+static void pack_y0l2_row_1to1_avx512(
+    const uint8_t* s_top,
+    const uint8_t* s_bot,
+    uint8_t* d_row,
+    int32_t pair_count,
+    int use_nt
+) {
+    const __m512i mff = _mm512_set1_epi32(0xFF);
+    const __m512i idx_lo = _mm512_setr_epi32(
+        0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23
+    );
+    const __m512i idx_hi = _mm512_setr_epi32(
+        8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31
+    );
+    const int nt_aligned = use_nt && (((uintptr_t)d_row & 63u) == 0u);
+    int32_t p = 0;
+    for (; p + 16 <= pair_count; p += 16) {
+        __m512i vt = _mm512_loadu_si512((const void*)(s_top + (size_t)p * 4u));
+        __m512i vb = _mm512_loadu_si512((const void*)(s_bot + (size_t)p * 4u));
+        __m512i vavg = _mm512_avg_epu8(vt, vb);
+
+        __m512i y0t = _mm512_and_si512(vt, mff);
+        __m512i y1t = _mm512_and_si512(_mm512_srli_epi32(vt, 8), mff);
+        __m512i cb  = _mm512_and_si512(_mm512_srli_epi32(vavg, 16), mff);
+        __m512i w0  = _mm512_or_si512(_mm512_or_si512(_mm512_slli_epi32(y0t, 2), _mm512_slli_epi32(cb, 12)), _mm512_slli_epi32(y1t, 22));
+
+        __m512i y0b = _mm512_and_si512(vb, mff);
+        __m512i y1b = _mm512_and_si512(_mm512_srli_epi32(vb, 8), mff);
+        __m512i cr  = _mm512_srli_epi32(vavg, 24);
+        __m512i w1  = _mm512_or_si512(_mm512_or_si512(_mm512_slli_epi32(y0b, 2), _mm512_slli_epi32(cr, 12)), _mm512_slli_epi32(y1b, 22));
+
+        __m512i o0 = _mm512_permutex2var_epi32(w0, idx_lo, w1);
+        __m512i o1 = _mm512_permutex2var_epi32(w0, idx_hi, w1);
+        if (nt_aligned) {
+            _mm512_stream_si512((__m512i*)(d_row + (size_t)p * 8u), o0);
+            _mm512_stream_si512((__m512i*)(d_row + (size_t)p * 8u + 64u), o1);
+        } else {
+            _mm512_storeu_si512((void*)(d_row + (size_t)p * 8u), o0);
+            _mm512_storeu_si512((void*)(d_row + (size_t)p * 8u + 64u), o1);
+        }
+    }
+    if (p < pair_count) {
+        pack_y0l2_row_1to1_scalar(s_top, s_bot, d_row, p, pair_count);
+    }
+}
+#endif
+
 FUJI_AVX2_TARGET
-static void pack_y0l2_row_1to1_avx2(const uint8_t* s_top, const uint8_t* s_bot, uint8_t* d_row, int32_t pair_count) {
+static void pack_y0l2_row_1to1_avx2_nt(
+    const uint8_t* s_top,
+    const uint8_t* s_bot,
+    uint8_t* d_row,
+    int32_t pair_count,
+    int use_nt
+) {
     const __m256i mff = _mm256_set1_epi32(0xFF);
+    const int nt_aligned = use_nt && (((uintptr_t)d_row & 31u) == 0u);
     int32_t p = 0;
     for (; p + 8 <= pair_count; p += 8) {
         __m256i vt = _mm256_loadu_si256((const __m256i*)(s_top + (size_t)p * 4u));
@@ -3225,8 +3281,13 @@ static void pack_y0l2_row_1to1_avx2(const uint8_t* s_top, const uint8_t* s_bot, 
         __m256i hi = _mm256_unpackhi_epi32(w0, w1);
         __m256i o0 = _mm256_permute2x128_si256(lo, hi, 0x20);
         __m256i o1 = _mm256_permute2x128_si256(lo, hi, 0x31);
-        _mm256_storeu_si256((__m256i*)(d_row + (size_t)p * 8u), o0);
-        _mm256_storeu_si256((__m256i*)(d_row + (size_t)p * 8u + 32u), o1);
+        if (nt_aligned) {
+            _mm256_stream_si256((__m256i*)(d_row + (size_t)p * 8u), o0);
+            _mm256_stream_si256((__m256i*)(d_row + (size_t)p * 8u + 32u), o1);
+        } else {
+            _mm256_storeu_si256((__m256i*)(d_row + (size_t)p * 8u), o0);
+            _mm256_storeu_si256((__m256i*)(d_row + (size_t)p * 8u + 32u), o1);
+        }
     }
     if (p < pair_count) {
         pack_y0l2_row_1to1_scalar(s_top, s_bot, d_row, p, pair_count);
@@ -3247,6 +3308,7 @@ typedef struct {
     int32_t pair_count;
     int32_t one_to_one_x;
     int32_t simd_level;
+    int32_t use_nt;
     const int32_t* x0_off;
     const int32_t* x1_off;
     const int32_t* ch_off;
@@ -3266,6 +3328,7 @@ static void pack_y0l2_worker(int32_t task_idx, int32_t num_tasks, void* vctx) {
 
     if (c->one_to_one_x) {
         const size_t crop_byte_off = (size_t)(c->crop_x << 1);
+        const int use_nt = c->use_nt;
         for (int32_t ry = ry0; ry < ry1; ++ry) {
             int32_t dy = ry << 1;
             int32_t dy1 = (dy + 1 < c->height) ? (dy + 1) : (c->height - 1);
@@ -3275,17 +3338,28 @@ static void pack_y0l2_worker(int32_t task_idx, int32_t num_tasks, void* vctx) {
             const uint8_t* s_bot = c->src + (size_t)bot_y * src_stride + crop_byte_off;
             uint8_t* d_row = c->dst + (size_t)ry * dst_stride;
 #if FUJI_X86_64
+#if FUJI_HAS_AVX512_TARGET
+            if (c->simd_level >= FUJI_ISP_SIMD_AVX512) {
+                pack_y0l2_row_1to1_avx512(s_top, s_bot, d_row, c->pair_count, use_nt);
+            } else
+#endif
             if (c->simd_level >= FUJI_ISP_SIMD_AVX2) {
-                pack_y0l2_row_1to1_avx2(s_top, s_bot, d_row, c->pair_count);
+                pack_y0l2_row_1to1_avx2_nt(s_top, s_bot, d_row, c->pair_count, use_nt);
             } else if (c->simd_level >= FUJI_ISP_SIMD_SSE2) {
                 pack_y0l2_row_1to1_sse2(s_top, s_bot, d_row, c->pair_count);
             } else {
                 pack_y0l2_row_1to1_scalar(s_top, s_bot, d_row, 0, c->pair_count);
             }
 #else
+            (void)use_nt;
             pack_y0l2_row_1to1_scalar(s_top, s_bot, d_row, 0, c->pair_count);
 #endif
         }
+#if FUJI_X86_64
+        if (use_nt && c->simd_level >= FUJI_ISP_SIMD_AVX2) {
+            _mm_sfence();
+        }
+#endif
         return;
     }
 
@@ -3395,6 +3469,8 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_pack_movie_tiles_yyuv422_to_y0l2(
     ctx.ch_off = ch_off;
 
     int32_t tile_rows = (height + 1) >> 1;
+    /* Only use NT stores when output exceeds L3 cache (>= 16 MiB); keep 1080p/4K VPU tiles hot in L3! */
+    ctx.use_nt = ((int64_t)tile_rows * (int64_t)tile_row_bytes >= 16777216LL) ? 1 : 0;
     int32_t ntasks = resolve_threads(threads, tile_rows, 64);
     pool_parallel_run(ntasks, pack_y0l2_worker, &ctx);
 
@@ -3739,10 +3815,9 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_scale_face_preview_1024x576_to_640x360(
     ctx.dst = dst;
     ctx.yyuv422_out = yyuv422_out ? 1 : 0;
     ctx.simd_level = get_simd_level();
-    /* Zero-gather AVX2 completes 640x360 in ~0.35ms on 2 threads (~0.51ms 1T) with minimal
-     * wakeup jitter; scalar fallback uses full pool. */
+    /* Zero-gather AVX2 scales 640x360 across up to 4 threads (90 rows/task). */
     int32_t ntasks = (threads == 0 && ctx.simd_level >= FUJI_ISP_SIMD_AVX2)
-        ? resolve_threads(2, 360, 180)
+        ? resolve_threads(4, 360, 90)
         : resolve_threads(threads, 360, 60);
     pool_parallel_run(ntasks, face_scale_worker, &ctx);
     return 0;
@@ -5311,12 +5386,78 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_unpack_movie_tiles_y0l2_to_yyuv422(
     return 0;
 }
 
+#if FUJI_X86_64
+#if FUJI_HAS_AVX512_TARGET
+FUJI_AVX512_TARGET
+static void copy_bytes_nt_avx512(uint8_t* dst, const uint8_t* src, size_t n) {
+    size_t i = 0;
+    const size_t head = (64u - ((uintptr_t)dst & 63u)) & 63u;
+    if (head > 0 && head <= n) {
+        memcpy(dst, src, head);
+        i = head;
+    }
+    const size_t lim256 = i + ((n - i) & ~(size_t)255u);
+    for (; i < lim256; i += 256u) {
+        _mm_prefetch((const char*)(src + i + 512u), _MM_HINT_T0);
+        __m512i v0 = _mm512_loadu_si512((const void*)(src + i));
+        __m512i v1 = _mm512_loadu_si512((const void*)(src + i + 64u));
+        __m512i v2 = _mm512_loadu_si512((const void*)(src + i + 128u));
+        __m512i v3 = _mm512_loadu_si512((const void*)(src + i + 192u));
+        _mm512_stream_si512((__m512i*)(dst + i), v0);
+        _mm512_stream_si512((__m512i*)(dst + i + 64u), v1);
+        _mm512_stream_si512((__m512i*)(dst + i + 128u), v2);
+        _mm512_stream_si512((__m512i*)(dst + i + 192u), v3);
+    }
+    const size_t lim64 = i + ((n - i) & ~(size_t)63u);
+    for (; i < lim64; i += 64u) {
+        __m512i v0 = _mm512_loadu_si512((const void*)(src + i));
+        _mm512_stream_si512((__m512i*)(dst + i), v0);
+    }
+    if (i < n) {
+        memcpy(dst + i, src + i, n - i);
+    }
+}
+#endif
+
+FUJI_AVX2_TARGET
+static void copy_bytes_nt_avx2(uint8_t* dst, const uint8_t* src, size_t n) {
+    size_t i = 0;
+    const size_t head = (32u - ((uintptr_t)dst & 31u)) & 31u;
+    if (head > 0 && head <= n) {
+        memcpy(dst, src, head);
+        i = head;
+    }
+    const size_t lim128 = i + ((n - i) & ~(size_t)127u);
+    for (; i < lim128; i += 128u) {
+        _mm_prefetch((const char*)(src + i + 384u), _MM_HINT_T0);
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64u));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96u));
+        _mm256_stream_si256((__m256i*)(dst + i), v0);
+        _mm256_stream_si256((__m256i*)(dst + i + 32u), v1);
+        _mm256_stream_si256((__m256i*)(dst + i + 64u), v2);
+        _mm256_stream_si256((__m256i*)(dst + i + 96u), v3);
+    }
+    const size_t lim32 = i + ((n - i) & ~(size_t)31u);
+    for (; i < lim32; i += 32u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        _mm256_stream_si256((__m256i*)(dst + i), v0);
+    }
+    if (i < n) {
+        memcpy(dst + i, src + i, n - i);
+    }
+}
+#endif
+
 typedef struct {
     const uint8_t* src;
     uint8_t* dst;
     size_t row_bytes;
     size_t stride;
     int32_t height;
+    int32_t simd_level;
+    int32_t use_nt;
 } copy_strided_2d_ctx;
 
 static void copy_strided_2d_worker(int32_t task_idx, int32_t num_tasks, void* vctx) {
@@ -5324,13 +5465,43 @@ static void copy_strided_2d_worker(int32_t task_idx, int32_t num_tasks, void* vc
     const int32_t r0 = (int32_t)(((int64_t)task_idx * c->height) / num_tasks);
     const int32_t r1 = (int32_t)(((int64_t)(task_idx + 1) * c->height) / num_tasks);
     if (r0 >= r1) return;
-    if (c->stride == c->row_bytes) {
-        const size_t off = (size_t)r0 * c->row_bytes;
-        memcpy(c->dst + off, c->src + off, (size_t)(r1 - r0) * c->row_bytes);
-        return;
-    }
     const size_t rb = c->row_bytes;
     const size_t st = c->stride;
+#if FUJI_X86_64
+    if (c->use_nt && c->simd_level >= FUJI_ISP_SIMD_AVX2) {
+#if FUJI_HAS_AVX512_TARGET
+        const int use_512 = (c->simd_level >= FUJI_ISP_SIMD_AVX512);
+#else
+        const int use_512 = 0;
+#endif
+        if (st == rb) {
+            const size_t off = (size_t)r0 * rb;
+            const size_t len = (size_t)(r1 - r0) * rb;
+#if FUJI_HAS_AVX512_TARGET
+            if (use_512) copy_bytes_nt_avx512(c->dst + off, c->src + off, len);
+            else
+#endif
+            copy_bytes_nt_avx2(c->dst + off, c->src + off, len);
+        } else {
+            for (int32_t row = r0; row < r1; ++row) {
+                const size_t off = (size_t)row * st;
+#if FUJI_HAS_AVX512_TARGET
+                if (use_512) copy_bytes_nt_avx512(c->dst + off, c->src + off, rb);
+                else
+#endif
+                copy_bytes_nt_avx2(c->dst + off, c->src + off, rb);
+            }
+        }
+        (void)use_512;
+        _mm_sfence();
+        return;
+    }
+#endif
+    if (st == rb) {
+        const size_t off = (size_t)r0 * rb;
+        memcpy(c->dst + off, c->src + off, (size_t)(r1 - r0) * rb);
+        return;
+    }
     for (int32_t row = r0; row < r1; ++row) {
         const size_t off = (size_t)row * st;
         memcpy(c->dst + off, c->src + off, rb);
@@ -5348,10 +5519,17 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
     const size_t rb = (size_t)row_bytes;
     const size_t st = (size_t)stride;
     const int64_t total_bytes = (int64_t)height * (int64_t)row_bytes;
-    /* Large guest-RAM DMA ring copies exceed L2 cache and are DRAM-MLP bound on 1 thread;
-     * fanning out across isp_pool achieves 2.5x-3.2x higher aggregate bandwidth in Movie Rec. */
-    if (total_bytes >= 262144 && height >= 128) {
-        int32_t ntasks = resolve_threads(0, height, 96);
+    const size_t span_bytes = (size_t)(height - 1) * st + rb;
+    const uintptr_t s_addr = (uintptr_t)src;
+    const uintptr_t d_addr = (uintptr_t)dst;
+    const int disjoint = (s_addr + span_bytes <= d_addr) || (d_addr + span_bytes <= s_addr);
+    const int simd_level = get_simd_level();
+    /* LiveView/Movie DMA rings (1–4 MiB) are read milliseconds later by LCDC/Resizer/VPU, so keep
+     * them hot in L3 cache via cached memcpy; only use NT streaming stores for huge buffers (>= 16 MiB)
+     * such as 102MP still capture transfers that exceed L3 capacity. */
+    const int use_nt = disjoint && (total_bytes >= 16777216LL) && (rb >= 128u);
+    if (total_bytes >= 524288LL && height >= 256) {
+        int32_t ntasks = resolve_threads(4, height, 128);
         if (ntasks > 1) {
             copy_strided_2d_ctx ctx;
             ctx.src = src;
@@ -5359,18 +5537,21 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
             ctx.row_bytes = rb;
             ctx.stride = st;
             ctx.height = height;
+            ctx.simd_level = simd_level;
+            ctx.use_nt = use_nt;
             pool_parallel_run(ntasks, copy_strided_2d_worker, &ctx);
             return 0;
         }
     }
-    if (st == rb) {
-        memcpy(dst, src, (size_t)height * rb);
-        return 0;
-    }
-    for (int32_t row = 0; row < height; ++row) {
-        const size_t off = (size_t)row * st;
-        memcpy(dst + off, src + off, rb);
-    }
+    copy_strided_2d_ctx ctx;
+    ctx.src = src;
+    ctx.dst = dst;
+    ctx.row_bytes = rb;
+    ctx.stride = st;
+    ctx.height = height;
+    ctx.simd_level = simd_level;
+    ctx.use_nt = use_nt;
+    copy_strided_2d_worker(0, 1, &ctx);
     return 0;
 }
 
@@ -5384,34 +5565,38 @@ static void pack_decoded_y0l2_row_8bit_avx2(
     int32_t half_w,
     uint8_t* out_row
 ) {
-    const __m128i mask16 = _mm_set1_epi32(0xFFFF);
+    const __m256i mask16 = _mm256_set1_epi32(0xFFFF);
     int32_t p = 0;
-    for (; p + 4 <= half_w; p += 4) {
-        __m128i yt8  = _mm_loadl_epi64((const __m128i*)(y_top + (size_t)p * 2u));
-        __m128i yb8  = _mm_loadl_epi64((const __m128i*)(y_bot + (size_t)p * 2u));
-        __m128i cb4  = _mm_cvtsi32_si128((int)load_u32_le(cb_row + p));
-        __m128i cr4  = _mm_cvtsi32_si128((int)load_u32_le(cr_row + p));
+    for (; p + 8 <= half_w; p += 8) {
+        __m128i yt16_raw = _mm_loadu_si128((const __m128i*)(y_top + (size_t)p * 2u));
+        __m128i yb16_raw = _mm_loadu_si128((const __m128i*)(y_bot + (size_t)p * 2u));
+        __m128i cb8_raw  = _mm_loadl_epi64((const __m128i*)(cb_row + p));
+        __m128i cr8_raw  = _mm_loadl_epi64((const __m128i*)(cr_row + p));
 
-        __m128i yt16 = _mm_cvtepu8_epi16(yt8);
-        __m128i yb16 = _mm_cvtepu8_epi16(yb8);
-        __m128i y0t  = _mm_and_si128(yt16, mask16);
-        __m128i y1t  = _mm_srli_epi32(yt16, 16);
-        __m128i y0b  = _mm_and_si128(yb16, mask16);
-        __m128i y1b  = _mm_srli_epi32(yb16, 16);
-        __m128i cb32 = _mm_cvtepu8_epi32(cb4);
-        __m128i cr32 = _mm_cvtepu8_epi32(cr4);
+        __m256i yt16 = _mm256_cvtepu8_epi16(yt16_raw);
+        __m256i yb16 = _mm256_cvtepu8_epi16(yb16_raw);
+        __m256i y0t  = _mm256_and_si256(yt16, mask16);
+        __m256i y1t  = _mm256_srli_epi32(yt16, 16);
+        __m256i y0b  = _mm256_and_si256(yb16, mask16);
+        __m256i y1b  = _mm256_srli_epi32(yb16, 16);
+        __m256i cb32 = _mm256_cvtepu8_epi32(cb8_raw);
+        __m256i cr32 = _mm256_cvtepu8_epi32(cr8_raw);
 
-        __m128i w0 = _mm_or_si128(
-            _mm_slli_epi32(y0t, 2),
-            _mm_or_si128(_mm_slli_epi32(cb32, 12), _mm_slli_epi32(y1t, 22))
+        __m256i w0 = _mm256_or_si256(
+            _mm256_slli_epi32(y0t, 2),
+            _mm256_or_si256(_mm256_slli_epi32(cb32, 12), _mm256_slli_epi32(y1t, 22))
         );
-        __m128i w1 = _mm_or_si128(
-            _mm_slli_epi32(y0b, 2),
-            _mm_or_si128(_mm_slli_epi32(cr32, 12), _mm_slli_epi32(y1b, 22))
+        __m256i w1 = _mm256_or_si256(
+            _mm256_slli_epi32(y0b, 2),
+            _mm256_or_si256(_mm256_slli_epi32(cr32, 12), _mm256_slli_epi32(y1b, 22))
         );
 
-        _mm_storeu_si128((__m128i*)(out_row + (size_t)p * 8u),       _mm_unpacklo_epi32(w0, w1));
-        _mm_storeu_si128((__m128i*)(out_row + (size_t)p * 8u + 16u), _mm_unpackhi_epi32(w0, w1));
+        __m256i lo = _mm256_unpacklo_epi32(w0, w1);
+        __m256i hi = _mm256_unpackhi_epi32(w0, w1);
+        __m256i o0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+        __m256i o1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+        _mm256_storeu_si256((__m256i*)(out_row + (size_t)p * 8u), o0);
+        _mm256_storeu_si256((__m256i*)(out_row + (size_t)p * 8u + 32u), o1);
     }
     for (; p < half_w; ++p) {
         const size_t x = (size_t)p * 2u;
@@ -5450,6 +5635,84 @@ static inline void scatter_mve_row_to_pages(
     }
 }
 
+typedef struct {
+    const uint8_t* yuv;
+    int32_t bit_depth;
+    int32_t width;
+    int32_t height;
+    int32_t tile_rows;
+    int32_t row_bytes;
+    const uint64_t* dst_page_ptrs;
+    int32_t dst_va_base_off;
+    int32_t dst_stride;
+    int use_avx2;
+} mve_pack_decoded_ctx;
+
+static void mve_pack_decoded_y0l2_worker(int32_t task_idx, int32_t num_tasks, void* vctx) {
+    const mve_pack_decoded_ctx* c = (const mve_pack_decoded_ctx*)vctx;
+    const int32_t ty0 = (int32_t)(((int64_t)task_idx * (int64_t)c->tile_rows) / (int64_t)num_tasks);
+    const int32_t ty1 = (int32_t)(((int64_t)(task_idx + 1) * (int64_t)c->tile_rows) / (int64_t)num_tasks);
+    if (ty0 >= ty1) return;
+
+    uint8_t stack_row[16384];
+    uint8_t* row_buf = (c->row_bytes <= (int32_t)sizeof(stack_row))
+        ? stack_row
+        : (uint8_t*)malloc((size_t)c->row_bytes);
+    if (!row_buf) return;
+
+    const size_t chroma_base = (size_t)c->width * (size_t)c->height;
+    const size_t cr_base = chroma_base + (chroma_base >> 2);
+    const int32_t half_w = c->width >> 1;
+
+    if (c->bit_depth == 8) {
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            const uint8_t* y_top = c->yuv + (size_t)(ty * 2) * (size_t)c->width;
+            const uint8_t* y_bot = y_top + (size_t)c->width;
+            const uint8_t* cb_row = c->yuv + chroma_base + (size_t)ty * (size_t)half_w;
+            const uint8_t* cr_row = c->yuv + cr_base + (size_t)ty * (size_t)half_w;
+#if FUJI_X86_64
+            if (c->use_avx2) {
+                pack_decoded_y0l2_row_8bit_avx2(y_top, y_bot, cb_row, cr_row, half_w, row_buf);
+            } else
+#endif
+            {
+                for (int32_t p = 0; p < half_w; ++p) {
+                    const size_t x = (size_t)p * 2u;
+                    uint32_t w0 = ((uint32_t)y_top[x] << 2) | ((uint32_t)cb_row[p] << 12) | ((uint32_t)y_top[x + 1u] << 22);
+                    uint32_t w1 = ((uint32_t)y_bot[x] << 2) | ((uint32_t)cr_row[p] << 12) | ((uint32_t)y_bot[x + 1u] << 22);
+                    store_u32_le(row_buf + (size_t)p * 8u, w0);
+                    store_u32_le(row_buf + (size_t)p * 8u + 4u, w1);
+                }
+            }
+            const int64_t row_rel_va = (int64_t)c->dst_va_base_off + (int64_t)ty * (int64_t)c->dst_stride;
+            scatter_mve_row_to_pages(c->dst_page_ptrs, row_rel_va, row_buf, c->row_bytes);
+        }
+    } else {
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            const size_t top_base = (size_t)(ty * 2) * (size_t)c->width;
+            const size_t bot_base = top_base + (size_t)c->width;
+            const size_t ch_row_base = (size_t)ty * (size_t)half_w;
+            for (int32_t p = 0; p < half_w; ++p) {
+                const size_t top = top_base + (size_t)p * 2u;
+                const size_t bot = bot_base + (size_t)p * 2u;
+                const size_t ch  = ch_row_base + (size_t)p;
+                uint32_t w0 = read_planar_sample10(c->yuv, top)
+                    | (read_planar_sample10(c->yuv, chroma_base + ch) << 10)
+                    | (read_planar_sample10(c->yuv, top + 1u) << 20);
+                uint32_t w1 = read_planar_sample10(c->yuv, bot)
+                    | (read_planar_sample10(c->yuv, cr_base + ch) << 10)
+                    | (read_planar_sample10(c->yuv, bot + 1u) << 20);
+                store_u32_le(row_buf + (size_t)p * 8u, w0);
+                store_u32_le(row_buf + (size_t)p * 8u + 4u, w1);
+            }
+            const int64_t row_rel_va = (int64_t)c->dst_va_base_off + (int64_t)ty * (int64_t)c->dst_stride;
+            scatter_mve_row_to_pages(c->dst_page_ptrs, row_rel_va, row_buf, c->row_bytes);
+        }
+    }
+
+    if (row_buf != stack_row) free(row_buf);
+}
+
 FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_pack_decoded_y0l2(
     const uint8_t* yuv,
     int32_t bit_depth,
@@ -5474,64 +5737,20 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_pack_decoded_y0l2(
         if (dst_page_ptrs[i] == 0u) return -5;
     }
 
-    uint8_t stack_row[16384];
-    uint8_t* row_buf = (row_bytes <= (int32_t)sizeof(stack_row))
-        ? stack_row
-        : (uint8_t*)malloc((size_t)row_bytes);
-    if (!row_buf) return -6;
+    mve_pack_decoded_ctx ctx;
+    ctx.yuv = yuv;
+    ctx.bit_depth = bit_depth;
+    ctx.width = width;
+    ctx.height = height;
+    ctx.tile_rows = tile_rows;
+    ctx.row_bytes = row_bytes;
+    ctx.dst_page_ptrs = dst_page_ptrs;
+    ctx.dst_va_base_off = dst_va_base_off;
+    ctx.dst_stride = dst_stride;
+    ctx.use_avx2 = (get_simd_level() >= FUJI_ISP_SIMD_AVX2);
 
-    const size_t chroma_base = (size_t)width * (size_t)height;
-    const size_t cr_base = chroma_base + (chroma_base >> 2);
-    const int32_t half_w = width >> 1;
-    const int use_avx2 = (get_simd_level() >= FUJI_ISP_SIMD_AVX2);
-
-    if (bit_depth == 8) {
-        for (int32_t ty = 0; ty < tile_rows; ++ty) {
-            const uint8_t* y_top = yuv + (size_t)(ty * 2) * (size_t)width;
-            const uint8_t* y_bot = y_top + (size_t)width;
-            const uint8_t* cb_row = yuv + chroma_base + (size_t)ty * (size_t)half_w;
-            const uint8_t* cr_row = yuv + cr_base + (size_t)ty * (size_t)half_w;
-#if FUJI_X86_64
-            if (use_avx2) {
-                pack_decoded_y0l2_row_8bit_avx2(y_top, y_bot, cb_row, cr_row, half_w, row_buf);
-            } else
-#endif
-            {
-                (void)use_avx2;
-                for (int32_t p = 0; p < half_w; ++p) {
-                    const size_t x = (size_t)p * 2u;
-                    uint32_t w0 = ((uint32_t)y_top[x] << 2) | ((uint32_t)cb_row[p] << 12) | ((uint32_t)y_top[x + 1u] << 22);
-                    uint32_t w1 = ((uint32_t)y_bot[x] << 2) | ((uint32_t)cr_row[p] << 12) | ((uint32_t)y_bot[x + 1u] << 22);
-                    store_u32_le(row_buf + (size_t)p * 8u, w0);
-                    store_u32_le(row_buf + (size_t)p * 8u + 4u, w1);
-                }
-            }
-            const int64_t row_rel_va = (int64_t)dst_va_base_off + (int64_t)ty * (int64_t)dst_stride;
-            scatter_mve_row_to_pages(dst_page_ptrs, row_rel_va, row_buf, row_bytes);
-        }
-    } else {
-        for (int32_t ty = 0; ty < tile_rows; ++ty) {
-            const size_t top_base = (size_t)(ty * 2) * (size_t)width;
-            const size_t bot_base = top_base + (size_t)width;
-            const size_t ch_row_base = (size_t)ty * (size_t)half_w;
-            for (int32_t p = 0; p < half_w; ++p) {
-                const size_t top = top_base + (size_t)p * 2u;
-                const size_t bot = bot_base + (size_t)p * 2u;
-                const size_t ch  = ch_row_base + (size_t)p;
-                uint32_t w0 = read_planar_sample10(yuv, top)
-                    | (read_planar_sample10(yuv, chroma_base + ch) << 10)
-                    | (read_planar_sample10(yuv, top + 1u) << 20);
-                uint32_t w1 = read_planar_sample10(yuv, bot)
-                    | (read_planar_sample10(yuv, cr_base + ch) << 10)
-                    | (read_planar_sample10(yuv, bot + 1u) << 20);
-                store_u32_le(row_buf + (size_t)p * 8u, w0);
-                store_u32_le(row_buf + (size_t)p * 8u + 4u, w1);
-            }
-            const int64_t row_rel_va = (int64_t)dst_va_base_off + (int64_t)ty * (int64_t)dst_stride;
-            scatter_mve_row_to_pages(dst_page_ptrs, row_rel_va, row_buf, row_bytes);
-        }
-    }
-
-    if (row_buf != stack_row) free(row_buf);
+    const int64_t total_out = (int64_t)tile_rows * (int64_t)row_bytes;
+    int32_t ntasks = (total_out >= 262144LL && tile_rows >= 128) ? resolve_threads(0, tile_rows, 64) : 1;
+    pool_parallel_run(ntasks, mve_pack_decoded_y0l2_worker, &ctx);
     return 0;
 }

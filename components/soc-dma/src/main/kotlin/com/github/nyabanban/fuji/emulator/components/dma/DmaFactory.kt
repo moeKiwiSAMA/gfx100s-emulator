@@ -547,6 +547,7 @@ class DmaFactory : ComponentFactory {
             var spi0: Spi0Dma? = null
             var spi0Offset = 0L
             var spi2: Spi2Dma? = null
+            var spi2Offset = 0L
             var chainedRing = false
             var softwareChain = false
             var ringEnd = 0L
@@ -581,6 +582,7 @@ class DmaFactory : ComponentFactory {
             val spi0: Spi0Dma?,
             val spi0Offset: Long = 0L,
             val spi2: Spi2Dma?,
+            val spi2Offset: Long = 0L,
             val chainedRing: Boolean = false,
             val softwareChain: Boolean = false,
             val ringEnd: Long = 0L,
@@ -856,7 +858,8 @@ class DmaFactory : ComponentFactory {
                             val remaining = ((c.registers[4] + 1L) - c.spi0Offset).toInt()
                             if (c.spi0!!.ready(spi0Fifo(), remaining)) return 0L
                         } else if (c.spi2 != null) {
-                            if (c.spi2!!.ready(spi2Fifo())) return 0L
+                            val remaining = ((c.registers[4] + 1L) - c.spi2Offset).toInt()
+                            if (c.spi2!!.ready(spi2Fifo(), remaining)) return 0L
                         } else if (c.submittedAt != null) {
                             if (c.fromFlash && peer()?.acceptedAt() != null) return 0L
                             if (c.toPeer && c.destinationBinding?.peer?.acceptedAt() != null) return 0L
@@ -1173,6 +1176,7 @@ class DmaFactory : ComponentFactory {
                         channel.spi0 = submission.spi0
                         channel.spi0Offset = 0L
                         channel.spi2 = submission.spi2
+                        channel.spi2Offset = 0L
                         channel.chainedRing = submission.chainedRing
                         channel.softwareChain = submission.softwareChain
                         channel.ringEnd = submission.ringEnd
@@ -1188,6 +1192,7 @@ class DmaFactory : ComponentFactory {
                         channel.spi0 = null
                         channel.spi0Offset = 0L
                         channel.spi2 = null
+                        channel.spi2Offset = 0L
                         channel.chainedRing = false
                         channel.softwareChain = false
                         channel.ringEnd = 0L
@@ -1278,7 +1283,7 @@ class DmaFactory : ComponentFactory {
                 require(binding == null && flash?.overlaps(source, count) != true && flash?.overlaps(destination, count) != true)
                 direction.checkGeometry(channelIndex, r, control, muxRequest(channelIndex))
                 direction.checkRam(memory(), r)
-                val ready = direction.ready(spi2Fifo())
+                val ready = direction.ready(spi2Fifo(), count.toInt())
                 return Submission(if (ready) Math.addExact(context.clock.ticks(), 17L) else null, spi2 = direction)
             }
             val tx=binding?.peer
@@ -1414,7 +1419,8 @@ class DmaFactory : ComponentFactory {
                     if (channel.deadline == null && direction.ready(spi0Fifo(), remaining)) channel.deadline = Math.addExact(tick, 17L)
                 }
                 channel.spi2?.let { direction ->
-                    if (channel.deadline == null && direction.ready(spi2Fifo())) channel.deadline = Math.addExact(tick, 17L)
+                    val remaining = ((channel.registers[4] + 1L) - channel.spi2Offset).toInt()
+                    if (channel.deadline == null && direction.ready(spi2Fifo(), remaining)) channel.deadline = Math.addExact(tick, 17L)
                 }
                 if (channel.fromFlash && channel.submittedAt != null && channel.deadline == null) {
                     val route = (mux[index / 2] ushr ((index % 2) * 8)) and 63
@@ -1657,7 +1663,16 @@ class DmaFactory : ComponentFactory {
                 }
                 channel.spi2?.let { direction ->
                     check(eventCount < Long.MAX_VALUE && channel.completed < Long.MAX_VALUE) { "SPI2 DMA counters overflow" }
-                    val details = direction.transfer(spi2Fifo(), memory(), r, auditTransfersEnabled())
+                    val remaining = (count - channel.spi2Offset).toInt()
+                    val chunk = direction.beatBytes(spi2Fifo(), remaining)
+                    check(chunk > 0) { "SPI2 DMA FIFO request withdrawn" }
+                    direction.transferChunk(spi2Fifo(), memory(), r, channel.spi2Offset, chunk)
+                    channel.spi2Offset += chunk.toLong()
+                    if (channel.spi2Offset < count) {
+                        channel.deadline = null
+                        return
+                    }
+                    val details = direction.finishReceipt(memory(), r, auditTransfersEnabled())
                     if (events.size == 256) events.removeFirst()
                     events.addLast(mapOf("channel" to index, "source" to source, "destination" to destination,
                         "size" to count, "completedAt" to deadline, "observedAt" to tick,
@@ -1665,6 +1680,7 @@ class DmaFactory : ComponentFactory {
                     eventCount++
                     if (direction == Spi2Dma.RX) r[6] += count else r[5] += count
                     channel.spi2 = null
+                    channel.spi2Offset = 0L
                     finishChannel(channel)
                     return
                 }
@@ -1989,7 +2005,10 @@ class DmaFactory : ComponentFactory {
                     if (channel.spi0Offset > 0L) mapOf("spi0Fifo" to it.name, "spi0Offset" to channel.spi0Offset)
                     else mapOf("spi0Fifo" to it.name)
                 } ?: emptyMap()) +
-                    (channel.spi2?.let { mapOf("spi2Fifo" to it.name) } ?: emptyMap()) +
+                    (channel.spi2?.let {
+                        if (channel.spi2Offset > 0L) mapOf("spi2Fifo" to it.name, "spi2Offset" to channel.spi2Offset)
+                        else mapOf("spi2Fifo" to it.name)
+                    } ?: emptyMap()) +
                     (channel.audioRxPeerName?.takeIf { channel.submittedAt != null }?.let { mapOf("audioRxPeer" to it) } ?: emptyMap()) +
                     (if (channel.chainedRing) mapOf("chainedRing" to true, "ringEnd" to channel.ringEnd, "ringChunkBytes" to channel.ringChunkBytes) else emptyMap()) +
                     (if (channel.softwareChain) mapOf("softwareChain" to true) else emptyMap())
@@ -2294,7 +2313,7 @@ class DmaFactory : ComponentFactory {
             val interruptConfigured = (validatedValues["interruptPort"] as? String ?: "").isNotEmpty()
             val nextChannels = Array(channels.size) { channelIndex ->
                 val row = rawChannels[channelIndex] as? Map<*, *> ?: throw IllegalArgumentException("Invalid DMA channel entry $channelIndex")
-                val rowKeysWithoutOptional = row.keys - setOf("spi0Fifo", "spi0Offset", "spi2Fifo", "audioRxPeer", "chainedRing", "softwareChain", "ringEnd", "ringChunkBytes")
+                val rowKeysWithoutOptional = row.keys - setOf("spi0Fifo", "spi0Offset", "spi2Fifo", "spi2Offset", "audioRxPeer", "chainedRing", "softwareChain", "ringEnd", "ringChunkBytes")
                 require(rowKeysWithoutOptional == CHANNEL_SNAPSHOT_KEYS) { "Unexpected DMA channel keys at $channelIndex" }
                 val rawRegisters = row["registers"] as? List<*> ?: throw IllegalArgumentException("Missing registers for DMA channel $channelIndex")
                 require(rawRegisters.size == 14) { "DMA channel $channelIndex register count mismatch" }
@@ -2347,6 +2366,12 @@ class DmaFactory : ComponentFactory {
                 if (spi2Enabled && nextSubmittedAt != null && Spi2Dma.DATA in listOf(nextRegisters[5], nextRegisters[6])) {
                     require(spi2 != null) { "active SPI2 DMA lacks saved FIFO route" }
                 }
+                val nextSpi2Offset = if ("spi2Offset" in row) {
+                    require(spi2 != null) { "spi2Offset requires active spi2Fifo at channel $channelIndex" }
+                    requireLong(row["spi2Offset"], "channels[$channelIndex].spi2Offset").also {
+                        require(it in 1L..nextRegisters[4]) { "spi2Offset out of range at channel $channelIndex" }
+                    }
+                } else 0L
                 require(nextCompleted >= 0L) { "Negative completed count at channel $channelIndex" }
                 require(!(nextFromFlash && nextToPeer)) { "DMA channel $channelIndex cannot target both flash and destination peer" }
                 if (nextFromFlash) require(flashConfigured) { "DMA channel $channelIndex has fromFlash without configured flashPeerPort" }
@@ -2417,6 +2442,7 @@ class DmaFactory : ComponentFactory {
                     spi0 = spi0,
                     spi0Offset = nextSpi0Offset,
                     spi2 = spi2,
+                    spi2Offset = nextSpi2Offset,
                     chainedRing = nextChainedRing,
                     softwareChain = nextSoftwareChain,
                     ringEnd = nextRingEnd,
@@ -2484,7 +2510,7 @@ class DmaFactory : ComponentFactory {
                     normalized["request"] = spi0.request
                 }
                 if (spi2 != null) {
-                    require(eventChannel == spi2.channel && eventSize == Spi2Dma.SIZE.toLong() &&
+                    require(eventChannel == spi2.channel && eventSize in 1L..Spi2Dma.MAX_SIZE.toLong() &&
                         Spi2Dma.select(eventSource, eventDestination) == spi2 && sourceFixed == (spi2 == Spi2Dma.RX) &&
                         requireLong(entry["request"], "request") == spi2.request)
                     if (spi2 == Spi2Dma.RX) require(normalized["destinationSha256"] == sourceSha256)
@@ -2527,6 +2553,7 @@ class DmaFactory : ComponentFactory {
                 target.spi0 = validated.spi0
                 target.spi0Offset = validated.spi0Offset
                 target.spi2 = validated.spi2
+                target.spi2Offset = validated.spi2Offset
                 target.chainedRing = validated.chainedRing
                 target.softwareChain = validated.softwareChain
                 target.ringEnd = validated.ringEnd

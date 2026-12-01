@@ -92,6 +92,40 @@ internal object SolidCommandRects {
     internal data class Point(val x: Double, val y: Double)
     internal data class Subpath(val points: List<Point>, val closed: Boolean)
 
+    private class DoubleQuadScratch {
+        var a = DoubleArray(128)
+        var b = DoubleArray(128)
+        var c = DoubleArray(128)
+        var d = DoubleArray(128)
+        fun ensure(n: Int) {
+            if (a.size < n) {
+                val cap = maxOf(n, a.size * 2)
+                a = DoubleArray(cap)
+                b = DoubleArray(cap)
+                c = DoubleArray(cap)
+                d = DoubleArray(cap)
+            }
+        }
+    }
+    private val nativeQuadScratch = ThreadLocal.withInitial(::DoubleQuadScratch)
+
+    private fun headersMatchSubRange(packets: List<Packet>, startIdx: Int, expected: List<Int>, expStart: Int): Boolean {
+        val count = expected.size - expStart
+        if (packets.size - startIdx != count) return false
+        for (i in 0 until count) {
+            if (packets[startIdx + i].header != expected[expStart + i]) return false
+        }
+        return true
+    }
+
+    private fun hasGroup0Prologue(packets: List<Packet>): Boolean {
+        if (packets.size < 8) return false
+        for (i in 0 until 8) {
+            if (packets[i].header != group0Prologue[i]) return false
+        }
+        return true
+    }
+
     internal fun paintPixel(frame: ByteArray, column: Int, row: Int, color: Int, srcOver: Boolean, canvasWidth: Int = WIDTH) {
         val alpha = (color ushr 24) and 255
         if (srcOver && alpha == 0) return
@@ -350,10 +384,12 @@ internal object SolidCommandRects {
             val top = ceil(minY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
             val bottom = ceil(maxY - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
             if (top >= bottom || totalEdges <= 0) return true
-            val ex0 = DoubleArray(totalEdges)
-            val ey0 = DoubleArray(totalEdges)
-            val ex1 = DoubleArray(totalEdges)
-            val ey1 = DoubleArray(totalEdges)
+            val scratch = nativeQuadScratch.get()
+            scratch.ensure(totalEdges)
+            val ex0 = scratch.a
+            val ey0 = scratch.b
+            val ex1 = scratch.c
+            val ey1 = scratch.d
             var n = 0
             for (subpath in subpaths) {
                 val pts = subpath.points
@@ -485,10 +521,12 @@ internal object SolidCommandRects {
             val top = floor(minY - ry - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
             val bottom = ceil(maxY + ry - 0.5).toInt().coerceIn(scissor.clipTop, scissor.clipBottom)
             if (left >= right || top >= bottom) return true
-            val sx0 = DoubleArray(totalSegs)
-            val sy0 = DoubleArray(totalSegs)
-            val sx1 = DoubleArray(totalSegs)
-            val sy1 = DoubleArray(totalSegs)
+            val scratch = nativeQuadScratch.get()
+            scratch.ensure(totalSegs)
+            val sx0 = scratch.a
+            val sy0 = scratch.b
+            val sx1 = scratch.c
+            val sy1 = scratch.d
             var n = 0
             for (subpath in subpaths) {
                 val pts = subpath.points
@@ -916,15 +954,21 @@ internal object SolidCommandRects {
             vertex
         }
         val normFragment = if (fragNoXform.size == material.size + 7 &&
-            fragNoXform.take(8).map { it.header } == group0Prologue &&
-            fragNoXform.drop(8).map { it.header } == material.drop(1)
+            hasGroup0Prologue(fragNoXform) &&
+            headersMatchSubRange(fragNoXform, 8, material, 1)
         ) {
-            listOf(Packet(0x1a61004, listOf(1))) + fragNoXform.drop(8)
+            ArrayList<Packet>(material.size).apply {
+                add(Packet(0x1a61004, listOf(1)))
+                for (i in 8 until fragNoXform.size) add(fragNoXform[i])
+            }
         } else if (fragNoXform.size == gradientMaterial.size + 7 &&
-            fragNoXform.take(8).map { it.header } == group0Prologue &&
-            fragNoXform.drop(8).map { it.header } == gradientMaterial.drop(1)
+            hasGroup0Prologue(fragNoXform) &&
+            headersMatchSubRange(fragNoXform, 8, gradientMaterial, 1)
         ) {
-            listOf(Packet(0x1a61004, listOf(1))) + fragNoXform.drop(8)
+            ArrayList<Packet>(gradientMaterial.size).apply {
+                add(Packet(0x1a61004, listOf(1)))
+                for (i in 8 until fragNoXform.size) add(fragNoXform[i])
+            }
         } else {
             fragNoXform
         }

@@ -660,6 +660,41 @@ static int test_movie_pipeline_kernels(void) {
         printf("PASS: Phase 5 fuji_isp_copy_strided_2d (row copy + padding preservation)\n");
     }
 
+    /* Phase 8 large MT + NT streaming fuji_isp_copy_strided_2d (strided + unaligned dst + padding preservation) */
+    {
+        const int32_t bh = 576, brb = 2048, bst = 2304;
+        const size_t total = (size_t)bh * (size_t)bst;
+        uint8_t* bsrc = (uint8_t*)malloc(total + 64u);
+        uint8_t* bdst = (uint8_t*)malloc(total + 64u);
+        if (!bsrc || !bdst) return 1;
+        for (size_t i = 0; i < total + 64u; ++i) bsrc[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        for (int unalign = 0; unalign <= 13; unalign += 13) {
+            memset(bdst, 0xA5, total + 64u);
+            rc = fuji_isp_copy_strided_2d(bsrc + unalign, bdst + unalign, brb, bst, bh);
+            if (rc != 0) { fprintf(stderr, "FAIL: Phase 8 NT copy_strided_2d rc=%d\n", rc); return 1; }
+            for (int32_t r = 0; r < bh; ++r) {
+                if (memcmp(bdst + unalign + (size_t)r * (size_t)bst, bsrc + unalign + (size_t)r * (size_t)bst, (size_t)brb) != 0) {
+                    fprintf(stderr, "FAIL: Phase 8 NT copy_strided_2d data mismatch row=%d unalign=%d\n", r, unalign);
+                    return 1;
+                }
+                for (int32_t c = brb; c < bst; ++c) {
+                    if (bdst[unalign + (size_t)r * (size_t)bst + (size_t)c] != 0xA5) {
+                        fprintf(stderr, "FAIL: Phase 8 NT copy_strided_2d padding clobber row=%d col=%d\n", r, c);
+                        return 1;
+                    }
+                }
+            }
+        }
+        double t0 = now_ms();
+        for (int it = 0; it < 60; ++it) {
+            fuji_isp_copy_strided_2d(bsrc, bdst, brb, bst, bh);
+        }
+        double copy_ms = (now_ms() - t0) / 60.0;
+        double gbps = ((double)bh * (double)brb) / (copy_ms * 1e6);
+        printf("PASS: Phase 8 MT+NT fuji_isp_copy_strided_2d (1024x576 strided exact | %.3f ms, %.1f GB/s)\n", copy_ms, gbps);
+        free(bsrc); free(bdst);
+    }
+
     /* Phase 6 fuji_mve_pack_decoded_y0l2 (8-bit + 10-bit, non-zero va_base_off, cross-page wrap & padding) */
     {
         const int32_t pw = 1920, ph = 1080;

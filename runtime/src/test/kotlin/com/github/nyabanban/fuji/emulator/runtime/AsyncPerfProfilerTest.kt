@@ -530,8 +530,10 @@ class AsyncPerfProfilerTest {
         assertTrue(txt.contains("JIT Cache: clears=2"), txt)
         assertTrue(txt.contains("mprotect=504"), txt)
         val html = profiler.renderHtmlReport()
-        assertTrue(html.contains("jitCacheCard"), "HTML report must include Tier 1 JIT Cache card")
+        assertTrue(html.contains("jitCacheCard"), "HTML report must include JIT Cache & Fastmem card")
         assertTrue(html.contains("jitCacheMetrics"), "HTML report JSON must embed jitCacheMetrics")
+        assertTrue(html.contains("GFX100S EMULATOR PROFILER"), "HTML report must render Neo-Swiss masthead")
+        assertTrue(html.contains("Interactive JVM Call Tree"), "HTML report must render Band 5 Interactive JVM Call Tree")
         profiler.close()
     }
 }

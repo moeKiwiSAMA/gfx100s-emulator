@@ -155,7 +155,7 @@ class RtcFactory(
                         values.map { integer(it,0,65535).toInt() }.toIntArray()
                     }
                 } else null
-                scripted=stageInputs?.let { ScriptedRtcReadPort(activeBank,it) }
+                scripted=stageInputs?.let { ScriptedRtcReadPort(activeBank,it,repeatLast=context.relaxedMode) }
                 inputs=mapOf("schema" to schema.toInt(),"profile" to data.getValue("profile"),"ticksPerSecond" to frequency,"initialSeconds" to seconds,"initialControl" to control,"counterRunning" to running,"loadDelayTicks" to delay) +
                     if(stageInputs==null)emptyMap() else mapOf("stageReadInputs" to stageInputs.entries.associate { it.key.toString() to it.value.toList() })
                 context.ports.register(id,"rtc.registers",PowerRegisterPort::class.java,scripted ?: bank)

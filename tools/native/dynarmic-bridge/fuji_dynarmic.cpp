@@ -1417,18 +1417,20 @@ struct FujiDynEngine {
     std::atomic<uint32_t> cluster_sev_seen_mask{0u};
     std::atomic<uint32_t> cluster_irq_woken_mask{0u};
 
-    /* Multi-core host-threaded SMP synchronization & persistent worker pool */
+    /* Multi-core host-threaded SMP synchronization & persistent worker pool.
+     * Cache-line isolate hot cross-core atomics to eliminate dual-socket / SMP false sharing. */
     mutable std::mutex gic_lock;
     mutable std::mutex ro_mmio_lock;
     mutable std::mutex meta_lock;
     std::atomic<bool> smp_host_threads{false};
-    std::atomic<bool> mt_epoch_active{false};
-    std::atomic<bool> mt_epoch_stop_requested{false};
+    alignas(64) std::atomic<bool> mt_epoch_active{false};
+    alignas(64) std::atomic<bool> mt_epoch_stop_requested{false};
     std::atomic<uint32_t> mt_halt_core{0xFFFFFFFFu};
     std::atomic<uint64_t> active_epoch_end_vtick{std::numeric_limits<uint64_t>::max()};
 
-    struct MtMmioRequest {
+    struct alignas(64) MtMmioRequest {
         std::atomic<uint32_t> state{0u}; /* 0=idle, 1=pending, 2=done */
+        std::atomic<uint32_t> parked{0u};
         bool is_write = false;
         uint32_t phys_addr = 0u;
         uint32_t size = 0u;
@@ -1437,27 +1439,29 @@ struct FujiDynEngine {
         uint32_t pc = 0u;
         uint32_t cpsr = 0u;
     };
+    struct alignas(64) PaddedWorkerGen {
+        std::atomic<uint64_t> value{0u};
+    };
     std::array<MtMmioRequest, FUJI_DYN_MAX_CORES> mt_mmio_reqs{};
-    std::atomic<uint32_t> mt_mmio_pending_mask{0u};
+    alignas(64) std::atomic<uint32_t> mt_mmio_pending_mask{0u};
     std::mutex mt_pool_mutex;
     std::array<std::condition_variable, FUJI_DYN_MAX_CORES> mt_worker_wake_cv;
     std::condition_variable mt_owner_cv;
     std::array<std::condition_variable, FUJI_DYN_MAX_CORES> mt_mmio_done_cv;
-    std::array<std::atomic<uint64_t>, FUJI_DYN_MAX_CORES> mt_worker_gen{};
-    std::atomic<uint32_t> mt_epoch_mask{0u};
+    std::array<PaddedWorkerGen, FUJI_DYN_MAX_CORES> mt_worker_gen{};
+    alignas(64) std::atomic<uint32_t> mt_epoch_mask{0u};
     uint64_t mt_epoch_budget = 0u;
     uint64_t mt_epoch_total_cap = 0u;
-    std::atomic<uint64_t> mt_epoch_total_exec{0u};
     uint64_t mt_epoch_base_vtick = 0u;
     uint32_t mt_epoch_base_subticks = 0u;
-    std::atomic<uint32_t> mt_workers_remaining{0u};
+    alignas(64) std::atomic<uint32_t> mt_workers_remaining{0u};
     /* SMP-MT start barrier: number of epoch workers that have actually entered execute_core_mt_epoch.
      * Core 0 (owner thread) waits for all of them before running so it never races ahead of
      * still-parked worker cores by a host futex wake-up latency (tens of thousands of guest insns). */
-    std::atomic<uint32_t> mt_epoch_workers_entered{0u};
-    std::atomic<uint32_t> mt_workers_parked_mask{0u};
-    std::atomic<uint32_t> mt_owner_parked{0u};
-    std::atomic<bool> mt_shutdown{false};
+    alignas(64) std::atomic<uint32_t> mt_epoch_workers_entered{0u};
+    alignas(64) std::atomic<uint32_t> mt_workers_parked_mask{0u};
+    alignas(64) std::atomic<uint32_t> mt_owner_parked{0u};
+    alignas(64) std::atomic<bool> mt_shutdown{false};
     std::array<std::thread, FUJI_DYN_MAX_CORES> mt_workers{};
     bool mt_workers_started = false;
     bool mt_owner_in_mmio_cb = false;
@@ -1814,12 +1818,32 @@ struct FujiDynEngine {
 
     /* Native C++ open-addressed RO/retained 32-bit MMIO shadow cache via dynarmic::a32_sys */
     RoMmioShadowTable<FUJI_DYN_RO_MMIO_SLOTS> ro_mmio;
+    std::atomic<bool> ro_mmio_nonempty{false};
 
     /* Contiguous read-only MMIO range fastpaths (e.g. soc-isp 56 KiB stats/result surfaces) */
     std::array<RoMmioRange, FUJI_DYN_RO_MMIO_RANGES> ro_ranges{};
     uint32_t ro_range_count = 0u;
-    uint32_t ro_range_min_addr = 0xFFFFFFFFu;
-    uint64_t ro_range_max_end = 0u;
+    std::atomic<uint32_t> ro_range_min_addr{0xFFFFFFFFu};
+    std::atomic<uint64_t> ro_range_max_end{0u};
+
+    inline bool is_gic_addr(uint32_t phys_addr) const {
+        if (!gic_fastpath.is_active()) return false;
+        const uint32_t page = phys_addr & ~0xFFFu;
+        return page == gic_fastpath.gicd_base() || page == gic_fastpath.gicc_base();
+    }
+
+    inline bool is_timer_addr(uint32_t phys_addr) const {
+        if (shared_timer_shadow != nullptr) {
+            return (phys_addr - shared_timer_base) < 0x50u;
+        }
+        return timer_bank.is_active() && (phys_addr - timer_bank.phys_base()) < 0x50u;
+    }
+
+    inline bool may_hit_ro_range(uint32_t phys_addr, uint32_t sz = 1u) const {
+        const uint32_t mn = ro_range_min_addr.load(std::memory_order_relaxed);
+        const uint64_t mx = ro_range_max_end.load(std::memory_order_relaxed);
+        return mx != 0u && phys_addr < mx && (static_cast<uint64_t>(phys_addr) + sz) > mn;
+    }
 
     /* Generic declarative live MMIO read/write-mirror banks (component-declared, zero peripheral logic in C++) */
     struct MmioMirrorBank {
@@ -1838,7 +1862,7 @@ struct FujiDynEngine {
         FujiDynMmioRwControl* rw_control = nullptr;
         uint64_t valid_bit = 0ull;
     };
-    static constexpr uint32_t MMIO_MIRROR_TABLE_SIZE = 4096u;
+    static constexpr uint32_t MMIO_MIRROR_TABLE_SIZE = 16384u;
     static constexpr uint32_t MMIO_MIRROR_TABLE_MASK = MMIO_MIRROR_TABLE_SIZE - 1u;
     std::array<MmioMirrorBank, FUJI_DYN_MMIO_MIRROR_MAX_BANKS> mmio_mirror_banks{};
     uint32_t mmio_mirror_bank_count = 0u;
@@ -1848,7 +1872,7 @@ struct FujiDynEngine {
     uint64_t mmio_mirror_max_end = 0u;
 
     static inline uint32_t hash_mmio_mirror_addr(uint32_t pa) {
-        return ((pa ^ (pa >> 12)) * 2654435761u) >> 20;
+        return ((pa ^ (pa >> 12)) * 2654435761u) >> 18;
     }
 
     void rebuild_mmio_mirror_table() {
@@ -1967,8 +1991,8 @@ struct FujiDynEngine {
             uint64_t e = static_cast<uint64_t>(ro_ranges[i].phys_base) + ro_ranges[i].size;
             if (e > mx) mx = e;
         }
-        ro_range_min_addr = mn;
-        ro_range_max_end = mx;
+        ro_range_min_addr.store(mn, std::memory_order_release);
+        ro_range_max_end.store(mx, std::memory_order_release);
     }
 
     /* Cumulative MMIO fastpath vs upcall stats */
@@ -2168,7 +2192,7 @@ struct FujiDynEngine {
 
     template <typename T>
     inline bool try_read_ro_range(uint32_t phys_addr, T& out_val) const {
-        if (phys_addr < ro_range_min_addr || phys_addr >= ro_range_max_end) [[likely]] return false;
+        if (!may_hit_ro_range(phys_addr, sizeof(T))) [[likely]] return false;
         const uint32_t cnt = ro_range_count;
         constexpr uint32_t sz = sizeof(T);
         for (uint32_t i = 0; i < cnt; ++i) {
@@ -2187,8 +2211,8 @@ struct FujiDynEngine {
     }
 
     inline void invalidate_ro_ranges_covering(uint32_t phys_addr, uint32_t sz) {
+        if (!may_hit_ro_range(phys_addr, sz)) [[likely]] return;
         const uint64_t w_end = static_cast<uint64_t>(phys_addr) + sz;
-        if (phys_addr >= ro_range_max_end || w_end <= ro_range_min_addr) [[likely]] return;
         bool changed = false;
         for (uint32_t i = 0; i < ro_range_count; ) {
             const RoMmioRange& r = ro_ranges[i];
@@ -2686,10 +2710,13 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     uint32_t run_base_subticks = 0;
     uint64_t run_translated_fetches = 0;
     uint64_t run_fast_mmio_hits = 0;
+    uint64_t run_timer_fast_hits = 0;
+    uint64_t run_ro_mmio_fast_hits = 0;
     uint32_t run_timed_mirror_polls = 0;
+    uint32_t run_mmio_write_upcalls = 0;
     alignas(4) uint32_t irq_pending = 0;
-    std::atomic<uint32_t> pending_xcore_ops{0u};
-    std::atomic<uint32_t> mt_core_active{0u};
+    alignas(64) std::atomic<uint32_t> pending_xcore_ops{0u};
+    alignas(64) std::atomic<uint32_t> mt_core_active{0u};
     alignas(64) std::atomic<uint64_t> mt_exec_atomic{0u};
     std::vector<uint32_t> pending_watch_pages;
 
@@ -3079,6 +3106,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             conf.fastmem_pointer = reinterpret_cast<uintptr_t>(eng->fastmem.core_base(id));
             conf.read_page_table = nullptr;
             conf.recompile_on_fastmem_failure = true;
+            /* Inline hardware LOCK CMPXCHG for 8/16/32-bit LDREX/STREX on Fastmem RAM (64-bit
+             * exclusive accesses stay on the checked callback path via detect_misaligned_access_via_page_table).
+             * Watched code/PT pages are PROT_READ and fault cleanly into exclusive_write_fallbacks. */
+            conf.fastmem_exclusive_access = true;
+            conf.recompile_on_exclusive_fastmem_failure = true;
         } else {
             conf.read_page_table = mmu.read_page_table_ptr();
         }
@@ -3332,9 +3364,9 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         constexpr uint32_t sz = sizeof(T);
         const bool mt = engine->mt_epoch_active.load(std::memory_order_acquire);
         /* 1. Native C++ GICv2 fastpath (GICC_IAR/HPPIR/CTLR/PMR/BPR, GICD_IPRIORITYR/TYPER/bitmaps):
-         *    ZERO JVM upcalls and ZERO unnecessary jit->Run() halts! */
+         *    Pre-filter by GICD/GICC 4 KiB pages so non-GIC accesses NEVER touch gic_lock in SMP-MT! */
         if constexpr (sz <= 4u) {
-            if (engine->gic_fastpath.is_active()) {
+            if (engine->is_gic_addr(phys_addr)) {
                 uint32_t gic_val = 0u;
                 bool gic_hit = false;
                 bool other_woken = false;
@@ -3353,7 +3385,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                     }
                 }
                 if (gic_hit) {
-                    engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
+                    ++run_ro_mmio_fast_hits;
                     ++run_fast_mmio_hits;
                     if (mt && other_woken) {
                         notify_mt_irq_targets(woken_mask);
@@ -3367,8 +3399,23 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 }
             }
         }
-        /* 2. Fast contiguous read-only MMIO range hit (supports 1/2/4/8-byte reads, ZERO upcalls / ZERO halts) */
-        if (engine->ro_range_count != 0u) {
+        /* 2. Generic declarative live MMIO read-mirror bank (1/2/4-byte exact width, 100% lock-free,
+         *    ZERO mutex locks, ZERO JVM upcalls, ZERO owner-thread proxy round-trips under 4-core SMP-MT!) */
+        if constexpr (sz <= 4u) {
+            uint32_t mirror_val = 0u;
+            bool needs_tick_flush = false;
+            if (engine->try_read_mmio_mirror(phys_addr, sz, mirror_val, run_timed_mirror_polls, needs_tick_flush)) {
+                ++run_ro_mmio_fast_hits;
+                ++run_fast_mmio_hits;
+                if (needs_tick_flush && !stop_latched && jit->IsExecuting()) {
+                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+                }
+                return static_cast<T>(mirror_val);
+            }
+        }
+        /* 2.5 Fast contiguous read-only MMIO range hit (supports 1/2/4/8-byte reads, ZERO upcalls / ZERO halts)
+         *     Pre-filtered by atomic bounding box so out-of-range reads never touch ro_mmio_lock. */
+        if (engine->may_hit_ro_range(phys_addr, sz)) {
             T range_val = 0;
             bool range_hit = false;
             if (mt) {
@@ -3378,23 +3425,9 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 range_hit = engine->try_read_ro_range<T>(phys_addr, range_val);
             }
             if (range_hit) {
-                engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
+                ++run_ro_mmio_fast_hits;
                 ++run_fast_mmio_hits;
                 return range_val;
-            }
-        }
-        /* 2.5 Generic declarative live MMIO read-mirror bank (1/2/4-byte exact width, 100% lock-free,
-         *     ZERO JVM upcalls, ZERO owner-thread proxy round-trips under 4-core SMP-MT!) */
-        if constexpr (sz <= 4u) {
-            uint32_t mirror_val = 0u;
-            bool needs_tick_flush = false;
-            if (engine->try_read_mmio_mirror(phys_addr, sz, mirror_val, run_timed_mirror_polls, needs_tick_flush)) {
-                engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
-                ++run_fast_mmio_hits;
-                if (needs_tick_flush && !stop_latched && jit->IsExecuting()) {
-                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
-                }
-                return static_cast<T>(mirror_val);
             }
         }
         /* 3. Split 64-bit LDRD/VLDM MMIO reads into two aligned 32-bit accesses via dynarmic::a32_sys */
@@ -3408,38 +3441,42 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         if constexpr (sz == 4u) {
             uint32_t fast_val = 0u;
             bool needs_tick_flush = false;
-            const uint64_t now_vtick = engine->live_vtick();
-            bool timer_hit = false;
-            if (mt) {
-                MtLockInactiveGuard inact(this, true);
-                std::lock_guard<std::mutex> lk(engine->gic_lock);
-                timer_hit = engine->shared_timer_shadow != nullptr
-                    ? engine->try_read_shared_timer32(phys_addr, now_vtick, fast_val, needs_tick_flush)
-                    : engine->timer_bank.try_read32(phys_addr, now_vtick, fast_val, needs_tick_flush);
-            } else {
-                timer_hit = engine->shared_timer_shadow != nullptr
-                    ? engine->try_read_shared_timer32(phys_addr, now_vtick, fast_val, needs_tick_flush)
-                    : engine->timer_bank.try_read32(phys_addr, now_vtick, fast_val, needs_tick_flush);
-            }
-            if (timer_hit) {
-                engine->bump_stat(engine->mmio_stats.timer_fast_hits);
-                ++run_fast_mmio_hits;
-                if (needs_tick_flush && !stop_latched && jit->IsExecuting()) {
-                    jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+            if (engine->is_timer_addr(phys_addr)) {
+                const uint64_t now_vtick = engine->live_vtick();
+                bool timer_hit = false;
+                if (mt) {
+                    MtLockInactiveGuard inact(this, true);
+                    std::lock_guard<std::mutex> lk(engine->gic_lock);
+                    timer_hit = engine->shared_timer_shadow != nullptr
+                        ? engine->try_read_shared_timer32(phys_addr, now_vtick, fast_val, needs_tick_flush)
+                        : engine->timer_bank.try_read32(phys_addr, now_vtick, fast_val, needs_tick_flush);
+                } else {
+                    timer_hit = engine->shared_timer_shadow != nullptr
+                        ? engine->try_read_shared_timer32(phys_addr, now_vtick, fast_val, needs_tick_flush)
+                        : engine->timer_bank.try_read32(phys_addr, now_vtick, fast_val, needs_tick_flush);
                 }
-                return static_cast<T>(fast_val);
+                if (timer_hit) {
+                    ++run_timer_fast_hits;
+                    ++run_fast_mmio_hits;
+                    if (needs_tick_flush && !stop_latched && jit->IsExecuting()) {
+                        jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+                    }
+                    return static_cast<T>(fast_val);
+                }
             }
-            bool ro_hit = false;
-            if (mt) {
-                std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
-                ro_hit = engine->ro_mmio.lookup(phys_addr, fast_val);
-            } else {
-                ro_hit = engine->ro_mmio.lookup(phys_addr, fast_val);
-            }
-            if (ro_hit) {
-                engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
-                ++run_fast_mmio_hits;
-                return static_cast<T>(fast_val);
+            if (engine->ro_mmio_nonempty.load(std::memory_order_relaxed)) {
+                bool ro_hit = false;
+                if (mt) {
+                    std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
+                    ro_hit = engine->ro_mmio.lookup(phys_addr, fast_val);
+                } else {
+                    ro_hit = engine->ro_mmio.lookup(phys_addr, fast_val);
+                }
+                if (ro_hit) {
+                    ++run_ro_mmio_fast_hits;
+                    ++run_fast_mmio_hits;
+                    return static_cast<T>(fast_val);
+                }
             }
         }
         T result = 0;
@@ -3501,12 +3538,12 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         constexpr uint32_t sz = sizeof(T);
         const bool mt = engine->mt_epoch_active.load(std::memory_order_acquire);
         /* 1. Native C++ GICv2 V3 write fastpath (GICC_EOIR/CTLR/PMR/BPR, GICD_IPRIORITYR,
-         *    GICD_SGIR 0xF00, GICD_CPENDSGIR 0xF10..0xF1C): ZERO JVM upcalls! */
+         *    GICD_SGIR 0xF00, GICD_CPENDSGIR 0xF10..0xF1C): pre-filtered by GICD/GICC pages! */
         if constexpr (sz <= 4u) {
-            bool gic_hit = false;
-            bool other_woken = false;
-            uint32_t woken_mask = 0u;
-            if (engine->gic_fastpath.is_active()) {
+            if (engine->is_gic_addr(phys_addr)) {
+                bool gic_hit = false;
+                bool other_woken = false;
+                uint32_t woken_mask = 0u;
                 if (mt) {
                     MtLockInactiveGuard inact(this, true);
                     std::lock_guard<std::mutex> lk(engine->gic_lock);
@@ -3520,25 +3557,31 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                         other_woken = sync_gic_irq_pending_all_locked(woken_mask);
                     }
                 }
-            }
-            if (gic_hit) {
-                engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
-                ++run_fast_mmio_hits;
-                if (mt) {
-                    std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
-                    if (!engine->ro_mmio.empty()) engine->ro_mmio.remove(phys_addr & ~3u);
-                } else if (!engine->ro_mmio.empty()) {
-                    engine->ro_mmio.remove(phys_addr & ~3u);
+                if (gic_hit) {
+                    ++run_ro_mmio_fast_hits;
+                    ++run_fast_mmio_hits;
+                    if (engine->ro_mmio_nonempty.load(std::memory_order_relaxed)) {
+                        if (mt) {
+                            std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
+                            if (!engine->ro_mmio.empty()) {
+                                engine->ro_mmio.remove(phys_addr & ~3u);
+                                engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_relaxed);
+                            }
+                        } else if (!engine->ro_mmio.empty()) {
+                            engine->ro_mmio.remove(phys_addr & ~3u);
+                            engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_relaxed);
+                        }
+                    }
+                    if (mt && other_woken) {
+                        notify_mt_irq_targets(woken_mask);
+                    }
+                    if (load_irq_pending() != 0u && (jit->Cpsr() & CPSR_I_BIT) == 0u) {
+                        latch_stop(FUJI_DYN_STOP_IRQ);
+                    } else if (!mt && other_woken) {
+                        latch_stop(FUJI_DYN_STOP_MMIO_HALT);
+                    }
+                    return;
                 }
-                if (mt && other_woken) {
-                    notify_mt_irq_targets(woken_mask);
-                }
-                if (load_irq_pending() != 0u && (jit->Cpsr() & CPSR_I_BIT) == 0u) {
-                    latch_stop(FUJI_DYN_STOP_IRQ);
-                } else if (!mt && other_woken) {
-                    latch_stop(FUJI_DYN_STOP_MMIO_HALT);
-                }
-                return;
             }
         }
         /* 2. Split 64-bit STRD/VSTM MMIO writes into two aligned 32-bit accesses via dynarmic::a32_sys */
@@ -3555,7 +3598,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
          *     ZERO Dynarmic exit, ZERO owner-thread proxy round-trips under 4-core SMP-MT!) */
         if constexpr (sz <= 4u) {
             if (engine->try_write_mmio_mirror(phys_addr, sz, static_cast<uint32_t>(val))) {
-                engine->bump_stat(engine->mmio_stats.ro_mmio_fast_hits);
+                ++run_ro_mmio_fast_hits;
                 ++run_fast_mmio_hits;
                 return;
             }
@@ -3570,27 +3613,38 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 } else if (load_irq_pending() != 0u && (jit->Cpsr() & CPSR_I_BIT) == 0u) {
                     latch_stop(FUJI_DYN_STOP_IRQ);
                 }
-            } else {
+            } else if (engine->ro_mmio_nonempty.load(std::memory_order_relaxed) ||
+                       engine->may_hit_ro_range(phys_addr, sz)) {
                 std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
-                if (!engine->ro_mmio.empty()) engine->ro_mmio.remove(phys_addr & ~3u);
+                if (!engine->ro_mmio.empty()) {
+                    engine->ro_mmio.remove(phys_addr & ~3u);
+                    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_relaxed);
+                }
                 if (engine->ro_range_count != 0u) engine->invalidate_ro_ranges_covering(phys_addr, sz);
             }
-            if (!stop_latched && jit->IsExecuting()) {
+            if (!stop_latched && ((++run_mmio_write_upcalls) & 15u) == 0u && jit->IsExecuting()) {
                 jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
             }
             return;
         }
         /* Any MMIO write invalidates any cached RO-MMIO slot or RO range covering this word */
-        if (mt) {
-            std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
-            if (!engine->ro_mmio.empty()) engine->ro_mmio.remove(phys_addr & ~3u);
-            if (engine->ro_range_count != 0u) engine->invalidate_ro_ranges_covering(phys_addr, sz);
-        } else {
-            if (!engine->ro_mmio.empty()) {
-                engine->ro_mmio.remove(phys_addr & ~3u);
-            }
-            if (engine->ro_range_count != 0u) {
-                engine->invalidate_ro_ranges_covering(phys_addr, sz);
+        if (engine->ro_mmio_nonempty.load(std::memory_order_relaxed) ||
+            engine->may_hit_ro_range(phys_addr, sz)) {
+            if (mt) {
+                std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
+                if (!engine->ro_mmio.empty()) {
+                    engine->ro_mmio.remove(phys_addr & ~3u);
+                    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_relaxed);
+                }
+                if (engine->ro_range_count != 0u) engine->invalidate_ro_ranges_covering(phys_addr, sz);
+            } else {
+                if (!engine->ro_mmio.empty()) {
+                    engine->ro_mmio.remove(phys_addr & ~3u);
+                    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_relaxed);
+                }
+                if (engine->ro_range_count != 0u) {
+                    engine->invalidate_ro_ranges_covering(phys_addr, sz);
+                }
             }
         }
         if (engine->mmio_write_cb) {
@@ -3628,7 +3682,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 }
             }
         }
-        if (!stop_latched && jit->IsExecuting()) {
+        if (!stop_latched && ((++run_mmio_write_upcalls) & 15u) == 0u && jit->IsExecuting()) {
             jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
         }
     }
@@ -4305,11 +4359,9 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     void AddTicks(std::uint64_t ticks) override {
         run_executed += ticks;
         if (engine->mt_epoch_active.load(std::memory_order_relaxed)) {
+            /* Epoch budget is already <= safe_total_cap / active_count, so core-local run_budget
+             * strictly bounds total epoch execution without cross-core atomic fetch_add contention. */
             mt_exec_atomic.store(run_executed, std::memory_order_relaxed);
-            const uint64_t tot = engine->mt_epoch_total_exec.fetch_add(ticks, std::memory_order_relaxed) + ticks;
-            if (tot >= engine->mt_epoch_total_cap) {
-                engine->request_mt_epoch_stop(core_id);
-            }
             return;
         }
         const uint32_t div = engine->vtick_divider;
@@ -4506,6 +4558,9 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
     c->run_base_subticks = base_subticks;
     c->run_translated_fetches = 0u;
     c->run_fast_mmio_hits = 0u;
+    c->run_timer_fast_hits = 0u;
+    c->run_ro_mmio_fast_hits = 0u;
+    c->run_mmio_write_upcalls = 0u;
     if (c->deferred_stop_pending) {
         c->deferred_stop_pending = false;
         c->stop_latched = true;
@@ -4676,7 +4731,7 @@ void FujiDynEngine::ensure_mt_workers_started() {
     if (mt_workers_started || num_cores <= 1u) return;
     mt_shutdown.store(false, std::memory_order_release);
     for (uint32_t i = 0u; i < FUJI_DYN_MAX_CORES; ++i) {
-        mt_worker_gen[i].store(0u, std::memory_order_release);
+        mt_worker_gen[i].value.store(0u, std::memory_order_release);
     }
     for (uint32_t i = 1u; i < num_cores; ++i) {
         mt_workers[i] = std::thread(&FujiDynEngine::mt_worker_loop, this, i);
@@ -4705,15 +4760,15 @@ void FujiDynEngine::shutdown_mt_workers() {
 void FujiDynEngine::mt_worker_loop(uint32_t worker_core_id) {
     uint64_t seen_gen = 0u;
     const uint32_t my_bit = 1u << worker_core_id;
-    constexpr uint32_t BUSY_SPIN_ITERS = 2000u;
+    constexpr uint32_t BUSY_SPIN_ITERS = 3000u;
     constexpr uint32_t IDLE_SPIN_ITERS = 128u;
     uint32_t spin_iters = IDLE_SPIN_ITERS;
     for (;;) {
-        uint64_t cur_gen = mt_worker_gen[worker_core_id].load(std::memory_order_acquire);
+        uint64_t cur_gen = mt_worker_gen[worker_core_id].value.load(std::memory_order_acquire);
         if (cur_gen == seen_gen && !mt_shutdown.load(std::memory_order_acquire)) {
             for (uint32_t spin = 0u; spin < spin_iters; ++spin) {
                 fuji_cpu_pause();
-                cur_gen = mt_worker_gen[worker_core_id].load(std::memory_order_acquire);
+                cur_gen = mt_worker_gen[worker_core_id].value.load(std::memory_order_acquire);
                 if (cur_gen != seen_gen || mt_shutdown.load(std::memory_order_acquire)) break;
             }
         }
@@ -4721,11 +4776,11 @@ void FujiDynEngine::mt_worker_loop(uint32_t worker_core_id) {
             std::unique_lock<std::mutex> lk(mt_pool_mutex);
             mt_workers_parked_mask.fetch_or(my_bit, std::memory_order_seq_cst);
             mt_worker_wake_cv[worker_core_id].wait(lk, [&]() {
-                return mt_worker_gen[worker_core_id].load(std::memory_order_seq_cst) != seen_gen ||
+                return mt_worker_gen[worker_core_id].value.load(std::memory_order_seq_cst) != seen_gen ||
                        mt_shutdown.load(std::memory_order_acquire);
             });
             mt_workers_parked_mask.fetch_and(~my_bit, std::memory_order_relaxed);
-            cur_gen = mt_worker_gen[worker_core_id].load(std::memory_order_acquire);
+            cur_gen = mt_worker_gen[worker_core_id].value.load(std::memory_order_acquire);
         }
         if (mt_shutdown.load(std::memory_order_acquire)) {
             return;
@@ -4851,16 +4906,20 @@ uint64_t FujiDynEngine::submit_worker_mmio_request(uint32_t worker_core_id, bool
         std::lock_guard<std::mutex> lk(mt_pool_mutex);
         mt_owner_cv.notify_one();
     }
-    /* Hybrid spin-wait before parking for low-latency owner MMIO handoff */
+    /* Hybrid spin-wait before parking for low-latency owner MMIO handoff.
+     * Dekker seq_cst req.parked lets drain_worker_mmio_requests() skip mt_pool_mutex + notify_one()
+     * on the common fast-path where the worker is still spinning. */
     for (uint32_t spin = 0u; spin < 2000u; ++spin) {
         if (req.state.load(std::memory_order_acquire) == 2u) break;
         fuji_cpu_pause();
     }
     if (req.state.load(std::memory_order_acquire) != 2u) {
         std::unique_lock<std::mutex> lk(mt_pool_mutex);
+        req.parked.store(1u, std::memory_order_seq_cst);
         mt_mmio_done_cv[worker_core_id].wait(lk, [&]() {
-            return req.state.load(std::memory_order_acquire) == 2u;
+            return req.state.load(std::memory_order_seq_cst) == 2u;
         });
+        req.parked.store(0u, std::memory_order_relaxed);
     }
     const uint64_t result = req.read_result;
     req.state.store(0u, std::memory_order_release);
@@ -4905,9 +4964,13 @@ void FujiDynEngine::drain_worker_mmio_requests() {
             uint32_t woken_mask = 0u;
             bool any_woken = false;
             if (req.is_write) {
-                {
+                if (ro_mmio_nonempty.load(std::memory_order_relaxed) ||
+                    may_hit_ro_range(req.phys_addr, req.size)) {
                     std::lock_guard<std::mutex> lk(ro_mmio_lock);
-                    if (!ro_mmio.empty()) ro_mmio.remove(req.phys_addr & ~3u);
+                    if (!ro_mmio.empty()) {
+                        ro_mmio.remove(req.phys_addr & ~3u);
+                        ro_mmio_nonempty.store(!ro_mmio.empty(), std::memory_order_relaxed);
+                    }
                     if (ro_range_count != 0u) invalidate_ro_ranges_covering(req.phys_addr, req.size);
                 }
                 if (mmio_write_cb) {
@@ -4936,9 +4999,9 @@ void FujiDynEngine::drain_worker_mmio_requests() {
                 wc->notify_mt_irq_targets(woken_mask);
             }
             active_core.store(0u, std::memory_order_release);
-            {
+            req.state.store(2u, std::memory_order_seq_cst);
+            if (req.parked.load(std::memory_order_seq_cst) != 0u) {
                 std::lock_guard<std::mutex> lk(mt_pool_mutex);
-                req.state.store(2u, std::memory_order_release);
                 mt_mmio_done_cv[k].notify_one();
             }
         }
@@ -5344,6 +5407,9 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
     c->run_base_subticks = engine->vtick_subticks;
     c->run_translated_fetches = 0;
     c->run_fast_mmio_hits = 0;
+    c->run_timer_fast_hits = 0;
+    c->run_ro_mmio_fast_hits = 0;
+    c->run_mmio_write_upcalls = 0;
     const uint32_t effective_irq = engine->gic_fastpath.is_active()
         ? (engine->gic_fastpath.core_has_pending(core) ? 1u : 0u)
         : irq_pending;
@@ -5470,6 +5536,8 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
     }
 
     c->publish_live_state();
+    engine->mmio_stats.timer_fast_hits += c->run_timer_fast_hits;
+    engine->mmio_stats.ro_mmio_fast_hits += c->run_ro_mmio_fast_hits;
     out->executed_ticks = c->run_executed;
     out->virtual_tick = engine->current_vtick.load(std::memory_order_acquire);
     out->stop_pc = c->jit->Regs()[15];
@@ -5849,9 +5917,13 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_set_ro_mmio_word(FujiDynEngine* engine, uint32_
     if (!engine) return -1;
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
-        return engine->ro_mmio.insert(phys_addr, value);
+        const int32_t rc = engine->ro_mmio.insert(phys_addr, value);
+        engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
+        return rc;
     }
-    return engine->ro_mmio.insert(phys_addr, value);
+    const int32_t rc = engine->ro_mmio.insert(phys_addr, value);
+    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
+    return rc;
 }
 
 FUJI_DYN_EXPORT int32_t fuji_dyn_set_ro_mmio_batch(FujiDynEngine* engine, const uint32_t* addrs, const uint32_t* vals, uint32_t count) {
@@ -5862,12 +5934,14 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_set_ro_mmio_batch(FujiDynEngine* engine, const 
         for (uint32_t i = 0; i < count; ++i) {
             if (engine->ro_mmio.insert(addrs[i], vals[i]) == 0) ++inserted;
         }
+        engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
         return inserted;
     }
     int32_t inserted = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (engine->ro_mmio.insert(addrs[i], vals[i]) == 0) ++inserted;
     }
+    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
     return inserted;
 }
 
@@ -5876,9 +5950,11 @@ FUJI_DYN_EXPORT void fuji_dyn_remove_ro_mmio_word(FujiDynEngine* engine, uint32_
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
         engine->ro_mmio.remove(phys_addr);
+        engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
         return;
     }
     engine->ro_mmio.remove(phys_addr);
+    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_clear_ro_mmio_range(FujiDynEngine* engine, uint32_t phys_base, uint32_t size) {
@@ -5886,9 +5962,11 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_ro_mmio_range(FujiDynEngine* engine, uint32_
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
         engine->ro_mmio.clear_range(phys_base, size);
+        engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
         return;
     }
     engine->ro_mmio.clear_range(phys_base, size);
+    engine->ro_mmio_nonempty.store(!engine->ro_mmio.empty(), std::memory_order_release);
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_clear_ro_mmio(FujiDynEngine* engine) {
@@ -5896,9 +5974,11 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_ro_mmio(FujiDynEngine* engine) {
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(engine->ro_mmio_lock);
         engine->ro_mmio.clear_all();
+        engine->ro_mmio_nonempty.store(false, std::memory_order_release);
         return;
     }
     engine->ro_mmio.clear_all();
+    engine->ro_mmio_nonempty.store(false, std::memory_order_release);
 }
 
 FUJI_DYN_EXPORT int32_t fuji_dyn_add_ro_mmio_range(FujiDynEngine* engine, uint32_t phys_base, uint32_t size, const uint8_t* host_ptr) {
@@ -5922,8 +6002,8 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_ro_mmio_ranges(FujiDynEngine* engine) {
     std::unique_lock<std::mutex> lk(engine->ro_mmio_lock, std::defer_lock);
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) lk.lock();
     engine->ro_range_count = 0u;
-    engine->ro_range_min_addr = 0xFFFFFFFFu;
-    engine->ro_range_max_end = 0u;
+    engine->ro_range_min_addr.store(0xFFFFFFFFu, std::memory_order_release);
+    engine->ro_range_max_end.store(0u, std::memory_order_release);
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_set_live_state_buf(FujiDynEngine* engine, FujiDynLiveState* buf) {
@@ -6119,9 +6199,9 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 if (until_insns < mt_total_cap) mt_total_cap = until_insns;
             }
         }
-        if (mt_enabled && active_count >= 2u && mt_total_cap >= static_cast<uint64_t>(active_count) * 128u) {
+        if (mt_enabled && active_count >= 2u && mt_total_cap >= static_cast<uint64_t>(active_count) * 512u) {
             const uint32_t epoch_mask = runnable;
-            const uint64_t mt_epoch_cap = static_cast<uint64_t>(quantum) * 4u;
+            const uint64_t mt_epoch_cap = static_cast<uint64_t>(quantum) * 16u;
             const uint64_t overshoot_margin = static_cast<uint64_t>(active_count) * 32u;
             const uint64_t safe_total_cap = (mt_total_cap > overshoot_margin)
                 ? (mt_total_cap - overshoot_margin)
@@ -6153,7 +6233,6 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
             engine->mt_mmio_pending_mask.store(0u, std::memory_order_release);
             engine->mt_epoch_budget = epoch_budget;
             engine->mt_epoch_total_cap = safe_total_cap;
-            engine->mt_epoch_total_exec.store(0u, std::memory_order_release);
             engine->mt_epoch_base_vtick = epoch_start_vtick;
             engine->mt_epoch_base_subticks = epoch_start_subticks;
             {
@@ -6176,7 +6255,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
 
             for (uint32_t i = 1u; i < ncores; ++i) {
                 if ((worker_mask & (1u << i)) != 0u) {
-                    engine->mt_worker_gen[i].fetch_add(1u, std::memory_order_seq_cst);
+                    engine->mt_worker_gen[i].value.fetch_add(1u, std::memory_order_seq_cst);
                 }
             }
             const uint32_t need_wake = engine->mt_workers_parked_mask.load(std::memory_order_seq_cst) & worker_mask;
@@ -6221,7 +6300,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                     break;
                 }
                 bool woke = false;
-                for (uint32_t spin = 0u; spin < 2000u; ++spin) {
+                for (uint32_t spin = 0u; spin < 1000u; ++spin) {
                     if (engine->mt_mmio_pending_mask.load(std::memory_order_acquire) != 0u ||
                         engine->mt_workers_remaining.load(std::memory_order_acquire) == 0u) {
                         woke = true;
@@ -6267,6 +6346,8 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 out->core_executed[i] += c->run_executed;
                 out->translated_fetches += c->run_translated_fetches;
                 out->fast_mmio_hits += c->run_fast_mmio_hits;
+                engine->mmio_stats.timer_fast_hits += c->run_timer_fast_hits;
+                engine->mmio_stats.ro_mmio_fast_hits += c->run_ro_mmio_fast_hits;
             }
             out->total_executed += sum_exec;
             remaining_total = (sum_exec >= remaining_total) ? 0u : (remaining_total - sum_exec);
@@ -6443,9 +6524,8 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
         /* ============================================================================
          * Single-Threaded / Single-Active-Core Fast Bypass (zero worker/barrier overhead)
          * ============================================================================ */
-        const uint64_t st_chunk_cap = static_cast<uint64_t>(quantum) * 4u;
         uint64_t slice_budget = single_runnable
-            ? std::min<uint64_t>(remaining_total, st_chunk_cap)
+            ? remaining_total
             : std::min<uint64_t>(remaining_total, static_cast<uint64_t>(quantum - used));
         if (engine->inline_timer_irq_active()) {
             uint64_t next_dl = engine->earliest_inline_timer_deadline();

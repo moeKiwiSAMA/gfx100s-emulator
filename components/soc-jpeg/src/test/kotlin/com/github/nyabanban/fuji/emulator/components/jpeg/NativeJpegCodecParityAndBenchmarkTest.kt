@@ -203,4 +203,29 @@ class NativeJpegCodecParityAndBenchmarkTest {
         Assumptions.assumeTrue(run102, "Skipping 102MP JPEG benchmark under <1.2 GiB heap")
         runJpegBenchmark("102MP", width = 11648, height = 8736)
     }
+
+    @Test
+    fun componentLocalCodecBridgeDiscoversStagedRuntimeNativeLibrary() {
+        val tempHome = java.nio.file.Files.createTempDirectory("soc-jpeg-native-discovery-")
+        try {
+            val isWindows = (System.getProperty("os.name") ?: "").lowercase().contains("win")
+            val libName = if (isWindows) "fuji_codec.dll" else "libfuji_codec.so"
+            val compDir = java.nio.file.Files.createDirectories(tempHome.resolve("runtime/compoments"))
+            val nativeDir = java.nio.file.Files.createDirectories(tempHome.resolve("runtime/native"))
+            val stagedLib = java.nio.file.Files.writeString(nativeDir.resolve(libName), "placeholder")
+            val prevProp = System.getProperty("fuji.codec.library")
+            try {
+                System.clearProperty("fuji.codec.library")
+                val found = SocJpegNativeCodec.discoverLibraryPath(extraHint = compDir)
+                assertTrue(found != null, "Expected SocJpegNativeCodec to locate staged $libName from component dir")
+                if (System.getenv("FUJI_CODEC_LIBRARY").isNullOrBlank()) {
+                    assertEquals(stagedLib.toAbsolutePath().normalize(), found.toAbsolutePath().normalize())
+                }
+            } finally {
+                if (prevProp != null) System.setProperty("fuji.codec.library", prevProp)
+            }
+        } finally {
+            tempHome.toFile().deleteRecursively()
+        }
+    }
 }

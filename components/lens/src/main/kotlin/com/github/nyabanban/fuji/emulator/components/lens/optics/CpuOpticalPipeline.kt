@@ -1066,6 +1066,31 @@ class CpuOpticalPipeline(
         val fG = baseF
         val fB = (baseF - effLoCa).coerceAtLeast(1e-3)
 
+        if (shaped && maxBokehRadiusPx <= DIST_LUT_RADIUS &&
+            (polyScaleLut != null || profile.effectiveBladePolygonStrength() <= MIN_EFFECT_EPSILON) &&
+            pupilMaskLut == null && lensHook == null
+        ) {
+            applyShapedDepthBokehLoCaFast(
+                inR = inR,
+                inG = inG,
+                inB = inB,
+                depth = depth,
+                cocBase = cocMap,
+                width = width,
+                height = height,
+                profile = profile,
+                fR = fR,
+                fG = fG,
+                fB = fB,
+                maxR = maxR,
+                polyScaleLut = polyScaleLut,
+                outR = outR,
+                outG = outG,
+                outB = outB,
+            )
+            return
+        }
+
         computeCocMap(depth, pixelCount, width, height, profile, fR, maxR, cocMap, lensHook)
         if (shaped) {
             applyShapedDepthBokehSingleChannel(inR, depth, cocMap, width, height, profile, polyScaleLut, pupilMaskLut, outR, lensHook)
@@ -1608,22 +1633,30 @@ class CpuOpticalPipeline(
                     val useLut = radInt <= DIST_LUT_RADIUS
 
                     val cxNorm = (x - halfW) * invHalfDiag
-                    val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
-                    val hasCatsEye = catsEyeEff > MIN_EFFECT_EPSILON && rNorm > 0.05
+                    val hasCatsEye: Boolean
                     val catsShiftX: Double
                     val catsShiftY: Double
-                    if (hasCatsEye) {
-                        val shift = catsEyeEff * rNorm * 0.72 * rD
-                        catsShiftX = (cxNorm / rNorm) * shift
-                        catsShiftY = (cyNorm / rNorm) * shift
+                    if (catsEyeEff > MIN_EFFECT_EPSILON) {
+                        val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
+                        hasCatsEye = rNorm > 0.05
+                        if (hasCatsEye) {
+                            val shift = catsEyeEff * rNorm * 0.72 * rD
+                            catsShiftX = (cxNorm / rNorm) * shift
+                            catsShiftY = (cyNorm / rNorm) * shift
+                        } else {
+                            catsShiftX = 0.0
+                            catsShiftY = 0.0
+                        }
                     } else {
+                        hasCatsEye = false
                         catsShiftX = 0.0
                         catsShiftY = 0.0
                     }
 
-                    // Fast LUT path for polygonal-blade shaped bokeh (including cat's-eye, rim highlight, and onion-ring):
-                    // avoids per-neighbor function dispatch, Double conversions, 90% of sqrt(), and 100% of cos().
-                    if (useLut && polyScaleLut != null && pupilMaskLut == null && lensHook == null) {
+                    // Fast LUT path for circular or polygonal-blade shaped bokeh (including cat's-eye,
+                    // rim highlight, and onion-ring): avoids per-neighbor function dispatch, Double
+                    // conversions, 90% of sqrt(), and 100% of cos().
+                    if (useLut && (polyScaleLut != null || polyStrength <= MIN_EFFECT_EPSILON) && pupilMaskLut == null && lensHook == null) {
                         var sumRf = 0f
                         var sumGf = 0f
                         var sumBf = 0f
@@ -1635,6 +1668,7 @@ class CpuOpticalPipeline(
                         val catsShiftXf = catsShiftX.toFloat()
                         val catsShiftYf = catsShiftY.toFloat()
                         val invRadialScale = RADIAL_MOD_LUT_STEPS.toFloat() / max(r, 1e-4f)
+                        val hasPoly = polyScaleLut != null
                         for (ny in yMin..yMax) {
                             val dyInt = ny - y
                             val dyFloat = dyInt.toFloat()
@@ -1654,7 +1688,7 @@ class CpuOpticalPipeline(
                                 val lutIdx = lutRow + nx
                                 val dist = distLut[lutIdx]
                                 if (nDepth < centerDepth && cocMap[nIdx] + 0.5f < dist) continue
-                                val rawW = r * polyScaleLut[lutIdx] + 0.5f - dist
+                                val rawW = if (hasPoly) (r * polyScaleLut!![lutIdx] + 0.5f - dist) else (outerLimitF - dist)
                                 if (rawW <= 0f) continue
                                 var wf = if (rawW >= 1f) 1f else rawW
                                 if (hasCatsEye) {
@@ -1808,20 +1842,27 @@ class CpuOpticalPipeline(
                     val useLut = radInt <= DIST_LUT_RADIUS
 
                     val cxNorm = (x - halfW) * invHalfDiag
-                    val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
-                    val hasCatsEye = catsEyeEff > MIN_EFFECT_EPSILON && rNorm > 0.05
+                    val hasCatsEye: Boolean
                     val catsShiftX: Double
                     val catsShiftY: Double
-                    if (hasCatsEye) {
-                        val shift = catsEyeEff * rNorm * 0.72 * rD
-                        catsShiftX = (cxNorm / rNorm) * shift
-                        catsShiftY = (cyNorm / rNorm) * shift
+                    if (catsEyeEff > MIN_EFFECT_EPSILON) {
+                        val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
+                        hasCatsEye = rNorm > 0.05
+                        if (hasCatsEye) {
+                            val shift = catsEyeEff * rNorm * 0.72 * rD
+                            catsShiftX = (cxNorm / rNorm) * shift
+                            catsShiftY = (cyNorm / rNorm) * shift
+                        } else {
+                            catsShiftX = 0.0
+                            catsShiftY = 0.0
+                        }
                     } else {
+                        hasCatsEye = false
                         catsShiftX = 0.0
                         catsShiftY = 0.0
                     }
 
-                    if (useLut && polyScaleLut != null && pupilMaskLut == null && lensHook == null) {
+                    if (useLut && (polyScaleLut != null || polyStrength <= MIN_EFFECT_EPSILON) && pupilMaskLut == null && lensHook == null) {
                         var sumF = 0f
                         var sumWf = 0f
                         val outerLimitF = r + 0.5f
@@ -1831,6 +1872,7 @@ class CpuOpticalPipeline(
                         val catsShiftXf = catsShiftX.toFloat()
                         val catsShiftYf = catsShiftY.toFloat()
                         val invRadialScale = RADIAL_MOD_LUT_STEPS.toFloat() / max(r, 1e-4f)
+                        val hasPoly = polyScaleLut != null
                         for (ny in yMin..yMax) {
                             val dyInt = ny - y
                             val dyFloat = dyInt.toFloat()
@@ -1850,7 +1892,7 @@ class CpuOpticalPipeline(
                                 val lutIdx = lutRow + nx
                                 val dist = distLut[lutIdx]
                                 if (nDepth < centerDepth && cocMap[nIdx] + 0.5f < dist) continue
-                                val rawW = r * polyScaleLut[lutIdx] + 0.5f - dist
+                                val rawW = if (hasPoly) (r * polyScaleLut!![lutIdx] + 0.5f - dist) else (outerLimitF - dist)
                                 if (rawW <= 0f) continue
                                 var wf = if (rawW >= 1f) 1f else rawW
                                 if (hasCatsEye) {
@@ -1923,6 +1965,301 @@ class CpuOpticalPipeline(
                         }
                     }
                     output[centerIdx] = if (sumW > 0.0) (sum / sumW).toFloat() else input[centerIdx]
+                }
+            }
+        }
+    }
+
+    /**
+     * Fused 3-channel longitudinal-CA shaped bokeh gather pass.
+     *
+     * Computes per-pixel normalized defocus `|d - s1| / d` once, scales analytically to R/G/B CoC
+     * radii, and traverses the neighbor disk ONCE instead of 3 separate passes. When `|rR - rG|`
+     * and `|rB - rG|` are sub-pixel (`< 0.02 px`, e.g. mild LoCA on standard GF lenses), shares
+     * a single kernel weight across all 3 channels; when LoCA separation is larger, accumulates
+     * exact per-channel R/G/B weights inside the single traversal.
+     */
+    private fun applyShapedDepthBokehLoCaFast(
+        inR: FloatArray,
+        inG: FloatArray,
+        inB: FloatArray,
+        depth: FloatArray,
+        cocBase: FloatArray,
+        width: Int,
+        height: Int,
+        profile: OpticalLensProfile,
+        fR: Double,
+        fG: Double,
+        fB: Double,
+        maxR: Float,
+        polyScaleLut: FloatArray?,
+        outR: FloatArray,
+        outG: FloatArray,
+        outB: FloatArray,
+    ) {
+        val pixelCount = width * height
+        val s1 = profile.focusDistanceM
+        val pxPerMmRadius = (width.toDouble() / profile.sensorWidthMm) * 0.5
+        fun scaleFor(focalMm: Double): Float {
+            val fM = focalMm.coerceAtLeast(1e-3) * 0.001
+            val denom = (s1 - fM).coerceAtLeast(1e-6)
+            return (((fM * fM / profile.fNumber) * 1000.0 / denom) * pxPerMmRadius).toFloat()
+        }
+        val scaleRf = scaleFor(fR)
+        val scaleGf = scaleFor(fG)
+        val scaleBf = scaleFor(fB)
+        val threads = effectiveThreads(pixelCount)
+
+        OpticalParallelExecutor.parallelStripes(
+            totalWork = pixelCount,
+            threads = threads,
+            minChunkSize = 4096,
+        ) { start, end ->
+            for (i in start until end) {
+                val d = depth[i].toDouble()
+                cocBase[i] = when {
+                    d > 0.0 && d.isFinite() -> (abs(d - s1) / d).toFloat()
+                    d == Double.POSITIVE_INFINITY -> 1.0f
+                    else -> 0.0f
+                }
+            }
+        }
+
+        val halfW = (width - 1) * 0.5
+        val halfH = (height - 1) * 0.5
+        val invHalfDiag = 1.0 / max(hypot(halfW, halfH), 1.0)
+        val catsEyeEff = profile.effectiveCatsEyeStrength()
+        val hasAnyCatsEye = catsEyeEff > MIN_EFFECT_EPSILON
+        val radialLut = buildRadialBokehModLut(profile.bokehRimHighlight, profile.bokehOnionRing)
+        val distLut = DIST_LUT_FLOAT
+        val hasPoly = polyScaleLut != null
+
+        OpticalParallelExecutor.parallelStripes(
+            totalWork = height,
+            threads = threads,
+            minChunkSize = 8,
+        ) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowOffset = y * width
+                val cyNorm = (y - halfH) * invHalfDiag
+                for (x in 0 until width) {
+                    val centerIdx = rowOffset + x
+                    val baseC = cocBase[centerIdx]
+                    val rR = (baseC * scaleRf).coerceIn(0f, maxR)
+                    val rG = (baseC * scaleGf).coerceIn(0f, maxR)
+                    val rB = (baseC * scaleBf).coerceIn(0f, maxR)
+                    val rMax = max(rR, max(rG, rB))
+                    if (rMax < MIN_BOKEH_RADIUS_PX) {
+                        outR[centerIdx] = inR[centerIdx]
+                        outG[centerIdx] = inG[centerIdx]
+                        outB[centerIdx] = inB[centerIdx]
+                        continue
+                    }
+
+                    val centerDepth = depth[centerIdx]
+                    var hasCatsEye = false
+                    var catsDirX = 0f
+                    var catsDirY = 0f
+                    if (hasAnyCatsEye) {
+                        val cxNorm = (x - halfW) * invHalfDiag
+                        val rNorm = sqrt(cxNorm * cxNorm + cyNorm * cyNorm).coerceIn(0.0, 1.0)
+                        if (rNorm > 0.05) {
+                            hasCatsEye = true
+                            val factor = (catsEyeEff * rNorm * 0.72).toFloat()
+                            catsDirX = ((cxNorm / rNorm) * factor).toFloat()
+                            catsDirY = ((cyNorm / rNorm) * factor).toFloat()
+                        }
+                    }
+
+                    // Coalesced 3-channel path when R/G/B CoC difference is sub-pixel (< 0.02 px).
+                    if (abs(rR - rG) < 0.02f && abs(rB - rG) < 0.02f) {
+                        val r = rG
+                        val radInt = ceil(r.toDouble()).toInt()
+                        val yMin = max(0, y - radInt)
+                        val yMax = min(height - 1, y + radInt)
+                        val outerLimitF = r + 0.5f
+                        val outerLimitSqF = outerLimitF * outerLimitF
+                        val catInnerF = max(0f, r - 0.5f)
+                        val catInnerSqF = catInnerF * catInnerF
+                        val catsShiftXf = catsDirX * r
+                        val catsShiftYf = catsDirY * r
+                        val invRadialScale = RADIAL_MOD_LUT_STEPS.toFloat() / max(r, 1e-4f)
+                        var sumRf = 0f
+                        var sumGf = 0f
+                        var sumBf = 0f
+                        var sumWf = 0f
+                        for (ny in yMin..yMax) {
+                            val dyInt = ny - y
+                            val dyFloat = dyInt.toFloat()
+                            val remSqF = outerLimitSqF - dyFloat * dyFloat
+                            if (remSqF < 0f) continue
+                            val maxDx = floor(sqrt(remSqF.toDouble())).toInt()
+                            val xMin = max(0, x - maxDx)
+                            val xMax = min(width - 1, x + maxDx)
+                            val nRow = ny * width
+                            val lutRow = (dyInt + DIST_LUT_RADIUS) * DIST_LUT_STRIDE + DIST_LUT_RADIUS - x
+                            val cdy = dyFloat + catsShiftYf
+                            val cdySq = cdy * cdy
+                            for (nx in xMin..xMax) {
+                                val nIdx = nRow + nx
+                                val nDepth = depth[nIdx]
+                                if (nDepth <= 0f) continue
+                                val lutIdx = lutRow + nx
+                                val dist = distLut[lutIdx]
+                                if (nDepth < centerDepth) {
+                                    val nCoc = min(cocBase[nIdx] * scaleGf, maxR)
+                                    if (nCoc + 0.5f < dist) continue
+                                }
+                                val rawW = if (hasPoly) (r * polyScaleLut!![lutIdx] + 0.5f - dist) else (outerLimitF - dist)
+                                if (rawW <= 0f) continue
+                                var wf = if (rawW >= 1f) 1f else rawW
+                                if (hasCatsEye) {
+                                    val cdx = (nx - x).toFloat() + catsShiftXf
+                                    val cDistSq = cdx * cdx + cdySq
+                                    if (cDistSq >= outerLimitSqF) continue
+                                    if (cDistSq > catInnerSqF) {
+                                        val catW = outerLimitF - sqrt(cDistSq.toDouble()).toFloat()
+                                        if (catW <= 0f) continue
+                                        if (catW < 1f) wf *= catW
+                                    }
+                                }
+                                if (radialLut != null) {
+                                    val uIdx = (dist * invRadialScale + 0.5f).toInt().coerceIn(0, RADIAL_MOD_LUT_STEPS)
+                                    wf *= radialLut[uIdx]
+                                }
+                                sumRf += inR[nIdx] * wf
+                                sumGf += inG[nIdx] * wf
+                                sumBf += inB[nIdx] * wf
+                                sumWf += wf
+                            }
+                        }
+                        if (sumWf > 0f) {
+                            val invW = 1f / sumWf
+                            outR[centerIdx] = sumRf * invW
+                            outG[centerIdx] = sumGf * invW
+                            outB[centerIdx] = sumBf * invW
+                        } else {
+                            outR[centerIdx] = inR[centerIdx]
+                            outG[centerIdx] = inG[centerIdx]
+                            outB[centerIdx] = inB[centerIdx]
+                        }
+                        continue
+                    }
+
+                    // Distinct per-channel LoCA path in one fused neighbor traversal.
+                    val doR = rR >= MIN_BOKEH_RADIUS_PX
+                    val doG = rG >= MIN_BOKEH_RADIUS_PX
+                    val doB = rB >= MIN_BOKEH_RADIUS_PX
+                    val radInt = ceil(rMax.toDouble()).toInt()
+                    val yMin = max(0, y - radInt)
+                    val yMax = min(height - 1, y + radInt)
+                    val outerMaxF = rMax + 0.5f
+                    val outerMaxSqF = outerMaxF * outerMaxF
+                    val outerRF = rR + 0.5f; val outerRSqF = outerRF * outerRF; val innerRSqF = max(0f, rR - 0.5f).let { it * it }
+                    val outerGF = rG + 0.5f; val outerGSqF = outerGF * outerGF; val innerGSqF = max(0f, rG - 0.5f).let { it * it }
+                    val outerBF = rB + 0.5f; val outerBSqF = outerBF * outerBF; val innerBSqF = max(0f, rB - 0.5f).let { it * it }
+                    val catsShiftRX = catsDirX * rR; val catsShiftRY = catsDirY * rR
+                    val catsShiftGX = catsDirX * rG; val catsShiftGY = catsDirY * rG
+                    val catsShiftBX = catsDirX * rB; val catsShiftBY = catsDirY * rB
+                    val invRadR = RADIAL_MOD_LUT_STEPS.toFloat() / max(rR, 1e-4f)
+                    val invRadG = RADIAL_MOD_LUT_STEPS.toFloat() / max(rG, 1e-4f)
+                    val invRadB = RADIAL_MOD_LUT_STEPS.toFloat() / max(rB, 1e-4f)
+                    var sumR = 0f; var sumWR = 0f
+                    var sumG = 0f; var sumWG = 0f
+                    var sumB = 0f; var sumWB = 0f
+
+                    for (ny in yMin..yMax) {
+                        val dyInt = ny - y
+                        val dyFloat = dyInt.toFloat()
+                        val remSqF = outerMaxSqF - dyFloat * dyFloat
+                        if (remSqF < 0f) continue
+                        val maxDx = floor(sqrt(remSqF.toDouble())).toInt()
+                        val xMin = max(0, x - maxDx)
+                        val xMax = min(width - 1, x + maxDx)
+                        val nRow = ny * width
+                        val lutRow = (dyInt + DIST_LUT_RADIUS) * DIST_LUT_STRIDE + DIST_LUT_RADIUS - x
+                        val cdyRSq = (dyFloat + catsShiftRY).let { it * it }
+                        val cdyGSq = (dyFloat + catsShiftGY).let { it * it }
+                        val cdyBSq = (dyFloat + catsShiftBY).let { it * it }
+                        for (nx in xMin..xMax) {
+                            val nIdx = nRow + nx
+                            val nDepth = depth[nIdx]
+                            if (nDepth <= 0f) continue
+                            val lutIdx = lutRow + nx
+                            val dist = distLut[lutIdx]
+                            val poly = if (hasPoly) polyScaleLut!![lutIdx] else 1f
+                            val isFg = nDepth < centerDepth
+                            val nBase = if (isFg) cocBase[nIdx] else 0f
+                            val dxFloat = if (hasCatsEye) (nx - x).toFloat() else 0f
+
+                            if (doR && (!isFg || min(nBase * scaleRf, maxR) + 0.5f >= dist)) {
+                                val rawW = if (hasPoly) (rR * poly + 0.5f - dist) else (outerRF - dist)
+                                if (rawW > 0f) {
+                                    var wf = if (rawW >= 1f) 1f else rawW
+                                    var ok = true
+                                    if (hasCatsEye) {
+                                        val cdx = dxFloat + catsShiftRX
+                                        val cSq = cdx * cdx + cdyRSq
+                                        if (cSq >= outerRSqF) ok = false
+                                        else if (cSq > innerRSqF) {
+                                            val cw = outerRF - sqrt(cSq.toDouble()).toFloat()
+                                            if (cw <= 0f) ok = false else if (cw < 1f) wf *= cw
+                                        }
+                                    }
+                                    if (ok) {
+                                        if (radialLut != null) wf *= radialLut[(dist * invRadR + 0.5f).toInt().coerceIn(0, RADIAL_MOD_LUT_STEPS)]
+                                        sumR += inR[nIdx] * wf
+                                        sumWR += wf
+                                    }
+                                }
+                            }
+                            if (doG && (!isFg || min(nBase * scaleGf, maxR) + 0.5f >= dist)) {
+                                val rawW = if (hasPoly) (rG * poly + 0.5f - dist) else (outerGF - dist)
+                                if (rawW > 0f) {
+                                    var wf = if (rawW >= 1f) 1f else rawW
+                                    var ok = true
+                                    if (hasCatsEye) {
+                                        val cdx = dxFloat + catsShiftGX
+                                        val cSq = cdx * cdx + cdyGSq
+                                        if (cSq >= outerGSqF) ok = false
+                                        else if (cSq > innerGSqF) {
+                                            val cw = outerGF - sqrt(cSq.toDouble()).toFloat()
+                                            if (cw <= 0f) ok = false else if (cw < 1f) wf *= cw
+                                        }
+                                    }
+                                    if (ok) {
+                                        if (radialLut != null) wf *= radialLut[(dist * invRadG + 0.5f).toInt().coerceIn(0, RADIAL_MOD_LUT_STEPS)]
+                                        sumG += inG[nIdx] * wf
+                                        sumWG += wf
+                                    }
+                                }
+                            }
+                            if (doB && (!isFg || min(nBase * scaleBf, maxR) + 0.5f >= dist)) {
+                                val rawW = if (hasPoly) (rB * poly + 0.5f - dist) else (outerBF - dist)
+                                if (rawW > 0f) {
+                                    var wf = if (rawW >= 1f) 1f else rawW
+                                    var ok = true
+                                    if (hasCatsEye) {
+                                        val cdx = dxFloat + catsShiftBX
+                                        val cSq = cdx * cdx + cdyBSq
+                                        if (cSq >= outerBSqF) ok = false
+                                        else if (cSq > innerBSqF) {
+                                            val cw = outerBF - sqrt(cSq.toDouble()).toFloat()
+                                            if (cw <= 0f) ok = false else if (cw < 1f) wf *= cw
+                                        }
+                                    }
+                                    if (ok) {
+                                        if (radialLut != null) wf *= radialLut[(dist * invRadB + 0.5f).toInt().coerceIn(0, RADIAL_MOD_LUT_STEPS)]
+                                        sumB += inB[nIdx] * wf
+                                        sumWB += wf
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    outR[centerIdx] = if (doR && sumWR > 0f) (sumR / sumWR) else inR[centerIdx]
+                    outG[centerIdx] = if (doG && sumWG > 0f) (sumG / sumWG) else inG[centerIdx]
+                    outB[centerIdx] = if (doB && sumWB > 0f) (sumB / sumWB) else inB[centerIdx]
                 }
             }
         }

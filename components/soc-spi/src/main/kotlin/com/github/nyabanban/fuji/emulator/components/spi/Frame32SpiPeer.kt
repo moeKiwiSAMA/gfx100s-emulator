@@ -32,6 +32,17 @@ internal class Frame32SpiPeer(
     private var pendingCmdId = -1L
     private var pendingTxPayload = 0L
     private var slaveSeq = 0L
+    // Bulk-mode state (DAT section4 0x01231150 / 0x01232298 / 0x01233760 / 0x0123491c / section5 0x02212c1c / 0x022167f8)
+    private var bulkBlockLen = DEFAULT_BULK_BLOCK_LEN
+    private var bulkTotalPackets = 0
+    private var bulkIsWrite = true
+    private var pendingBulkCmd = -1L
+    private var bulkMode = BULK_MODE_NONE
+    private var bulkPass = 0
+    private var bulkPos = 0
+    private var bulkRxHeader = 0
+    private var bulkSentEnd = false
+    private var bulkTxBuf: ByteArray = ByteArray(0)
 
     // Live DAT-verified biscom IBIS & Pixel Shift actuator state
     private var ibisModeState: Int = IbisShiftPort.MODE_OFF
@@ -118,7 +129,84 @@ internal class Frame32SpiPeer(
             pixelShiftAxisVal == 0 &&
             pixelShiftTargetXVal == IbisShiftPort.HALL_CENTER &&
             pixelShiftTargetYVal == IbisShiftPort.HALL_CENTER &&
-            sensorBankVal == 0 && commandCount == 0L
+            sensorBankVal == 0 && commandCount == 0L &&
+            bulkMode == BULK_MODE_NONE && pendingBulkCmd < 0L && bulkBlockLen == DEFAULT_BULK_BLOCK_LEN
+
+    private fun resetBulkState() {
+        bulkBlockLen = DEFAULT_BULK_BLOCK_LEN
+        bulkTotalPackets = 0
+        bulkIsWrite = true
+        pendingBulkCmd = -1L
+        bulkMode = BULK_MODE_NONE
+        bulkPass = 0
+        bulkPos = 0
+        bulkRxHeader = 0
+        bulkSentEnd = false
+        bulkTxBuf = ByteArray(0)
+    }
+
+    private fun enterBulkMode() {
+        bulkPos = 0
+        bulkPass = 0
+        bulkRxHeader = 0
+        bulkSentEnd = false
+        if (bulkIsWrite) {
+            bulkMode = BULK_MODE_WRITE
+            val nextIdx = if (bulkTotalPackets > 1) 1 else BULK_WRITE_DONE_INDEX
+            bulkTxBuf = buildBulkWriteReplyPacket(bulkBlockLen, nextIdx)
+        } else {
+            bulkMode = BULK_MODE_READ
+            bulkTxBuf = if (bulkTotalPackets > 0) {
+                buildBulkReadDataPacket(ByteArray(bulkBlockLen), bulkBlockLen, 0)
+            } else {
+                bulkSentEnd = true
+                buildBulkReadEndPacket(bulkBlockLen)
+            }
+        }
+    }
+
+    private fun stepBulkByte(tx: Int): Int {
+        if (bulkPos == 0) {
+            bulkRxHeader = (tx and 0xff) shl 8
+        } else if (bulkPos == 1) {
+            bulkRxHeader = bulkRxHeader or (tx and 0xff)
+        }
+        val outByte = if (bulkPos < bulkTxBuf.size) (bulkTxBuf[bulkPos].toInt() and 0xff) else 0
+        bulkPos++
+        if (bulkPos >= bulkTxBuf.size) {
+            frameCount++
+            if (bulkMode == BULK_MODE_WRITE && bulkPass + 1 < bulkTotalPackets) {
+                bulkPass++
+                bulkPos = 0
+                val nextIdx = if (bulkPass + 1 < bulkTotalPackets) bulkPass + 1 else BULK_WRITE_DONE_INDEX
+                bulkTxBuf = buildBulkWriteReplyPacket(bulkBlockLen, nextIdx)
+            } else if (bulkMode == BULK_MODE_READ && !bulkSentEnd && bulkRxHeader != BULK_WRITE_DONE_INDEX) {
+                bulkPos = 0
+                if (bulkRxHeader == BULK_READ_END_INDEX) {
+                    bulkSentEnd = true
+                    bulkPass++
+                    bulkTxBuf = buildBulkReadEndPacket(bulkBlockLen)
+                } else {
+                    bulkPass = bulkRxHeader
+                    bulkTxBuf = buildBulkReadDataPacket(ByteArray(bulkBlockLen), bulkBlockLen, bulkPass)
+                }
+            } else {
+                bulkMode = BULK_MODE_NONE
+                bulkPass = 0
+                bulkPos = 0
+                bulkRxHeader = 0
+                bulkSentEnd = false
+                bulkTxBuf = ByteArray(0)
+                rxShift = 0L
+                txAcc = 0L
+                txBytes = 0
+                pendingCmdId = -1L
+                pendingTxPayload = 0L
+                pendingBulkCmd = -1L
+            }
+        }
+        return outByte
+    }
 
     override fun exchange(bits: Int, tx: Int, tick: Long): Int {
         require(bits == 8) { "Frame32SpiPeer expects 8-bit transfers, got $bits" }
@@ -134,8 +222,12 @@ internal class Frame32SpiPeer(
             slaveSeq = 0L
             efcsShutterTv16 = null
             mechanicalShutterTv16 = null
+            resetBulkState()
         }
         if (sequence >= 0L) observedPowerOnSequence = sequence
+        if (bulkMode != BULK_MODE_NONE) {
+            return stepBulkByte(tx)
+        }
         val outByte = ((rxShift ushr ((3 - txBytes) * 8)) and 0xffL).toInt()
         txAcc = (txAcc shl 8) or (tx.toLong() and 0xffL)
         txBytes++
@@ -151,10 +243,10 @@ internal class Frame32SpiPeer(
 
     private fun stepWord(tx: Long, sentData: Boolean, tick: Long) {
         if (tx == 0xA55A3CC3L || tx == 0xC33C5AA5L || (tx and 1L) != 0L) {
-            rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; return
+            rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; pendingBulkCmd = -1L; return
         }
         if (((tx ushr 1) and 0x1fL) != checksum(tx)) {
-            rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; return
+            rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; pendingBulkCmd = -1L; return
         }
         val cmdId = (tx ushr 6) and 0x1ffL
         val frameType = (tx ushr 15) and 1L
@@ -164,20 +256,56 @@ internal class Frame32SpiPeer(
             val nextSeq = if (sentData) ((slaveSeq + 1L) and 0x7L) else seq
             val ackBase = (1L shl 27) or (seq shl 24) or (1L shl 15) or (cmdId shl 6)
             rxShift = ackBase or (checksum(ackBase) shl 1)
+            slaveSeq = nextSeq
+            if (tx == 0L && sentData && pendingBulkCmd >= 0L) {
+                // Burst-flush word clocking out DATA(C_last) after a bulk command -> preserve pendingBulkCmd
+                // so the following Phase-2 ACK(0) enters Bulk Mode cleanly.
+                pendingCmdId = -1L
+                pendingTxPayload = 0L
+                return
+            }
             pendingCmdId = cmdId
             pendingTxPayload = txPayload16
-            slaveSeq = nextSeq
+            if (cmdId == CMD_BULK_START) {
+                val lenShift = ((txPayload16 ushr 11) and 0xfL).toInt()
+                bulkBlockLen = if (lenShift in 2..11) (1 shl lenShift) else DEFAULT_BULK_BLOCK_LEN
+                bulkTotalPackets = (txPayload16 and 0x7ffL).toInt()
+                bulkIsWrite = ((txPayload16 ushr 15) and 1L) != 0L
+                pendingBulkCmd = CMD_BULK_START
+            } else if (cmdId == CMD_BULK_READ_0C0 || cmdId == CMD_BULK_READ_0C7) {
+                bulkBlockLen = DEFAULT_BULK_BLOCK_LEN
+                bulkTotalPackets = if (cmdId == CMD_BULK_READ_0C0) {
+                    bulkReadBlockCountForMode((txPayload16 and 0x0fL).toInt())
+                } else {
+                    1
+                }
+                bulkIsWrite = false
+                pendingBulkCmd = cmdId
+            } else if (cmdId != CMD_BULK_ADDR_HI && cmdId != CMD_BULK_ADDR_LO && cmdId != CMD_BULK_SUB_113) {
+                pendingBulkCmd = -1L
+            }
             return
         }
-        if (frameType == 1L && pendingCmdId >= 0L) {
-            val reply16 = executeBiscomCommand(pendingCmdId, pendingTxPayload, tick) and 0xffffL
-            val dataBase = (reply16 shl 16) or (pendingCmdId shl 6)
-            rxShift = dataBase or (checksum(dataBase) shl 1)
-            pendingCmdId = -1L
-            pendingTxPayload = 0L
-            return
+        if (frameType == 1L) {
+            if (pendingCmdId >= 0L) {
+                val reply16 = executeBiscomCommand(pendingCmdId, pendingTxPayload, tick) and 0xffffL
+                val dataBase = (reply16 shl 16) or (pendingCmdId shl 6)
+                rxShift = dataBase or (checksum(dataBase) shl 1)
+                pendingCmdId = -1L
+                pendingTxPayload = 0L
+                return
+            }
+            if (pendingBulkCmd >= 0L) {
+                // Final Phase-2 ACK after burst-flush of cmd 0x018 (+ 0x0C8/0x0C9) -> enter Bulk Mode
+                rxShift = 0L
+                pendingCmdId = -1L
+                pendingTxPayload = 0L
+                pendingBulkCmd = -1L
+                enterBulkMode()
+                return
+            }
         }
-        rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L
+        rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; pendingBulkCmd = -1L
     }
 
     private fun executeBiscomCommand(cmdId: Long, txPayload: Long, tick: Long): Long {
@@ -246,6 +374,8 @@ internal class Frame32SpiPeer(
                 else if (rawFocal in 10..2000) focalLengthMmVal = rawFocal.toDouble()
                 0x0000L
             }
+            CMD_BULK_READ_0C0 -> bulkReadBlockCountForMode(b0 and 0x0f).toLong() // DAT section4 0x01231150 / 0x01225078 / 0x012388c0
+            CMD_BULK_READ_0C7 -> 0x0001L // DAT section4 0x012311f4 / 0x0122f4c4: 1x 2048B BISCOM bulk read block
             0x0D0L -> {
                 // 2-Channel 14-bit Exposure/Optical Parameter {ch[1:0], val[15:2]}
                 val ch = (txPayload and 0x03L).toInt()
@@ -335,7 +465,18 @@ internal class Frame32SpiPeer(
         (if (pixelShiftTargetXVal != IbisShiftPort.HALL_CENTER) mapOf("pixelShiftTargetX" to pixelShiftTargetXVal) else emptyMap()) +
         (if (pixelShiftTargetYVal != IbisShiftPort.HALL_CENTER) mapOf("pixelShiftTargetY" to pixelShiftTargetYVal) else emptyMap()) +
         (if (sensorBankVal != 0) mapOf("sensorBank" to sensorBankVal) else emptyMap()) +
-        (if (commandCount != 0L) mapOf("commandCount" to commandCount) else emptyMap())
+        (if (commandCount != 0L) mapOf("commandCount" to commandCount) else emptyMap()) +
+        (if (bulkBlockLen != DEFAULT_BULK_BLOCK_LEN) mapOf("bulkBlockLen" to bulkBlockLen) else emptyMap()) +
+        (if (pendingBulkCmd >= 0L) mapOf("pendingBulkCmd" to pendingBulkCmd) else emptyMap()) +
+        (if (bulkTotalPackets != 0) mapOf("bulkTotalPackets" to bulkTotalPackets) else emptyMap()) +
+        (if (!bulkIsWrite) mapOf("bulkIsWrite" to false) else emptyMap()) +
+        (if (bulkMode != BULK_MODE_NONE) mapOf(
+            "bulkMode" to bulkMode,
+            "bulkPass" to bulkPass,
+            "bulkPos" to bulkPos,
+            "bulkRxHeader" to bulkRxHeader,
+            "bulkSentEnd" to bulkSentEnd,
+        ) else emptyMap())
 
     data class ParsedState(
         val txAcc: Long,
@@ -357,6 +498,15 @@ internal class Frame32SpiPeer(
         val powerOnSequence: Long = -1L,
         val efcsShutterTv16: Int? = null,
         val mechanicalShutterTv16: Int? = null,
+        val bulkBlockLen: Int = DEFAULT_BULK_BLOCK_LEN,
+        val bulkTotalPackets: Int = 0,
+        val bulkIsWrite: Boolean = true,
+        val pendingBulkCmd: Long = -1L,
+        val bulkMode: Int = BULK_MODE_NONE,
+        val bulkPass: Int = 0,
+        val bulkPos: Int = 0,
+        val bulkRxHeader: Int = 0,
+        val bulkSentEnd: Boolean = false,
     )
 
     fun parse(raw: Any?): ParsedState {
@@ -401,7 +551,18 @@ internal class Frame32SpiPeer(
         val efcs = readTv16("efcsShutterTv16")
         val mechanical = readTv16("mechanicalShutterTv16")
         require(efcs == null || mechanical == null) { "Multiple pending BIS shutter commands" }
-        return ParsedState(acc, bytes, shift, frames, pending, pendingPayload, seq, mode, locked, stabState, stabGain, psAxis, psX, psY, bank, cmds, powerOnSequence, efcs, mechanical)
+        val bulkLen = map["bulkBlockLen"]?.let { parseIntegralInt(it, "bulkBlockLen").also { v -> require(v in 4..4096) } } ?: DEFAULT_BULK_BLOCK_LEN
+        val bulkTotal = map["bulkTotalPackets"]?.let { parseIntegralInt(it, "bulkTotalPackets").also { v -> require(v in 0..0x7ff) } } ?: 0
+        val bulkWrite = map["bulkIsWrite"]?.let { it as? Boolean ?: throw IllegalArgumentException("Invalid biscom bulkIsWrite") } ?: true
+        val pendingBulk = map["pendingBulkCmd"]?.let {
+            parseIntegralLong(it, "pendingBulkCmd").also { id -> require(id in 0L..0x1ffL) }
+        } ?: -1L
+        val bMode = map["bulkMode"]?.let { parseIntegralInt(it, "bulkMode").also { m -> require(m in BULK_MODE_NONE..BULK_MODE_READ) } } ?: BULK_MODE_NONE
+        val bPass = map["bulkPass"]?.let { parseIntegralInt(it, "bulkPass").also { p -> require(p >= 0) } } ?: 0
+        val bPos = map["bulkPos"]?.let { parseIntegralInt(it, "bulkPos").also { p -> require(p >= 0) } } ?: 0
+        val bRxHdr = map["bulkRxHeader"]?.let { parseIntegralInt(it, "bulkRxHeader").also { h -> require(h in 0..0xffff) } } ?: 0
+        val bSentEnd = map["bulkSentEnd"]?.let { it as? Boolean ?: throw IllegalArgumentException("Invalid biscom bulkSentEnd") } ?: false
+        return ParsedState(acc, bytes, shift, frames, pending, pendingPayload, seq, mode, locked, stabState, stabGain, psAxis, psX, psY, bank, cmds, powerOnSequence, efcs, mechanical, bulkLen, bulkTotal, bulkWrite, pendingBulk, bMode, bPass, bPos, bRxHdr, bSentEnd)
     }
 
     fun restore(parsed: ParsedState?) {
@@ -414,6 +575,7 @@ internal class Frame32SpiPeer(
             stabilizationStateVal = 0; stabilizationGainVal = 0
             pixelShiftAxisVal = 0; pixelShiftTargetXVal = IbisShiftPort.HALL_CENTER; pixelShiftTargetYVal = IbisShiftPort.HALL_CENTER
             sensorBankVal = 0; commandCount = 0L
+            resetBulkState()
         } else {
             txAcc = parsed.txAcc; txBytes = parsed.txBytes; rxShift = parsed.rxShift; frameCount = parsed.frameCount
             pendingCmdId = parsed.pendingCmdId; pendingTxPayload = parsed.pendingTxPayload; slaveSeq = parsed.slaveSeq
@@ -423,18 +585,86 @@ internal class Frame32SpiPeer(
             pixelShiftAxisVal = parsed.pixelShiftAxis
             pixelShiftTargetXVal = parsed.pixelShiftTargetX; pixelShiftTargetYVal = parsed.pixelShiftTargetY
             sensorBankVal = parsed.sensorBank; commandCount = parsed.commandCount
+            bulkBlockLen = parsed.bulkBlockLen
+            bulkTotalPackets = parsed.bulkTotalPackets
+            bulkIsWrite = parsed.bulkIsWrite
+            pendingBulkCmd = parsed.pendingBulkCmd
+            bulkMode = parsed.bulkMode
+            bulkPass = parsed.bulkPass
+            bulkPos = parsed.bulkPos
+            bulkRxHeader = parsed.bulkRxHeader
+            bulkSentEnd = parsed.bulkSentEnd
+            bulkTxBuf = when (bulkMode) {
+                BULK_MODE_WRITE -> {
+                    val nextIdx = if (bulkPass + 1 < bulkTotalPackets) bulkPass + 1 else BULK_WRITE_DONE_INDEX
+                    buildBulkWriteReplyPacket(bulkBlockLen, nextIdx)
+                }
+                BULK_MODE_READ -> if (!bulkSentEnd) {
+                    buildBulkReadDataPacket(ByteArray(bulkBlockLen), bulkBlockLen, bulkPass)
+                } else {
+                    buildBulkReadEndPacket(bulkBlockLen)
+                }
+                else -> ByteArray(0)
+            }
         }
     }
 
     companion object {
         // 16-shot 400MP Pixel Shift nominal Hall scale (~0.0376 µm = 0.01 px per DAC count)
         private const val HALL_UM_PER_LSB = 0.0376
+        private const val CMD_BULK_START = 0x018L
+        private const val CMD_BULK_READ_0C0 = 0x0C0L
+        private const val CMD_BULK_READ_0C7 = 0x0C7L
+        private const val CMD_BULK_ADDR_HI = 0x0C8L
+        private const val CMD_BULK_ADDR_LO = 0x0C9L
+        private const val CMD_BULK_SUB_113 = 0x113L
+        private const val DEFAULT_BULK_BLOCK_LEN = 2048
+        private const val BULK_MODE_NONE = 0
+        private const val BULK_MODE_WRITE = 1
+        private const val BULK_MODE_READ = 2
+        private const val BULK_WRITE_DONE_INDEX = 0xFF00
+        private const val BULK_READ_END_INDEX = 0xFFFF
         private val OPTIONAL_SNAPSHOT_KEYS = setOf(
             "pendingCmdId", "pendingTxPayload", "slaveSeq", "powerOnSequence", "resetSequence",
             "ibisMode", "stageLocked", "stabilizationState", "stabilizationGain", "efcsShutterTv16", "mechanicalShutterTv16",
             "pixelShiftAxis", "pixelShiftTargetX", "pixelShiftTargetY",
             "sensorBank", "commandCount",
+            "bulkBlockLen", "bulkTotalPackets", "bulkIsWrite", "pendingBulkCmd", "bulkMode", "bulkPass", "bulkPos",
+            "bulkRxHeader", "bulkSentEnd",
         )
+
+        private fun bulkReadBlockCountForMode(mode: Int): Int = when (mode) {
+            1 -> 16
+            4, 8 -> 8
+            else -> 1
+        }
+
+        internal fun buildBulkWriteReplyPacket(blockLen: Int, nextPacketIndex: Int): ByteArray {
+            val pkt = ByteArray(blockLen + 3)
+            pkt[0] = ((nextPacketIndex ushr 8) and 0xff).toByte()
+            pkt[1] = (nextPacketIndex and 0xff).toByte()
+            pkt[blockLen + 2] = 0x5a.toByte() // ACK byte checked at DAT section4 0x01233790
+            return pkt
+        }
+
+        internal fun buildBulkReadDataPacket(payload: ByteArray, blockLen: Int, blkIdx: Int = 0): ByteArray {
+            val pkt = ByteArray(blockLen + 3)
+            pkt[0] = ((blkIdx ushr 8) and 0xff).toByte()
+            pkt[1] = (blkIdx and 0xff).toByte()
+            payload.copyInto(pkt, 2, 0, minOf(payload.size, blockLen))
+            var sum = 0
+            for (i in 0 until blockLen + 2) sum = (sum + (pkt[i].toInt() and 0xff)) and 0xff
+            pkt[blockLen + 2] = sum.toByte()
+            return pkt
+        }
+
+        internal fun buildBulkReadEndPacket(blockLen: Int): ByteArray {
+            val pkt = ByteArray(blockLen + 3)
+            pkt[0] = 0xff.toByte()
+            pkt[1] = 0xff.toByte()
+            pkt[blockLen + 2] = 0xfe.toByte()
+            return pkt
+        }
 
         fun checksum(word: Long): Long =
             (((word ushr 27) and 0x1fL) + ((word ushr 22) and 0x1fL) + ((word ushr 17) and 0x1fL) +

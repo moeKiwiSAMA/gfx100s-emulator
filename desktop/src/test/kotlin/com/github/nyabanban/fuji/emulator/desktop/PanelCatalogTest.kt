@@ -86,6 +86,7 @@ class PanelCatalogTest {
         assertTrue(kotlin.math.abs(c.getValue("top-fn2").x - c.getValue("top-fn3").x) < 10)
         assertTrue(c.getValue("top-fn2").y < c.getValue("top-fn3").y)
         assertTrue(c.getValue("top-still-movie").y < c.getValue("top-mode-dial").y)
+        assertTrue(c.getValue("rear-disp-back").y < c.getValue("rear-playback").y)
         tree().path("views").forEach { v -> v.path("controls").forEach { assertEquals("HYPOTHESIS", it.path("geometryClass").asText()) } }
     }
 

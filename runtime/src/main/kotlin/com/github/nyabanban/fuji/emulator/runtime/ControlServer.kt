@@ -109,7 +109,7 @@ class ControlServer(
                 var intervalMs = AsyncPerfProfiler.DEFAULT_SAMPLE_INTERVAL_MS
                 var sampleStacks = true
                 query["intervalMs"]?.let { intervalMs = it.toLongOrNull() ?: throw IllegalArgumentException("invalid intervalMs") }
-                query["sampleStacks"]?.let {
+                (query["sampleStacks"] ?: query["tier2"])?.let {
                     sampleStacks = when (it.lowercase()) {
                         "true", "1" -> true
                         "false", "0" -> false
@@ -123,7 +123,7 @@ class ControlServer(
                         require(raw is Number && raw.toDouble() == raw.toLong().toDouble()) { "intervalMs must be integer" }
                         intervalMs = raw.toLong()
                     }
-                    body["sampleStacks"]?.let { raw ->
+                    (body["sampleStacks"] ?: body["tier2"])?.let { raw ->
                         require(raw is Boolean) { "sampleStacks must be boolean" }
                         sampleStacks = raw
                     }

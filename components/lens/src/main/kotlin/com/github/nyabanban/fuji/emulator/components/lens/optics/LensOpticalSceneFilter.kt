@@ -23,7 +23,9 @@ import com.github.nyabanban.fuji.emulator.components.lens.optics.vulkan.OpticalF
 import com.github.nyabanban.fuji.emulator.components.lens.optics.vulkan.VulkanNativeOpticsBridge
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 import java.util.logging.Logger
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 
 /**
@@ -60,6 +62,7 @@ class LensOpticalSceneFilter(
         parallelThreads = parallelThreads,
     )
     private val workspace = OpticalFrameWorkspace()
+    private val secondaryWorkspace = OpticalFrameWorkspace()
 
     private data class FilterConfigSnapshot(
         val enabled: Boolean,
@@ -76,7 +79,8 @@ class LensOpticalSceneFilter(
     )
 
     private val configLock = Any()
-    private val renderLock = Any()
+    private val renderLock = ReentrantLock()
+    private val secondaryRenderLock = ReentrantLock()
 
     @Volatile
     private var activeConfig: FilterConfigSnapshot = FilterConfigSnapshot(
@@ -367,25 +371,164 @@ class LensOpticalSceneFilter(
         geometry: SensorGeometry,
         destination: ByteBuffer,
         frameIndex: Long,
-    ): Int = synchronized(renderLock) {
-        val cfg = activeConfig
-        filterLinearRgbToBayerInternal(
-            cfg = cfg,
-            srcWidth = frame.width,
-            srcHeight = frame.height,
-            red = frame.red,
-            green = frame.green,
-            blue = frame.blue,
-            depthMeters = frame.depthMeters,
-            effectivePlanarDistM = cfg.planarSubjectDistanceM ?: frame.virtualSubjectDistanceM,
-            is3DScene = frame.dimension == SceneDimension.DIM_3D,
-            rendered3DFocalLengthMm = if (frame.dimension == SceneDimension.DIM_3D) frame.pose.focalLengthMm else null,
-            sourceKey = sequencedSourceKey(frame),
-            exposure = exposure,
-            geometry = geometry,
-            destination = destination,
-            frameIndex = frameIndex,
+    ): Int {
+        if (renderLock.tryLock()) {
+            try {
+                val cfg = activeConfig
+                return filterLinearRgbToBayerInternal(
+                    cfg = cfg,
+                    srcWidth = frame.width,
+                    srcHeight = frame.height,
+                    red = frame.red,
+                    green = frame.green,
+                    blue = frame.blue,
+                    depthMeters = frame.depthMeters,
+                    effectivePlanarDistM = cfg.planarSubjectDistanceM ?: frame.virtualSubjectDistanceM,
+                    is3DScene = frame.dimension == SceneDimension.DIM_3D,
+                    rendered3DFocalLengthMm = if (frame.dimension == SceneDimension.DIM_3D) frame.pose.focalLengthMm else null,
+                    sourceKey = sequencedSourceKey(frame),
+                    exposure = exposure,
+                    geometry = geometry,
+                    destination = destination,
+                    frameIndex = frameIndex,
+                )
+            } finally {
+                renderLock.unlock()
+            }
+        }
+        // Contended renderLock: a background LiveView thread is actively rendering on the primary
+        // workspace. Avoid stalling a high-priority caller (e.g. still capture on owner thread)
+        // when CPU optics is active by rendering immediately on the secondary workspace.
+        val backend = computeBackendProvider()
+        if (backend == null || backend.activeBackend != ActiveOpticsBackend.VULKAN) {
+            return secondaryRenderLock.withLock {
+                renderCpuUncachedToDestination(
+                    cfg = activeConfig,
+                    srcWidth = frame.width,
+                    srcHeight = frame.height,
+                    red = frame.red,
+                    green = frame.green,
+                    blue = frame.blue,
+                    depthMeters = frame.depthMeters,
+                    effectivePlanarDistM = activeConfig.planarSubjectDistanceM ?: frame.virtualSubjectDistanceM,
+                    is3DScene = frame.dimension == SceneDimension.DIM_3D,
+                    rendered3DFocalLengthMm = if (frame.dimension == SceneDimension.DIM_3D) frame.pose.focalLengthMm else null,
+                    exposure = exposure,
+                    geometry = geometry,
+                    destination = destination,
+                    frameIndex = frameIndex,
+                )
+            }
+        }
+        return renderLock.withLock {
+            val cfg = activeConfig
+            filterLinearRgbToBayerInternal(
+                cfg = cfg,
+                srcWidth = frame.width,
+                srcHeight = frame.height,
+                red = frame.red,
+                green = frame.green,
+                blue = frame.blue,
+                depthMeters = frame.depthMeters,
+                effectivePlanarDistM = cfg.planarSubjectDistanceM ?: frame.virtualSubjectDistanceM,
+                is3DScene = frame.dimension == SceneDimension.DIM_3D,
+                rendered3DFocalLengthMm = if (frame.dimension == SceneDimension.DIM_3D) frame.pose.focalLengthMm else null,
+                sourceKey = sequencedSourceKey(frame),
+                exposure = exposure,
+                geometry = geometry,
+                destination = destination,
+                frameIndex = frameIndex,
+            )
+        }
+    }
+
+    private fun renderCpuUncachedToDestination(
+        cfg: FilterConfigSnapshot,
+        srcWidth: Int,
+        srcHeight: Int,
+        red: FloatArray,
+        green: FloatArray,
+        blue: FloatArray,
+        depthMeters: FloatArray?,
+        effectivePlanarDistM: Double?,
+        is3DScene: Boolean,
+        rendered3DFocalLengthMm: Double?,
+        exposure: Exposure,
+        geometry: SensorGeometry,
+        destination: ByteBuffer,
+        frameIndex: Long,
+    ): Int {
+        val cfgProfile = cfg.profile
+        val effectiveProfile = if (
+            rendered3DFocalLengthMm != null &&
+            abs(rendered3DFocalLengthMm - cfgProfile.focalLengthMm) <= 0.25 &&
+            cfgProfile.referenceFocalLengthMm != cfgProfile.focalLengthMm
+        ) {
+            cfgProfile.copy(referenceFocalLengthMm = cfgProfile.focalLengthMm)
+        } else {
+            cfgProfile
+        }
+        val liveIbisPort = ibisShiftPortProvider()
+        val effectiveIbis = if (liveIbisPort != null) {
+            val (dxPx, dyPx, dRoll) = if (is3DScene) {
+                val pitch = geometry.pitchMicrometres.coerceAtLeast(0.5)
+                Triple(
+                    liveIbisPort.shiftXUm / pitch,
+                    liveIbisPort.shiftYUm / pitch,
+                    Math.toRadians(liveIbisPort.rollDeg),
+                )
+            } else {
+                liveIbisPort.sampleShiftPixels(geometry.pitchMicrometres, clockTickProvider())
+            }
+            if (dxPx != 0.0 || dyPx != 0.0 || dRoll != 0.0) {
+                IbisShiftState(
+                    shiftXPixels = (cfg.ibis.shiftXPixels + dxPx).coerceIn(-512.0, 512.0),
+                    shiftYPixels = (cfg.ibis.shiftYPixels + dyPx).coerceIn(-512.0, 512.0),
+                    rollRadians = (cfg.ibis.rollRadians + dRoll).coerceIn(-Math.PI, Math.PI),
+                )
+            } else cfg.ibis
+        } else cfg.ibis
+        val filterStack = opticalFilterStackProvider()
+        val filterTrans = filterStack?.totalTransmittance() ?: 1.0
+        val activeMask = filterStack?.activePupilMask()?.takeIf { it.active }
+        if (depthMeters != null && depthMeters.size == srcWidth * srcHeight) {
+            lastCenterDepthMeters = sampleCenterAfDepthMeters(depthMeters, srcWidth, srcHeight)
+            lastFrameHadDepth = true
+        } else {
+            lastCenterDepthMeters = null
+            lastFrameHadDepth = false
+        }
+        val image = LinearRgbImage(width = srcWidth, height = srcHeight, red = red, green = green, blue = blue)
+        val (rPlane, gPlane, bPlane) = pipeline.renderOpticalLinearRgb(
+            source = image,
+            dstWidth = geometry.width,
+            dstHeight = geometry.height,
+            profile = effectiveProfile,
+            ibis = effectiveIbis,
+            depthMeters = depthMeters,
+            planarSubjectDistanceM = effectivePlanarDistM,
+            samplingMode = cfg.samplingMode,
+            borderMode = cfg.borderMode,
+            workspace = secondaryWorkspace,
+            pupilMask = activeMask ?: cfg.pupilShape.cpuMask,
+            lensHook = cfg.lensOpticalHook,
         )
+        val effectiveTransmission = (cfgProfile.transmission * filterTrans.coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
+        val written = CmosNoiseModel.mosaicAndReadout(
+            red = rPlane,
+            green = gPlane,
+            blue = bPlane,
+            geometry = geometry,
+            exposure = exposure,
+            config = cfg.noiseConfig,
+            destination = destination,
+            fNumber = cfgProfile.fNumber,
+            transmission = effectiveTransmission,
+            frameIndex = frameIndex,
+            parallelThreads = parallelThreads,
+        )
+        framesFiltered++
+        return written
     }
 
     override fun supportsFusedIspStats(): Boolean {
@@ -419,11 +562,17 @@ class LensOpticalSceneFilter(
         outYOrPacked: ByteArray,
         outUvPlane: ByteArray?,
         frameIndex: Long,
-    ): Boolean = synchronized(renderLock) {
-        val cfg = activeConfig
-        if (!cfg.enabled) return false
-        val backend = computeBackendProvider() ?: return false
-        if (backend.activeBackend != ActiveOpticsBackend.VULKAN) return false
+    ): Boolean {
+        // Lock-free fast reject: never block the emulator owner thread on a background CPU render
+        // holding renderLock when optical filtering or Vulkan GPU fusion is inactive.
+        if (!activeConfig.enabled) return false
+        val fastBackend = computeBackendProvider() ?: return false
+        if (fastBackend.activeBackend != ActiveOpticsBackend.VULKAN) return false
+        return renderLock.withLock {
+            val cfg = activeConfig
+            if (!cfg.enabled) return false
+            val backend = computeBackendProvider() ?: return false
+            if (backend.activeBackend != ActiveOpticsBackend.VULKAN) return false
         val filterStack = opticalFilterStackProvider()
         val gpuFilterTranslation = OpticalFilterStackTranslator.translate(filterStack, frame.width, frame.height)
         if (!gpuFilterTranslation.canOffloadSpatialToGpu) return false
@@ -547,6 +696,7 @@ class LensOpticalSceneFilter(
             framesFiltered++
         }
         ok
+        }
     }
 
     override fun supportsGpuScene3d(): Boolean {
@@ -572,11 +722,15 @@ class LensOpticalSceneFilter(
         outYOrPacked: ByteArray,
         outUvPlane: ByteArray?,
         frameIndex: Long,
-    ): Boolean = synchronized(renderLock) {
-        val cfg = activeConfig
-        if (!cfg.enabled) return false
-        val backend = computeBackendProvider() ?: return false
-        if (!backend.supportsGpuScene3d()) return false
+    ): Boolean {
+        if (!activeConfig.enabled) return false
+        val fastBackend = computeBackendProvider() ?: return false
+        if (!fastBackend.supportsGpuScene3d()) return false
+        return renderLock.withLock {
+            val cfg = activeConfig
+            if (!cfg.enabled) return false
+            val backend = computeBackendProvider() ?: return false
+            if (!backend.supportsGpuScene3d()) return false
         val filterStack = opticalFilterStackProvider()
         val gpuFilterTranslation = OpticalFilterStackTranslator.translate(filterStack, spec.width, spec.height)
         if (!gpuFilterTranslation.canOffloadSpatialToGpu) return false
@@ -671,6 +825,7 @@ class LensOpticalSceneFilter(
         vulkanFusedIspFrames++
         framesFiltered++
         true
+        }
     }
 
     override fun tryFilterGpuScene3dToBayer(
@@ -679,11 +834,15 @@ class LensOpticalSceneFilter(
         geometry: SensorGeometry,
         destination: ByteBuffer,
         frameIndex: Long,
-    ): Int = synchronized(renderLock) {
-        val cfg = activeConfig
-        if (!cfg.enabled) return -1
-        val backend = computeBackendProvider() ?: return -1
-        if (!backend.supportsGpuScene3d()) return -1
+    ): Int {
+        if (!activeConfig.enabled) return -1
+        val fastBackend = computeBackendProvider() ?: return -1
+        if (!fastBackend.supportsGpuScene3d()) return -1
+        return renderLock.withLock {
+            val cfg = activeConfig
+            if (!cfg.enabled) return -1
+            val backend = computeBackendProvider() ?: return -1
+            if (!backend.supportsGpuScene3d()) return -1
         val filterStack = opticalFilterStackProvider()
         val gpuFilterTranslation = OpticalFilterStackTranslator.translate(filterStack, spec.width, spec.height)
         if (!gpuFilterTranslation.canOffloadSpatialToGpu) return -1
@@ -742,6 +901,7 @@ class LensOpticalSceneFilter(
         vulkanSingleSubmitFrames++
         framesFiltered++
         written
+        }
     }
 
     override fun filterLinearRgbToBayer(
@@ -755,7 +915,7 @@ class LensOpticalSceneFilter(
         geometry: SensorGeometry,
         destination: ByteBuffer,
         frameIndex: Long,
-    ): Int = synchronized(renderLock) {
+    ): Int = renderLock.withLock {
         val cfg = activeConfig
         filterLinearRgbToBayerInternal(
             cfg = cfg,

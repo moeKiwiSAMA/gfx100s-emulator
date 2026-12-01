@@ -261,8 +261,9 @@ class LensOpticalSceneFilterCacheTest {
                 enteredRender.await(5, java.util.concurrent.TimeUnit.SECONDS),
                 "Background render thread did not enter optical warp hook",
             )
-            // Background thread is parked INSIDE renderLock. update() must return immediately (< 50 ms)
-            // rather than stalling the ARM owner thread waiting for the in-flight bokeh frame!
+            // Background thread is parked INSIDE renderLock. update() and CPU-only tryFilterRadianceToIspYuv()
+            // must return immediately (< 50 ms) rather than stalling the ARM owner thread waiting for the
+            // in-flight bokeh frame!
             val t0 = System.nanoTime()
             filter.update(profile = baseProfile.copy(focusDistanceM = 4.25))
             val updateMs = (System.nanoTime() - t0) / 1_000_000.0
@@ -271,6 +272,40 @@ class LensOpticalSceneFilterCacheTest {
                 "LensOpticalSceneFilter.update() must not block on in-flight renderLock (took ${"%.2f".format(updateMs)} ms)",
             )
             assertEquals(4.25, filter.profile.focusDistanceM)
+
+            val t1 = System.nanoTime()
+            val req = com.github.nyabanban.fuji.emulator.api.LiveViewIspFusionRequest(
+                exposure = exp,
+                dstWidth = geom.width,
+                dstHeight = geom.height,
+                outputFormat = 1,
+                dstStrideBytes = geom.width * 2,
+                flags = 0,
+                offX = 0,
+                offY = 0,
+                fitW = geom.width,
+                fitH = geom.height,
+                gainR1024 = 1024,
+                gainG1024 = 1024,
+                gainB1024 = 1024,
+                yuvShift = 0,
+                ccm = null,
+                yuvMat = null,
+                peakingThreshold = 0,
+                peakingHiY = 0,
+                peakingHiCb = 0,
+                peakingHiCr = 0,
+                lutR = IntArray(4096),
+                lutG = IntArray(4096),
+                lutB = IntArray(4096),
+            )
+            val fused = filter.tryFilterRadianceToIspYuv(frame, geom, req, ByteArray(geom.width * geom.height * 2), null, 1L)
+            val tryMs = (System.nanoTime() - t1) / 1_000_000.0
+            assertFalse(fused, "CPU-only tryFilterRadianceToIspYuv must return false")
+            assertTrue(
+                tryMs < 50.0,
+                "CPU-only tryFilterRadianceToIspYuv() must not block on in-flight renderLock (took ${"%.2f".format(tryMs)} ms)",
+            )
         } finally {
             releaseRender.countDown()
             worker.join(5_000L)

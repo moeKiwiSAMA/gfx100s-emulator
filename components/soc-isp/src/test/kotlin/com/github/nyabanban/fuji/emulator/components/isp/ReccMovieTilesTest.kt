@@ -94,4 +94,29 @@ class ReccMovieTilesTest {
             source.get(output, (address - base).toInt(), source.remaining())
         }
     }
+
+    @Test
+    fun parallelPackNeverTouchesConfinedDirectRamOffOwnerThread() {
+        val width = 512
+        val height = 256 // 131,072 pixels >= PARALLEL_PIXEL_THRESHOLD
+        val stride = width * 4
+        val base = 0x1000L
+        val source = ByteArray(width * height * 2) { i -> (i and 255).toByte() }
+        java.lang.foreign.Arena.ofConfined().use { arena ->
+            val seg = arena.allocate(base + (height / 2L) * stride)
+            var notified = 0
+            val memory = object : com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    require(write && address >= base && address + size <= seg.byteSize())
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("unexpected read")
+                override fun write(address: Long, source: ByteBuffer) = error("expected direct")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean) = seg.asSlice(address, size)
+                override fun notifyDirectWrite(address: Long, size: Long) { notified++ }
+            }
+            val packer = ReccMovieTiles()
+            assertTrue(packer.write(memory, base, width, height, 0, height, stride, source, width, height))
+            assertEquals(1, notified)
+        }
+    }
 }

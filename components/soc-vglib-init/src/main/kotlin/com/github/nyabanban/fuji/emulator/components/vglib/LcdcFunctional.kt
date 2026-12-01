@@ -49,17 +49,132 @@ internal class LcdcFunctional(
     private var logged = 0
     private var observed = 0L
 
+    // Relaxed-mode native MMIO RW mirrors (64-word chunks covering 0x000..0x7FF on LCDC1, 0x000..0x6FF on LCDC0).
+    // Trigger/control offsets (+0x000 reset/poll, +0x004 run/stop, +0x014 EVF/LCD route, +0x600 commit) stay
+    // non-writable so they always upcall Java; all other passive registers write lock-free in C++.
+    private val mirrorBankCount: Int = if (instance == 1) LCDC1_MIRROR_BANKS else LCDC0_MIRROR_BANKS
+    private val mirrorHandles = arrayOfNulls<MmioMirrorHandle>(mirrorBankCount)
+    private var mirrorAttachedCount: Int = 0
+    private var mirrorActive: Boolean = false
+
+    private val allowNativeRwMirror: Boolean =
+        scanout == null || scanout.profile == LcdcFirstScanout.PIC_YUV_OSD0
+
+    internal fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
+        if (!allowNativeRwMirror) return emptyList()
+        return List(mirrorBankCount) { bank ->
+            val baseOff = bank.toLong() * MIRROR_BANK_BYTES
+            MmioMirrorWindowSpec(
+                portName = port,
+                windowSize = MIRROR_BANK_BYTES,
+                slots = List(MIRROR_BANK_WORDS) { slot -> MmioMirrorSlotSpec(slot.toLong() * 4L, 4) },
+                addressOffset = baseOff,
+                writableMask = 0L,
+            )
+        }
+    }
+
+    internal fun attachMmioMirror(handle: MmioMirrorHandle) {
+        val bank = (handle.spec.addressOffset / MIRROR_BANK_BYTES).toInt()
+        if (bank !in 0 until mirrorBankCount) return
+        if (mirrorHandles[bank] == null) mirrorAttachedCount++
+        mirrorHandles[bank] = handle
+        populateMirrorBank(bank, handle)
+        refreshMirrorMasks()
+    }
+
+    internal fun detachMmioMirrors() {
+        syncDirtyMirrors()
+        for (bank in 0 until mirrorBankCount) {
+            mirrorHandles[bank]?.invalidateAll()
+            mirrorHandles[bank] = null
+        }
+        mirrorAttachedCount = 0
+        mirrorActive = false
+    }
+
+    private fun mirrorValidMaskForBank(bank: Int): Long = when (bank) {
+        0 -> -1L and 1L.inv() // exclude +0x000 reset/poll from native reads
+        else -> -1L
+    }
+
+    private fun mirrorWritableMaskForBank(bank: Int): Long = when (bank) {
+        0 -> -1L and ((1L shl 0) or (1L shl 1) or (1L shl 5)).inv() // exclude +0x000, +0x004, +0x014
+        6 -> -1L and 1L.inv() // exclude +0x600 commit trigger
+        else -> -1L
+    }
+
+    private fun populateMirrorBank(bank: Int, handle: MmioMirrorHandle) {
+        val baseWord = bank * MIRROR_BANK_WORDS
+        for (slot in 0 until MIRROR_BANK_WORDS) {
+            handle.writeSlotRaw(slot, words[baseWord + slot].toInt())
+        }
+    }
+
+    private fun shouldActivateMirror(): Boolean =
+        allowNativeRwMirror && mirrorAttachedCount > 0 && !isGatedOff() && resetCompleted && logged >= LOG
+
+    private fun refreshMirrorMasks() {
+        if (mirrorAttachedCount == 0) {
+            mirrorActive = false
+            return
+        }
+        val enable = shouldActivateMirror()
+        if (enable == mirrorActive) return
+        mirrorActive = enable
+        for (bank in 0 until mirrorBankCount) {
+            val handle = mirrorHandles[bank] ?: continue
+            if (enable) {
+                populateMirrorBank(bank, handle)
+                handle.consumeDirtyMask()
+                handle.setValidMask(mirrorValidMaskForBank(bank))
+                handle.setWritableMask(mirrorWritableMaskForBank(bank))
+            } else {
+                handle.invalidateAll()
+            }
+        }
+    }
+
+    internal fun syncDirtyMirrors() {
+        if (!mirrorActive) return
+        for (bank in 0 until mirrorBankCount) {
+            val handle = mirrorHandles[bank] ?: continue
+            var dirty = handle.consumeDirtyMask()
+            if (dirty == 0L) continue
+            val baseWord = bank * MIRROR_BANK_WORDS
+            while (dirty != 0L) {
+                val slot = java.lang.Long.numberOfTrailingZeros(dirty)
+                dirty = dirty and (dirty - 1L)
+                val wordIdx = baseWord + slot
+                words[wordIdx] = handle.readSlot(slot).toLong() and 0xffffffffL
+                writeCounts[wordIdx]++
+                observed++
+            }
+        }
+    }
+
+    private fun publishMirrorWord(wordIdx: Int, value: Long) {
+        if (mirrorAttachedCount == 0) return
+        val bank = wordIdx ushr 6
+        if (bank >= mirrorBankCount) return
+        val handle = mirrorHandles[bank] ?: return
+        handle.writeSlotRaw(wordIdx and 63, value.toInt())
+    }
+
     init {
         require(instance in 0..1) { "LCD controller instance outside 0..1" }
         require(unclockedAccessPolicy in VALID_POLICIES) { "Unsupported LCDC unclockedAccessPolicy: $unclockedAccessPolicy" }
     }
 
     internal fun setPowerClock(nextPowered: Boolean, nextClocked: Boolean = nextPowered) {
+        syncDirtyMirrors()
         powered = nextPowered
         clocked = nextClocked
+        refreshMirrorMasks()
     }
 
     internal fun layerOutputState(): LcdcLayerOutputState {
+        syncDirtyMirrors()
         val reg008 = words[0x008 / 4]
         val reg030 = words[0x030 / 4]
         return LcdcLayerOutputState(
@@ -139,6 +254,7 @@ internal class LcdcFunctional(
     }
 
     override fun read(offset: Long, size: Int): Long {
+        syncDirtyMirrors()
         val i = index(offset, size)
         enforcePowerClockGate(offset, write = false)
         val poll = i == 0 && resetCompleted
@@ -147,10 +263,12 @@ internal class LcdcFunctional(
         if (!poll || resetPolls == 0L) observe(i, false, value) else observed++
         if (poll) resetPolls++
         readCounts[i]++
+        if (!mirrorActive && logged >= LOG) refreshMirrorMasks()
         return value
     }
 
     override fun write(offset: Long, size: Int, value: Long) {
+        syncDirtyMirrors()
         val i = index(offset, size)
         require(value in 0..0xffffffffL) { "LCD functional word exceeds u32" }
         // Firmware EVF/LCDC initialization (word0 reset write 0 or +0x004 Run enable bit 0) ungates LCDC0.
@@ -167,9 +285,13 @@ internal class LcdcFunctional(
         }
         words[i] = value
         writeCounts[i]++
+        publishMirrorWord(i, value)
+        if (!mirrorActive) refreshMirrorMasks()
     }
 
-    fun state(): Map<String, Any?> = mapOf(
+    fun state(): Map<String, Any?> {
+        syncDirtyMirrors()
+        return mapOf(
         "profile" to PROFILE,
         "instance" to instance,
         "port" to port,
@@ -202,8 +324,10 @@ internal class LcdcFunctional(
         },
         "scope" to "Retained words with zero initial content and word0 bit0 reading 1 after a guest WRITE4(0). Initial values, retention, power/clock gate policy, and completion bit are HYPOTHESIS from consumer code and real-silicon observations.",
     )
+    }
 
     internal fun saveSnapshotState(): Map<String, Any> {
+        syncDirtyMirrors()
         val touchedIndices = (0 until WORDS).filter { wordIndex ->
             words[wordIndex] != 0L || readCounts[wordIndex] != 0L || writeCounts[wordIndex] != 0L
         }
@@ -402,6 +526,7 @@ internal class LcdcFunctional(
         lastUnclockedOffset = parsed.lastUnclockedOffset
         lastUnclockedWrite = parsed.lastUnclockedWrite
         warnedUnclocked = false
+        syncMirrorsAfterRestore()
     }
 
     internal fun resetState() {
@@ -425,6 +550,19 @@ internal class LcdcFunctional(
         lastUnclockedOffset = null
         lastUnclockedWrite = null
         warnedUnclocked = false
+        syncMirrorsAfterRestore()
+    }
+
+    private fun syncMirrorsAfterRestore() {
+        if (mirrorAttachedCount == 0) return
+        mirrorActive = false
+        for (bank in 0 until mirrorBankCount) {
+            val handle = mirrorHandles[bank] ?: continue
+            handle.invalidateAll()
+            handle.consumeDirtyMask()
+            populateMirrorBank(bank, handle)
+        }
+        refreshMirrorMasks()
     }
 
     companion object {
@@ -439,6 +577,10 @@ internal class LcdcFunctional(
         const val SIZE = 0x1000L
         const val WORDS = 0x400
         const val LOG = 1024
+        private const val MIRROR_BANK_WORDS = 64
+        private const val MIRROR_BANK_BYTES = MIRROR_BANK_WORDS * 4L
+        private const val LCDC0_MIRROR_BANKS = 7  // 0x000..0x6FF
+        private const val LCDC1_MIRROR_BANKS = 8  // 0x000..0x7FF
         private val LOGGER = Logger.getLogger(LcdcFunctional::class.java.name)
         fun port(instance: Int) = "soc-vglib-init.lcdc$instance-functional"
     }

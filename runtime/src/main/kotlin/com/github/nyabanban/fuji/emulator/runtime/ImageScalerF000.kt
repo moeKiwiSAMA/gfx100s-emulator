@@ -4,6 +4,10 @@ import com.github.nyabanban.fuji.emulator.api.DmaBoundsUnavailableException
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.FacePreviewScalerPort
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
+import com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort
 import org.slf4j.LoggerFactory
 import java.nio.ByteBuffer
 import java.util.Arrays
@@ -29,9 +33,71 @@ internal class ImageScalerF000 private constructor(
     private var irqAsserted: Boolean = false,
     private var f014Written: Boolean = false,
     private var warnedHighAxiFallback: Boolean = false,
-) {
+) : NativeMmioMirrorPort {
     constructor(profile: String = PROFILE) : this(LongArray(REGISTER_ADDRESSES.size), profile) {
         require(profile in PROFILES) { "Unknown $KEY selection: $profile" }
+    }
+
+    private var mirror: MmioMirrorHandle? = null
+
+    private fun pullDirtyMirrors() {
+        val h = mirror ?: return
+        var rem = h.consumeDirtyMask()
+        if (rem == 0L) return
+        if ((rem and (1L shl F014_SLOT)) != 0L) {
+            f014Written = true
+        }
+        while (rem != 0L) {
+            val slot = java.lang.Long.numberOfTrailingZeros(rem)
+            rem = rem and (rem - 1L)
+            if (slot in registerValues.indices) {
+                registerValues[slot] = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+            }
+        }
+    }
+
+    private fun syncStatusSlots() {
+        val h = mirror ?: return
+        h.writeSlotRaw(0, observableWord(0xfff7f000L, 0).toInt())
+        h.writeSlotRaw(F004_SLOT, registerValues[F004_SLOT].toInt())
+        h.writeSlotRaw(F0DC_SLOT, registerValues[F0DC_SLOT].toInt())
+        h.writeSlotRaw(F0E0_SLOT, registerValues[F0E0_SLOT].toInt())
+        h.writeSlotRaw(E4_SLOT, observableWord(0xfff7f0e4L, E4_SLOT).toInt())
+    }
+
+    private fun syncAllMirror() {
+        val h = mirror ?: return
+        h.consumeDirtyMask()
+        for (i in REGISTER_ADDRESSES.indices) {
+            h.writeSlotRaw(i, observableWord(REGISTER_ADDRESSES[i], i).toInt())
+        }
+        if (h.hasRwControl) {
+            h.setWritableMask(MIRROR_WRITABLE_MASK)
+        }
+        h.setValidMask(h.allSlotsMask)
+    }
+
+    override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = listOf(
+        MmioMirrorWindowSpec(
+            portName = MIRROR_PORT_NAME,
+            windowSize = SIZE.toLong(),
+            slots = REGISTER_ADDRESSES.map { MmioMirrorSlotSpec(it - BASE, 4) },
+            addressOffset = 0L,
+            writableMask = MIRROR_WRITABLE_MASK,
+        ),
+    )
+
+    override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+        if (portName == MIRROR_PORT_NAME) {
+            mirror = handle
+            syncAllMirror()
+        }
+    }
+
+    override fun detachMmioMirrors() {
+        pullDirtyMirrors()
+        mirror?.invalidateAll()
+        mirror = null
     }
 
     // Per-device host scratch, overwritten on each DMA. Guest snapshots contain only registers and deadlines.
@@ -64,6 +130,7 @@ internal class ImageScalerF000 private constructor(
             rel == 0x104L -> 60
             else -> return null
         }
+        pullDirtyMirrors()
         val prior = observableWord(address, slot)
         if (write) {
             if (profile == IRQ133_PROFILE) {
@@ -111,6 +178,13 @@ internal class ImageScalerF000 private constructor(
                     else -> registerValues[slot] = value
                 }
             }
+            if (address == 0xfff7f000L || address == 0xfff7f004L || address == 0xfff7f0dcL ||
+                address == 0xfff7f0e0L || address == 0xfff7f0e4L
+            ) {
+                syncStatusSlots()
+            } else {
+                mirror?.writeSlotRaw(slot, registerValues[slot].toInt())
+            }
             val next = observableWord(address, slot)
             return Triple(value, prior, next)
         }
@@ -135,9 +209,11 @@ internal class ImageScalerF000 private constructor(
         val due = pendingCompletionTick ?: return
         if (tick < due) return
         pendingCompletionTick = null
+        pullDirtyMirrors()
         performPixelDma(dmaMemory, skipUnmappedDma, scaler)
         irqAsserted = true
         registerValues[F004_SLOT] = registerValues[F004_SLOT] and 1L.inv()
+        syncStatusSlots()
         assertIrq133()
     }
 
@@ -484,19 +560,23 @@ internal class ImageScalerF000 private constructor(
         return value
     }
 
-    fun receipt(): Map<String, Any?> = linkedMapOf<String, Any?>(
-        "profile" to profile,
-        "confidence" to "HYPOTHESIS",
-        "nonZeroRegisterCount" to registerValues.count { it != 0L },
-    ).apply {
-        if (profile == IRQ133_PROFILE) {
-            put("irqLine", IRQ_LINE)
-            put("pendingCompletionTick", pendingCompletionTick)
-            put("irqAsserted", irqAsserted)
+    fun receipt(): Map<String, Any?> {
+        pullDirtyMirrors()
+        return linkedMapOf<String, Any?>(
+            "profile" to profile,
+            "confidence" to "HYPOTHESIS",
+            "nonZeroRegisterCount" to registerValues.count { it != 0L },
+        ).apply {
+            if (profile == IRQ133_PROFILE) {
+                put("irqLine", IRQ_LINE)
+                put("pendingCompletionTick", pendingCompletionTick)
+                put("irqAsserted", irqAsserted)
+            }
         }
     }
 
     fun snapshot(): Map<String, Any?> {
+        pullDirtyMirrors()
         val savedRegisters = linkedMapOf<String, Long>()
         for (i in REGISTER_ADDRESSES.indices) {
             if (registerValues[i] != 0L) {
@@ -560,7 +640,14 @@ internal class ImageScalerF000 private constructor(
         private val D0_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7f0d0L)
         private val F0D4_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7f0d4L)
         private val F0D8_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7f0d8L)
+        private val F0DC_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7f0dcL)
+        private val F0E0_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7f0e0L)
         private val E4_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7f0e4L)
+
+        private const val MIRROR_PORT_NAME = "discovery.image-scaler.fff7f000"
+        private val MIRROR_WRITABLE_MASK: Long =
+            ((1L shl REGISTER_ADDRESSES.size) - 1L) and
+                ((1L shl 0) or (1L shl F004_SLOT) or (1L shl F0DC_SLOT) or (1L shl F0E0_SLOT) or (1L shl E4_SLOT)).inv()
 
         private val REGISTER_BY_HEX: Map<String, Int> = REGISTER_ADDRESSES.withIndex()
             .associate { (index, address) -> "0x%08x".format(address) to index }

@@ -6,11 +6,14 @@ import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.stream.IntStream
 
 /** Packs one RECC_S destination strip into the 10-bit 2x2 Y0L2 layout consumed by RESZ. */
 internal class ReccMovieTiles {
     private var xOffsets = IntArray(0)
     private var mapSourceWidth = 0
+    private var rowInts = IntArray(0)
+    private var stripInts = IntArray(0)
     private var rowBytes = ByteArray(0)
 
     fun write(
@@ -33,44 +36,142 @@ internal class ReccMovieTiles {
         } catch (_: IllegalArgumentException) {
             return false
         }
-        if (xOffsets.size != width || mapSourceWidth != sourceW) {
-            xOffsets = IntArray(width) { x -> (x.toLong() * sourceW / width).toInt() * 2 }
-            mapSourceWidth = sourceW
+        val oneToOneX = width == sourceW
+        val xMap = if (oneToOneX) {
+            xOffsets
+        } else {
+            if (xOffsets.size != width || mapSourceWidth != sourceW) {
+                xOffsets = IntArray(width) { x -> (x.toLong() * sourceW / width).toInt() * 2 }
+                mapSourceWidth = sourceW
+            }
+            xOffsets
         }
-        if (rowBytes.size < rowSize) rowBytes = ByteArray(rowSize)
-        val row = ByteBuffer.wrap(rowBytes, 0, rowSize).order(ByteOrder.LITTLE_ENDIAN)
         val direct = (memory as? DirectGuestRamPort)?.sliceDirect(start, span, write = true)
+        val tilePairs = (outputRows + 1) ushr 1
+        val maxActiveRow = firstRow + rows - 1
+        val srcRowBytes = sourceW * 2
+
+        if (direct != null && tilePairs >= 16 && outputRows.toLong() * width.toLong() >= PARALLEL_PIXEL_THRESHOLD) {
+            val stripes = minOf(tilePairs / 8, Runtime.getRuntime().availableProcessors().coerceIn(1, 8))
+            if (stripes > 1) {
+                val needed = tilePairs * width
+                if (stripInts.size < needed) stripInts = IntArray(needed)
+                val packed = stripInts
+                // Pack on worker threads strictly into heap IntArray (never touch confined MemorySegment off-owner).
+                IntStream.range(0, stripes).parallel().forEach { s ->
+                    val pStart = (s * tilePairs) / stripes
+                    val pEnd = ((s + 1) * tilePairs) / stripes
+                    var prevTop = -1
+                    var prevBottom = -1
+                    var prevDstOff = -1
+                    for (p in pStart until pEnd) {
+                        val y = p shl 1
+                        val top = (minOf(firstRow + y, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
+                        val bottom = (minOf(firstRow + y + 1, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
+                        val dstOff = p * width
+                        if (top == prevTop && bottom == prevBottom && prevDstOff >= 0) {
+                            System.arraycopy(packed, prevDstOff, packed, dstOff, width)
+                        } else {
+                            packRowInts(source, top, bottom, width, oneToOneX, xMap, packed, dstOff)
+                            prevTop = top
+                            prevBottom = bottom
+                            prevDstOff = dstOff
+                        }
+                    }
+                }
+                if (stride == rowSize) {
+                    MemorySegment.copy(packed, 0, direct, LE_INT, 0L, needed)
+                } else {
+                    for (p in 0 until tilePairs) {
+                        MemorySegment.copy(packed, p * width, direct, LE_INT, p.toLong() * stride.toLong(), width)
+                    }
+                }
+                memory.notifyDirectWrite(start, span)
+                return true
+            }
+        }
+
+        if (direct != null) {
+            if (rowInts.size < width) rowInts = IntArray(width)
+            val ints = rowInts
+            var previousTop = -1
+            var previousBottom = -1
+            for (y in 0 until outputRows step 2) {
+                val top = (minOf(firstRow + y, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
+                val bottom = (minOf(firstRow + y + 1, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
+                if (top != previousTop || bottom != previousBottom) {
+                    packRowInts(source, top, bottom, width, oneToOneX, xMap, ints, 0)
+                    previousTop = top
+                    previousBottom = bottom
+                }
+                MemorySegment.copy(ints, 0, direct, LE_INT, (y / 2L) * stride.toLong(), width)
+            }
+            memory.notifyDirectWrite(start, span)
+            return true
+        }
+
+        if (rowBytes.size < rowSize) rowBytes = ByteArray(rowSize)
+        if (rowInts.size < width) rowInts = IntArray(width)
+        val ints = rowInts
+        val row = ByteBuffer.wrap(rowBytes, 0, rowSize).order(ByteOrder.LITTLE_ENDIAN)
         var previousTop = -1
         var previousBottom = -1
         for (y in 0 until outputRows step 2) {
-            val top = (minOf(firstRow + y, firstRow + rows - 1).toLong() * sourceH / frameHeight).toInt() * sourceW * 2
-            val bottom = (minOf(firstRow + y + 1, firstRow + rows - 1).toLong() * sourceH / frameHeight).toInt() * sourceW * 2
+            val top = (minOf(firstRow + y, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
+            val bottom = (minOf(firstRow + y + 1, maxActiveRow).toLong() * sourceH / frameHeight).toInt() * srcRowBytes
             if (top != previousTop || bottom != previousBottom) {
+                packRowInts(source, top, bottom, width, oneToOneX, xMap, ints, 0)
                 row.rewind()
-                for (x in 0 until width step 2) {
-                    val left = xOffsets[x]
-                    val right = xOffsets[x + 1]
-                    val pair = left and -4
-                    val cb = ((source[top + pair].toInt() and 255) + (source[bottom + pair].toInt() and 255) + 1) / 2
-                    val cr = ((source[top + pair + 2].toInt() and 255) + (source[bottom + pair + 2].toInt() and 255) + 1) / 2
-                    row.putInt(pack(source[top + left + 1], cb, source[top + right + 1]))
-                    row.putInt(pack(source[bottom + left + 1], cr, source[bottom + right + 1]))
-                }
+                for (i in 0 until width) row.putInt(ints[i])
                 previousTop = top
                 previousBottom = bottom
             }
             val offset = (y / 2L) * stride
-            if (direct != null) {
-                MemorySegment.copy(rowBytes, 0, direct, ValueLayout.JAVA_BYTE, offset, rowSize)
-            } else {
-                row.rewind()
-                memory.write(start + offset, row)
-            }
+            row.rewind()
+            memory.write(start + offset, row)
         }
-        if (direct != null) memory.notifyDirectWrite(start, span)
         return true
     }
 
-    private fun pack(left: Byte, chroma: Int, right: Byte): Int =
-        ((left.toInt() and 255) shl 2) or (chroma shl 12) or ((right.toInt() and 255) shl 22)
+    private companion object {
+        private const val PARALLEL_PIXEL_THRESHOLD = 65_536L
+        private val LE_INT = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN)
+
+        private fun packRowInts(
+            source: ByteArray,
+            top: Int,
+            bottom: Int,
+            width: Int,
+            oneToOneX: Boolean,
+            xOffsets: IntArray,
+            outInts: IntArray,
+            outBase: Int,
+        ) {
+            if (oneToOneX) {
+                var x = 0
+                while (x < width) {
+                    val off = x shl 1
+                    val ti = top + off
+                    val bi = bottom + off
+                    val cb = ((source[ti].toInt() and 255) + (source[bi].toInt() and 255) + 1) ushr 1
+                    val cr = ((source[ti + 2].toInt() and 255) + (source[bi + 2].toInt() and 255) + 1) ushr 1
+                    outInts[outBase + x] = ((source[ti + 1].toInt() and 255) shl 2) or (cb shl 12) or ((source[ti + 3].toInt() and 255) shl 22)
+                    outInts[outBase + x + 1] = ((source[bi + 1].toInt() and 255) shl 2) or (cr shl 12) or ((source[bi + 3].toInt() and 255) shl 22)
+                    x += 2
+                }
+            } else {
+                var x = 0
+                while (x < width) {
+                    val left = xOffsets[x]
+                    val right = xOffsets[x + 1]
+                    val pair = left and -4
+                    val cb = ((source[top + pair].toInt() and 255) + (source[bottom + pair].toInt() and 255) + 1) ushr 1
+                    val cr = ((source[top + pair + 2].toInt() and 255) + (source[bottom + pair + 2].toInt() and 255) + 1) ushr 1
+                    outInts[outBase + x] = ((source[top + left + 1].toInt() and 255) shl 2) or (cb shl 12) or ((source[top + right + 1].toInt() and 255) shl 22)
+                    outInts[outBase + x + 1] = ((source[bottom + left + 1].toInt() and 255) shl 2) or (cr shl 12) or ((source[bottom + right + 1].toInt() and 255) shl 22)
+                    x += 2
+                }
+            }
+        }
+    }
 }

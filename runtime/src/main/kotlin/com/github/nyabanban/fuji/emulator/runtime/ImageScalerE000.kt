@@ -5,6 +5,10 @@ import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.Exposure
 import com.github.nyabanban.fuji.emulator.api.Imx461ExposurePort
 import com.github.nyabanban.fuji.emulator.api.LensParameters
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
+import com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort
 import com.github.nyabanban.fuji.emulator.api.SensorPort
 import org.slf4j.LoggerFactory
 import java.lang.foreign.MemorySegment
@@ -38,9 +42,95 @@ internal class ImageScalerE000 private constructor(
     private var irqAsserted: Boolean = false,
     private var e014Written: Boolean = false,
     private var scaleCount: Long = 0L,
-) {
+) : NativeMmioMirrorPort {
     constructor(profile: String = PROFILE) : this(LongArray(REGISTER_ADDRESSES.size), profile) {
         require(profile in PROFILES) { "Unknown $KEY selection: $profile" }
+    }
+
+    private val mirrors = arrayOfNulls<MmioMirrorHandle>(MIRROR_WINDOW_COUNT)
+
+    private fun pullDirtyWindow(winIdx: Int) {
+        val h = mirrors[winIdx] ?: return
+        var rem = h.consumeDirtyMask()
+        if (rem == 0L) return
+        if (winIdx == 0 && (rem and (1L shl E014_SLOT)) != 0L) {
+            e014Written = true
+        }
+        val baseSlot = winIdx shl 6
+        while (rem != 0L) {
+            val local = java.lang.Long.numberOfTrailingZeros(rem)
+            rem = rem and (rem - 1L)
+            val slot = baseSlot + local
+            if (slot in registerValues.indices) {
+                registerValues[slot] = h.readSlot(local).toLong() and 0xFFFF_FFFFL
+            }
+        }
+    }
+
+    private fun pullDirtyMirrors() {
+        pullDirtyWindow(0)
+        pullDirtyWindow(1)
+    }
+
+    private fun syncStatusSlots() {
+        mirrors[0]?.let { h0 ->
+            h0.writeSlotRaw(0, observableWord(0xfff7e000L, 0).toInt())
+            h0.writeSlotRaw(E004_SLOT, registerValues[E004_SLOT].toInt())
+        }
+        mirrors[1]?.let { h1 ->
+            h1.writeSlotRaw(E100_SLOT and 63, registerValues[E100_SLOT].toInt())
+            h1.writeSlotRaw(E104_SLOT and 63, registerValues[E104_SLOT].toInt())
+            h1.writeSlotRaw(E10C_SLOT and 63, observableWord(0xfff7e10cL, E10C_SLOT).toInt())
+        }
+    }
+
+    private fun syncWindowMirror(winIdx: Int) {
+        val h = mirrors[winIdx] ?: return
+        h.consumeDirtyMask()
+        val baseSlot = winIdx shl 6
+        val count = minOf(64, REGISTER_ADDRESSES.size - baseSlot)
+        for (local in 0 until count) {
+            val slot = baseSlot + local
+            h.writeSlotRaw(local, observableWord(REGISTER_ADDRESSES[slot], slot).toInt())
+        }
+        if (h.hasRwControl) {
+            h.setWritableMask(if (winIdx == 0) WIN0_WRITABLE_MASK else WIN1_WRITABLE_MASK)
+        }
+        h.setValidMask(h.allSlotsMask)
+    }
+
+    override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = listOf(
+        MmioMirrorWindowSpec(
+            portName = "${MIRROR_PORT_PREFIX}0",
+            windowSize = 0x100L,
+            slots = List(64) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+            addressOffset = 0L,
+            writableMask = WIN0_WRITABLE_MASK,
+        ),
+        MmioMirrorWindowSpec(
+            portName = "${MIRROR_PORT_PREFIX}1",
+            windowSize = (SIZE - 0x100).toLong(),
+            slots = List(REGISTER_ADDRESSES.size - 64) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+            addressOffset = 0x100L,
+            writableMask = WIN1_WRITABLE_MASK,
+        ),
+    )
+
+    override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+        if (!portName.startsWith(MIRROR_PORT_PREFIX)) return
+        val w = portName.substring(MIRROR_PORT_PREFIX.length).toIntOrNull() ?: return
+        if (w in mirrors.indices) {
+            mirrors[w] = handle
+            syncWindowMirror(w)
+        }
+    }
+
+    override fun detachMmioMirrors() {
+        pullDirtyMirrors()
+        for (w in mirrors.indices) {
+            mirrors[w]?.invalidateAll()
+            mirrors[w] = null
+        }
     }
 
     fun nextDeadline(): Long? = if (profile == IRQ132_PROFILE) pendingCompletionTick else null
@@ -56,6 +146,7 @@ internal class ImageScalerE000 private constructor(
         val rel = address - BASE
         if (rel < 0L || rel >= SIZE.toLong() || (rel and 3L) != 0L) return null
         val slot = (rel ushr 2).toInt()
+        pullDirtyMirrors()
         val prior = observableWord(address, slot)
         if (write) {
             if (profile == IRQ132_PROFILE) {
@@ -105,6 +196,13 @@ internal class ImageScalerE000 private constructor(
                     else -> registerValues[slot] = value
                 }
             }
+            if (address == 0xfff7e000L || address == 0xfff7e004L || address == 0xfff7e100L ||
+                address == 0xfff7e104L || address == 0xfff7e10cL
+            ) {
+                syncStatusSlots()
+            } else {
+                mirrors[slot ushr 6]?.writeSlotRaw(slot and 63, registerValues[slot].toInt())
+            }
             val next = observableWord(address, slot)
             return Triple(value, prior, next)
         }
@@ -126,10 +224,12 @@ internal class ImageScalerE000 private constructor(
         val due = pendingCompletionTick ?: return
         if (tick < due) return
         pendingCompletionTick = null
+        pullDirtyMirrors()
         performPixelDma(tick, dmaMemory, sensor, lens, exposurePort)
         scaleCount++
         irqAsserted = true
         registerValues[E004_SLOT] = registerValues[E004_SLOT] and 1L.inv()
+        syncStatusSlots()
         assertIrq132()
     }
 
@@ -241,9 +341,20 @@ internal class ImageScalerE000 private constructor(
 
         val stepX = 1 shl hDecim
         val stepY = 1 shl vDecim
+        val directRam = memory as? DirectGuestRamPort
+        val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
         if (cropX == 0 && cropY == 0 && effectiveCropW == dstW && cropH == dstH &&
             stepX == 1 && stepY == 1 && srcStrideBytes == dstStrideBytes && srcSpan == dstSpan
         ) {
+            if (disjoint && directRam != null) {
+                val directSrc = directRam.sliceDirect(srcAddr, srcSpan, write = false)
+                val directDst = directRam.sliceDirect(dstAddr, dstSpan, write = true)
+                if (directSrc != null && directDst != null) {
+                    java.lang.foreign.MemorySegment.copy(directSrc, 0L, directDst, 0L, srcSpan)
+                    directRam.notifyDirectWrite(dstAddr, dstSpan)
+                    return
+                }
+            }
             val transferBuf = ByteArray(minOf(DMA_CHUNK_BYTES, srcSpan.toInt()))
             var done = 0L
             while (done < srcSpan) {
@@ -270,16 +381,116 @@ internal class ImageScalerE000 private constructor(
         val largeDst = dstW.toLong() * dstH > FAST_SCALE_PIXEL_THRESHOLD
         val largeSource = srcSpan > FAST_SCALE_SRC_BYTES && stepX == 1 && stepY == 1
         val large = largeDst || largeSource
-        val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
-        // Phase 4 native C11 AVX2/MT fast path directly over DirectGuestRamPort (zero 204 MiB copy,
+        // Native C11 AVX2/MT fast path directly over DirectGuestRamPort (zero 204 MiB copy,
         // inline non-mutating Milbeaut black-margin word normalization, bit-exact match to Kotlin).
-        val directRam = memory as? DirectGuestRamPort
-        if (disjoint && directRam != null && NativeRuntimeSimdBridge.isScaleYyuv422Available) {
+        val directDst = directRam?.sliceDirect(dstAddr, dstSpan, write = true)
+        if (disjoint && directRam != null && directDst != null && NativeRuntimeSimdBridge.isScaleYyuv422Available) {
             val directSrc = directRam.sliceDirect(srcAddr, srcSpan, write = false)
-            val directDst = directRam.sliceDirect(dstAddr, dstSpan, write = true)
-            if (directSrc != null && directDst != null &&
+            if (directSrc != null &&
                 NativeRuntimeSimdBridge.scaleYyuv422Direct(
                     src = directSrc,
+                    srcLen = srcSpan,
+                    dst = directDst,
+                    srcStride = srcStrideBytes,
+                    dstStride = dstStrideBytes,
+                    cropX = cropX,
+                    cropY = cropY,
+                    cropW = cropW,
+                    cropH = cropH,
+                    effectiveCropW = effectiveCropW,
+                    dstW = dstW,
+                    dstH = dstH,
+                    stepX = stepX,
+                    stepY = stepY,
+                    nearestMode = large,
+                )
+            ) {
+                directRam.notifyDirectWrite(dstAddr, dstSpan)
+                return
+            }
+            // High-AXI / cross-window large source -> direct low-RAM destination: stream strips of
+            // needed source rows and scale directly into directDst in native C11 (zero Dynarmic.writeMemory).
+            if (directSrc == null && large) {
+                val rowLen = lastRowBytes.toInt()
+                val stripHeight = minOf(64, dstH)
+                val stripBytes = rowLen * stripHeight
+                if (stripBytes in 1..(16 * 1024 * 1024)) {
+                    val stripBuf = if (highSrcStripScratch.size >= stripBytes) highSrcStripScratch
+                    else ByteArray(stripBytes).also { highSrcStripScratch = it }
+                    val stripSeg = java.lang.foreign.MemorySegment.ofArray(stripBuf)
+                    var dyStart = 0
+                    var allOk = true
+                    while (dyStart < dstH) {
+                        val rowsInStrip = minOf(stripHeight, dstH - dyStart)
+                        var prevSy = -1
+                        var prevRowOff = -1
+                        for (i in 0 until rowsInStrip) {
+                            val sy = sourceY(dyStart + i)
+                            val dstRowOff = i * rowLen
+                            if (sy == prevSy && prevRowOff >= 0) {
+                                System.arraycopy(stripBuf, prevRowOff, stripBuf, dstRowOff, rowLen)
+                            } else {
+                                val readSlice = ByteBuffer.wrap(stripBuf, dstRowOff, rowLen)
+                                memory.read(srcAddr + sy.toLong() * srcStrideBytes, readSlice)
+                                check(!readSlice.hasRemaining()) { "Incomplete RESZ source row" }
+                                prevSy = sy
+                                prevRowOff = dstRowOff
+                            }
+                        }
+                        val dstSliceOff = dyStart.toLong() * dstStrideBytes
+                        val dstSliceLen = (rowsInStrip - 1).toLong() * dstStrideBytes + dstW.toLong() * 2L
+                        val ok = NativeRuntimeSimdBridge.scaleYyuv422Direct(
+                            src = stripSeg,
+                            srcLen = rowsInStrip.toLong() * rowLen.toLong(),
+                            dst = directDst.asSlice(dstSliceOff, dstSliceLen),
+                            srcStride = rowLen,
+                            dstStride = dstStrideBytes,
+                            cropX = cropX,
+                            cropY = 0,
+                            cropW = cropW,
+                            cropH = rowsInStrip,
+                            effectiveCropW = effectiveCropW,
+                            dstW = dstW,
+                            dstH = rowsInStrip,
+                            stepX = 1,
+                            stepY = 1,
+                            nearestMode = true,
+                        )
+                        if (!ok) {
+                            allOk = false
+                            break
+                        }
+                        dyStart += rowsInStrip
+                    }
+                    if (allOk) {
+                        directRam.notifyDirectWrite(dstAddr, dstSpan)
+                        return
+                    }
+                }
+            }
+        }
+        // Overlapping src/dst or non-direct src -> snapshot src once and scale directly into directDst via C11.
+        if (directRam != null && directDst != null && NativeRuntimeSimdBridge.isScaleYyuv422Available &&
+            (!disjoint || !large) && srcSpan <= FAST_SCALE_SRC_BYTES
+        ) {
+            val srcLenInt = srcSpan.toInt()
+            val srcBuf = if (overlapSrcScratch.size >= srcLenInt) overlapSrcScratch
+            else ByteArray(srcLenInt).also { overlapSrcScratch = it }
+            val directSrc = directRam.sliceDirect(srcAddr, srcSpan, write = false)
+            if (directSrc != null) {
+                java.lang.foreign.MemorySegment.copy(directSrc, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, srcBuf, 0, srcLenInt)
+            } else {
+                var readDone = 0
+                while (readDone < srcLenInt) {
+                    val chunk = minOf(DMA_CHUNK_BYTES, srcLenInt - readDone)
+                    val slice = ByteBuffer.wrap(srcBuf, readDone, chunk)
+                    memory.read(srcAddr + readDone.toLong(), slice)
+                    require(slice.remaining() == 0) { "Incomplete RESZ source DMA read" }
+                    readDone += chunk
+                }
+            }
+            if (NativeRuntimeSimdBridge.scaleYyuv422Direct(
+                    src = java.lang.foreign.MemorySegment.ofArray(srcBuf),
                     srcLen = srcSpan,
                     dst = directDst,
                     srcStride = srcStrideBytes,
@@ -518,6 +729,8 @@ internal class ImageScalerE000 private constructor(
 
     private var movieSource = ByteArray(0)
     private var movieTileRow = ByteArray(0)
+    private var highSrcStripScratch = ByteArray(0)
+    private var overlapSrcScratch = ByteArray(0)
     private var movieTileCacheKey = Long.MIN_VALUE
     private var movieTileX0Off = IntArray(0)
     private var movieTileX1Off = IntArray(0)
@@ -963,20 +1176,24 @@ internal class ImageScalerE000 private constructor(
         return value
     }
 
-    fun receipt(): Map<String, Any?> = linkedMapOf<String, Any?>(
-        "profile" to profile,
-        "confidence" to "HYPOTHESIS",
-        "nonZeroRegisterCount" to registerValues.count { it != 0L },
-    ).apply {
-        if (profile == IRQ132_PROFILE) {
-            put("irqLine", IRQ_LINE)
-            put("pendingCompletionTick", pendingCompletionTick)
-            put("irqAsserted", irqAsserted)
-            put("scaleCount", scaleCount)
+    fun receipt(): Map<String, Any?> {
+        pullDirtyMirrors()
+        return linkedMapOf<String, Any?>(
+            "profile" to profile,
+            "confidence" to "HYPOTHESIS",
+            "nonZeroRegisterCount" to registerValues.count { it != 0L },
+        ).apply {
+            if (profile == IRQ132_PROFILE) {
+                put("irqLine", IRQ_LINE)
+                put("pendingCompletionTick", pendingCompletionTick)
+                put("irqAsserted", irqAsserted)
+                put("scaleCount", scaleCount)
+            }
         }
     }
 
     fun snapshot(): Map<String, Any?> {
+        pullDirtyMirrors()
         val savedRegisters = linkedMapOf<String, Long>()
         for (i in REGISTER_ADDRESSES.indices) {
             if (registerValues[i] != 0L) {
@@ -1047,6 +1264,13 @@ internal class ImageScalerE000 private constructor(
         private val E100_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e100L)
         private val E104_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e104L)
         private val E10C_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e10cL)
+
+        private const val MIRROR_WINDOW_COUNT = 2
+        private const val MIRROR_PORT_PREFIX = "discovery.image-scaler.fff7e000.w"
+        private val WIN0_WRITABLE_MASK: Long = -1L and ((1L shl 0) or (1L shl E004_SLOT)).inv()
+        private val WIN1_WRITABLE_MASK: Long =
+            ((1L shl (REGISTER_ADDRESSES.size - 64)) - 1L) and
+                ((1L shl (E100_SLOT and 63)) or (1L shl (E104_SLOT and 63)) or (1L shl (E10C_SLOT and 63))).inv()
 
         private val REGISTER_BY_HEX: Map<String, Int> = REGISTER_ADDRESSES.withIndex()
             .associate { (index, address) -> "0x%08x".format(address) to index }
