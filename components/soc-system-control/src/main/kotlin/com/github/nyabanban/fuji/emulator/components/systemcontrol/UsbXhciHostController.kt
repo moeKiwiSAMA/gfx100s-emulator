@@ -6,6 +6,7 @@ import com.github.nyabanban.fuji.emulator.api.UsbHidKeyboardPort
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
+import java.util.logging.Logger
 
 /**
  * Functional Synopsys DWC3 xHCI 1.10 Host controller (`0xFFB00000..0xFFB03FFF`) paired with an
@@ -61,6 +62,7 @@ internal class UsbXhciHostController(
     private var writeCount = 0L
     private var commandsProcessed = 0L
     private var hidReportsDelivered = 0L
+    private var nonHostAccessWarned = false
 
     override fun isConnected(): Boolean = keyboardConnected
 
@@ -536,12 +538,16 @@ internal class UsbXhciHostController(
     }
 
     private fun readAlignedWord(alignedOff: Long): Long {
-        // Expose live xHCI Host capabilities whenever DWC3 is in Host mode OR probed directly
-        val hostActive = isHostModeProvider() || usbCmd != 0L || erstbaLo != 0L || slotAllocated
-        val capVersion = if (hostActive || keyboardConnected) CAPBASE_VALUE else CAPBASE_VALUE
+        if (!isHostModeProvider() && !nonHostAccessWarned && alignedOff >= 0x20L) {
+            nonHostAccessWarned = true
+            logger.warning(
+                "[USB-XHCI] Guest accessed xHCI operational register +0x${alignedOff.toString(16)} while DWC3 GCTL.PRTCAPDIR != 1 (Host mode); " +
+                    "real SPX4 silicon requires switching GCTL.PRTCAPDIR=1 first.",
+            )
+        }
         return when (alignedOff) {
             // Capability registers (+0x00..+0x1C)
-            0x0000L -> capVersion
+            0x0000L -> CAPBASE_VALUE
             0x0004L -> HCSPARAMS1_VALUE
             0x0008L -> 0L // HCSPARAMS2
             0x000CL -> 0L // HCSPARAMS3
@@ -708,6 +714,7 @@ internal class UsbXhciHostController(
     )
 
     companion object {
+        private val logger: Logger = Logger.getLogger(UsbXhciHostController::class.java.name)
         const val XHCI_PORT = "soc-system-control.usb-xhci"
         const val HID_KBD_PORT = "soc-system-control.usb-hid-keyboard"
         const val XHCI_WINDOW_SIZE = 0x4000L

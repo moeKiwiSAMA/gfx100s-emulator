@@ -2064,7 +2064,6 @@ class FirmwareSession(
             if (insnsBeforeDeadline < 8192L && effectiveDeadline != Long.MAX_VALUE) {
                 val devLabel = router.nextScheduledDeviceLabelExcluding(if (useInlineTimer) dynShadow.timerDevice else null)
                 telemetry.recordSliceDeadlineCap(devLabel)
-                telemetry.sliceDeadlineCapDevices[devLabel] = (telemetry.sliceDeadlineCapDevices[devLabel] ?: 0L) + 1L
             }
         }
         if (useNativeBatch) {

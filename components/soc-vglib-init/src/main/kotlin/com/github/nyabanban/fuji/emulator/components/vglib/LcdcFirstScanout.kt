@@ -15,6 +15,7 @@ import java.lang.invoke.MethodHandles
 import java.lang.invoke.VarHandle
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.logging.Logger
 import kotlin.math.roundToInt
 
 internal class LcdcFirstScanout(
@@ -45,6 +46,7 @@ internal class LcdcFirstScanout(
         /** `cfg[19]` bit 8 in `fuji_render.h`: PIC0/PIC1 packed 4:2:2 layout is real-silicon Milbeaut YYUV422 (`[Y0,Y1,Cb,Cr]`). */
         const val CFG_FLAG_YYUV422 = 1 shl 8
         private const val SOURCE_WIDTH = 1024
+        private val logger: Logger = Logger.getLogger(LcdcFirstScanout::class.java.name)
         private const val SOURCE_HEIGHT = 768
         private const val STRIDE = SOURCE_WIDTH * 4
         private const val EXTENT = (SOURCE_HEIGHT shl 16) or SOURCE_WIDTH
@@ -268,6 +270,7 @@ internal class LcdcFirstScanout(
     private val picturePostProcessor = LcdcPicturePostProcessor()
     private var directArgbPreSink: ((width: Int, height: Int, writer: (MemorySegment) -> Unit) -> Boolean)? = null
     private var mirrorDirectSinkToDisplayPort: Boolean = true
+    private var partialCommitMaskCount: Long = 0L
 
     internal fun close() {
     }
@@ -380,6 +383,15 @@ internal class LcdcFirstScanout(
                 return
             }
             if (offset != 0x600L || (value and 1L) == 0L) return
+            if ((value and 0x10000005L) != 0x10000005L) {
+                partialCommitMaskCount++
+                if (partialCommitMaskCount == 1L) {
+                    logger.warning(
+                        "[LCDC] Commit write to +0x600 with partial mask 0x${value.toString(16)} " +
+                            "(real GFX100S silicon uses 0x10000005 to latch all plane shadow registers).",
+                    )
+                }
+            }
             if (writeCounts[0x008 / 4] == 0L) return
             val probe = resolveStageProbe()
             val tok = probe.enterStage(PipelineStage.RENDER)

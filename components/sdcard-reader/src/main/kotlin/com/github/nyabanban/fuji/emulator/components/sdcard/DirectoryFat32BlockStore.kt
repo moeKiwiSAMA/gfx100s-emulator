@@ -19,6 +19,7 @@ import java.time.ZoneOffset
 import java.util.Base64
 import java.util.HexFormat
 import java.util.TreeMap
+import java.util.logging.Logger
 
 /**
  * Virtual FAT32 SD card backed by a clean host directory (`<dir>/`) plus a sibling sidecar JSON
@@ -48,6 +49,7 @@ internal class DirectoryFat32BlockStore private constructor(
         }
     }
     companion object {
+        private val logger: Logger = Logger.getLogger(DirectoryFat32BlockStore::class.java.name)
         private const val SIDECAR_SCHEMA = 1
         private const val MIN_FAT32_CLUSTERS = 65525L
         private const val DEFAULT_PARTITION_START_LBA = 2048L
@@ -193,6 +195,13 @@ internal class DirectoryFat32BlockStore private constructor(
             if (exact != null && exact !in usedShortNames) {
                 return exact to false
             }
+            // Real-silicon FAT32 8.3 compatibility: pure-lowercase or mixed-case 8.3 names
+            // (e.g. "ffinit.bin", "readme.txt") should keep their clean 8.3 short name
+            // ("FFINIT  BIN") rather than tilde-mangling to "FFINIT~1BIN" when unused.
+            val upperExact = exactShortNameOrNull(name.uppercase())
+            if (upperExact != null && upperExact !in usedShortNames) {
+                return upperExact to false
+            }
             val cleaned = name.uppercase()
             val lastDot = cleaned.lastIndexOf('.')
             val rawBase = if (lastDot > 0) cleaned.substring(0, lastDot) else cleaned
@@ -222,7 +231,8 @@ internal class DirectoryFat32BlockStore private constructor(
         private fun decodeFatDateTime(date: Int, time: Int): Long {
             val year = ((date ushr 9) and 0x7F) + 1980
             val month = ((date ushr 5) and 0x0F).coerceIn(1, 12)
-            val day = (date and 0x1F).coerceIn(1, 28)
+            val maxDay = java.time.YearMonth.of(year, month).lengthOfMonth()
+            val day = (date and 0x1F).coerceIn(1, maxDay)
             val hour = ((time ushr 11) and 0x1F).coerceIn(0, 23)
             val minute = ((time ushr 5) and 0x3F).coerceIn(0, 59)
             val second = ((time and 0x1F) * 2).coerceIn(0, 58)
@@ -231,9 +241,27 @@ internal class DirectoryFat32BlockStore private constructor(
             }.getOrDefault(946684800000L) // 2000-01-01T00:00:00Z
         }
 
+        private fun computeNtResCaseBits(fileName: String, shortName11: String): Int {
+            if (exactShortNameOrNull(fileName.uppercase()) != shortName11) return 0
+            val dotIdx = fileName.indexOf('.')
+            val base = if (dotIdx < 0) fileName else fileName.substring(0, dotIdx)
+            val ext = if (dotIdx < 0) "" else fileName.substring(dotIdx + 1)
+            val baseHasLetter = base.any { it.isLetter() }
+            val extHasLetter = ext.any { it.isLetter() }
+            val baseAllLower = baseHasLetter && base.all { !it.isLetter() || it.isLowerCase() }
+            val baseAllUpper = !baseHasLetter || base.all { !it.isLetter() || it.isUpperCase() }
+            val extAllLower = extHasLetter && ext.all { !it.isLetter() || it.isLowerCase() }
+            val extAllUpper = !extHasLetter || ext.all { !it.isLetter() || it.isUpperCase() }
+            if (!(baseAllLower || baseAllUpper) || !(extAllLower || extAllUpper)) return -1
+            return (if (baseAllLower) 0x08 else 0) or (if (extAllLower) 0x10 else 0)
+        }
+
         private fun decodeShortName(entry: ByteArray, offset: Int): String {
-            val base = String(entry, offset, 8, StandardCharsets.US_ASCII).trimEnd(' ')
-            val ext = String(entry, offset + 8, 3, StandardCharsets.US_ASCII).trimEnd(' ')
+            val ntRes = entry[offset + 12].toInt() and 0xFF
+            var base = String(entry, offset, 8, StandardCharsets.US_ASCII).trimEnd(' ')
+            var ext = String(entry, offset + 8, 3, StandardCharsets.US_ASCII).trimEnd(' ')
+            if ((ntRes and 0x08) != 0) base = base.lowercase()
+            if ((ntRes and 0x10) != 0) ext = ext.lowercase()
             return if (ext.isEmpty()) base else "$base.$ext"
         }
 
@@ -358,6 +386,7 @@ internal class DirectoryFat32BlockStore private constructor(
 
     private var closed = false
     private var dirtyMetadataPending = false
+    private var exfatFormatWarned = false
     private var writeGeneration = 0L
     private var hashedGeneration = -1L
     private var cachedSha256: String? = null
@@ -848,13 +877,18 @@ internal class DirectoryFat32BlockStore private constructor(
         for (child in children) {
             val fileName = child.relativePath.substringAfterLast('/')
             val short11 = child.shortName.toByteArray(StandardCharsets.US_ASCII)
-            val needsLfn = exactShortNameOrNull(fileName) != child.shortName
+            val ntRes = computeNtResCaseBits(fileName, child.shortName)
+            val needsLfn = ntRes < 0 || (exactShortNameOrNull(fileName) != child.shortName && ntRes == 0)
             if (needsLfn) {
                 val checksum = lfnChecksum(short11)
                 val lfnRecords = buildLfnRecords(fileName, checksum)
                 records.addAll(lfnRecords)
             }
-            records.add(makeShortDirRecord(child.shortName, child.attributes, child.startCluster, child.sizeBytes, child.mtimeEpochMillis))
+            val rec = makeShortDirRecord(child.shortName, child.attributes, child.startCluster, child.sizeBytes, child.mtimeEpochMillis)
+            if (!needsLfn && ntRes > 0) {
+                rec[12] = ntRes.toByte()
+            }
+            records.add(rec)
         }
         val out = ByteArray((records.size + 1) * 32)
         records.forEachIndexed { idx, rec ->
@@ -1064,6 +1098,14 @@ internal class DirectoryFat32BlockStore private constructor(
         for (startLba in candidateStarts) {
             val vbr = if (startLba == 0L) lba0 else readLayeredSector(startLba)
             if (vbr[0x1FE] != 0x55.toByte() || vbr[0x1FF] != 0xAA.toByte()) continue
+            val oem = String(vbr, 3, 8, StandardCharsets.US_ASCII)
+            if (oem == "EXFAT   ") {
+                if (!exfatFormatWarned) {
+                    exfatFormatWarned = true
+                    logger.warning("[SD-DIR] Guest wrote an exFAT VBR onto directory-backed FAT32 slot; use raw/qcow2 backend for exFAT SDXC media.")
+                }
+                continue
+            }
             val bytesPerSec = le16(vbr, 0x0B)
             val spc = vbr[0x0D].toInt() and 0xFF
             val reserved = le16(vbr, 0x0E)

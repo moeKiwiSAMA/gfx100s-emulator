@@ -126,7 +126,7 @@ class PanelFactory : ComponentFactory {
     private class Controller(
         context: ComponentContext,
         config: Map<String, Any>,
-    ) : ScalarComponent("soc-panel", context, config), StatefulComponent {
+    ) : ScalarComponent("soc-panel", context, config), StatefulComponent, NativeMmioMirrorPort {
         private var closed = false
         private val profile = config.getValue("profile") as String
         private val maxCycles = maxCyclesFor(profile)
@@ -185,7 +185,21 @@ class PanelFactory : ComponentFactory {
             toneLut?.attachMemoryProvider { context.ports.find("cpu.memory", DmaMemory::class.java) }
         }
 
+        override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> =
+            toneLut?.let { listOf(it.mirrorWindowSpec()) } ?: emptyList()
+
+        override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+            if (portName == ToneLutA8000Device.PORT_TONE_LUT) {
+                toneLut?.attachMirror(handle)
+            }
+        }
+
+        override fun detachMmioMirrors() {
+            toneLut?.detachMirror()
+        }
+
         override fun close() {
+            detachMmioMirrors()
             toneLut?.detachMemory()
             toneLut?.detachInterruptSink()
             closed = true

@@ -111,6 +111,7 @@ class AdcFactory : ComponentFactory {
         private data class Registers(val control: Long=0,val divider: Long=0,val gate: Long=0,val status: Long=0,val trim: Long=0,
             val samples: IntArray=IntArray(12),val deadline: Long?=null,val lastEdge: Long?=null)
         private var s=Registers()
+        private var armedAt: Long = 0L
         private var mirror: MmioMirrorHandle? = null
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> =
             if (!enabled) emptyList() else listOf(
@@ -147,15 +148,34 @@ class AdcFactory : ComponentFactory {
             for (ch in 0..11) h.writeSlotRaw(4 + ch, smp[ch])
             h.writeSlotRaw(16, s.trim.toInt())
             val w44 = word44
-            if (w44 != null) {
+            val baseValid = if (w44 != null) {
                 h.writeSlotRaw(17, w44)
-                h.setValidMask(h.allSlotsMask)
+                h.allSlotsMask
             } else {
-                h.setValidMask(h.allSlotsMask and (1L shl 17).inv())
+                h.allSlotsMask and (1L shl 17).inv()
+            }
+            val dl = s.deadline
+            if (dl != null && h.hasRwControl) {
+                // While conversion is pending, serve status(0x0C)=0 natively until deadline, then
+                // upcall once to materialize samples; mask control/samples so direct reads also advance.
+                h.setTimedBusy(1L shl 3, dl, expiredValue = 1, upcallOnExpire = true)
+                h.setValidMask(baseValid and ((1L shl 0) or (0xFFFL shl 4)).inv())
+            } else {
+                if (h.hasRwControl) h.clearTimedBusy()
+                h.setValidMask(baseValid)
             }
         }
-        override fun nextDeadline():Long?=s.deadline
-        override fun nextInterestedTick():Long=s.deadline ?: Long.MAX_VALUE
+        private fun effectiveWakeTick(): Long? {
+            val dl = s.deadline ?: return null
+            val h = mirror
+            if (h != null && h.hasRwControl && armedAt > 0L) {
+                return maxOf(dl, armedAt + 500_000L)
+            }
+            return dl
+        }
+        override fun nextDeadline(): Long? = effectiveWakeTick()
+        override fun nextInterestedTick(): Long = effectiveWakeTick() ?: Long.MAX_VALUE
+        override fun readMayMutateSchedule(): Boolean = true
         private class AdcReadRing {
             private val cap = 256
             private val ticks = LongArray(cap)
@@ -440,6 +460,7 @@ class AdcFactory : ComponentFactory {
             require(edge==null || edge<=now) { "ADC clock moved backwards" }
             val delay=if(edge==null) period else period-(now-edge)%period
             val deadline=try { Math.addExact(now,delay) } catch(error: ArithmeticException) { throw IllegalArgumentException("ADC deadline overflow",error) }
+            armedAt = now
             return state.copy(deadline=deadline)
         }
         override fun beforeInstruction(tick: Long) {

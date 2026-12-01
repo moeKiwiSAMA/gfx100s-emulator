@@ -2,6 +2,9 @@ package com.github.nyabanban.fuji.emulator.components.panel
 
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.InterruptSink
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
+import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
 import com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice
 import java.nio.ByteBuffer
 
@@ -37,6 +40,48 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
     private var dmaBytesWritten = 0L
     private var srcScratch = ByteArray(0)
     private var dstScratch = ByteArray(0)
+    private var mirror: MmioMirrorHandle? = null
+
+    fun mirrorWindowSpec(): MmioMirrorWindowSpec = MmioMirrorWindowSpec(
+        portName = PORT_TONE_LUT,
+        windowSize = WINDOW_SIZE,
+        slots = List(WORD_COUNT) { idx -> MmioMirrorSlotSpec((idx shl 2).toLong(), 4) },
+        writableMask = PASSIVE_WRITABLE_MASK,
+    )
+
+    fun attachMirror(handle: MmioMirrorHandle) {
+        mirror = handle
+        syncMirror()
+    }
+
+    fun detachMirror() {
+        pullDirtyMirror()
+        mirror?.invalidateAll()
+        mirror = null
+    }
+
+    private fun pullDirtyMirror() {
+        val h = mirror ?: return
+        var dirty = h.consumeDirtyMask(PASSIVE_WRITABLE_MASK)
+        if (dirty == 0L) return
+        while (dirty != 0L) {
+            val idx = java.lang.Long.numberOfTrailingZeros(dirty)
+            dirty = dirty and (dirty - 1L)
+            words[idx] = h.readSlot(idx).toLong() and 0xFFFF_FFFFL
+            if (writeCount < Long.MAX_VALUE) writeCount++
+        }
+    }
+
+    private fun syncMirror() {
+        val h = mirror ?: return
+        for (i in 0 until WORD_COUNT) {
+            h.writeSlotRaw(i, words[i].toInt())
+        }
+        if (h.hasRwControl) {
+            h.setWritableMask(PASSIVE_WRITABLE_MASK)
+        }
+        h.setValidMask(h.allSlotsMask)
+    }
 
     fun attachInterruptSink(sink: InterruptSink?) {
         irqSink = sink
@@ -96,6 +141,7 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
 
     override fun read(offset: Long, size: Int): Long {
         val index = checkAccess(offset, size)
+        pullDirtyMirror()
         if (readCount < Long.MAX_VALUE) readCount++
         return words[index]
     }
@@ -103,6 +149,7 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
     override fun write(offset: Long, size: Int, value: Long) {
         val index = checkAccess(offset, size)
         require(value in 0L..0xffffffffL) { "soc-panel.tone-lut-a8000 write value outside u32" }
+        pullDirtyMirror()
         if (writeCount < Long.MAX_VALUE) writeCount++
         when (index) {
             0 -> {
@@ -113,22 +160,36 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
                         irqAsserted = false
                         irqSink?.setLine(IRQ_LINE, false)
                     }
+                    syncMirror()
                 } else {
                     words[0] = value
+                    mirror?.writeSlot(0, value.toInt())
                 }
             }
             1 -> {
                 // Bit 0 self-clears immediately so LUT upload (0x011FC7F0) never hangs.
                 words[1] = value and START_BUSY_BIT.inv()
+                mirror?.writeSlot(1, words[1].toInt())
                 val jobMode = (words[2] and JOB_MODE_BIT) != 0L
                 if ((value and START_BUSY_BIT) != 0L && jobMode) {
                     executeBitpackJob()
-                    irqAsserted = true
                     if (irqPulseCount < Long.MAX_VALUE) irqPulseCount++
-                    irqSink?.setLine(IRQ_LINE, true)
+                    if (mirror != null) {
+                        // GIC IRQ 144 is edge-triggered: pulse rising+falling edge immediately when
+                        // a native MMIO mirror is attached so nextInterestedTick() never returns 0L
+                        // to halt all 4 ARM cores on every audio DMA beat.
+                        irqSink?.setLine(IRQ_LINE, true)
+                        irqSink?.setLine(IRQ_LINE, false)
+                    } else {
+                        irqAsserted = true
+                        irqSink?.setLine(IRQ_LINE, true)
+                    }
                 }
             }
-            else -> words[index] = value
+            else -> {
+                words[index] = value
+                mirror?.writeSlot(index, value.toInt())
+            }
         }
     }
 
@@ -181,25 +242,31 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
         dmaBytesWritten += dstWriteLen.toLong()
     }
 
-    fun state(): Map<String, Any> = linkedMapOf(
-        "words" to words.toList(),
-        "irqLine" to IRQ_LINE,
-        "irqAsserted" to irqAsserted,
-        "irqPulseCount" to irqPulseCount,
-        "readCount" to readCount,
-        "writeCount" to writeCount,
-        "dmaJobCount" to dmaJobCount,
-        "dmaBytesWritten" to dmaBytesWritten,
-        "basis" to "DAT section4 0x011FC418..0x011FCC3C, 0x01297DB4..0x01297FEC & 0x015B1880..0x015B1B40 (0xFFFA8000..0xFFFA8044, logical IRQ 115 -> GIC IRQ 144, 4B<->3B/2B audio PCM bit-packing DMA)",
-    )
+    fun state(): Map<String, Any> {
+        pullDirtyMirror()
+        return linkedMapOf(
+            "words" to words.toList(),
+            "irqLine" to IRQ_LINE,
+            "irqAsserted" to irqAsserted,
+            "irqPulseCount" to irqPulseCount,
+            "readCount" to readCount,
+            "writeCount" to writeCount,
+            "dmaJobCount" to dmaJobCount,
+            "dmaBytesWritten" to dmaBytesWritten,
+            "basis" to "DAT section4 0x011FC418..0x011FCC3C, 0x01297DB4..0x01297FEC & 0x015B1880..0x015B1B40 (0xFFFA8000..0xFFFA8044, logical IRQ 115 -> GIC IRQ 144, 4B<->3B/2B audio PCM bit-packing DMA)",
+        )
+    }
 
-    fun saveSnapshot(): Map<String, Any> = linkedMapOf(
-        "words" to words.toList(),
-        "irqAsserted" to irqAsserted,
-        "irqPulseCount" to irqPulseCount,
-        "readCount" to readCount,
-        "writeCount" to writeCount,
-    )
+    fun saveSnapshot(): Map<String, Any> {
+        pullDirtyMirror()
+        return linkedMapOf(
+            "words" to words.toList(),
+            "irqAsserted" to irqAsserted,
+            "irqPulseCount" to irqPulseCount,
+            "readCount" to readCount,
+            "writeCount" to writeCount,
+        )
+    }
 
     internal class ValidatedSnapshot(
         val words: LongArray,
@@ -250,6 +317,8 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
         dmaJobCount = 0L
         dmaBytesWritten = 0L
         irqSink?.setLine(IRQ_LINE, irqAsserted)
+        mirror?.consumeDirtyMask()
+        syncMirror()
     }
 
     fun resetToDefault() {
@@ -264,6 +333,8 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
         writeCount = 0L
         dmaJobCount = 0L
         dmaBytesWritten = 0L
+        mirror?.consumeDirtyMask()
+        syncMirror()
     }
 
     companion object {
@@ -271,6 +342,8 @@ internal class ToneLutA8000Device : TickAwareMmioDevice {
         const val PORT_TONE_LUT = "soc-panel.tone-lut-a8000"
         const val WINDOW_SIZE = 72L // 0x48 bytes (0xFFFA8000..0xFFFA8047)
         const val WORD_COUNT = 18
+        /** Passive RW slots 2..17 (0x08..0x44); slots 0 (reset) and 1 (start/IRQ) trap to JVM. */
+        private const val PASSIVE_WRITABLE_MASK = 0x3FFFCL
         /** DAT section4 0x011FC5B0 logical IRQ 115 (0x73) -> 0x015A89AC[115] = {0x90, 0xC0, 0x3, 0x1} -> GIC IRQ 144. */
         const val IRQ_LINE = 144
         const val RESET_READY_BIT = 1L

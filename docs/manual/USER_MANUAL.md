@@ -302,9 +302,12 @@ Located at the bottom of the **`Lens & Optics`** tab under **`GRAPHICS / VULKAN 
 - **Selecting a Physical GPU & Dual-GPU Laptop Tip**:
   - On multi-GPU desktops or hybrid laptops (iGPU + discrete NVIDIA/AMD dGPU), pick the exact physical GPU from the **Vulkan GPU** dropdown (`Discrete` / `Integrated` badges + `ExtMem` capability indicator).
   - **Game Zero-Copy Interop**: When connecting an external game via GPU External Memory (`ExtMem`), select the **same physical GPU** that renders the game; mismatched GPUs automatically fall back to host shared memory.
-- **Host CPU & Clock Pacing**:
+- **Host CPU, Live Profiler & Clock Pacing**:
+  - Use the right-sidebar **Emulation Speed** panel to inspect live `actualSpeed` vs. `maxAchievableSpeed`, switch speed presets (`0.25×`–`2.0×` / `Uncapped`), start/stop Tier 1 & **live-toggleable Tier 2 JVM Call Tree** sampling without restarting the profiler, and open or export the single-file interactive HTML Flame Graph (`/api/profiler/report.html`).
   - Type `tps` in the `fuji> ` console to inspect live Real-Time Ratio (RTR), effective ARM MIPS, WFI sleep share, and JVM heap usage, or `profiler start` → `profiler stop` for a detailed sampling breakdown.
   - Launch with **`--realtime-pace`** (or set `realTimePacer: true` in `configs/emulator.yaml`) if you want idle LiveView/menu loops paced to 1:1 real wall-clock speed for cooler, quieter laptop operation.
+- **Simulated USB HID Keyboard (xHCI 1.10 Host)**:
+  - For custom ARM32 bootloaders or shells running in USB Host mode (`DWC3 GCTL.PRTCAPDIR=1`), open the **USB Keyboard** panel to attach/detach a virtual USB 2.0 HID Boot Keyboard on Root Hub Port 1 and send keystrokes or ASCII text directly over xHCI without capturing host OS focus.
 
 ---
 

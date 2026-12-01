@@ -55,7 +55,91 @@ class ConfigurationFactory : ComponentFactory {
         private val groupNextInterested = LongArray(counts.size) { Long.MAX_VALUE }
         private val groupArmedAt = LongArray(counts.size)
         private val activeDeadlineCountCell = IntArray(1)
-        private val events = ArrayDeque<Map<String, Any>>()
+        private class ConfigEventRing {
+            private val cap = 256
+            private val ops = ByteArray(cap) // 0=reissue, 1=submit, 2=complete
+            private val groups = IntArray(cap)
+            private val ticks = LongArray(cap)
+            private val deadlines = LongArray(cap)
+            private val valCounts = IntArray(cap)
+            private val valBufs = Array(cap) { LongArray(4) }
+            private var head = 0
+            var size = 0
+                private set
+            fun clear() { head = 0; size = 0 }
+            private fun allocSlot(): Int = if (size < cap) {
+                val s = (head + size) and 255
+                size++
+                s
+            } else {
+                val s = head
+                head = (head + 1) and 255
+                s
+            }
+            fun addReissue(group: Int, tick: Long, deadline: Long) {
+                val s = allocSlot()
+                ops[s] = 0; groups[s] = group; ticks[s] = tick; deadlines[s] = deadline; valCounts[s] = 0
+            }
+            fun addSubmit(group: Int, tick: Long, deadline: Long, values: LongArray) {
+                val s = allocSlot()
+                ops[s] = 1; groups[s] = group; ticks[s] = tick; deadlines[s] = deadline; valCounts[s] = values.size
+                values.copyInto(valBufs[s])
+            }
+            fun addComplete(group: Int, deadline: Long, observedAt: Long, values: LongArray) {
+                val s = allocSlot()
+                ops[s] = 2; groups[s] = group; ticks[s] = observedAt; deadlines[s] = deadline; valCounts[s] = values.size
+                values.copyInto(valBufs[s])
+            }
+            fun toList(): List<Map<String, Any>> {
+                val out = ArrayList<Map<String, Any>>(size)
+                for (i in 0 until size) {
+                    val s = (head + i) and 255
+                    val g = groups[s]
+                    val dl = deadlines[s]
+                    val tk = ticks[s]
+                    when (ops[s].toInt()) {
+                        0 -> out.add(mapOf("operation" to "reissue", "group" to g, "tick" to tk, "deadline" to dl))
+                        1 -> {
+                            val cnt = valCounts[s]
+                            val arr = valBufs[s]
+                            val list = ArrayList<Long>(cnt)
+                            for (k in 0 until cnt) list.add(arr[k])
+                            out.add(mapOf("operation" to "submit", "group" to g, "tick" to tk, "deadline" to dl, "values" to list))
+                        }
+                        else -> {
+                            val cnt = valCounts[s]
+                            val arr = valBufs[s]
+                            val list = ArrayList<Long>(cnt)
+                            for (k in 0 until cnt) list.add(arr[k])
+                            out.add(mapOf("operation" to "complete", "group" to g, "deadline" to dl, "observedAt" to tk, "values" to list))
+                        }
+                    }
+                }
+                return out
+            }
+            fun restore(entries: List<Map<String, Any>>) {
+                clear()
+                for (e in entries) {
+                    val op = e.getValue("operation") as String
+                    val g = (e.getValue("group") as Number).toInt()
+                    val dl = (e.getValue("deadline") as Number).toLong()
+                    when (op) {
+                        "reissue" -> addReissue(g, (e.getValue("tick") as Number).toLong(), dl)
+                        "submit" -> {
+                            @Suppress("UNCHECKED_CAST")
+                            val list = e.getValue("values") as List<Long>
+                            addSubmit(g, (e.getValue("tick") as Number).toLong(), dl, LongArray(list.size) { list[it] })
+                        }
+                        else -> {
+                            @Suppress("UNCHECKED_CAST")
+                            val list = e.getValue("values") as List<Long>
+                            addComplete(g, dl, (e.getValue("observedAt") as Number).toLong(), LongArray(list.size) { list[it] })
+                        }
+                    }
+                }
+            }
+        }
+        private val events = ConfigEventRing()
         private var eventCount = 0L
         private val base: BaseParameterState?
         private val reconfiguration: PairReconfigurationState?
@@ -110,6 +194,7 @@ class ConfigurationFactory : ComponentFactory {
             val baseIdx = BaseParameterState.index(group)
             val deadline = groupNextInterested[group]
             val busy = deadline != Long.MAX_VALUE
+            val pureCmd2Busy = pending[group] != null && (b == null || baseIdx < 0 || (!b.busy(baseIdx) && reconfiguration?.active(baseIdx) != true))
             if (h != null) {
                 var slot = 0
                 if (b != null && baseIdx >= 0) {
@@ -125,7 +210,7 @@ class ConfigurationFactory : ComponentFactory {
                 if (busy) {
                     if (h.hasRwControl) {
                         h.setWritableMask(0L)
-                        h.setTimedBusy(statusBit, deadline, expiredValue = 0, upcallOnExpire = true)
+                        h.setTimedBusy(statusBit, deadline, expiredValue = 0, upcallOnExpire = !pureCmd2Busy)
                         h.setValidMask(h.allSlotsMask)
                     } else {
                         // Legacy read-only mirror fallback: mask 0x80 while busy so polling traps to advanceGroup().
@@ -142,8 +227,9 @@ class ConfigurationFactory : ComponentFactory {
             if (b != null && baseIdx >= 0) {
                 val bh = baseStatusMirrors[baseIdx]
                 if (bh != null) {
+                    val baseBusy = b.busy(baseIdx) || reconfiguration?.active(baseIdx) == true
                     bh.writeSlotRaw(0, b.peekStatus(baseIdx).toInt())
-                    if (busy) {
+                    if (baseBusy) {
                         if (bh.hasRwControl) {
                             bh.setTimedBusy(1L, deadline, expiredValue = 0, upcallOnExpire = true)
                             bh.setValidMask(bh.allSlotsMask)
@@ -262,16 +348,31 @@ class ConfigurationFactory : ComponentFactory {
             counts.indices.forEach { group ->
                 context.ports.register(id, "$id.group$group", MmioDevice::class.java, object : TickAwareMmioDevice {
                     override val clockOrder = 20 + group
-                    override fun nextDeadline(): Long? {
-                        val t = groupNextInterested[group]
-                        return if (t == Long.MAX_VALUE) null else t
-                    }
-                    override fun nextInterestedTick(): Long {
+                    private fun effectiveGroupWakeTick(): Long {
                         val t = groupNextInterested[group]
                         if (t == Long.MAX_VALUE) return Long.MAX_VALUE
                         val armed = groupArmedAt[group]
-                        return if (armed > 0L) maxOf(t, armed + 8_192L) else t
+                        if (armed <= 0L) return t
+                        val h = groupMirrors[group]
+                        if (h != null && h.hasRwControl && pending[group] != null) {
+                            val b = base
+                            val idx = BaseParameterState.index(group)
+                            if (b == null || idx < 0 || (!b.busy(idx) && reconfiguration?.active(idx) != true)) {
+                                return maxOf(t, armed + 500_000L)
+                            }
+                        }
+                        return maxOf(t, armed + 8_192L)
                     }
+                    override fun nextDeadline(): Long? {
+                        val h = groupMirrors[group]
+                        if (h != null && h.hasRwControl) {
+                            val w = effectiveGroupWakeTick()
+                            return if (w == Long.MAX_VALUE) null else w
+                        }
+                        val t = groupNextInterested[group]
+                        return if (t == Long.MAX_VALUE) null else t
+                    }
+                    override fun nextInterestedTick(): Long = effectiveGroupWakeTick()
                     override fun readMayMutateSchedule(): Boolean = true
                     override fun read(offset: Long, size: Int) = access(group, offset, size, false, 0)
                     override fun write(offset: Long, size: Int, value: Long) { access(group, offset, size, true, value) }
@@ -293,10 +394,6 @@ class ConfigurationFactory : ComponentFactory {
                     override fun write(offset: Long,size: Int,value: Long) {error("base-parameter status is read-only")}
                 })
             }
-        }
-        private fun record(event: Map<String, Any>) {
-            if (events.size == 256) events.removeFirst()
-            events.addLast(event); eventCount++
         }
         private fun preflightEvent() { require(eventCount<Long.MAX_VALUE) { "configuration event counter overflow" } }
         private fun access(group: Int, offset: Long, size: Int, write: Boolean, value: Long): Long {
@@ -337,13 +434,13 @@ class ConfigurationFactory : ComponentFactory {
             preflightEvent()
             val existing = pending[group]
             if (existing != null) {
-                record(mapOf("operation" to "reissue", "group" to group, "tick" to now, "deadline" to existing.deadline)); return 0
+                events.addReissue(group, now, existing.deadline); eventCount++; return 0
             }
             val deadline = Math.addExact(now, delay); val snapshot = staged[group].copyOf()
             pending[group] = Pending(deadline, snapshot)
             groupArmedAt[group] = now
             refreshGroupDeadline(group); syncGroupMirror(group)
-            record(mapOf("operation" to "submit", "group" to group, "tick" to now, "deadline" to deadline, "values" to snapshot.toList()))
+            events.addSubmit(group, now, deadline, snapshot); eventCount++
             return 0
         }
         private fun advanceGroup(group: Int, tick: Long) {
@@ -353,7 +450,7 @@ class ConfigurationFactory : ComponentFactory {
             if(item!=null&&tick>=item.deadline){
                 preflightEvent()
                 item.values.copyInto(applied[group]); pending[group] = null
-                record(mapOf("operation" to "complete", "group" to group, "deadline" to item.deadline, "observedAt" to tick, "values" to item.values.toList()))
+                events.addComplete(group, item.deadline, tick, item.values); eventCount++
             }
             if(base!=null){val index=BaseParameterState.index(group);if(index>=0){if(reconfiguration!=null)reconfiguration.advance(index,tick)else base.advance(index,tick)}}
             refreshGroupDeadline(group)
@@ -506,8 +603,7 @@ class ConfigurationFactory : ComponentFactory {
                 written[group] = nextWritten[group]
                 pending[group] = nextPending[group]
             }
-            events.clear()
-            events.addAll(nextEvents)
+            events.restore(nextEvents)
             eventCount = nextEventCount
             if (base != null && validatedBase != null) base.applySnapshot(validatedBase)
             if (reconfiguration != null && validatedReconfiguration != null) reconfiguration.applySnapshot(validatedReconfiguration)

@@ -241,8 +241,19 @@ class FirmwareTelemetry(
     private val sliceCapCounts = LongArray(SLICE_CAP_TABLE_SIZE)
     @Volatile var sliceCapOverflowHits: Long = 0L
         private set
-    // Legacy maps retained for benchmark diagnostic tests (active only under perfProfilingEnabled).
-    val sliceDeadlineCapDevices: HashMap<String, Long> = HashMap()
+    // Snapshot view over the zero-alloc sliceCapKeys/sliceCapCounts arrays for benchmark diagnostic tests.
+    val sliceDeadlineCapDevices: Map<String, Long>
+        get() {
+            val out = LinkedHashMap<String, Long>()
+            for (i in 0 until SLICE_CAP_TABLE_SIZE) {
+                val key = sliceCapKeys[i]
+                val count = sliceCapCounts[i]
+                if (key != null && count > 0L) {
+                    out[key] = count
+                }
+            }
+            return out
+        }
     private val haltPageKeys = LongArray(MMIO_PAGE_TABLE_SIZE) { -1L }
     private val haltPageCounts = LongArray(MMIO_PAGE_TABLE_SIZE)
     private val haltOverflowPages = HashMap<Long, Long>()
@@ -325,7 +336,6 @@ class FirmwareTelemetry(
         sliceCapKeys.fill(null)
         sliceCapCounts.fill(0L)
         sliceCapOverflowHits = 0L
-        sliceDeadlineCapDevices.clear()
         haltPageKeys.fill(-1L)
         haltPageCounts.fill(0L)
         haltOverflowPages.clear()

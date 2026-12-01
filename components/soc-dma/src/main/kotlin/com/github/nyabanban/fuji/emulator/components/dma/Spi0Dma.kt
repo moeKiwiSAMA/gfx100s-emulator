@@ -46,10 +46,10 @@ internal enum class Spi0Dma(val channel: Int, val request: Long) {
 
     fun ready(fifo: SpiDmaFifo, remaining: Int = SIZE) = beatBytes(fifo, remaining) > 0
 
-    fun transferChunk(fifo: SpiDmaFifo, ram: DmaMemory, registers: LongArray, offset: Long, chunk: Int) {
+    fun transferChunk(fifo: SpiDmaFifo, ram: DmaMemory, registers: LongArray, offset: Long, chunk: Int, scratch: ByteArray? = null) {
         val address = ramAddress(registers) + offset
         ram.check(address, chunk.toLong(), this == RX)
-        val data = ByteBuffer.allocate(chunk)
+        val data = if (scratch != null && chunk <= scratch.size) ByteBuffer.wrap(scratch, 0, chunk) else ByteBuffer.allocate(chunk)
         if (this == RX) fifo.read(data) else ram.read(address, data)
         check(!data.hasRemaining()) { "short SPI0 DMA source" }
         data.flip()

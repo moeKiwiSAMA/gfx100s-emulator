@@ -619,8 +619,14 @@ class DmaFactory : ComponentFactory {
             context.ports.find(Spi2Dma.PORT, SpiDmaFifo::class.java) ?: error("SPI2 DMA FIFO port missing")
         }
         private var syncedPendingMask = -1
+        private var auditTransfersCached: Boolean = (values["auditTransfers"] as? Boolean) ?: true
+        private val spiTransferScratch = ByteArray(64)
         private fun memory() = memoryPort
-        private fun auditTransfersEnabled(): Boolean = (values["auditTransfers"] as? Boolean) ?: true
+        private fun auditTransfersEnabled(): Boolean = auditTransfersCached
+        override fun applySettings(settings: Map<String, Any>) {
+            super.applySettings(settings)
+            auditTransfersCached = (values["auditTransfers"] as? Boolean) ?: true
+        }
         private fun softwareEnabled() = values.getValue("softwareProfile") == "software-request44-experimental-v1"
         private val spi0Enabled = config["spi0DmaProfile"] == Spi0Dma.PROFILE
         private val spi2Enabled = config["spi2DmaProfile"] == Spi2Dma.PROFILE
@@ -1207,7 +1213,12 @@ class DmaFactory : ComponentFactory {
                     }
                     else -> error("unsupported standalone DMA control transition")
                 }
-                0x30 -> { r[index] = 0; setChannelPending(channel, false); syncChannelRegMirror(channelIndex, 0x30, 0L) }
+                0x30 -> {
+                    r[index] = 0
+                    setChannelPending(channel, false)
+                    syncChannelRegMirror(channelIndex, 0x30, 0L)
+                    if (registersMirrors[0] != null) sync()
+                }
                 else -> { check(channel.submittedAt == null) { "DMA reconfiguration while active" }; r[index] = value; syncChannelRegMirror(channelIndex, register, value) }
             }
             // Sample source levels at beforeInstruction, consistently with completion events.
@@ -1643,7 +1654,7 @@ class DmaFactory : ComponentFactory {
                     val remaining = (count - channel.spi0Offset).toInt()
                     val chunk = direction.beatBytes(spi0Fifo(), remaining)
                     check(chunk > 0) { "SPI0 DMA FIFO request withdrawn" }
-                    direction.transferChunk(spi0Fifo(), memory(), r, channel.spi0Offset, chunk)
+                    direction.transferChunk(spi0Fifo(), memory(), r, channel.spi0Offset, chunk, spiTransferScratch)
                     channel.spi0Offset += chunk.toLong()
                     if (channel.spi0Offset < count) {
                         channel.deadline = null
@@ -1666,7 +1677,7 @@ class DmaFactory : ComponentFactory {
                     val remaining = (count - channel.spi2Offset).toInt()
                     val chunk = direction.beatBytes(spi2Fifo(), remaining)
                     check(chunk > 0) { "SPI2 DMA FIFO request withdrawn" }
-                    direction.transferChunk(spi2Fifo(), memory(), r, channel.spi2Offset, chunk)
+                    direction.transferChunk(spi2Fifo(), memory(), r, channel.spi2Offset, chunk, spiTransferScratch)
                     channel.spi2Offset += chunk.toLong()
                     if (channel.spi2Offset < count) {
                         channel.deadline = null
@@ -2541,6 +2552,7 @@ class DmaFactory : ComponentFactory {
                 }
             }
             values = validatedValues
+            auditTransfersCached = (validatedValues["auditTransfers"] as? Boolean) ?: true
             nextMux.copyInto(mux)
             nextMuxChanged.copyInto(muxChanged)
             nextRequests.copyInto(requests)

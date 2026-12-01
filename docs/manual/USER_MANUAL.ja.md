@@ -298,7 +298,10 @@
   - 複数 GPU 環境では **Vulkan GPU** ドロップダウンから使用する物理 GPU を明示選択できます。
   - **ゲーム連携時の同一 GPU 推奨**：GPU External Memory（`ExtMem`）によるゼロコピー連携を使う場合は、**ゲームが描画されているのと同じ物理 GPU** を選択してください（異なる GPU 間では自動的に共有メモリ経由へフォールバックします）。
 - **プロファイラ & リアルタイムペーシング**：
+  - 右サイドバーの **Emulation Speed** パネルで `actualSpeed` / `maxAchievableSpeed` の監視、速度プリセット切替（`0.25×`–`2.0×` / `Uncapped`）、計測中の **Tier 2 JVM コールツリーリアルタイム切替**、および単一ファイル HTML フレームグラフ（`/api/profiler/report.html`）のエクスポートが行えます。
   - コンソールの `tps` で実時間比（RTR）や有効 MIPS を確認でき、`profiler start` / `profiler stop` で詳細なサンプリングレポートを取得できます。ノート PC でアイドル時の発熱・ファン回転を抑えたい場合は **`--realtime-pace`**（または `configs/emulator.yaml` の `realTimePacer: true`）をご利用ください。
+- **仮想 USB HID キーボード（xHCI 1.10 ホスト）**：
+  - カスタム ARM32 ブートローダやシェルを DWC3 USB Host モード（`GCTL.PRTCAPDIR=1`）で動作させる際、**USB Keyboard** パネルから Root Hub Port 1 に仮想 USB 2.0 HID キーボードを接続し、ホスト OS のフォーカスを奪わずにキー入力や文字列を送信できます。
 
 ---
 

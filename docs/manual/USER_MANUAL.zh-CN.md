@@ -300,9 +300,12 @@
 - **指定物理显卡与双显卡笔记本游戏零拷贝提示**：
   - 多显卡台式机或核显+独显笔记本可在 **Vulkan GPU** 下拉框中手动指定物理显卡（带 `Discrete` / `Integrated` 与 `ExtMem` 标记）。
   - **同卡零拷贝提示**：通过 GPU 外部显存（`ExtMem`）接入外部游戏画面时，**请务必选择与该游戏运行在同一张物理显卡上的 Vulkan 设备**（跨显卡时会自动安全降级为共享内存传输）。
-- **性能监控与实时时钟节流**：
+- **性能监控、实时剖析器与时钟节流**：
+  - 在右侧 **Emulation Speed** 面板中可实时查看当前速率 `actualSpeed` 与理论上限 `maxAchievableSpeed`、切换速率档位（`0.25×`–`2.0×` / `Uncapped`），并在剖析运行中**随时热切换 Tier 2 JVM 调用树**采样，一键打开或导出单文件 HTML 火焰图报告（`/api/profiler/report.html`）。
   - 在 `fuji> ` 终端输入 `tps` 查看实时倍率（RTR）、有效 ARM MIPS 与 WFI 空闲占比；输入 `profiler start` / `profiler stop` 生成热点采样报告。
   - 笔记本插电/电池游玩时若希望降低风扇噪音，可在启动时附加 **`--realtime-pace`**（或在 `configs/emulator.yaml` 中设置 `realTimePacer: true`）。
+- **虚拟 USB HID 键盘（xHCI 1.10 主机）**：
+  - 当运行自定义 ARM32 引导器或终端并切入 DWC3 USB Host 模式（`GCTL.PRTCAPDIR=1`）时，可通过 **USB Keyboard** 面板在 Root Hub Port 1 挂载虚拟 USB 2.0 HID 启动键盘并发送按键或文本，不抢占宿主机焦点。
 
 ---
 

@@ -130,6 +130,9 @@ class MmioRouter(
     }.toTypedArray()
     private val tickAwareDevices: Array<TickAwareMmioDevice> = clocked.filterIsInstance<TickAwareMmioDevice>()
         .filter { !it.requiresEveryTick() }.toTypedArray()
+    private val tickAwareLabels: Array<String> = Array(tickAwareDevices.size) { i ->
+        tickAwareDevices[i].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+    }
     private val awareCount = tickAwareDevices.size
     private val awareImpactMaskLo: LongArray
     private val awareImpactMaskHi: LongArray
@@ -374,7 +377,7 @@ class MmioRouter(
                 val t = deviceNextTicks[root]
                 if (t < best) {
                     best = t
-                    label = tickAwareDevices[root].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+                    label = tickAwareLabels[root]
                 }
             } else {
                 if (n > 1) {
@@ -382,7 +385,7 @@ class MmioRouter(
                     val left = deviceNextTicks[leftDev]
                     if (left < best) {
                         best = left
-                        label = tickAwareDevices[leftDev].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+                        label = tickAwareLabels[leftDev]
                     }
                 }
                 if (n > 2) {
@@ -390,7 +393,7 @@ class MmioRouter(
                     val right = deviceNextTicks[rightDev]
                     if (right < best) {
                         best = right
-                        label = tickAwareDevices[rightDev].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+                        label = tickAwareLabels[rightDev]
                     }
                 }
             }

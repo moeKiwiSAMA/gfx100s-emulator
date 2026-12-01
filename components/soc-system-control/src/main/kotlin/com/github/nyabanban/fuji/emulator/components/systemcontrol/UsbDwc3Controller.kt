@@ -56,9 +56,8 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         val runStop = (dctl and DCTL_RUN_STOP) != 0L
         val haltedBit = if (runStop) 0L else DSTS_DEVCTRLHLT
         // USBLNKST (bits [21:18]) = 0 (U0) so 0x021AA194 (cmp r0, #4) proceeds cleanly without retry hang.
-        // CONNECTSPD (bits [2:0]): 0 = High-Speed when attached/running; 0 otherwise.
-        val connectSpeed = if (vbusPresentProvider() && runStop) 0L else 0L
-        return haltedBit or connectSpeed
+        // CONNECTSPD (bits [2:0]): 0 = High-Speed when attached/running.
+        return haltedBit
     }
 
     private fun resetDeviceRegisters() {
@@ -88,6 +87,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
             val result = when (offset) {
                 OFF_GCTL -> gctl
                 OFF_GSNPSID -> GSNPSID_VALUE
+                OFF_GHWPARAMS0 -> GHWPARAMS0_VALUE
                 OFF_GUSB2PHYCFG -> gusb2PhyCfg
                 OFF_GUSB3PIPECTL -> gusb3PipeCtl
                 OFF_GEVNTADRLO0 -> gevntAdrLo0
@@ -124,6 +124,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
             when (offset) {
                 OFF_GCTL -> gctl = value
                 OFF_GSNPSID -> error("soc-system-control.usb-dwc3 GSNPSID (+0x20) is read-only")
+                OFF_GHWPARAMS0 -> error("soc-system-control.usb-dwc3 GHWPARAMS0 (+0x40) is read-only")
                 OFF_GUSB2PHYCFG -> gusb2PhyCfg = value
                 OFF_GUSB3PIPECTL -> gusb3PipeCtl = value
                 OFF_GEVNTADRLO0 -> gevntAdrLo0 = value
@@ -433,6 +434,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
 
         const val OFF_GCTL = 0x010L
         const val OFF_GSNPSID = 0x020L
+        const val OFF_GHWPARAMS0 = 0x040L
         const val OFF_GUSB2PHYCFG = 0x100L
         const val OFF_GUSB3PIPECTL = 0x1C0L
         const val OFF_GEVNTADRLO0 = 0x300L
@@ -454,6 +456,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         const val PHY_OFF_READBACK = 0x400L
 
         const val GSNPSID_VALUE = 0x5533300AL
+        const val GHWPARAMS0_VALUE = 0x00000000L // DWC3_MODE=0 (Device-only stock hardware profile)
         const val DCTL_CSFTRST = 1L shl 30
         const val DCTL_RUN_STOP = 1L shl 31
         const val DSTS_DEVCTRLHLT = 1L shl 22
