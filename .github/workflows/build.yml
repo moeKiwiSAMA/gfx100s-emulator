@@ -399,3 +399,112 @@ jobs:
           retention-days: 30
           path: |
             build/distributions/ffmpeg-8.1.3.tar.xz
+
+  release:
+    name: Publish Rolling GitHub Release
+    needs: build-and-package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository history for release notes
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download packaged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Verify artifacts, generate changelog & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          RELEASE_TAG="sha-${SHORT_SHA}"
+
+          mkdir -p release-upload
+          find release-artifacts -type f -exec mv -t release-upload {} +
+
+          LINUX_TAR="$(find release-upload -maxdepth 1 -type f -name 'fuji-emulator-gfx100s-*-linux-x86_64.tar.gz' -print -quit)"
+          LINUX_APPIMAGE_TAR="$(find release-upload -maxdepth 1 -type f -name 'fuji-emulator-gfx100s-*-linux-x86_64-appimage.tar.gz' -print -quit)"
+          WINDOWS_ZIP="$(find release-upload -maxdepth 1 -type f -name 'fuji-emulator-gfx100s-*-windows-x86_64.zip' -print -quit)"
+          FFMPEG_SRC="release-upload/ffmpeg-${FFMPEG_VERSION}.tar.xz"
+
+          for f in "${LINUX_TAR}" "${LINUX_APPIMAGE_TAR}" "${WINDOWS_ZIP}" "${FFMPEG_SRC}"; do
+            if [ -z "${f}" ] || [ ! -s "${f}" ]; then
+              echo "ERROR: Missing or empty release asset: ${f:-<empty>}" >&2
+              ls -la release-upload >&2
+              exit 1
+            fi
+          done
+          echo "${FFMPEG_SHA256}  ${FFMPEG_SRC}" | sha256sum --check --status
+
+          LINUX_BASE="$(basename "${LINUX_TAR}")"
+          PACKAGE_VER="${LINUX_BASE#fuji-emulator-gfx100s-}"
+          PACKAGE_VER="${PACKAGE_VER%-linux-x86_64.tar.gz}"
+          RELEASE_TITLE="GFX100S Emulator ${PACKAGE_VER} (${RELEASE_TAG})"
+
+          git fetch --tags --quiet || true
+          PREV_TAG="$(git describe --tags --abbrev=0 --exclude "${RELEASE_TAG}" "${GITHUB_SHA}^" 2>/dev/null || true)"
+
+          MAX_ITEMS=12
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "Automated rolling build for commit \`${SHORT_SHA}\` (\`${PACKAGE_VER}\`)."
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              echo "### Changes since \`${PREV_TAG}\`"
+              RANGE="${PREV_TAG}..${GITHUB_SHA}"
+              TOTAL_COMMITS="$(git rev-list --count --no-merges "${RANGE}")"
+              if [ "${TOTAL_COMMITS}" -gt 0 ]; then
+                git log -n "${MAX_ITEMS}" --no-merges --pretty=format:'- %s (%h)' "${RANGE}"
+                echo ""
+                if [ "${TOTAL_COMMITS}" -gt "${MAX_ITEMS}" ]; then
+                  REMAINING=$((TOTAL_COMMITS - MAX_ITEMS))
+                  echo "- ...and ${REMAINING} more commit(s)"
+                fi
+              else
+                git log -n "${MAX_ITEMS}" --pretty=format:'- %s (%h)' "${RANGE}"
+                echo ""
+              fi
+              echo ""
+              echo "**Full Changelog**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${RELEASE_TAG}"
+            else
+              echo "### Recent changes"
+              git log -n "${MAX_ITEMS}" --no-merges --pretty=format:'- %s (%h)' "${GITHUB_SHA}"
+              echo ""
+            fi
+          } > "${NOTES_FILE}"
+
+          cat "${NOTES_FILE}"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              --prerelease
+            gh release upload "${RELEASE_TAG}" \
+              "${LINUX_TAR}" \
+              "${LINUX_APPIMAGE_TAR}" \
+              "${WINDOWS_ZIP}" \
+              "${FFMPEG_SRC}" \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              "${LINUX_TAR}" \
+              "${LINUX_APPIMAGE_TAR}" \
+              "${WINDOWS_ZIP}" \
+              "${FFMPEG_SRC}" \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              --prerelease
+          fi
