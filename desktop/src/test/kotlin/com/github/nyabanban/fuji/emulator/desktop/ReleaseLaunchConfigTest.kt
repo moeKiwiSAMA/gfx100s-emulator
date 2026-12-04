@@ -1086,31 +1086,17 @@ class ReleaseLaunchConfigTest {
             assertTrue(readme.contains(docToken), "tools/release/RELEASE-README.md missing mandatory component reference: $docToken")
         }
 
-        // 5. GitLab CI uses parallel test shards, parallel native+Kotlin builds, and unpacked release artifact directories (no zip-inside-zip)
-        val ciDoc = Formats.read(repo.resolve(".gitlab-ci.yml"))
-        assertTrue("test-linux" !in ciDoc, ".gitlab-ci.yml must replace monolithic test-linux with parallel test jobs")
-        for (parallelJob in listOf("test-core-cpu", "test-isp-codec", "test-optics-cmos", "test-desktop-bridges")) {
-            assertTrue(parallelJob in ciDoc, ".gitlab-ci.yml missing parallel test job: $parallelJob")
+        // 5. Public GitHub Actions workflow publishes Linux, AppImage, Windows, and LGPL FFmpeg source release artifacts
+        assertTrue(Files.isRegularFile(ghWorkflow), "Missing public GitHub Actions workflow: .github/workflows/build.yml")
+        for (expectedArtifact in listOf(
+            "uses: actions/upload-artifact@v4",
+            "build/distributions/fuji-emulator-gfx100s-*-linux-x86_64.tar.gz",
+            "build/distributions/fuji-emulator-gfx100s-*-linux-x86_64-appimage.tar.gz",
+            "build/distributions/fuji-emulator-gfx100s-*-windows-x86_64.zip",
+            "build/distributions/ffmpeg-8.1.3.tar.xz",
+        )) {
+            assertTrue(ci.contains(expectedArtifact), ".github/workflows/build.yml missing release artifact upload pattern: $expectedArtifact")
         }
-        val expectedReleaseArtifactDirs = mapOf(
-            "build-release-linux" to "fuji-emulator-gfx100s-linux-x86_64/",
-            "build-release-linux-appimage" to "fuji-emulator-gfx100s-linux-x86_64-appimage/",
-            "build-release-windows" to "fuji-emulator-gfx100s-windows-x86_64/",
-        )
-        for ((jobName, expectedDir) in expectedReleaseArtifactDirs) {
-            @Suppress("UNCHECKED_CAST")
-            val job = assertNotNull(ciDoc[jobName] as? Map<String, Any?>, ".gitlab-ci.yml missing release job: $jobName")
-            @Suppress("UNCHECKED_CAST")
-            val artifacts = assertNotNull(job["artifacts"] as? Map<String, Any?>, "$jobName missing artifacts block")
-            @Suppress("UNCHECKED_CAST")
-            val paths = assertNotNull(artifacts["paths"] as? List<String>, "$jobName missing artifacts.paths")
-            assertEquals(listOf(expectedDir), paths, "$jobName must upload unpacked directory $expectedDir instead of nested archive")
-            for (p in paths) {
-                assertTrue(!p.endsWith(".tar.gz") && !p.endsWith(".zip"), "$jobName artifacts.paths must not upload nested archive: $p")
-            }
-        }
-        assertTrue(ci.contains("apk add --no-cache curl tar gzip zip"), "publish-release must install tar/gzip/zip to pack release archives once before Package Registry upload")
-        assertTrue(ci.contains("wait_native_jobs"), ".gitlab-ci.yml must overlap parallel C/C++ native bridge builds with Kotlin Gradle compilation")
     }
 
     @Test
