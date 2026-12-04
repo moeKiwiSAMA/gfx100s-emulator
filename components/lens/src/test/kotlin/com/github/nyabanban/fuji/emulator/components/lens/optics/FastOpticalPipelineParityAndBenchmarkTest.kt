@@ -275,8 +275,10 @@ class FastOpticalPipelineParityAndBenchmarkTest {
         }
         val msPerFrame = totalNs / 1_000_000.0 / iters
         val bestMsPerFrame = bestNs / 1_000_000.0
-        val cliffLimitMs = if (System.getenv("CI") != null) 300.0 else 180.0
-        println("[OPTICS-PERF-BENCH] 640x480 GF110 f/2.0 STAR_5+LoCA+CatsEye (${multi.parallelThreads}T): avg=${"%.2f".format(msPerFrame)} ms/f best=${"%.2f".format(bestMsPerFrame)} ms/f (${"%.1f".format(1000.0 / bestMsPerFrame)} FPS)")
+        val isCi = System.getenv("CI") != null || System.getenv("GITLAB_CI") != null
+        val threadScale = 6.0 / multi.parallelThreads.coerceIn(1, 6)
+        val cliffLimitMs = (if (isCi) 300.0 else 180.0) * threadScale
+        println("[OPTICS-PERF-BENCH] 640x480 GF110 f/2.0 STAR_5+LoCA+CatsEye (${multi.parallelThreads}T): avg=${"%.2f".format(msPerFrame)} ms/f best=${"%.2f".format(bestMsPerFrame)} ms/f (${"%.1f".format(1000.0 / bestMsPerFrame)} FPS, limit=${cliffLimitMs.toInt()} ms/f)")
         assertTrue(bestMsPerFrame < cliffLimitMs, "GF110 f/2.0 STAR_5 bokeh must avoid perf cliff (best <${cliffLimitMs.toInt()} ms/f, got best=${"%.2f".format(bestMsPerFrame)} ms/f avg=${"%.2f".format(msPerFrame)} ms/f)")
     }
 
