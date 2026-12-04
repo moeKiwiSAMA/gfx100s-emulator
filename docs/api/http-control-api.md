@@ -1,6 +1,6 @@
 # FUJIFILM GFX100S Emulator HTTP Control API
 
-> **Auto-generated** from `ControlApiSpec.kt` (`OpenAPI 3.1.0`, `48` endpoints). Do not hand-edit; regenerate with `./gradlew :generateHttpApiDocs`.
+> **Auto-generated** from `ControlApiSpec.kt` (`OpenAPI 3.1.0`, `52` endpoints). Do not hand-edit; regenerate with `./gradlew :generateHttpApiDocs`.
 
 ## Overview
 
@@ -67,6 +67,10 @@
 | UI & Personalization | `GET` | `/api/theme` | Get active camera body and UI studio theme |
 | UI & Personalization | `POST` | `/api/theme` | Switch camera body and/or studio UI theme |
 | UI & Personalization | `POST` | `/api/theme/reload` | Hot-reload external camera body and UI themes |
+| Hot-Shoe Flash | `GET` | `/api/hotshoe-flash` | Get hot-shoe external flash telemetry and fault state |
+| Hot-Shoe Flash | `POST` | `/api/flash/config` | Configure hot-shoe external flash profile, exposure mode, sync, zoom, and bounce |
+| Hot-Shoe Flash | `POST` | `/api/flash/faults` | Configure deterministic hot-shoe flash fault injection |
+| Hot-Shoe Flash | `POST` | `/api/flash/fire` | Trigger a manual hot-shoe test flash emission |
 | NOR Flash | `GET` | `/api/flash` | Get unified 64 MiB QSPI NOR Flash status |
 | NOR Flash | `POST` | `/api/flash` | Flash .DAT firmware, export/import raw NOR image, or restore factory Flash |
 | Documentation | `GET` | `/api/openapi.json` | Get OpenAPI 3.1.0 specification |
@@ -83,6 +87,7 @@
 - [Power & Battery](#power-battery) (4) — NP-W235 battery pack state-of-charge, pack voltage, USB-C VBUS external power, and charging controls.
 - [Telemetry](#telemetry) (1) — Manual diagnostic session log upload.
 - [UI & Personalization](#ui-personalization) (5) — Runtime UI locale switching and camera body / studio theme customization.
+- [Hot-Shoe Flash](#hot-shoe-flash) (4) — External hot-shoe flash controller (EF-X500/EF-60/EF-42/X-Sync), live telemetry, deterministic fault injection, and test-fire trigger.
 - [NOR Flash](#nor-flash) (2) — Unified 64 MiB QSPI NOR Flash status inspection, .DAT firmware flashing, raw export/import, and factory restore.
 - [Documentation](#documentation) (2) — Self-hosted OpenAPI 3.1.0 specification and offline interactive HTML API explorer.
 
@@ -2008,6 +2013,211 @@ curl -s -X POST "http://127.0.0.1:18080/api/theme" \
 
 ```bash
 curl -s -X POST "http://127.0.0.1:18080/api/theme/reload"
+```
+
+## Hot-Shoe Flash
+
+External hot-shoe flash controller (EF-X500/EF-60/EF-42/X-Sync), live telemetry, deterministic fault injection, and test-fire trigger.
+
+### `GET /api/hotshoe-flash`
+
+**Get hot-shoe external flash telemetry and fault state** — Returns live telemetry from `hotshoe-flash` (`FlashControlPort`), including mounted profile, protocol mode (`MODERN_MODE2`/`LEGACY_MODE1`/`NONE`), capacitor voltage/charge state, tube temperature, SPI3/UART0 counters, emission counters, last emission record, and active fault injection settings.
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Current hot-shoe flash telemetry. |
+| `404` | `application/json` | Hot-shoe flash component unavailable. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "ok" : true,
+  "component" : "hotshoe-flash",
+  "profile" : "EF_X500_TTL_HSS",
+  "attached" : true,
+  "protocolMode" : "MODERN_MODE2",
+  "mode" : "TTL",
+  "syncMode" : "FRONT_CURTAIN",
+  "chargeState" : "FULL",
+  "chargeFraction" : 1.0,
+  "capacitorVoltageV" : 330.0,
+  "tubeTemperatureC" : 25.0,
+  "thermalLockout" : false
+}
+```
+
+**curl Example**
+
+```bash
+curl -s "http://127.0.0.1:18080/api/hotshoe-flash"
+```
+
+### `POST /api/flash/config`
+
+**Configure hot-shoe external flash profile, exposure mode, sync, zoom, and bounce** — Mounts or detaches the hot-shoe flash unit and updates live flash exposure parameters (TTL/Manual/Multi/Off, manual power ratio, FEC, curtain sync / HSS, zoom head, bounce pitch, or full capacitor recharge).
+
+**Request Body (`application/json`)**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `profile` | `string` | no | Flash unit profile (`DETACHED`, `EF_X500_TTL_HSS`, `EF_60_TTL_HSS`, `EF_42_LEGACY`, `MANUAL_XSYNC_ONLY`, or aliases `ef-x500`/`ef-60`/`ef-42`/`manual`/`detached`). |
+| `detach` | `boolean` | no | Set true to detach the hot-shoe flash (`profile = DETACHED`). |
+| `mode` | `string` | no | Operating mode (`TTL`, `MANUAL`, `MULTI`, `OFF`). (values: `TTL`, `MANUAL`, `MULTI`, `OFF`) |
+| `syncMode` | `string` | no | Curtain synchronization mode (`FRONT_CURTAIN`, `REAR_CURTAIN`, `HSS_FP`, or `front`/`rear`/`hss`). (values: `FRONT_CURTAIN`, `REAR_CURTAIN`, `HSS_FP`) |
+| `manualPowerRatio` | `number` | no | Manual power ratio (`1/512..1.0`) or fractional string like `1/16` (alias `power`). (range: `0.001953125..1.0`) |
+| `fecEv` | `number` | no | Flash Exposure Compensation in EV (`-3.0..+3.0`, alias `fec`). (range: `-3.0..3.0`) |
+| `zoomMm` | `integer` | no | Flash reflector zoom position in mm (`20..200`, or `auto` via `zoom`). (range: `20..200`) |
+| `autoFollowLensZoom` | `boolean` | no | Automatically track mounted lens focal length. |
+| `headPitchDeg` | `number` | no | Flash head tilt angle in degrees (`0..90`, alias `pitch`). (range: `0.0..90.0`) |
+| `forceRechargeFull` | `boolean` | no | Recharge HV capacitor immediately to 100%. |
+
+**Request Example**
+
+```json
+{
+  "profile" : "EF_X500_TTL_HSS",
+  "mode" : "TTL",
+  "syncMode" : "HSS_FP",
+  "headPitchDeg" : 60.0
+}
+```
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Updated hot-shoe flash telemetry. |
+| `400` | `application/json` | Invalid field, value out of range, or unknown parameter. |
+| `404` | `application/json` | Hot-shoe flash component unavailable. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "ok" : true,
+  "profile" : "EF_X500_TTL_HSS",
+  "syncMode" : "HSS_FP"
+}
+```
+
+**curl Example**
+
+```bash
+curl -s -X POST "http://127.0.0.1:18080/api/flash/config" \
+  -H "Content-Type: application/json" \
+  -d '{"profile":"EF_X500_TTL_HSS","mode":"TTL","syncMode":"HSS_FP","headPitchDeg":60.0}'
+```
+
+### `POST /api/flash/faults`
+
+**Configure deterministic hot-shoe flash fault injection** — Updates deterministic PRNG seed and fault injection rates/offsets (`mainMisfireRate`, `preFlashMisfireRate`, `spiPacketDropRate`, `spiCrcErrorRate`, `uartPacketDropRate`, `uartChecksumErrorRate`, `readyStallRate`, `extraRecycleDelayMs`, `syncJitterUs`, `syncOffsetUs`, `contactBounceRate`) or resets all faults (`{"reset": true}`).
+
+**Request Body (`application/json`)**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `reset` | `boolean` | no | Reset seed to default and clear all fault rates/offsets to 0. |
+| `seed` | `integer` | no | Deterministic SplitMix64 PRNG seed (alias `faultSeed`). |
+| `mainMisfireRate` | `number` | no | Main flash misfire probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `preFlashMisfireRate` | `number` | no | TTL pre-flash misfire probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `spiPacketDropRate` | `number` | no | SPI3 packet drop probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `spiCrcErrorRate` | `number` | no | SPI3 CRC corruption probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `uartPacketDropRate` | `number` | no | UART0 0x55 packet drop probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `uartChecksumErrorRate` | `number` | no | UART0 checksum corruption probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `readyStallRate` | `number` | no | GPIO(11,10) ready ACK stall probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+| `extraRecycleDelayMs` | `number` | no | Additional RC capacitor recycle delay in ms `[0, 30000]`. (range: `0.0..30000.0`) |
+| `syncJitterUs` | `number` | no | Symmetric uniform X-sync timing jitter in us `[0, 50000]`. (range: `0.0..50000.0`) |
+| `syncOffsetUs` | `number` | no | Deterministic X-sync offset in us `[-50000, +50000]`. (range: `-50000.0..50000.0`) |
+| `contactBounceRate` | `number` | no | Hot-shoe contact bounce probability `[0.0, 1.0]`. (range: `0.0..1.0`) |
+
+**Request Example**
+
+```json
+{
+  "seed" : 4242,
+  "mainMisfireRate" : 0.25,
+  "syncOffsetUs" : 500.0
+}
+```
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Updated hot-shoe flash telemetry with active fault settings. |
+| `400` | `application/json` | Invalid fault rate or unknown parameter. |
+| `404` | `application/json` | Hot-shoe flash component unavailable. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "ok" : true,
+  "faults" : {
+    "seed" : 4242,
+    "mainMisfireRate" : 0.25
+  }
+}
+```
+
+**curl Example**
+
+```bash
+curl -s -X POST "http://127.0.0.1:18080/api/flash/faults" \
+  -H "Content-Type: application/json" \
+  -d '{"seed":4242,"mainMisfireRate":0.25,"syncOffsetUs":500.0}'
+```
+
+### `POST /api/flash/fire`
+
+**Trigger a manual hot-shoe test flash emission** — Fires a manual main flash (or TTL pre-flash when `preFlash=true`) through `FlashControlPort.triggerTestFlash`, updating capacitor voltage, tube temperature, emission counters, and optical illumination ring.
+
+**Request Body (`application/json`)**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `preFlash` | `boolean` | no | Fire a calibrated pre-flash instead of main flash (alias `isPreFlash`, default `false`). |
+| `rechargeFirst` | `boolean` | no | Force HV capacitor recharge to 100% before firing (default `false`). |
+
+**Request Example**
+
+```json
+{
+  "preFlash" : false,
+  "rechargeFirst" : false
+}
+```
+
+**Responses**
+
+| Status | Content-Type | Description |
+| --- | --- | --- |
+| `200` | `application/json` | Flash emission record and updated telemetry. |
+| `400` | `application/json` | Invalid trigger payload. |
+| `404` | `application/json` | Hot-shoe flash fire trigger unavailable. |
+
+**Success Response Example (`200`)**
+
+```json
+{
+  "ok" : true,
+  "emission" : {
+    "kind" : "MAIN_FLASH",
+    "energyJoules" : 80.0,
+    "misfired" : false
+  }
+}
+```
+
+**curl Example**
+
+```bash
+curl -s -X POST "http://127.0.0.1:18080/api/flash/fire" \
+  -H "Content-Type: application/json" \
+  -d '{"preFlash":false,"rechargeFirst":false}'
 ```
 
 ## NOR Flash

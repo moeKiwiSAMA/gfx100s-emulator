@@ -195,9 +195,12 @@ class SpiFactory : ComponentFactory {
                     2, 2L -> extra[2]
                     else -> null
                 }
+                listOf(0, 2, 3, 4, 5) -> extra[2] // Legacy 4-controller [0,2,4,5] snapshots initialize SPI3 hot-shoe port at reset
                 else -> null
             } else null
-            require(rawExtra.size == extra.size || activated?.peerPort == "") { "Additional SPI controller count mismatch" }
+            require(rawExtra.size == extra.size || activated?.peerPort == "" || activated?.peerPort == "hotshoe-flash.spi") {
+                "Additional SPI controller count mismatch"
+            }
             val savedControllers = extra.filter { it !== activated }
             val parsedExtra = rawExtra.mapIndexed { position, saved -> savedControllers[position].parseSnapshot(saved) }
             val parsedBiscom = data["biscomPeer"]?.let { rawPeer ->
@@ -552,7 +555,11 @@ class SpiFactory : ComponentFactory {
                 val peer = cachedPeer ?: if (peerPort.isNotEmpty()) {
                     context.ports.find(peerPort, SpiPeer::class.java)?.also { cachedPeer = it }
                 } else null
-                checkNotNull(peer) { "SPI exchange requires explicit external peer; no MISO value supplied" }.exchange(bits, word, at)
+                if (peer == null && peerPort == "hotshoe-flash.spi") {
+                    mask
+                } else {
+                    checkNotNull(peer) { "SPI exchange requires explicit external peer; no MISO value supplied" }.exchange(bits, word, at)
+                }
             }
             require(result in 0..mask) { "SPI peer result exceeds selected word width" }
             rx.addLast(result)

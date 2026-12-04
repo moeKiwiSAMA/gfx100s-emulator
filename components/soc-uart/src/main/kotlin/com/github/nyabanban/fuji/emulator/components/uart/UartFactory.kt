@@ -2,6 +2,7 @@ package com.github.nyabanban.fuji.emulator.components.uart
 
 import com.github.nyabanban.fuji.emulator.api.*
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.logging.Logger
 
 /**
@@ -146,7 +147,7 @@ class UartFactory : ComponentFactory {
         private val uart0IrqEnabled = (config["uart0IrqEnabled"] as? Boolean) ?: false
         private val uart1IrqEnabled = (config["uart1IrqEnabled"] as? Boolean) ?: false
         private val channelRxFifos = Array(MULTI_CHANNEL_COUNT) { ArrayDeque<Byte>() }
-        private val channelPeers = arrayOfNulls<UartSerialPeer>(MULTI_CHANNEL_COUNT)
+        private val channelPeers = Array(MULTI_CHANNEL_COUNT) { CopyOnWriteArrayList<UartSerialPeer>() }
         private var cachedGic: InterruptSink? = null
         private val words = LongArray(WORD_COUNT)
         private val channelWords = Array(MULTI_CHANNEL_COUNT) { LongArray(MULTI_CHANNEL_WORD_COUNT) }
@@ -283,9 +284,9 @@ class UartFactory : ComponentFactory {
         private fun effectiveRis(channel: Int): Long {
             var ris = channelWords[channel][8]
             val irqActive = multiUart && (
-                (channel == 0 && (uart0IrqEnabled || channelPeers[0] != null)) ||
-                    (channel == 1 && (uart1IrqEnabled || channelPeers[1] != null)) ||
-                    channelPeers[channel] != null
+                (channel == 0 && (uart0IrqEnabled || channelPeers[0].isNotEmpty())) ||
+                    (channel == 1 && (uart1IrqEnabled || channelPeers[1].isNotEmpty())) ||
+                    channelPeers[channel].isNotEmpty()
                 )
             if (irqActive) {
                 ris = ris or PL011_INT_TX
@@ -356,10 +357,10 @@ class UartFactory : ComponentFactory {
             context.ports.register(id, SERIAL_PORTS[channel], UartSerialPort::class.java, object : UartSerialPort {
                 override fun attachPeer(peer: UartSerialPeer) {
                     check(!closed) { "soc-uart controller closed" }
-                    require(channelPeers[channel] == null || channelPeers[channel] === peer) {
-                        "UART$channel serial port already has an attached peer"
+                    val peers = channelPeers[channel]
+                    if (peers.none { it === peer }) {
+                        peers.add(peer)
                     }
-                    channelPeers[channel] = peer
                     val regs = channelWords[channel]
                     peer.onLineConfigChanged(
                         ibrd = (regs[2] and 0xffffL).toInt(),
@@ -372,8 +373,7 @@ class UartFactory : ComponentFactory {
                 }
 
                 override fun detachPeer(peer: UartSerialPeer) {
-                    if (channelPeers[channel] === peer) {
-                        channelPeers[channel] = null
+                    if (channelPeers[channel].removeIf { it === peer }) {
                         syncChannelMirror(channel)
                     }
                 }
@@ -591,15 +591,19 @@ class UartFactory : ComponentFactory {
                     } else if (slot.index == 0) {
                         val txByte = (value and 0xffL).toByte()
                         if (channel == 1) recordTxByte(txByte)
-                        channelPeers[channel]?.onHostTx(txByte)
+                        for (peer in channelPeers[channel]) {
+                            peer.onHostTx(txByte)
+                        }
                     }
                     if (slot.index in setOf(2, 3, 4, 5)) {
-                        channelPeers[channel]?.onLineConfigChanged(
-                            ibrd = (regs[2] and 0xffffL).toInt(),
-                            fbrd = (regs[3] and 0x3fL).toInt(),
-                            lcrH = regs[4],
-                            uartCr = regs[5],
-                        )
+                        for (peer in channelPeers[channel]) {
+                            peer.onLineConfigChanged(
+                                ibrd = (regs[2] and 0xffffL).toInt(),
+                                fbrd = (regs[3] and 0x3fL).toInt(),
+                                lcrH = regs[4],
+                                uartCr = regs[5],
+                            )
+                        }
                     }
                     if (((channel == 0 && uart0IrqEnabled) || (channel == 1 && uart1IrqEnabled)) && slot.index in setOf(0, 5, 7, 10)) {
                         syncChannelIrq(channel)
@@ -629,7 +633,7 @@ class UartFactory : ComponentFactory {
                 if (uart0IrqEnabled) cachedGic?.setLine(UART0_GIC_IRQ, false)
                 if (uart1IrqEnabled) cachedGic?.setLine(UART1_GIC_IRQ, false)
             }
-            channelPeers.fill(null)
+            for (peers in channelPeers) peers.clear()
             cachedGic = null
             detachMmioMirrors()
             closed = true
@@ -658,8 +662,8 @@ class UartFactory : ComponentFactory {
                 "unclockedReadAttempts" to unclockedReadAttempts,
                 "basis" to "DAT section4/native-uart-03 aligned 32-bit PL011 word offsets & RW/RO/WO directions; generic PL011 FIFO/IRQ/serial-port controller with zero external chip coupling",
             ) + (if (multiUart) mapOf("channelWords" to channelWords.map { it.toList() }) else emptyMap()) +
-                (if (uart0IrqEnabled) mapOf("uart0IrqEnabled" to true, "uart0PeerAttached" to (channelPeers[0] != null), "uart0RxPendingBytes" to channelRxFifos[0].size) else emptyMap()) +
-                (if (uart1IrqEnabled) mapOf("uart1IrqEnabled" to true, "uart1PeerAttached" to (channelPeers[1] != null), "uart1RxPendingBytes" to channelRxFifos[1].size) else emptyMap())
+                (if (uart0IrqEnabled) mapOf("uart0IrqEnabled" to true, "uart0PeerAttached" to channelPeers[0].isNotEmpty(), "uart0RxPendingBytes" to channelRxFifos[0].size) else emptyMap()) +
+                (if (uart1IrqEnabled) mapOf("uart1IrqEnabled" to true, "uart1PeerAttached" to channelPeers[1].isNotEmpty(), "uart1RxPendingBytes" to channelRxFifos[1].size) else emptyMap())
             return if (!usesClockGateConfig()) {
                 base
             } else {

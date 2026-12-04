@@ -199,9 +199,12 @@ class GpioFactory : ComponentFactory {
         }
         private var interruptSink: InterruptSink? = null
         private var attachedShutter: ShutterPort? = null
+        private var attachedFlash: FlashControlPort? = null
         private var switchSubscription: AutoCloseable? = null
         private fun resolveExternalShutter(): ShutterPort? =
             attachedShutter ?: context.ports.find(ShutterPort.PORT_NAME, ShutterPort::class.java)?.takeIf { it.enabled }
+        private fun resolveHotShoeFlash(): FlashControlPort? =
+            attachedFlash ?: context.ports.find(FlashControlPort.PORT_NAME, FlashControlPort::class.java)
         private var shutterHalfLineHigh = false
         private var shutterFullLineHigh = false
         private var cam1High = ((inputBanks[0] ushr SHUTTER_CAM1_PIN) and 1L) != 0L
@@ -290,6 +293,8 @@ class GpioFactory : ComponentFactory {
                 val dc = curtainDeadline
                 if (dc != null && (earliest == null || dc < earliest)) earliest = dc
             }
+            val flashDeadline = resolveHotShoeFlash()?.nextDeadline()
+            if (flashDeadline != null && (earliest == null || flashDeadline < earliest)) earliest = flashDeadline
             return earliest
         }
         override fun nextInterestedTick(): Long = nextDeadline() ?: Long.MAX_VALUE
@@ -327,6 +332,11 @@ class GpioFactory : ComponentFactory {
                     frontDialDeadline = tick + FRONT_DIAL_STEP_TICKS
                 } else {
                     frontDialDeadline = null
+                }
+            }
+            resolveHotShoeFlash()?.let { flash ->
+                if (flash.advanceToTick(tick)) {
+                    inputEpochCell[0]++
                 }
             }
             val extShutter = resolveExternalShutter()
@@ -394,6 +404,7 @@ class GpioFactory : ComponentFactory {
             check(!closed) { "soc-gpio closed" }
             if(bindings.isNotEmpty() || directionGate!=null) buttons = checkNotNull(context.ports.find("buttons", ButtonPort::class.java)) { if(directionGate!=null)"Direction GPIO profile requires buttons port" else "GPIO button profile requires buttons port" }
             attachedShutter = context.ports.find(ShutterPort.PORT_NAME, ShutterPort::class.java)?.takeIf { it.enabled }
+            attachedFlash = context.ports.find(FlashControlPort.PORT_NAME, FlashControlPort::class.java)
             val localShutterEnabled = shutterMechanismEnabled && attachedShutter == null
             if (shutterIrqEnabled || localShutterEnabled) {
                 interruptSink = checkNotNull(context.ports.find("soc-gic.lines", InterruptSink::class.java)) {

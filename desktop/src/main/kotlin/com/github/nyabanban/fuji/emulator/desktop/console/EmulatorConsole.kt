@@ -2,6 +2,13 @@ package com.github.nyabanban.fuji.emulator.desktop.console
 
 import com.github.nyabanban.fuji.emulator.api.BokehMaskShape
 import com.github.nyabanban.fuji.emulator.api.DisplayPort
+import com.github.nyabanban.fuji.emulator.api.FlashControlPort
+import com.github.nyabanban.fuji.emulator.api.FlashEmissionEvent
+import com.github.nyabanban.fuji.emulator.api.FlashFaultSpec
+import com.github.nyabanban.fuji.emulator.api.FlashMode
+import com.github.nyabanban.fuji.emulator.api.FlashProfile
+import com.github.nyabanban.fuji.emulator.api.FlashSyncMode
+import com.github.nyabanban.fuji.emulator.api.FlashTelemetry
 import com.github.nyabanban.fuji.emulator.api.HostNetworkInterfaceInfo
 import com.github.nyabanban.fuji.emulator.api.NdFilterPreset
 import com.github.nyabanban.fuji.emulator.api.NdFilterSpec
@@ -144,6 +151,17 @@ interface ConsoleBackend {
 
     /** Returns the active loopback HTTP control port if bound, or `null` when unavailable. */
     fun httpControlPort(): Int? = null
+
+    /** Returns live hot-shoe flash telemetry from [FlashControlPort] or component state fallback. */
+    fun hotShoeFlashTelemetry(): FlashTelemetry? = null
+
+    /** Triggers a manual hot-shoe test flash burst (or TTL pre-flash when [isPreFlash] is true). */
+    fun triggerHotShoeTestFlash(isPreFlash: Boolean = false): FlashEmissionEvent? =
+        error("Hot-shoe flash trigger port is unavailable")
+
+    /** Recharges the hot-shoe flash HV capacitor immediately to 100%. */
+    fun forceRechargeHotShoeFlash(): FlashTelemetry? =
+        error("Hot-shoe flash recharge port is unavailable")
 
     data class CapturedFrame(
         val width: Int,
@@ -288,6 +306,23 @@ class RuntimeConsoleBackend(
             vulkanDevice = vulkanDevice,
         )
     }
+
+    override fun hotShoeFlashTelemetry(): FlashTelemetry? = runtime.owner.submit {
+        runtime.host.ports.find(FlashControlPort.PORT_NAME, FlashControlPort::class.java)?.telemetry()
+    }.join()
+
+    override fun triggerHotShoeTestFlash(isPreFlash: Boolean): FlashEmissionEvent? = runtime.owner.submit {
+        val port = runtime.host.ports.find(FlashControlPort.PORT_NAME, FlashControlPort::class.java)
+            ?: error("hotshoe-flash control port unavailable")
+        port.triggerTestFlash(isPreFlash = isPreFlash)
+    }.join()
+
+    override fun forceRechargeHotShoeFlash(): FlashTelemetry? = runtime.owner.submit {
+        val port = runtime.host.ports.find(FlashControlPort.PORT_NAME, FlashControlPort::class.java)
+            ?: error("hotshoe-flash control port unavailable")
+        port.forceRechargeFull()
+        port.telemetry()
+    }.join()
 }
 
 /**
@@ -343,6 +378,11 @@ class EmulatorConsole(
         private const val MAX_TAP_MS: Long = 5_000L
         private const val DEFAULT_TOUCH_MS: Long = 120L
         private const val DEFAULT_SWIPE_STEP_MS: Long = 20L
+        private val HOTSHOE_FLASH_SUBCOMMANDS: Set<String> = setOf(
+            "mount", "detach", "mode", "power", "fec", "sync",
+            "zoom", "pitch", "fault", "faults", "reset-faults",
+            "test-fire", "fire", "recharge",
+        )
 
         internal val SWIPE_DIRECTION_PRESETS: Map<String, IntArray> = mapOf(
             "up" to intArrayOf(512, 560, 512, 180),
@@ -918,6 +958,19 @@ class EmulatorConsole(
                     description = "Inspect or flash the unified 64 MiB QSPI NOR Flash image (status / write .DAT / export / import / restore-factory)",
                     usage = "/flash [status | write <file.DAT> [--no-preserve-cal] | export <out.bin> | import <in.bin> | restore-factory]",
                     executor = ::execFlash,
+                ),
+            )
+        }
+
+        if ("hotshoe-flash" in loaded) {
+            registry.register(
+                ConsoleCommand(
+                    name = "hotshoe",
+                    owner = "hotshoe-flash",
+                    aliases = listOf("strobe", "speedlight", "hotshoe-flash", "flash"),
+                    description = "Inspect or control the GFX100S hot-shoe external flash (profile, TTL/Manual/Multi, HSS, zoom, bounce, faults, test-fire)",
+                    usage = "/hotshoe [status | mount <profile> | detach | mode <ttl|manual|multi|off> | power <ratio> | fec <ev> | sync <front|rear|hss> | zoom <mm|auto> | pitch <deg> | fault <key> <val>|reset | test-fire [pre] | recharge]",
+                    executor = ::execHotShoeFlash,
                 ),
             )
         }
@@ -2374,6 +2427,9 @@ class EmulatorConsole(
 
     private fun execFlash(ctx: ConsoleCommandContext): CommandResult {
         val sub = ctx.args.firstOrNull()?.lowercase(Locale.ROOT) ?: "status"
+        if (sub in HOTSHOE_FLASH_SUBCOMMANDS && "hotshoe-flash" in backend.listComponents()) {
+            return execHotShoeFlash(ctx)
+        }
         return when (sub) {
             "status", "info" -> {
                 val nor = backend.norFlashStatus()
@@ -2392,9 +2448,15 @@ class EmulatorConsole(
                     ctx.info(
                         "NOR Flash [$mode]: path=$path | size=${size / (1024 * 1024)} MiB | writable=$writable | sha256=$sha... | erases=$erases | programs=$programs | factory=$factory",
                     )
+                    if ("hotshoe-flash" in backend.listComponents()) {
+                        emitHotShoeFlashStatus(ctx)
+                    }
                     return CommandResult.Ok
                 }
                 if (state == null) {
+                    if ("hotshoe-flash" in backend.listComponents()) {
+                        return execHotShoeFlash(ctx)
+                    }
                     return CommandResult.Error("flash-image component is not loaded.")
                 }
                 val regions = (state["regionsProfile"] as? String) ?: "strict"
@@ -2402,6 +2464,9 @@ class EmulatorConsole(
                 val mutationFile = (state["mutationFile"] as? String).orEmpty()
                 val tail = (state["tailProfile"] as? String) ?: "strict"
                 ctx.info("Flash image: regions=$regions | mutation=$mutation | mutationFile=$mutationFile | tail=$tail")
+                if ("hotshoe-flash" in backend.listComponents()) {
+                    emitHotShoeFlashStatus(ctx)
+                }
                 CommandResult.Ok
             }
             "write", "flash", "dat" -> {
@@ -2460,7 +2525,323 @@ class EmulatorConsole(
                 }
             }
             else -> CommandResult.UsageError(
-                "Unknown subcommand \"${ctx.args[0]}\". Expected: status, write <file.DAT> [--no-preserve-cal], export <out.bin>, import <in.bin>, or restore-factory.",
+                "Unknown subcommand \"${ctx.args[0]}\". Expected: status, write <file.DAT> [--no-preserve-cal], export <out.bin>, import <in.bin>, restore-factory, or hot-shoe commands (mount/detach/mode/power/fec/sync/zoom/pitch/fault/test-fire).",
+            )
+        }
+    }
+
+    private fun emitHotShoeFlashStatus(ctx: ConsoleCommandContext) {
+        val tel = backend.hotShoeFlashTelemetry()
+        if (tel != null) {
+            val pct = (tel.chargeFraction * 100.0).toInt()
+            val zoomText = if (tel.autoFollowLensZoom) "auto(${tel.effectiveZoomMm}mm)" else "${tel.effectiveZoomMm}mm"
+            ctx.info(
+                String.format(
+                    Locale.ROOT,
+                    "Hot-Shoe Flash [%s]: attached=%s | proto=%s | mode=%s | sync=%s | pwr=%.4f | fec=%+.1fEV | zoom=%s | pitch=%.0fdeg | cap=%s(%d%%,%.1fV) | temp=%.1fC%s | fired(pre=%d,main=%d,misfire=%d) | spi=%d(crc=%d,drop=%d) | uart=%d(csum=%d,drop=%d)",
+                    tel.profile.name,
+                    tel.attached,
+                    tel.protocolMode.name,
+                    tel.mode.name,
+                    tel.syncMode.name,
+                    tel.manualPowerRatio,
+                    tel.fecEv,
+                    zoomText,
+                    tel.headPitchDeg,
+                    tel.chargeState.name,
+                    pct,
+                    tel.capacitorVoltageV,
+                    tel.tubeTemperatureC,
+                    if (tel.thermalLockout) "[LOCKOUT]" else "",
+                    tel.preFlashesFired,
+                    tel.mainFlashesFired,
+                    tel.misfires,
+                    tel.spiTransactions,
+                    tel.spiCrcErrors,
+                    tel.spiDrops,
+                    tel.uartFramesReceived,
+                    tel.uartChecksumErrors,
+                    tel.uartDrops,
+                ),
+            )
+            return
+        }
+        val state = backend.componentState("hotshoe-flash")
+        if (state == null) {
+            ctx.warn("hotshoe-flash component is not loaded.")
+            return
+        }
+        val profile = state["profile"] ?: FlashProfile.DETACHED.name
+        val mode = state["mode"] ?: FlashMode.TTL.name
+        val sync = state["syncMode"] ?: FlashSyncMode.FRONT_CURTAIN.name
+        val pwr = (state["manualPowerRatio"] as? Number)?.toDouble() ?: 1.0
+        val fec = (state["fecEv"] as? Number)?.toDouble() ?: 0.0
+        val zoom = (state["effectiveZoomMm"] as? Number)?.toInt() ?: (state["zoomMm"] as? Number)?.toInt() ?: 50
+        val pitch = (state["headPitchDeg"] as? Number)?.toDouble() ?: 0.0
+        val charge = state["chargeState"] ?: "FULL"
+        val frac = ((state["chargeFraction"] as? Number)?.toDouble() ?: 1.0) * 100.0
+        val vCap = (state["capacitorVoltageV"] as? Number)?.toDouble() ?: 0.0
+        val temp = (state["tubeTemperatureC"] as? Number)?.toDouble() ?: 25.0
+        ctx.info(
+            String.format(
+                Locale.ROOT,
+                "Hot-Shoe Flash [%s]: mode=%s | sync=%s | pwr=%.4f | fec=%+.1fEV | zoom=%dmm | pitch=%.0fdeg | cap=%s(%.0f%%,%.1fV) | temp=%.1fC",
+                profile,
+                mode,
+                sync,
+                pwr,
+                fec,
+                zoom,
+                pitch,
+                charge,
+                frac,
+                vCap,
+                temp,
+            ),
+        )
+    }
+
+    private fun parseHotShoeProfileArg(raw: String): FlashProfile? {
+        val norm = raw.trim().lowercase(Locale.ROOT).replace('_', '-')
+        return when (norm) {
+            "detached", "none", "off" -> FlashProfile.DETACHED
+            "ef-x500", "efx500", "x500", "ef-x500-ttl-hss" -> FlashProfile.EF_X500_TTL_HSS
+            "ef-60", "ef60", "ef-60-ttl-hss" -> FlashProfile.EF_60_TTL_HSS
+            "ef-42", "ef42", "ef-42-legacy" -> FlashProfile.EF_42_LEGACY
+            "manual", "xsync", "x-sync", "manual-xsync", "manual-xsync-only" -> FlashProfile.MANUAL_XSYNC_ONLY
+            else -> FlashProfile.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+        }
+    }
+
+    private fun parsePowerRatioArg(raw: String): Double? {
+        val s = raw.trim()
+        val value = if ('/' in s) {
+            val parts = s.split('/', limit = 2)
+            val num = parts[0].trim().toDoubleOrNull() ?: return null
+            val den = parts[1].trim().toDoubleOrNull() ?: return null
+            if (den <= 0.0) return null
+            num / den
+        } else {
+            s.toDoubleOrNull() ?: return null
+        }
+        return value.takeIf { it.isFinite() && it in (1.0 / 512.0)..1.0 }
+    }
+
+    private fun parseRateOrPercentArg(raw: String): Double? {
+        val s = raw.trim()
+        val isPercent = s.endsWith("%")
+        val num = (if (isPercent) s.dropLast(1) else s).trim().toDoubleOrNull() ?: return null
+        if (!num.isFinite()) return null
+        val normalized = if (isPercent) num / 100.0 else num
+        return normalized.takeIf { it in 0.0..1.0 }
+    }
+
+    private fun execHotShoeFlash(ctx: ConsoleCommandContext): CommandResult {
+        if ("hotshoe-flash" !in backend.listComponents()) {
+            return CommandResult.Error("hotshoe-flash component is not loaded.")
+        }
+        val sub = ctx.args.firstOrNull()?.lowercase(Locale.ROOT) ?: "status"
+        return when (sub) {
+            "status", "info" -> {
+                emitHotShoeFlashStatus(ctx)
+                CommandResult.Ok
+            }
+            "mount" -> {
+                val rawProfile = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing profile. Expected: ef-x500 | ef-60 | ef-42 | manual | EF_X500_TTL_HSS | ...")
+                val profile = parseHotShoeProfileArg(rawProfile)
+                    ?: return CommandResult.UsageError("Unknown flash profile \"$rawProfile\".")
+                backend.patchComponent("hotshoe-flash", mapOf("profile" to profile.name))
+                ctx.info("Hot-Shoe Flash mounted: ${profile.name}")
+                CommandResult.Ok
+            }
+            "detach" -> {
+                backend.patchComponent("hotshoe-flash", mapOf("profile" to FlashProfile.DETACHED.name))
+                ctx.info("Hot-Shoe Flash detached.")
+                CommandResult.Ok
+            }
+            "mode" -> {
+                val raw = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing mode. Expected: ttl | manual | multi | off")
+                val mode = FlashMode.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+                    ?: return CommandResult.UsageError("Unknown mode \"$raw\". Expected: ttl | manual | multi | off")
+                backend.patchComponent("hotshoe-flash", mapOf("mode" to mode.name))
+                ctx.info("Hot-Shoe Flash mode -> ${mode.name}")
+                CommandResult.Ok
+            }
+            "power" -> {
+                val raw = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing power ratio (e.g. 1/1, 1/4, 1/128, or 0.25).")
+                val ratio = parsePowerRatioArg(raw)
+                    ?: return CommandResult.UsageError("Invalid power \"$raw\". Expected 1/512..1/1 or 0.00195..1.0.")
+                backend.patchComponent("hotshoe-flash", mapOf("manualPowerRatio" to ratio))
+                ctx.info(String.format(Locale.ROOT, "Hot-Shoe Flash manual power -> %.4f", ratio))
+                CommandResult.Ok
+            }
+            "fec" -> {
+                val raw = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing FEC EV (-3.0..+3.0).")
+                val ev = raw.toDoubleOrNull()?.takeIf { it.isFinite() && it in -3.0..3.0 }
+                    ?: return CommandResult.UsageError("Invalid FEC \"$raw\". Expected [-3.0, +3.0].")
+                backend.patchComponent("hotshoe-flash", mapOf("fecEv" to ev))
+                ctx.info(String.format(Locale.ROOT, "Hot-Shoe Flash FEC -> %+.2f EV", ev))
+                CommandResult.Ok
+            }
+            "sync" -> {
+                val raw = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing sync mode. Expected: front | rear | hss")
+                val sync = when (raw.trim().lowercase(Locale.ROOT).replace('_', '-')) {
+                    "front", "front-curtain", "1st" -> FlashSyncMode.FRONT_CURTAIN
+                    "rear", "rear-curtain", "2nd" -> FlashSyncMode.REAR_CURTAIN
+                    "hss", "fp", "hss-fp", "hss/fp" -> FlashSyncMode.HSS_FP
+                    else -> FlashSyncMode.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+                } ?: return CommandResult.UsageError("Unknown sync \"$raw\". Expected: front | rear | hss")
+                backend.patchComponent("hotshoe-flash", mapOf("syncMode" to sync.name))
+                ctx.info("Hot-Shoe Flash sync -> ${sync.name}")
+                CommandResult.Ok
+            }
+            "zoom" -> {
+                val raw = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing zoom setting. Expected: auto | <20..200>")
+                if (raw.equals("auto", ignoreCase = true)) {
+                    backend.patchComponent("hotshoe-flash", mapOf("autoFollowLensZoom" to true))
+                    ctx.info("Hot-Shoe Flash zoom -> auto (follow lens)")
+                } else {
+                    val mm = raw.toIntOrNull()?.takeIf { it in 20..200 }
+                        ?: return CommandResult.UsageError("Invalid zoom \"$raw\". Expected auto or 20..200.")
+                    backend.patchComponent("hotshoe-flash", mapOf("autoFollowLensZoom" to false, "zoomMm" to mm.toLong()))
+                    ctx.info("Hot-Shoe Flash zoom -> ${mm}mm (manual)")
+                }
+                CommandResult.Ok
+            }
+            "pitch" -> {
+                val raw = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing bounce pitch angle in degrees (0..90).")
+                val deg = raw.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..90.0 }
+                    ?: return CommandResult.UsageError("Invalid pitch \"$raw\". Expected [0, 90].")
+                backend.patchComponent("hotshoe-flash", mapOf("headPitchDeg" to deg))
+                ctx.info(String.format(Locale.ROOT, "Hot-Shoe Flash bounce pitch -> %.1f deg", deg))
+                CommandResult.Ok
+            }
+            "fault", "faults" -> {
+                val keyArg = ctx.args.getOrNull(1)
+                    ?: return CommandResult.UsageError("Missing fault key. Expected: reset | seed | mainMisfireRate | preFlashMisfireRate | spiPacketDropRate | spiCrcErrorRate | uartPacketDropRate | uartChecksumErrorRate | readyStallRate | extraRecycleDelayMs | syncJitterUs | syncOffsetUs | contactBounceRate")
+                if (keyArg.equals("reset", ignoreCase = true) || keyArg.equals("clear", ignoreCase = true)) {
+                    backend.patchComponent(
+                        "hotshoe-flash",
+                        mapOf(
+                            "faultSeed" to FlashFaultSpec.DEFAULT_SEED,
+                            "mainMisfireRate" to 0.0,
+                            "preFlashMisfireRate" to 0.0,
+                            "spiPacketDropRate" to 0.0,
+                            "spiCrcErrorRate" to 0.0,
+                            "uartPacketDropRate" to 0.0,
+                            "uartChecksumErrorRate" to 0.0,
+                            "readyStallRate" to 0.0,
+                            "extraRecycleDelayMs" to 0.0,
+                            "syncJitterUs" to 0.0,
+                            "syncOffsetUs" to 0.0,
+                            "contactBounceRate" to 0.0,
+                        ),
+                    )
+                    ctx.info("Hot-Shoe Flash faults reset to defaults.")
+                    return CommandResult.Ok
+                }
+                val valArg = ctx.args.getOrNull(2)
+                    ?: return CommandResult.UsageError("Missing value for fault \"$keyArg\".")
+                val normKey = when (keyArg.trim().lowercase(Locale.ROOT).replace('_', '-')) {
+                    "seed", "faultseed", "fault-seed" -> "faultSeed"
+                    "mainmisfire", "main-misfire", "mainmisfirerate", "main-misfire-rate", "misfire" -> "mainMisfireRate"
+                    "preflashmisfire", "pre-flash-misfire", "pre-misfire", "preflashmisfirerate", "pre-flash-misfire-rate" -> "preFlashMisfireRate"
+                    "spidrop", "spi-drop", "spipacketdroprate", "spi-packet-drop-rate" -> "spiPacketDropRate"
+                    "spicrc", "spi-crc", "spicrcerrorrate", "spi-crc-error-rate" -> "spiCrcErrorRate"
+                    "uartdrop", "uart-drop", "uartpacketdroprate", "uart-packet-drop-rate" -> "uartPacketDropRate"
+                    "uartcsum", "uart-csum", "uart-checksum", "uartchecksumerrorrate", "uart-checksum-error-rate" -> "uartChecksumErrorRate"
+                    "readystall", "ready-stall", "readystallrate", "ready-stall-rate" -> "readyStallRate"
+                    "recycledelay", "recycle-delay", "recycle-ms", "extrarecycledelayms", "extra-recycle-delay-ms" -> "extraRecycleDelayMs"
+                    "syncjitter", "sync-jitter", "jitter", "syncjitterus", "sync-jitter-us" -> "syncJitterUs"
+                    "syncoffset", "sync-offset", "offset", "syncoffsetus", "sync-offset-us" -> "syncOffsetUs"
+                    "contactbounce", "contact-bounce", "bounce", "contactbouncerate", "contact-bounce-rate" -> "contactBounceRate"
+                    else -> return CommandResult.UsageError("Unknown fault key \"$keyArg\".")
+                }
+                val parsedValue: Any = when (normKey) {
+                    "faultSeed" -> valArg.toLongOrNull()
+                        ?: return CommandResult.UsageError("Invalid faultSeed \"$valArg\". Expected integer.")
+                    "extraRecycleDelayMs" -> valArg.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..30_000.0 }
+                        ?: return CommandResult.UsageError("Invalid extraRecycleDelayMs \"$valArg\". Expected [0, 30000].")
+                    "syncJitterUs" -> valArg.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..50_000.0 }
+                        ?: return CommandResult.UsageError("Invalid syncJitterUs \"$valArg\". Expected [0, 50000].")
+                    "syncOffsetUs" -> valArg.toDoubleOrNull()?.takeIf { it.isFinite() && it in -50_000.0..50_000.0 }
+                        ?: return CommandResult.UsageError("Invalid syncOffsetUs \"$valArg\". Expected [-50000, +50000].")
+                    else -> parseRateOrPercentArg(valArg)
+                        ?: return CommandResult.UsageError("Invalid fault rate \"$valArg\". Expected 0.0..1.0 or 0%..100%.")
+                }
+                backend.patchComponent("hotshoe-flash", mapOf(normKey to parsedValue))
+                ctx.info("Hot-Shoe Flash fault $normKey -> $parsedValue")
+                CommandResult.Ok
+            }
+            "reset-faults" -> {
+                backend.patchComponent(
+                    "hotshoe-flash",
+                    mapOf(
+                        "faultSeed" to FlashFaultSpec.DEFAULT_SEED,
+                        "mainMisfireRate" to 0.0,
+                        "preFlashMisfireRate" to 0.0,
+                        "spiPacketDropRate" to 0.0,
+                        "spiCrcErrorRate" to 0.0,
+                        "uartPacketDropRate" to 0.0,
+                        "uartChecksumErrorRate" to 0.0,
+                        "readyStallRate" to 0.0,
+                        "extraRecycleDelayMs" to 0.0,
+                        "syncJitterUs" to 0.0,
+                        "syncOffsetUs" to 0.0,
+                        "contactBounceRate" to 0.0,
+                    ),
+                )
+                ctx.info("Hot-Shoe Flash faults reset to defaults.")
+                CommandResult.Ok
+            }
+            "test-fire", "fire" -> {
+                val isPre = ctx.args.getOrNull(1)?.equals("pre", ignoreCase = true) == true ||
+                    ctx.args.getOrNull(1)?.equals("preflash", ignoreCase = true) == true
+                return try {
+                    val evt = backend.triggerHotShoeTestFlash(isPreFlash = isPre)
+                    if (evt == null) {
+                        CommandResult.Error("Hot-shoe flash trigger port unavailable.")
+                    } else {
+                        ctx.info(
+                            String.format(
+                                Locale.ROOT,
+                                "Hot-Shoe Flash test-fire #%d: kind=%s | misfired=%s | energy=%.2fJ | GN=%.1fm | dur=%.0fus | Vcap=%.1fV->%.1fV",
+                                evt.sequence,
+                                evt.kind.name,
+                                evt.misfired,
+                                evt.energyJoules,
+                                evt.effectiveGuideNumberMeters,
+                                evt.durationUs,
+                                evt.capacitorVoltageBeforeV,
+                                evt.capacitorVoltageAfterV,
+                            ),
+                        )
+                        CommandResult.Ok
+                    }
+                } catch (e: Exception) {
+                    CommandResult.Error("Test-fire failed: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+            "recharge" -> {
+                return try {
+                    val tel = backend.forceRechargeHotShoeFlash()
+                    ctx.info(
+                        "Hot-Shoe Flash recharged: ${tel?.chargeState?.name ?: "FULL"} (${String.format(Locale.ROOT, "%.1fV", tel?.capacitorVoltageV ?: 0.0)})",
+                    )
+                    CommandResult.Ok
+                } catch (e: Exception) {
+                    CommandResult.Error("Recharge failed: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+            else -> CommandResult.UsageError(
+                "Unknown hot-shoe flash subcommand \"${ctx.args[0]}\".",
             )
         }
     }

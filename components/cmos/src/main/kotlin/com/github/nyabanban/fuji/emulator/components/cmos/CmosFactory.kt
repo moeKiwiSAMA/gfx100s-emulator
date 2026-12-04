@@ -48,6 +48,10 @@ class CmosFactory(
             private var capturedImage: ReadoutImage? = null
             private var readoutBayer = CachedPackedBayerConverter()
             private val endReadout = AutoCloseable { activeReadoutTick = null }
+            private val flashIlluminator = FlashOpticalIlluminator()
+            private var trackedShutterPort: ShutterPort? = null
+            private var shutterSyncSub: AutoCloseable? = null
+            private val shutterTracker = FlashOpticalIlluminator.ShutterSyncTracker()
 
             override fun beginLiveReadout(tick: Long): AutoCloseable {
                 activeReadoutTick = tick
@@ -135,6 +139,7 @@ class CmosFactory(
                 opticalFilter: OpticalSceneFilter?,
                 filterStack: OpticalFilterStackPort?,
                 ibis: IbisShiftPort?,
+                flashStateSig: Long = 0L,
             ): Long {
                 var h = 1125899906842597L
                 h = mix64(h, System.identityHashCode(source).toLong())
@@ -156,6 +161,9 @@ class CmosFactory(
                     h = mix64(h, ibis.shiftXUm.toRawBits())
                     h = mix64(h, ibis.shiftYUm.toRawBits())
                     h = mix64(h, ibis.rollDeg.toRawBits())
+                }
+                if (flashStateSig != 0L) {
+                    h = mix64(h, flashStateSig)
                 }
                 return h xor (h ushr 31)
             }
@@ -238,6 +246,7 @@ class CmosFactory(
 
             override fun start() {
                 componentStarted = true
+                findShutterPortAndSync()
                 triggerAsyncBootWarmupOnOwner()
             }
 
@@ -290,6 +299,22 @@ class CmosFactory(
 
             private fun findOpticalFilterStack(): OpticalFilterStackPort? =
                 context.ports.find(OpticalFilterStackPort.PORT_NAME, OpticalFilterStackPort::class.java)
+
+            private fun findFlashOpticsPort(): FlashOpticalIlluminationPort? =
+                context.ports.find(FlashOpticalIlluminationPort.PORT_NAME, FlashOpticalIlluminationPort::class.java)
+
+            private fun findShutterPortAndSync(): ShutterPort? {
+                val port = context.ports.find(ShutterPort.PORT_NAME, ShutterPort::class.java)?.takeIf { it.enabled }
+                if (port !== trackedShutterPort) {
+                    shutterSyncSub?.close()
+                    shutterSyncSub = null
+                    trackedShutterPort = port
+                    if (port != null) {
+                        shutterSyncSub = port.addXSyncListener(shutterTracker::onXSync)
+                    }
+                }
+                return port
+            }
 
             private fun applySpatialFiltersSync(
                 frame: LinearRadianceFrame,
@@ -407,7 +432,7 @@ class CmosFactory(
             )
 
             override fun exposeStill(exposure: Exposure, destination: java.nio.ByteBuffer): Int =
-                exposeInternal(exposure, destination, allowAsync = false)
+                exposeInternal(exposure, destination, allowAsync = false, isStillCapture = true)
 
             override fun supportsFusedIspStats(): Boolean {
                 val file = values["sourceFile"] as String
@@ -455,6 +480,16 @@ class CmosFactory(
                 } else {
                     0L
                 }
+                val flashPort = findFlashOpticsPort()
+                val shutterPort = findShutterPortAndSync()
+                val flashPlan = flashIlluminator.resolvePlan(
+                    flashPort = flashPort,
+                    shutterPort = shutterPort,
+                    shutterSnap = if (shutterPort != null) shutterTracker.snapshot() else null,
+                    exposure = exposure,
+                    isStillCapture = false,
+                )
+                val flashStateSig = flashIlluminator.stateSignature(flashPort, flashPlan)
                 val sourceSeq = liveGeneration ?: when (source) {
                     is SceneSource2D -> source.samplePlanarRadiance().sequence
                     is SceneSourceTelemetry -> source.framesReceived
@@ -468,6 +503,7 @@ class CmosFactory(
                     opticalFilter = opticalFilter,
                     filterStack = filterStack,
                     ibis = ibis,
+                    flashStateSig = flashStateSig,
                 ) and Long.MAX_VALUE
             }
 
@@ -478,13 +514,15 @@ class CmosFactory(
                 opticalFilter: OpticalSceneFilter,
                 filterStack: OpticalFilterStackPort?,
                 ibis: IbisShiftPort?,
+                flashPlan: FlashOpticalIlluminator.FlashPlan,
+                flashStateSig: Long,
                 request: LiveViewIspFusionRequest,
                 outYOrPacked: ByteArray,
                 outUvPlane: ByteArray?,
                 frameIndex: Long,
                 recordExposure: Boolean,
             ): Boolean {
-                if (source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d()) {
+                if (!flashPlan.isActive && source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d()) {
                     val gpuSpec = source.gpuScene3dRenderSpec(pose)
                     if (gpuSpec != null && opticalFilter.tryFilterGpuScene3dToIspYuv(
                             spec = gpuSpec,
@@ -504,6 +542,7 @@ class CmosFactory(
                                 opticalFilter = opticalFilter,
                                 filterStack = filterStack,
                                 ibis = ibis,
+                                flashStateSig = flashStateSig,
                             )
                             recordExposeGeneration(sig, alwaysBump = opticalFilter.opticalStateVersion() < 0L)
                             framesExposed++
@@ -514,7 +553,12 @@ class CmosFactory(
                         return true
                     }
                 }
-                val frame = readout?.radiance ?: sampleRadianceFrame(source, pose) ?: return false
+                val baseFrame = readout?.radiance ?: sampleRadianceFrame(source, pose) ?: return false
+                val frame = if (flashPlan.isActive) {
+                    flashIlluminator.illuminate(baseFrame, request.exposure, flashPlan)
+                } else {
+                    baseFrame
+                }
                 val ok = opticalFilter.tryFilterRadianceToIspYuv(
                     frame = frame,
                     geometry = SENSOR_GEOMETRY,
@@ -533,6 +577,7 @@ class CmosFactory(
                         opticalFilter = opticalFilter,
                         filterStack = filterStack,
                         ibis = ibis,
+                        flashStateSig = flashStateSig,
                     )
                     recordExposeGeneration(sig, alwaysBump = opticalFilter.opticalStateVersion() < 0L)
                     framesExposed++
@@ -573,7 +618,17 @@ class CmosFactory(
                     null
                 }
                 val readout = captureReadout(source, request.exposure)
-                if (request.asyncAllowed && (values["loop"] as Boolean) && componentStarted && context.relaxedMode) {
+                val flashPort = findFlashOpticsPort()
+                val shutterPort = findShutterPortAndSync()
+                val flashPlan = flashIlluminator.resolvePlan(
+                    flashPort = flashPort,
+                    shutterPort = shutterPort,
+                    shutterSnap = if (shutterPort != null) shutterTracker.snapshot() else null,
+                    exposure = request.exposure,
+                    isStillCapture = false,
+                )
+                val flashStateSig = flashIlluminator.stateSignature(flashPort, flashPlan)
+                if (!flashPlan.isActive && request.asyncAllowed && (values["loop"] as Boolean) && componentStarted && context.relaxedMode) {
                     val worker = asyncFusedIspWorker ?: AsyncFusedIspWorker().also { asyncFusedIspWorker = it }
                     val curFrameIndex = framesExposed
                     val alwaysBump = opticalFilter.opticalStateVersion() < 0L
@@ -596,6 +651,8 @@ class CmosFactory(
                                 opticalFilter = opticalFilter,
                                 filterStack = filterStack,
                                 ibis = ibis,
+                                flashPlan = FlashOpticalIlluminator.FlashPlan.NONE,
+                                flashStateSig = flashStateSig,
                                 request = jobReq,
                                 outYOrPacked = yDst,
                                 outUvPlane = uvDst,
@@ -616,6 +673,8 @@ class CmosFactory(
                     opticalFilter = opticalFilter,
                     filterStack = filterStack,
                     ibis = ibis,
+                    flashPlan = flashPlan,
+                    flashStateSig = flashStateSig,
                     request = request,
                     outYOrPacked = outYOrPacked,
                     outUvPlane = outUvPlane,
@@ -629,6 +688,7 @@ class CmosFactory(
                 destination: java.nio.ByteBuffer,
                 allowAsync: Boolean,
                 cachedGeneration: Long = -1L,
+                isStillCapture: Boolean = false,
             ): Int {
                 StaticImageSceneSource.validateExposure(exposure)
                 val file = values["sourceFile"] as String
@@ -660,10 +720,20 @@ class CmosFactory(
                 val syncPoseKey: Long = pose?.quantizedFullKey() ?: 0L
                 val readout = captureReadout(source, exposure)
                 val supportsRadiance = source is SceneSource3D || source is SceneSource2D || source is LinearRgbFrameSource
+                val flashPort = findFlashOpticsPort()
+                val shutterPort = findShutterPortAndSync()
+                val flashPlan = flashIlluminator.resolvePlan(
+                    flashPort = flashPort,
+                    shutterPort = shutterPort,
+                    shutterSnap = if (shutterPort != null) shutterTracker.snapshot() else null,
+                    exposure = exposure,
+                    isStillCapture = isStillCapture,
+                )
+                val flashStateSig = flashIlluminator.stateSignature(flashPort, flashPlan)
 
                 if (opticalFilter != null && opticalFilter.enabled && supportsRadiance) {
                     val relaxedLiveAsync = componentStarted && context.relaxedMode
-                    val useAsync = allowAsync && when {
+                    val useAsync = allowAsync && !flashPlan.isActive && when {
                         source is SceneSource3D -> {
                             if (relaxedLiveAsync) {
                                 true
@@ -718,7 +788,7 @@ class CmosFactory(
                             asyncPublishedGen = rawGen
                         }
                     } else {
-                        val gpuSpec = if (source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d() &&
+                        val gpuSpec = if (!flashPlan.isActive && source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d() &&
                             (filterStack == null || !filterStack.hasActiveSpatialEffects() || opticalFilter.handlesSpatialFilterStack(filterStack))
                         ) {
                             source.gpuScene3dRenderSpec(pose)
@@ -739,9 +809,14 @@ class CmosFactory(
                         if (gpuSpec != null && gpuBytes > 0) {
                             syncSourceSeq = gpuSpec.sequence
                         } else {
-                            val rawFrame = readout?.radiance ?: checkNotNull(sampleRadianceFrame(source, pose))
-                            syncSourceSeq = rawFrame.sequence
-                            val frame = applySpatialFiltersSync(rawFrame, filterStack, exposure, framesExposed, opticalFilter)
+                            val baseFrame = readout?.radiance ?: checkNotNull(sampleRadianceFrame(source, pose))
+                            val litFrame = if (flashPlan.isActive) {
+                                flashIlluminator.illuminate(baseFrame, exposure, flashPlan)
+                            } else {
+                                baseFrame
+                            }
+                            syncSourceSeq = litFrame.sequence
+                            val frame = applySpatialFiltersSync(litFrame, filterStack, exposure, framesExposed, opticalFilter)
                             opticalFilter.filterRadianceFrame(
                                 frame = frame,
                                 exposure = exposure,
@@ -753,14 +828,20 @@ class CmosFactory(
                     }
                 } else {
                     val directExposure = exposureWithDirectFilterTransmittance(exposure, filterStack)
-                    val rawFrame = if (filterStack != null && filterStack.hasActiveSpatialEffects()) {
+                    val needsRadianceFrame = flashPlan.isActive || (filterStack != null && filterStack.hasActiveSpatialEffects())
+                    val baseFrame = if (needsRadianceFrame) {
                         readout?.radiance ?: sampleRadianceFrame(source, pose)
                     } else {
                         null
                     }
-                    if (rawFrame != null) {
-                        syncSourceSeq = rawFrame.sequence
-                        val frame = applySpatialFiltersSync(rawFrame, filterStack, directExposure, framesExposed)
+                    if (baseFrame != null) {
+                        val litFrame = if (flashPlan.isActive) {
+                            flashIlluminator.illuminate(baseFrame, directExposure, flashPlan)
+                        } else {
+                            baseFrame
+                        }
+                        syncSourceSeq = litFrame.sequence
+                        val frame = applySpatialFiltersSync(litFrame, filterStack, directExposure, framesExposed)
                         SceneFrameCodec.writeLinearRadianceToBayer(frame, directExposure, SENSOR_GEOMETRY, destination)
                     } else if (readout != null) {
                         syncSourceSeq = readout.packed.sequence
@@ -790,6 +871,7 @@ class CmosFactory(
                         opticalFilter = opticalFilter,
                         filterStack = filterStack,
                         ibis = ibis,
+                        flashStateSig = flashStateSig,
                     )
                     val unversionedFilter = opticalFilter != null && opticalFilter.enabled && opticalFilter.opticalStateVersion() < 0L
                     recordExposeGeneration(sig, alwaysBump = unversionedFilter)
@@ -927,6 +1009,9 @@ class CmosFactory(
             }
 
             override fun close() {
+                shutterSyncSub?.close()
+                shutterSyncSub = null
+                trackedShutterPort = null
                 resetAsyncOpticsWorker()
                 sceneSource?.close()
                 sceneSource = null

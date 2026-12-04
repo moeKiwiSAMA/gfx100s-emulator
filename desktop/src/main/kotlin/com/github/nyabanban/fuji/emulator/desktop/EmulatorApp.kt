@@ -11,6 +11,7 @@ import com.github.nyabanban.fuji.emulator.desktop.panels.DiagnosticsRefreshContr
 import com.github.nyabanban.fuji.emulator.desktop.panels.EmulationSpeedPanel
 import com.github.nyabanban.fuji.emulator.desktop.panels.EmulationSpeedViewState
 import com.github.nyabanban.fuji.emulator.desktop.panels.HostAudioRuntimeAdapter
+import com.github.nyabanban.fuji.emulator.desktop.panels.HotShoeFlashPanel
 import com.github.nyabanban.fuji.emulator.desktop.panels.LensProfilePanel
 import com.github.nyabanban.fuji.emulator.desktop.panels.LensProfileWindow
 import com.github.nyabanban.fuji.emulator.desktop.panels.OpticalFilterPane
@@ -57,6 +58,7 @@ class EmulatorApp : Application() {
     private lateinit var lensProfileTabPanel: LensProfilePanel
     private lateinit var opticalFilterTabPanel: OpticalFilterPane
     private lateinit var orientationIbisPane: OrientationIbisPane
+    private lateinit var hotShoeFlashPanel: HotShoeFlashPanel
     private lateinit var lensProfileWindow: LensProfileWindow
     private lateinit var root: BorderPane
     private lateinit var side: TabPane
@@ -768,6 +770,7 @@ class EmulatorApp : Application() {
             onError = ::error,
         )
         orientationIbisPane = OrientationIbisPane(::patchLatest, onStatus = updateStatusText, onError = ::error)
+        hotShoeFlashPanel = HotShoeFlashPanel.createForHost(runtime.host, runtime.owner, ::patchLatest, updateStatusText, ::error)
         lensProfileWindow = LensProfileWindow(stage, ::patchLatest, onStatus = updateStatusText, onError = ::error, onGraphicsChanged = persistGraphicsChoice).also {
             it.applyUiTheme(themeController.uiTheme)
         }
@@ -1046,6 +1049,7 @@ class EmulatorApp : Application() {
             },
         )
         studio.attachControlsCard(orientationIbisPane.root)
+        studio.attachControlsCard(hotShoeFlashPanel.root)
         sceneTab = Tab().apply {
             textProperty().bind(I18n.bind("app.tab.scene"))
             content = ScrollPane(
@@ -1202,6 +1206,8 @@ class EmulatorApp : Application() {
                 lensProfileTabPanel.observeSnapshot(data)
                 opticalFilterTabPanel.observeSnapshot(data)
                 orientationIbisPane.observeSnapshot(data)
+                hotShoeFlashPanel.observeSnapshot(data)
+                hotShoeFlashPanel.refreshFromPortAsync()
                 lensProfileWindow.observeSnapshot(data)
                 lastObservedConfigRevision = runtime.host.configRevision
                 lastVglibPollNanos = System.nanoTime()
@@ -1231,13 +1237,15 @@ class EmulatorApp : Application() {
             remove("soc-spi")
             remove("mma8452q")
             remove("lens")
+            remove("hotshoe-flash")
         }
-        uiStateComponentIdSets = Array(8) { mask ->
+        uiStateComponentIdSets = Array(16) { mask ->
             DiagnosticsRefreshController.selectUiStateComponentIds(
                 baseIds = uiStateComponentIds,
                 includeVglib = (mask and 4) != 0,
                 includeLens = (mask and 2) != 0,
                 includeOrientationIbis = (mask and 1) != 0,
+                includeHotShoeFlash = (mask and 8) != 0,
             )
         }
         timeline = Timeline(KeyFrame(Duration.millis(250.0), { refresh() })).apply { cycleCount = Timeline.INDEFINITE; play() }
@@ -1305,6 +1313,7 @@ class EmulatorApp : Application() {
         val configChanged = runtime.host.configRevision != lastObservedConfigRevision
         val needLensState = configChanged || showLensOpticsTab || lensProfileWindow.isShowing
         val needOrientationIbisState = configChanged || showControlsTab
+        val needHotShoeFlashState = configChanged || showControlsTab
         val nowNanos = System.nanoTime()
         val sampleBackgroundSpeed = interactiveStarted && !paused.get() && (nowNanos - lastBackgroundSpeedSampleNanos) >= 1_000_000_000L
         if (showSpeedTab || sampleBackgroundSpeed) {
@@ -1330,7 +1339,8 @@ class EmulatorApp : Application() {
             mainSeq != lastVglibRefreshMainSeq ||
             evfSeq != lastVglibRefreshEvfSeq ||
             (nowNanos - lastVglibPollNanos) >= 2_000_000_000L
-        val stateMask = (if (needVglibState) 4 else 0) or
+        val stateMask = (if (needHotShoeFlashState) 8 else 0) or
+            (if (needVglibState) 4 else 0) or
             (if (needLensState) 2 else 0) or
             (if (needOrientationIbisState) 1 else 0)
         val publishDisplaysHere = !interactiveStarted || paused.get()
@@ -1420,6 +1430,8 @@ class EmulatorApp : Application() {
                 }
                 if (configChanged || showControlsTab) {
                     orientationIbisPane.observeSnapshot(snapshot)
+                    hotShoeFlashPanel.observeSnapshot(snapshot)
+                    hotShoeFlashPanel.refreshFromPortAsync()
                 }
                 if (configChanged || lensProfileWindow.isShowing) lensProfileWindow.observeSnapshot(snapshot)
                 payload.speedSnapshot?.let { emulationSpeedPanel.observeSnapshot(it) }

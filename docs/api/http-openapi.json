@@ -37,6 +37,9 @@
     "name" : "UI & Personalization",
     "description" : "Runtime UI locale switching and camera body / studio theme customization."
   }, {
+    "name" : "Hot-Shoe Flash",
+    "description" : "External hot-shoe flash controller (EF-X500/EF-60/EF-42/X-Sync), live telemetry, deterministic fault injection, and test-fire trigger."
+  }, {
     "name" : "NOR Flash",
     "description" : "Unified 64 MiB QSPI NOR Flash status inspection, .DAT firmware flashing, raw export/import, and factory restore."
   }, {
@@ -3391,6 +3394,419 @@
                 },
                 "example" : {
                   "error" : "theme reload unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/hotshoe-flash" : {
+      "get" : {
+        "operationId" : "getHotShoeFlashStatus",
+        "tags" : [ "Hot-Shoe Flash" ],
+        "summary" : "Get hot-shoe external flash telemetry and fault state",
+        "description" : "Returns live telemetry from `hotshoe-flash` (`FlashControlPort`), including mounted profile, protocol mode (`MODERN_MODE2`/`LEGACY_MODE1`/`NONE`), capacitor voltage/charge state, tube temperature, SPI3/UART0 counters, emission counters, last emission record, and active fault injection settings.",
+        "responses" : {
+          "200" : {
+            "description" : "Current hot-shoe flash telemetry.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "ok" : true,
+                  "component" : "hotshoe-flash",
+                  "profile" : "EF_X500_TTL_HSS",
+                  "attached" : true,
+                  "protocolMode" : "MODERN_MODE2",
+                  "mode" : "TTL",
+                  "syncMode" : "FRONT_CURTAIN",
+                  "chargeState" : "FULL",
+                  "chargeFraction" : 1.0,
+                  "capacitorVoltageV" : 330.0,
+                  "tubeTemperatureC" : 25.0,
+                  "thermalLockout" : false
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Hot-shoe flash component unavailable.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "hotshoe-flash component unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/flash/config" : {
+      "post" : {
+        "operationId" : "postHotShoeFlashConfig",
+        "tags" : [ "Hot-Shoe Flash" ],
+        "summary" : "Configure hot-shoe external flash profile, exposure mode, sync, zoom, and bounce",
+        "description" : "Mounts or detaches the hot-shoe flash unit and updates live flash exposure parameters (TTL/Manual/Multi/Off, manual power ratio, FEC, curtain sync / HSS, zoom head, bounce pitch, or full capacitor recharge).",
+        "requestBody" : {
+          "required" : true,
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "type" : "object",
+                "properties" : {
+                  "profile" : {
+                    "type" : "string",
+                    "description" : "Flash unit profile (`DETACHED`, `EF_X500_TTL_HSS`, `EF_60_TTL_HSS`, `EF_42_LEGACY`, `MANUAL_XSYNC_ONLY`, or aliases `ef-x500`/`ef-60`/`ef-42`/`manual`/`detached`).",
+                    "example" : "EF_X500_TTL_HSS"
+                  },
+                  "detach" : {
+                    "type" : "boolean",
+                    "description" : "Set true to detach the hot-shoe flash (`profile = DETACHED`).",
+                    "example" : false
+                  },
+                  "mode" : {
+                    "type" : "string",
+                    "description" : "Operating mode (`TTL`, `MANUAL`, `MULTI`, `OFF`).",
+                    "enum" : [ "TTL", "MANUAL", "MULTI", "OFF" ],
+                    "example" : "TTL"
+                  },
+                  "syncMode" : {
+                    "type" : "string",
+                    "description" : "Curtain synchronization mode (`FRONT_CURTAIN`, `REAR_CURTAIN`, `HSS_FP`, or `front`/`rear`/`hss`).",
+                    "enum" : [ "FRONT_CURTAIN", "REAR_CURTAIN", "HSS_FP" ],
+                    "example" : "HSS_FP"
+                  },
+                  "manualPowerRatio" : {
+                    "type" : "number",
+                    "description" : "Manual power ratio (`1/512..1.0`) or fractional string like `1/16` (alias `power`).",
+                    "minimum" : 0.001953125,
+                    "maximum" : 1.0,
+                    "example" : 0.25
+                  },
+                  "fecEv" : {
+                    "type" : "number",
+                    "description" : "Flash Exposure Compensation in EV (`-3.0..+3.0`, alias `fec`).",
+                    "minimum" : -3.0,
+                    "maximum" : 3.0,
+                    "example" : 0.0
+                  },
+                  "zoomMm" : {
+                    "type" : "integer",
+                    "description" : "Flash reflector zoom position in mm (`20..200`, or `auto` via `zoom`).",
+                    "minimum" : 20,
+                    "maximum" : 200,
+                    "example" : 50
+                  },
+                  "autoFollowLensZoom" : {
+                    "type" : "boolean",
+                    "description" : "Automatically track mounted lens focal length.",
+                    "example" : true
+                  },
+                  "headPitchDeg" : {
+                    "type" : "number",
+                    "description" : "Flash head tilt angle in degrees (`0..90`, alias `pitch`).",
+                    "minimum" : 0.0,
+                    "maximum" : 90.0,
+                    "example" : 60.0
+                  },
+                  "forceRechargeFull" : {
+                    "type" : "boolean",
+                    "description" : "Recharge HV capacitor immediately to 100%.",
+                    "example" : false
+                  }
+                }
+              },
+              "example" : {
+                "profile" : "EF_X500_TTL_HSS",
+                "mode" : "TTL",
+                "syncMode" : "HSS_FP",
+                "headPitchDeg" : 60.0
+              }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "description" : "Updated hot-shoe flash telemetry.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "ok" : true,
+                  "profile" : "EF_X500_TTL_HSS",
+                  "syncMode" : "HSS_FP"
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Invalid field, value out of range, or unknown parameter.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "fecEv must be in [-3.0, +3.0]"
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Hot-shoe flash component unavailable.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "hotshoe-flash component unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/flash/faults" : {
+      "post" : {
+        "operationId" : "postHotShoeFlashFaults",
+        "tags" : [ "Hot-Shoe Flash" ],
+        "summary" : "Configure deterministic hot-shoe flash fault injection",
+        "description" : "Updates deterministic PRNG seed and fault injection rates/offsets (`mainMisfireRate`, `preFlashMisfireRate`, `spiPacketDropRate`, `spiCrcErrorRate`, `uartPacketDropRate`, `uartChecksumErrorRate`, `readyStallRate`, `extraRecycleDelayMs`, `syncJitterUs`, `syncOffsetUs`, `contactBounceRate`) or resets all faults (`{\"reset\": true}`).",
+        "requestBody" : {
+          "required" : true,
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "type" : "object",
+                "properties" : {
+                  "reset" : {
+                    "type" : "boolean",
+                    "description" : "Reset seed to default and clear all fault rates/offsets to 0.",
+                    "example" : false
+                  },
+                  "seed" : {
+                    "type" : "integer",
+                    "description" : "Deterministic SplitMix64 PRNG seed (alias `faultSeed`).",
+                    "example" : 123456
+                  },
+                  "mainMisfireRate" : {
+                    "type" : "number",
+                    "description" : "Main flash misfire probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "preFlashMisfireRate" : {
+                    "type" : "number",
+                    "description" : "TTL pre-flash misfire probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "spiPacketDropRate" : {
+                    "type" : "number",
+                    "description" : "SPI3 packet drop probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "spiCrcErrorRate" : {
+                    "type" : "number",
+                    "description" : "SPI3 CRC corruption probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "uartPacketDropRate" : {
+                    "type" : "number",
+                    "description" : "UART0 0x55 packet drop probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "uartChecksumErrorRate" : {
+                    "type" : "number",
+                    "description" : "UART0 checksum corruption probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "readyStallRate" : {
+                    "type" : "number",
+                    "description" : "GPIO(11,10) ready ACK stall probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  },
+                  "extraRecycleDelayMs" : {
+                    "type" : "number",
+                    "description" : "Additional RC capacitor recycle delay in ms `[0, 30000]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 30000.0,
+                    "example" : 0.0
+                  },
+                  "syncJitterUs" : {
+                    "type" : "number",
+                    "description" : "Symmetric uniform X-sync timing jitter in us `[0, 50000]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 50000.0,
+                    "example" : 0.0
+                  },
+                  "syncOffsetUs" : {
+                    "type" : "number",
+                    "description" : "Deterministic X-sync offset in us `[-50000, +50000]`.",
+                    "minimum" : -50000.0,
+                    "maximum" : 50000.0,
+                    "example" : 0.0
+                  },
+                  "contactBounceRate" : {
+                    "type" : "number",
+                    "description" : "Hot-shoe contact bounce probability `[0.0, 1.0]`.",
+                    "minimum" : 0.0,
+                    "maximum" : 1.0,
+                    "example" : 0.0
+                  }
+                }
+              },
+              "example" : {
+                "seed" : 4242,
+                "mainMisfireRate" : 0.25,
+                "syncOffsetUs" : 500.0
+              }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "description" : "Updated hot-shoe flash telemetry with active fault settings.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "ok" : true,
+                  "faults" : {
+                    "seed" : 4242,
+                    "mainMisfireRate" : 0.25
+                  }
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Invalid fault rate or unknown parameter.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "mainMisfireRate must be in [0.0, 1.0]"
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Hot-shoe flash component unavailable.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "hotshoe-flash component unavailable"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/flash/fire" : {
+      "post" : {
+        "operationId" : "postHotShoeFlashFire",
+        "tags" : [ "Hot-Shoe Flash" ],
+        "summary" : "Trigger a manual hot-shoe test flash emission",
+        "description" : "Fires a manual main flash (or TTL pre-flash when `preFlash=true`) through `FlashControlPort.triggerTestFlash`, updating capacitor voltage, tube temperature, emission counters, and optical illumination ring.",
+        "requestBody" : {
+          "required" : false,
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "type" : "object",
+                "properties" : {
+                  "preFlash" : {
+                    "type" : "boolean",
+                    "description" : "Fire a calibrated pre-flash instead of main flash (alias `isPreFlash`, default `false`).",
+                    "example" : false
+                  },
+                  "rechargeFirst" : {
+                    "type" : "boolean",
+                    "description" : "Force HV capacitor recharge to 100% before firing (default `false`).",
+                    "example" : false
+                  }
+                }
+              },
+              "example" : {
+                "preFlash" : false,
+                "rechargeFirst" : false
+              }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "description" : "Flash emission record and updated telemetry.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "type" : "object"
+                },
+                "example" : {
+                  "ok" : true,
+                  "emission" : {
+                    "kind" : "MAIN_FLASH",
+                    "energyJoules" : 80.0,
+                    "misfired" : false
+                  }
+                }
+              }
+            }
+          },
+          "400" : {
+            "description" : "Invalid trigger payload.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "preFlash must be boolean"
+                }
+              }
+            }
+          },
+          "404" : {
+            "description" : "Hot-shoe flash fire trigger unavailable.",
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ErrorResponse"
+                },
+                "example" : {
+                  "error" : "hotshoe-flash fire trigger unavailable"
                 }
               }
             }

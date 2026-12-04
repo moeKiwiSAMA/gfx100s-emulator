@@ -58,7 +58,8 @@ class M63PromotedPeripheralsCatalogTest {
         }
         assertEquals(212, c.windows.size)
         assertTrue("optical-filter" in c.componentIds)
-        assertEquals(49, c.componentIds.size)
+        assertTrue("hotshoe-flash" in c.componentIds)
+        assertEquals(50, c.componentIds.size)
     }
 
     @Test

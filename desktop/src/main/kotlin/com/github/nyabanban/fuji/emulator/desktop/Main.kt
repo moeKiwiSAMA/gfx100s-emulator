@@ -885,9 +885,151 @@ class EmulatorRuntime @JvmOverloads constructor(
                     reset = reset,
                 )
             },
+            hotshoeFlashStatus = {
+                owner.submit {
+                    val port = host.ports.find(
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort.PORT_NAME,
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort::class.java,
+                    ) ?: return@submit null
+                    val comp = host.components().singleOrNull { it.descriptor.id == "hotshoe-flash" }
+                    hotShoeTelemetryMap(port.telemetry(), comp?.revision)
+                }.join() ?: throw IllegalStateException("hotshoe-flash component unavailable")
+            },
+            hotshoeFlashConfig = { changes ->
+                owner.submit {
+                    val port = host.ports.find(
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort.PORT_NAME,
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort::class.java,
+                    ) ?: throw IllegalStateException("hotshoe-flash component unavailable")
+                    val recharge = changes["forceRechargeFull"] == true
+                    val patch = changes.filterKeys { it != "forceRechargeFull" }
+                    if (patch.isNotEmpty()) {
+                        host.patchLatestDirect("hotshoe-flash", patch, persistToDisk = false)
+                    }
+                    if (recharge) {
+                        port.forceRechargeFull()
+                    }
+                    val comp = host.components().singleOrNull { it.descriptor.id == "hotshoe-flash" }
+                    hotShoeTelemetryMap(port.telemetry(), comp?.revision)
+                }.join()
+            },
+            hotshoeFlashFaults = { changes ->
+                owner.submit {
+                    val port = host.ports.find(
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort.PORT_NAME,
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort::class.java,
+                    ) ?: throw IllegalStateException("hotshoe-flash component unavailable")
+                    if (changes.isNotEmpty()) {
+                        host.patchLatestDirect("hotshoe-flash", changes, persistToDisk = false)
+                    }
+                    val comp = host.components().singleOrNull { it.descriptor.id == "hotshoe-flash" }
+                    hotShoeTelemetryMap(port.telemetry(), comp?.revision)
+                }.join()
+            },
+            hotshoeFlashFire = { preFlash, rechargeFirst ->
+                owner.submit {
+                    val port = host.ports.find(
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort.PORT_NAME,
+                        com.github.nyabanban.fuji.emulator.api.FlashControlPort::class.java,
+                    ) ?: throw IllegalStateException("hotshoe-flash component unavailable")
+                    if (rechargeFirst) port.forceRechargeFull()
+                    val emission = port.triggerTestFlash(isPreFlash = preFlash)
+                    val comp = host.components().singleOrNull { it.descriptor.id == "hotshoe-flash" }
+                    val tel = hotShoeTelemetryMap(port.telemetry(), comp?.revision)
+                    linkedMapOf(
+                        "ok" to true,
+                        "emission" to hotShoeEmissionMap(emission),
+                        "telemetry" to tel,
+                    )
+                }.join()
+            },
         )
         log.info("Control API listening on {}", server!!.address)
     }
+
+    private fun hotShoeEmissionMap(e: com.github.nyabanban.fuji.emulator.api.FlashEmissionEvent): Map<String, Any?> = linkedMapOf(
+        "sequence" to e.sequence,
+        "kind" to e.kind.name,
+        "syncMode" to e.syncMode.name,
+        "startTick" to e.startTick,
+        "nominalTriggerTick" to e.nominalTriggerTick,
+        "durationUs" to e.durationUs,
+        "quenchDurationUs" to e.quenchDurationUs,
+        "isHssTrain" to e.isHssTrain,
+        "hssFrequencyHz" to e.hssFrequencyHz,
+        "energyJoules" to e.energyJoules,
+        "powerRatio" to e.powerRatio,
+        "effectiveGuideNumberMeters" to e.effectiveGuideNumberMeters,
+        "beamHalfAngleDeg" to e.beamHalfAngleDeg,
+        "zoomMm" to e.zoomMm,
+        "headPitchDeg" to e.headPitchDeg,
+        "bounceAttenuation" to e.bounceAttenuation,
+        "colorTempKelvin" to e.colorTempKelvin,
+        "capacitorVoltageBeforeV" to e.capacitorVoltageBeforeV,
+        "capacitorVoltageAfterV" to e.capacitorVoltageAfterV,
+        "misfired" to e.misfired,
+    )
+
+    private fun hotShoeTelemetryMap(
+        t: com.github.nyabanban.fuji.emulator.api.FlashTelemetry,
+        revision: Long?,
+    ): Map<String, Any?> = linkedMapOf(
+        "ok" to true,
+        "component" to "hotshoe-flash",
+        "revision" to revision,
+        "profile" to t.profile.name,
+        "attached" to t.attached,
+        "uartReady" to t.uartReady,
+        "protocolMode" to t.protocolMode.name,
+        "mode" to t.mode.name,
+        "syncMode" to t.syncMode.name,
+        "manualPowerRatio" to t.manualPowerRatio,
+        "fecEv" to t.fecEv,
+        "zoomMm" to t.zoomMm,
+        "autoFollowLensZoom" to t.autoFollowLensZoom,
+        "effectiveZoomMm" to t.effectiveZoomMm,
+        "guideNumberIso100At105mm" to t.guideNumberIso100At105mm,
+        "effectiveGuideNumber" to t.effectiveGuideNumber,
+        "colorTempKelvin" to t.colorTempKelvin,
+        "headPitchDeg" to t.headPitchDeg,
+        "chargeState" to t.chargeState.name,
+        "chargeFraction" to t.chargeFraction,
+        "capacitorVoltageV" to t.capacitorVoltageV,
+        "maxVoltageV" to t.maxVoltageV,
+        "tubeTemperatureC" to t.tubeTemperatureC,
+        "thermalLockout" to t.thermalLockout,
+        "multiCount" to t.multiCount,
+        "multiFrequencyHz" to t.multiFrequencyHz,
+        "gpio12Pin4High" to t.gpio12Pin4High,
+        "gpio11Pin10Ready" to t.gpio11Pin10Ready,
+        "hssActive" to t.hssActive,
+        "preFlashesFired" to t.preFlashesFired,
+        "mainFlashesFired" to t.mainFlashesFired,
+        "misfires" to t.misfires,
+        "spiTransactions" to t.spiTransactions,
+        "spiCrcErrors" to t.spiCrcErrors,
+        "spiDrops" to t.spiDrops,
+        "uartFramesReceived" to t.uartFramesReceived,
+        "uartChecksumErrors" to t.uartChecksumErrors,
+        "uartDrops" to t.uartDrops,
+        "contactBounces" to t.contactBounces,
+        "syncOffsetAppliedUs" to t.syncOffsetAppliedUs,
+        "lastEmission" to t.lastEmission?.let(::hotShoeEmissionMap),
+        "faults" to linkedMapOf(
+            "seed" to t.faults.seed,
+            "mainMisfireRate" to t.faults.mainMisfireRate,
+            "preFlashMisfireRate" to t.faults.preFlashMisfireRate,
+            "spiPacketDropRate" to t.faults.spiPacketDropRate,
+            "spiCrcErrorRate" to t.faults.spiCrcErrorRate,
+            "uartPacketDropRate" to t.faults.uartPacketDropRate,
+            "uartChecksumErrorRate" to t.faults.uartChecksumErrorRate,
+            "readyStallRate" to t.faults.readyStallRate,
+            "extraRecycleDelayMs" to t.faults.extraRecycleDelayMs,
+            "syncJitterUs" to t.faults.syncJitterUs,
+            "syncOffsetUs" to t.faults.syncOffsetUs,
+            "contactBounceRate" to t.faults.contactBounceRate,
+        ),
+    )
 
     fun speedStatus(): Map<String, Any?> = profiler.speedStats()
 

@@ -2,7 +2,7 @@ pluginManagement { repositories { gradlePluginPortal(); mavenCentral() } }
 dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { mavenCentral() } }
 rootProject.name = "fuji-emulator-gfx100s"
 include("component-api", "runtime", "cpu-dynarmic", "firmware", "desktop")
-listOf("battery", "buttons", "display", "shoulder-display", "sdcard-reader", "lens", "mount", "cmos", "optical-filter", "shutter", "soc-gpio", "soc-timer", "soc-dma", "soc-configuration", "flash-image", "soc-flash", "soc-gic", "system-memory", "soc-keyed-io", "soc-system-control", "soc-method4", "soc-spi").forEach {
+listOf("battery", "buttons", "display", "shoulder-display", "sdcard-reader", "lens", "mount", "cmos", "optical-filter", "shutter", "hotshoe-flash", "soc-gpio", "soc-timer", "soc-dma", "soc-configuration", "flash-image", "soc-flash", "soc-gic", "system-memory", "soc-keyed-io", "soc-system-control", "soc-method4", "soc-spi").forEach {
     include(":components:$it")
 }
 include(":components:power-peer")

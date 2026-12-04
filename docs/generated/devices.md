@@ -40,6 +40,12 @@ Scope: HOST_CONTRACT_ONLY; physical identity UNKNOWN. Implementation paths ident
 
 Sources: [FlashImageFactory.kt](../../components/flash-image/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flashimage/FlashImageFactory.kt), [SupplementalRegions.kt](../../components/flash-image/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flashimage/SupplementalRegions.kt), [WritableRegion.kt](../../components/flash-image/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flashimage/WritableRegion.kt), [WritableRegions.kt](../../components/flash-image/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flashimage/WritableRegions.kt)
 
+## hotshoe-flash
+
+Scope: PARTIAL; physical identity GFX100S Hot-Shoe External Flash Subsystem (SPI3 0xFFF35000 CPOL=1/CPHA=1 8-bit TTL/HSS Mode 1 & Mode 2 + UART0 0xFFF39000 1.5 Mbps auxiliary 0x55 bus + GPIO(12,4) attach/CS & GPIO(11,10) Ready/CLK-ACK/trigger handshake + Shutter X-Sync). Implementation paths identify sources; build and run records carry their Git revision.
+
+Sources: [HotShoeFlashConfig.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeFlashConfig.kt), [FlashFaultConfig.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FlashFaultConfig.kt), [FlashEmissionEvent.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FlashEmissionEvent.kt), [FlashPhysicsEngine.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FlashPhysicsEngine.kt), [HotShoeUartDevice.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeUartDevice.kt), [HotShoeSpiCodec.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeSpiCodec.kt), [FujifilmHotShoeFlashDevice.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FujifilmHotShoeFlashDevice.kt), [HotShoeFlashFactory.kt](../../components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeFlashFactory.kt)
+
 ## i2c-bus
 
 Scope: HOST_CONTRACT_ONLY; physical identity UNKNOWN. Implementation paths identify sources; build and run records carry their Git revision.

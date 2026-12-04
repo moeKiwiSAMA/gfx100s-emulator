@@ -2,6 +2,10 @@ package com.github.nyabanban.fuji.emulator.runtime
 
 import com.github.nyabanban.fuji.emulator.api.BokehMaskShape
 import com.github.nyabanban.fuji.emulator.api.ControlClient
+import com.github.nyabanban.fuji.emulator.api.FlashFaultSpec
+import com.github.nyabanban.fuji.emulator.api.FlashMode
+import com.github.nyabanban.fuji.emulator.api.FlashProfile
+import com.github.nyabanban.fuji.emulator.api.FlashSyncMode
 import com.github.nyabanban.fuji.emulator.api.NdFilterPreset
 import com.github.nyabanban.fuji.emulator.api.NdFilterSpec
 import com.github.nyabanban.fuji.emulator.api.NpW235BatteryCurve
@@ -45,6 +49,10 @@ class ControlServer(
     private val speedStatus: (() -> Map<String, Any?>)? = null,
     private val speedUpdate: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
     private val profilerLogsDir: java.nio.file.Path? = null,
+    private val hotshoeFlashStatus: (() -> Map<String, Any?>)? = null,
+    private val hotshoeFlashConfig: ((Map<String, Any>) -> Map<String, Any?>)? = null,
+    private val hotshoeFlashFaults: ((Map<String, Any>) -> Map<String, Any?>)? = null,
+    private val hotshoeFlashFire: ((Boolean, Boolean) -> Map<String, Any?>)? = null,
 ) : AutoCloseable {
     @Volatile
     private var fallbackLanguage: String = "en"
@@ -509,8 +517,65 @@ class ControlServer(
                 respond(request, 200, handler())
             }
             path == "/api/flash" && request.requestMethod == "GET" -> {
-                val handler = flashStatus ?: return respond(request, 404, mapOf("error" to "flash controller unavailable"))
-                respond(request, 200, handler())
+                val nor = flashStatus?.invoke()
+                val hotshoe = hotshoeFlashStatus?.invoke() ?: inspectHotShoeFlashViaControl()
+                if (nor != null) {
+                    val merged = if (hotshoe != null) nor + mapOf("hotshoeFlash" to hotshoe) else nor
+                    respond(request, 200, merged)
+                } else if (hotshoe != null) {
+                    respond(request, 200, hotshoe)
+                } else {
+                    respond(request, 404, mapOf("error" to "flash controller unavailable"))
+                }
+            }
+            path == "/api/hotshoe-flash" && request.requestMethod == "GET" -> {
+                val result = hotshoeFlashStatus?.invoke() ?: inspectHotShoeFlashViaControl()
+                if (result == null) respond(request, 404, mapOf("error" to "hotshoe-flash component unavailable"))
+                else respond(request, 200, result)
+            }
+            path == "/api/flash/config" && request.requestMethod == "POST" -> {
+                requireJson(request)
+                val body = readJsonObject(readBody(request))
+                val (changes, rechargeFull) = validateHotShoeConfigPayload(body)
+                val result = hotshoeFlashConfig?.invoke(
+                    if (rechargeFull) changes + mapOf("forceRechargeFull" to true) else changes,
+                ) ?: dispatchHotShoeFlashPatchViaControl(changes)
+                if (result == null) respond(request, 404, mapOf("error" to "hotshoe-flash component unavailable"))
+                else respond(request, 200, result)
+            }
+            path == "/api/flash/faults" && request.requestMethod == "POST" -> {
+                requireJson(request)
+                val body = readJsonObject(readBody(request))
+                val changes = validateHotShoeFaultsPayload(body)
+                val result = hotshoeFlashFaults?.invoke(changes) ?: dispatchHotShoeFlashPatchViaControl(changes)
+                if (result == null) respond(request, 404, mapOf("error" to "hotshoe-flash component unavailable"))
+                else respond(request, 200, result)
+            }
+            path == "/api/flash/fire" && request.requestMethod == "POST" -> {
+                val rawBody = readBody(request)
+                var preFlash = false
+                var rechargeFirst = false
+                if (rawBody.isNotEmpty() && String(rawBody, Charsets.UTF_8).trim().isNotEmpty()) {
+                    requireJson(request)
+                    val body = readJsonObject(rawBody)
+                    val allowed = setOf("preFlash", "isPreFlash", "rechargeFirst")
+                    require(body.keys.all { it in allowed }) {
+                        "flash fire accepts only optional subset of $allowed"
+                    }
+                    require(!("preFlash" in body && "isPreFlash" in body)) {
+                        "specify at most one of preFlash, isPreFlash"
+                    }
+                    (body["preFlash"] ?: body["isPreFlash"])?.let { raw ->
+                        require(raw is Boolean) { "preFlash must be boolean" }
+                        preFlash = raw
+                    }
+                    body["rechargeFirst"]?.let { raw ->
+                        require(raw is Boolean) { "rechargeFirst must be boolean" }
+                        rechargeFirst = raw
+                    }
+                }
+                val handler = hotshoeFlashFire ?: return respond(request, 404, mapOf("error" to "hotshoe-flash fire trigger unavailable"))
+                respond(request, 200, handler(preFlash, rechargeFirst))
             }
             path == "/api/flash" && request.requestMethod == "POST" -> {
                 val handler = flashAction ?: return respond(request, 404, mapOf("error" to "flash controller unavailable"))
@@ -1360,6 +1425,296 @@ class ControlServer(
         require(patch.isNotEmpty()) { "nd update requires preset, stops, off, or enabled" }
         control.patch("optical-filter", revision, patch).join()
         return inspectNdViaControl()
+    }
+
+    private fun inspectHotShoeFlashViaControl(): Map<String, Any?>? {
+        val snapshot = control.snapshot().join()
+        @Suppress("UNCHECKED_CAST")
+        val components = snapshot["components"] as? List<Map<String, Any?>> ?: return null
+        val comp = components.singleOrNull { it["id"] == "hotshoe-flash" } ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val cfg = (comp["config"] as? Map<String, Any?>).orEmpty()
+        @Suppress("UNCHECKED_CAST")
+        val st = (comp["state"] as? Map<String, Any?>).orEmpty()
+        val merged = LinkedHashMap<String, Any?>()
+        merged.putAll(cfg)
+        merged.putAll(st)
+        val faults = linkedMapOf<String, Any?>(
+            "seed" to (merged["faultSeed"] ?: FlashFaultSpec.DEFAULT_SEED),
+            "mainMisfireRate" to (merged["mainMisfireRate"] ?: 0.0),
+            "preFlashMisfireRate" to (merged["preFlashMisfireRate"] ?: 0.0),
+            "spiPacketDropRate" to (merged["spiPacketDropRate"] ?: 0.0),
+            "spiCrcErrorRate" to (merged["spiCrcErrorRate"] ?: 0.0),
+            "uartPacketDropRate" to (merged["uartPacketDropRate"] ?: 0.0),
+            "uartChecksumErrorRate" to (merged["uartChecksumErrorRate"] ?: 0.0),
+            "readyStallRate" to (merged["readyStallRate"] ?: 0.0),
+            "extraRecycleDelayMs" to (merged["extraRecycleDelayMs"] ?: 0.0),
+            "syncJitterUs" to (merged["syncJitterUs"] ?: 0.0),
+            "syncOffsetUs" to (merged["syncOffsetUs"] ?: 0.0),
+            "contactBounceRate" to (merged["contactBounceRate"] ?: 0.0),
+        )
+        return linkedMapOf(
+            "ok" to true,
+            "component" to "hotshoe-flash",
+            "revision" to comp["revision"],
+            "profile" to (merged["profile"] ?: FlashProfile.DETACHED.name),
+            "attached" to (merged["attached"] ?: false),
+            "uartReady" to (merged["uartReady"] ?: false),
+            "protocolMode" to (merged["protocolMode"] ?: "NONE"),
+            "mode" to (merged["mode"] ?: FlashMode.TTL.name),
+            "syncMode" to (merged["syncMode"] ?: FlashSyncMode.FRONT_CURTAIN.name),
+            "manualPowerRatio" to (merged["manualPowerRatio"] ?: 1.0),
+            "fecEv" to (merged["fecEv"] ?: 0.0),
+            "zoomMm" to (merged["zoomMm"] ?: 50L),
+            "autoFollowLensZoom" to (merged["autoFollowLensZoom"] ?: true),
+            "effectiveZoomMm" to (merged["effectiveZoomMm"] ?: merged["zoomMm"] ?: 50),
+            "guideNumberIso100At105mm" to (merged["guideNumberIso100At105mm"] ?: 0.0),
+            "effectiveGuideNumber" to (merged["effectiveGuideNumber"] ?: 0.0),
+            "colorTempKelvin" to (merged["colorTempKelvin"] ?: 5600.0),
+            "headPitchDeg" to (merged["headPitchDeg"] ?: 0.0),
+            "chargeState" to (merged["chargeState"] ?: "FULL"),
+            "chargeFraction" to (merged["chargeFraction"] ?: 1.0),
+            "capacitorVoltageV" to (merged["capacitorVoltageV"] ?: 0.0),
+            "maxVoltageV" to (merged["maxVoltageV"] ?: 0.0),
+            "tubeTemperatureC" to (merged["tubeTemperatureC"] ?: 25.0),
+            "thermalLockout" to (merged["thermalLockout"] ?: false),
+            "multiCount" to (merged["multiCount"] ?: 5L),
+            "multiFrequencyHz" to (merged["multiFrequencyHz"] ?: 10L),
+            "gpio12Pin4High" to (merged["gpio12Pin4High"] ?: false),
+            "gpio11Pin10Ready" to (merged["gpio11Pin10Ready"] ?: false),
+            "hssActive" to (merged["hssActive"] ?: false),
+            "preFlashesFired" to (merged["preFlashesFired"] ?: 0L),
+            "mainFlashesFired" to (merged["mainFlashesFired"] ?: 0L),
+            "misfires" to (merged["misfires"] ?: 0L),
+            "spiTransactions" to (merged["spiTransactions"] ?: 0L),
+            "spiCrcErrors" to (merged["spiCrcErrors"] ?: 0L),
+            "spiDrops" to (merged["spiDrops"] ?: 0L),
+            "uartFramesReceived" to (merged["uartFramesReceived"] ?: 0L),
+            "uartChecksumErrors" to (merged["uartChecksumErrors"] ?: 0L),
+            "uartDrops" to (merged["uartDrops"] ?: 0L),
+            "contactBounces" to (merged["contactBounces"] ?: 0L),
+            "syncOffsetAppliedUs" to (merged["syncOffsetAppliedUs"] ?: 0.0),
+            "lastEmission" to merged["lastEmission"],
+            "faults" to faults,
+        )
+    }
+
+    private fun dispatchHotShoeFlashPatchViaControl(changes: Map<String, Any>): Map<String, Any?>? {
+        val snapshot = control.snapshot().join()
+        @Suppress("UNCHECKED_CAST")
+        val components = snapshot["components"] as? List<Map<String, Any?>> ?: return null
+        val comp = components.singleOrNull { it["id"] == "hotshoe-flash" } ?: return null
+        val revision = (comp["revision"] as? Number)?.toLong() ?: return null
+        if (changes.isNotEmpty()) {
+            control.patch("hotshoe-flash", revision, changes).join()
+        }
+        return inspectHotShoeFlashViaControl()
+    }
+
+    private fun parseHotShoeProfile(raw: Any?): String {
+        val text = (raw as? String)?.trim()
+            ?: throw IllegalArgumentException("profile must be a string")
+        return when (text.lowercase(java.util.Locale.ROOT).replace('_', '-')) {
+            "detached", "none", "off" -> FlashProfile.DETACHED.name
+            "ef-x500", "efx500", "ef-x500-ttl-hss", "x500" -> FlashProfile.EF_X500_TTL_HSS.name
+            "ef-60", "ef60", "ef-60-ttl-hss" -> FlashProfile.EF_60_TTL_HSS.name
+            "ef-42", "ef42", "ef-42-legacy" -> FlashProfile.EF_42_LEGACY.name
+            "manual", "xsync", "x-sync", "manual-xsync", "manual-xsync-only" -> FlashProfile.MANUAL_XSYNC_ONLY.name
+            else -> FlashProfile.entries.firstOrNull { it.name.equals(text, ignoreCase = true) }?.name
+                ?: throw IllegalArgumentException("Unknown flash profile '$text'")
+        }
+    }
+
+    private fun parseHotShoeMode(raw: Any?): String {
+        val text = (raw as? String)?.trim()
+            ?: throw IllegalArgumentException("mode must be a string")
+        return FlashMode.entries.firstOrNull { it.name.equals(text, ignoreCase = true) }?.name
+            ?: throw IllegalArgumentException("Unknown flash mode '$text' (expected: TTL, MANUAL, MULTI, OFF)")
+    }
+
+    private fun parseHotShoeSync(raw: Any?): String {
+        val text = (raw as? String)?.trim()
+            ?: throw IllegalArgumentException("syncMode must be a string")
+        return when (text.lowercase(java.util.Locale.ROOT).replace('_', '-')) {
+            "front", "front-curtain", "1st" -> FlashSyncMode.FRONT_CURTAIN.name
+            "rear", "rear-curtain", "2nd" -> FlashSyncMode.REAR_CURTAIN.name
+            "hss", "fp", "hss-fp", "hss/fp" -> FlashSyncMode.HSS_FP.name
+            else -> FlashSyncMode.entries.firstOrNull { it.name.equals(text, ignoreCase = true) }?.name
+                ?: throw IllegalArgumentException("Unknown flash syncMode '$text' (expected: FRONT_CURTAIN, REAR_CURTAIN, HSS_FP)")
+        }
+    }
+
+    private fun parsePowerRatio(raw: Any?): Double {
+        val d = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> {
+                val s = raw.trim()
+                if ('/' in s) {
+                    val parts = s.split('/', limit = 2)
+                    val num = parts[0].trim().toDoubleOrNull()
+                        ?: throw IllegalArgumentException("Invalid power ratio '$raw'")
+                    val den = parts[1].trim().toDoubleOrNull()
+                        ?: throw IllegalArgumentException("Invalid power ratio '$raw'")
+                    require(den > 0.0) { "Power denominator must be positive" }
+                    num / den
+                } else {
+                    s.toDoubleOrNull() ?: throw IllegalArgumentException("Invalid power ratio '$raw'")
+                }
+            }
+            else -> throw IllegalArgumentException("manualPowerRatio must be number or ratio string")
+        }
+        require(d.isFinite() && d in (1.0 / 512.0)..1.0) {
+            "manualPowerRatio must be in [1/512, 1.0], got $d"
+        }
+        return d
+    }
+
+    private fun validateHotShoeConfigPayload(body: Map<String, Any?>): Pair<Map<String, Any>, Boolean> {
+        val allowed = setOf(
+            "profile", "detach", "mode", "syncMode", "sync",
+            "manualPowerRatio", "power", "fecEv", "fec",
+            "zoomMm", "zoom", "autoFollowLensZoom",
+            "guideNumberIso100At105mm", "colorTempKelvin",
+            "headPitchDeg", "pitch", "multiCount", "multiFrequencyHz",
+            "recycleMultiplier", "forceRechargeFull",
+        )
+        require(body.isNotEmpty() && body.keys.all { it in allowed }) {
+            "flash config update requires non-empty subset of $allowed"
+        }
+        val changes = LinkedHashMap<String, Any>()
+        var forceRecharge = false
+        for ((key, raw) in body) {
+            if (raw == null) throw IllegalArgumentException("$key must not be null")
+            when (key) {
+                "profile" -> changes["profile"] = parseHotShoeProfile(raw)
+                "detach" -> {
+                    require(raw is Boolean) { "detach must be boolean" }
+                    if (raw) changes["profile"] = FlashProfile.DETACHED.name
+                }
+                "mode" -> changes["mode"] = parseHotShoeMode(raw)
+                "syncMode", "sync" -> changes["syncMode"] = parseHotShoeSync(raw)
+                "manualPowerRatio", "power" -> changes["manualPowerRatio"] = parsePowerRatio(raw)
+                "fecEv", "fec" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in -3.0..3.0) {
+                        "fecEv must be in [-3.0, +3.0]"
+                    }
+                    changes["fecEv"] = raw.toDouble()
+                }
+                "zoomMm", "zoom" -> {
+                    if (raw is String && raw.trim().equals("auto", ignoreCase = true)) {
+                        changes["autoFollowLensZoom"] = true
+                    } else {
+                        val z = requireExactInt(raw, "zoomMm", 20..200)
+                        changes["zoomMm"] = z.toLong()
+                        if ("autoFollowLensZoom" !in body) changes["autoFollowLensZoom"] = false
+                    }
+                }
+                "autoFollowLensZoom" -> {
+                    require(raw is Boolean) { "autoFollowLensZoom must be boolean" }
+                    changes["autoFollowLensZoom"] = raw
+                }
+                "guideNumberIso100At105mm" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 0.0..200.0) {
+                        "guideNumberIso100At105mm must be in [0.0, 200.0]"
+                    }
+                    changes["guideNumberIso100At105mm"] = raw.toDouble()
+                }
+                "colorTempKelvin" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 2_000.0..12_000.0) {
+                        "colorTempKelvin must be in [2000, 12000]"
+                    }
+                    changes["colorTempKelvin"] = raw.toDouble()
+                }
+                "headPitchDeg", "pitch" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 0.0..90.0) {
+                        "headPitchDeg must be in [0.0, 90.0]"
+                    }
+                    changes["headPitchDeg"] = raw.toDouble()
+                }
+                "multiCount" -> changes["multiCount"] = requireExactInt(raw, "multiCount", 1..100).toLong()
+                "multiFrequencyHz" -> changes["multiFrequencyHz"] = requireExactInt(raw, "multiFrequencyHz", 1..199).toLong()
+                "recycleMultiplier" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 0.1..10.0) {
+                        "recycleMultiplier must be in [0.1, 10.0]"
+                    }
+                    changes["recycleMultiplier"] = raw.toDouble()
+                }
+                "forceRechargeFull" -> {
+                    require(raw is Boolean) { "forceRechargeFull must be boolean" }
+                    forceRecharge = raw
+                }
+            }
+        }
+        return changes to forceRecharge
+    }
+
+    private fun validateHotShoeFaultsPayload(body: Map<String, Any?>): Map<String, Any> {
+        val allowed = setOf(
+            "reset", "seed", "faultSeed",
+            "mainMisfireRate", "preFlashMisfireRate",
+            "spiPacketDropRate", "spiCrcErrorRate",
+            "uartPacketDropRate", "uartChecksumErrorRate",
+            "readyStallRate", "extraRecycleDelayMs",
+            "syncJitterUs", "syncOffsetUs", "contactBounceRate",
+        )
+        require(body.isNotEmpty() && body.keys.all { it in allowed }) {
+            "flash faults update requires non-empty subset of $allowed"
+        }
+        val changes = LinkedHashMap<String, Any>()
+        if (body["reset"] == true) {
+            changes["faultSeed"] = FlashFaultSpec.DEFAULT_SEED
+            changes["mainMisfireRate"] = 0.0
+            changes["preFlashMisfireRate"] = 0.0
+            changes["spiPacketDropRate"] = 0.0
+            changes["spiCrcErrorRate"] = 0.0
+            changes["uartPacketDropRate"] = 0.0
+            changes["uartChecksumErrorRate"] = 0.0
+            changes["readyStallRate"] = 0.0
+            changes["extraRecycleDelayMs"] = 0.0
+            changes["syncJitterUs"] = 0.0
+            changes["syncOffsetUs"] = 0.0
+            changes["contactBounceRate"] = 0.0
+        } else if ("reset" in body) {
+            require(body["reset"] is Boolean) { "reset must be boolean" }
+            require(body.size > 1) { "faults update with reset=false requires fault fields" }
+        }
+        for ((key, raw) in body) {
+            if (key == "reset") continue
+            if (raw == null) throw IllegalArgumentException("$key must not be null")
+            when (key) {
+                "seed", "faultSeed" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() == raw.toLong().toDouble()) {
+                        "$key must be integer"
+                    }
+                    changes["faultSeed"] = raw.toLong()
+                }
+                "extraRecycleDelayMs" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 0.0..30_000.0) {
+                        "extraRecycleDelayMs must be in [0, 30000]"
+                    }
+                    changes[key] = raw.toDouble()
+                }
+                "syncJitterUs" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 0.0..50_000.0) {
+                        "syncJitterUs must be in [0, 50000]"
+                    }
+                    changes[key] = raw.toDouble()
+                }
+                "syncOffsetUs" -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in -50_000.0..50_000.0) {
+                        "syncOffsetUs must be in [-50000, +50000]"
+                    }
+                    changes[key] = raw.toDouble()
+                }
+                else -> {
+                    require(raw is Number && raw.toDouble().isFinite() && raw.toDouble() in 0.0..1.0) {
+                        "$key must be in [0.0, 1.0]"
+                    }
+                    changes[key] = raw.toDouble()
+                }
+            }
+        }
+        return changes
     }
 
     private fun parseQueryParams(rawQuery: String?): Map<String, String> {

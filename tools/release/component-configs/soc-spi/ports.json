@@ -12,6 +12,10 @@
       "requestEnable3Limit": 16384
     },
     {
+      "index": 3,
+      "peerPort": "hotshoe-flash.spi"
+    },
+    {
       "index": 5,
       "peerPort": "",
       "panel16Replies": {

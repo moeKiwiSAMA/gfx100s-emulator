@@ -60,7 +60,7 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 
 ---
 
-## 2. Complete Endpoint Reference (48 Endpoints)
+## 2. Complete Endpoint Reference (52 Endpoints)
 
 ### 2.1 Core & Catalog (4)
 
@@ -125,7 +125,7 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 
 ---
 
-### 2.5 Audio, Wireless, Power & Battery, Telemetry, UI/Theme & NOR Flash (17)
+### 2.5 Audio, Wireless, Power & Battery, Telemetry, UI/Theme, Hot-Shoe Flash & NOR Flash (21)
 
 | Category | Method & Path | Request / Parameters | Response & Behavior |
 | --- | --- | --- | --- |
@@ -144,8 +144,12 @@ All errors return `application/json; charset=utf-8` with `{"error": "<reason>"}`
 | **Themes** | `GET /api/theme` | *(none)* | `200` active `body` & `ui` themes + discovered packs (`404` in headless mode). |
 | **Themes** | `POST /api/theme` | Non-empty subset of `{"body": "<id>", "ui": "<id>"}` (e.g. `origin`, `hasselblad-x2d2`, `hasselblad-907x`, `compact-rangefinder`; UI: `origin`, `nordic-minimal`, `daylight-studio`, `vintage-brass`, `olive-field`). | `200` hot-swaps body faces and/or JavaFX CSS across all open windows. |
 | **Themes** | `POST /api/theme/reload` | Empty body or `{}`. | `200` `{"reloaded": true, "reloadGeneration": N, ...}` rescans `themes/body/` and `themes/ui/` from disk. |
-| **NOR Flash** | `GET /api/flash` | *(none)* | `200` 64 MiB QSPI NOR Flash status (`norFlashFile`, `bootPath`, `bootRomPresent`, `sha256`, `eraseCommitted`, `programCommitted`). |
+| **NOR Flash** | `GET /api/flash` | *(none)* | `200` 64 MiB QSPI NOR Flash status (`norFlashFile`, `bootPath`, `bootRomPresent`, `sha256`, `eraseCommitted`, `programCommitted`), merging `hotshoeFlash` telemetry when `hotshoe-flash` is loaded. |
 | **NOR Flash** | `POST /api/flash` | `{"action": "write-dat"\|"export"\|"import"\|"restore-factory", "path": "...", "preserveCalibration": true}`. | `200` executes flash action; mutating actions reload components and cold-reboot the camera. |
+| **Hot-Shoe Flash** | `GET /api/hotshoe-flash` | *(none)* | `200` live `hotshoe-flash` telemetry (mounted profile, protocol mode, capacitor charge/voltage, tube temp, SPI3/UART0/emission counters, active faults). |
+| **Hot-Shoe Flash** | `POST /api/flash/config` | Non-empty subset of `profile` (`DETACHED`/`EF_X500_TTL_HSS`/`EF_60_TTL_HSS`/`EF_42_LEGACY`/`MANUAL_XSYNC_ONLY`), `detach`, `mode`, `syncMode`/`sync`, `manualPowerRatio`/`power`, `fecEv`/`fec`, `zoomMm`/`zoom`, `autoFollowLensZoom`, `headPitchDeg`/`pitch`, `multiCount`, `multiFrequencyHz`, `recycleMultiplier`, `forceRechargeFull`. | `200` updated hot-shoe flash telemetry. |
+| **Hot-Shoe Flash** | `POST /api/flash/faults` | `reset: true` or non-empty subset of `seed`/`faultSeed`, `mainMisfireRate`, `preFlashMisfireRate`, `spiPacketDropRate`, `spiCrcErrorRate`, `uartPacketDropRate`, `uartChecksumErrorRate`, `readyStallRate`, `extraRecycleDelayMs`, `syncJitterUs`, `syncOffsetUs`, `contactBounceRate`. | `200` updated deterministic fault injection state. |
+| **Hot-Shoe Flash** | `POST /api/flash/fire` | Empty body, `{}`, or optional `{"preFlash": bool, "rechargeFirst": bool}`. | `200` triggers manual test/pre-flash burst and returns `emission` + `telemetry`. |
 
 *(Plus self-documentation endpoints `GET /api/openapi.json` and `GET /api/docs`.)*
 

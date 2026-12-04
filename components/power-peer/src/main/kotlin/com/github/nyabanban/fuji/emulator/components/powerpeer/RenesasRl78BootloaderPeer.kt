@@ -32,7 +32,7 @@ internal class RenesasRl78BootloaderPeer(
     override fun onHostTx(byte: Byte) {
         val b = byte.toInt() and 0xff
         if (rxPos == 0) {
-            if (b == SOH || b == STX) {
+            if (b == SOH || (b == STX && (activeDataCmd == CMD_PROGRAMMING || activeDataCmd == CMD_VERIFY))) {
                 rxBuf[0] = byte
                 rxPos = 1
                 expectedLen = 0
@@ -40,6 +40,11 @@ internal class RenesasRl78BootloaderPeer(
             return
         }
         if (rxPos == 1) {
+            val header = rxBuf[0].toInt() and 0xff
+            if (header == SOH && b !in 1..15) {
+                resetRx()
+                return
+            }
             rxBuf[1] = byte
             rxPos = 2
             val dataLen = if (b == 0) 256 else b

@@ -7,7 +7,7 @@
 | 模块 | 职责 |
 | --- | --- |
 | `component-api` | 父加载器共享的组件、端口、设置、帧、DMA、`StatefulComponent`、`TickAwareMmioDevice`、零锁管线剖析端口 `PipelineStageProbe`（`PipelineStage` 常量与 `runtime.stage-probe`）及硬件保真端口（`LcdcPowerGatePort`、`UartClockGatePort`、`HotPlugCardControlPort`、`LensControlPort`、`ElectronicLensPort`、`PeripheralBusAbortException`；`COMPONENT_ABI=1`） |
-| `runtime` | `OwnerLoop` 调度、组件发现与 Guice DI、`MmioRouter`（4096 页表直达 + 纯读免脏标记 + `nextInterestedTick()`）、`RealTimePacer`（`RTR ≈ 1.00×` 与 `targetSpeed`/`uncapped` 动态变速）、`FirmwareTelemetry` + `AsyncPerfProfiler` + `ProfilerHtmlReport`（3 级管线探针与零外部依赖单文件 HTML 交互火焰图报告）、配置/HTTP 控制服务（48 端点 OpenAPI 3.1）、未知访问日志、`EmulatorSnapshot` v1 与 dump |
+| `runtime` | `OwnerLoop` 调度、组件发现与 Guice DI、`MmioRouter`（4096 页表直达 + 纯读免脏标记 + `nextInterestedTick()`）、`RealTimePacer`（`RTR ≈ 1.00×` 与 `targetSpeed`/`uncapped` 动态变速）、`FirmwareTelemetry` + `AsyncPerfProfiler` + `ProfilerHtmlReport`（3 级管线探针与零外部依赖单文件 HTML 交互火焰图报告）、配置/HTTP 控制服务（52 端点 OpenAPI 3.1）、未知访问日志、`EmulatorSnapshot` v1 与 dump |
 | `cpu-dynarmic` | JVM 25 FFM（`Linker.Option.critical(false)`，零 JNI）、**强制主线 4 核多线程 Dynarmic ARMv7-A + VFPv4 + NEON Fastmem JIT 引擎**（`Dynarmic`/`DynarmicCluster`，C++ 原生 `soc-timer` 与 512+ 槽 O(1) RO-MMIO 镜像、64-bit `LDRD`/`STRD` 原生拆分与 40-bit Supersection）、`ArmCluster` 四核调度、`ArmMmuPageTables`（L1/L2 `XN`/`AP`）、`NativeMmu` 与 `WordExclusive` |
 | `firmware` | `GXUP0004.DAT` 解析与解码缓存、固件身份校验、自定义固件（`allowCustomFirmware`/`customRawImage`）、实例装配与实机 dump 离线核验 |
 | `address-catalog` | YAML 权威字典编译、校验、地址空间分类、静态/动态只读查询与 Markdown 参考生成 |
@@ -79,6 +79,7 @@ flowchart LR
 | **定时器与串口硬件保真** | `[0xFFF3C300,0xFFF3C400)`、`[0xFFF3A000,0xFFF3B000)` | `:components:soc-timer` 建模 `0xFFF3C300` `bits[23:16]` 按通道写掩码与 `Ch6`（显示/背光定时器）/`Ch7`（OS 节拍 `SPI 64`）观测，防止误写 `0x00FF0000` 关断屏幕背光；`:components:soc-uart` 支持零售 `UART0` 时钟门控与 64 KiB TX 环 |
 | **ISP、CMOS、光学、缩放与 JPEG** | `0xFFF70000..02EC`、`0xFFF6C000..C42C`、`0xFFF6D000..E070`、`0xFFF72000/73000/74000`、`0xFFF7E000..E108`、`0xFFF7F000..F108`、`0xFFFA1000..112C` | `:components:soc-isp` / `soc-isp-cmd` / `soc-isp-setup` / `soc-dma` + `cmos` + `lens`（CPU/Vulkan FFM 光学与 19 种胶片模拟 3D LUT）+ `ImageScalerE000`（IRQ `132`）+ `UniResz`（IRQ `133`）+ `soc-jpeg`（IRQ `136` 解码与可选编码）；全部 DMA 先经 `DmaMemory.check` |
 | **I2C、触控、音频、按键与电源开关** | `[0xFFF3E000,0xFFF3E020)`、`[0xFFF3F000,0xFFF3F020)`、`0xFFF36000`、`0xFFF4F000`/`0xFFF78000`、`0xFFF41000..FFF42FFF` | `I2C1 @ 0x39` `LiveEyeSensor`（IRQ `66`）、`I2C2 @ 0x55` 背面多点触控（`GPIO 7.2` / IRQ `128`）、`WM8962`（`SPI4`）+ 双 `I2S` 48 kHz 立体声音频；`buttons` 暴露 12 `ButtonPort`、`STILL↔MOVIE`、`S1`/`S2`（ExtIRQ `167`/`168`）与电源开关 |
+| **热靴外置闪光灯与快门 X 同步** | `SPI3` `0xFFF35000`、`UART0` `0xFFF39000`、`GPIO(12,4)/(11,10)` | `:components:hotshoe-flash`（`EF-X500`/`EF-60` Mode 2、`EF-42` Mode 1、`MANUAL_XSYNC_ONLY`）实现 `SPI3`（CRC-16-CCITT、`0x23`/`0x70..7C`/`0x36`/`0x3A`/`0x50`）与 `UART0` `0x55` 协议、高压电容 RC 充电/IGBT 猝灭/HSS/热锁定物理、12 项确定性故障注入，并通过 `ShutterPort` X 同步事件与 `FlashOpticalIlluminationPort` 驱动 `cmos` 3D 深度反平方闪光照射与帘幕阴影条纹 |
 
 ## 权威 YAML 字典与地址空间
 

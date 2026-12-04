@@ -12,6 +12,7 @@
     "devices/cmos.yaml",
     "devices/display.yaml",
     "devices/flash-image.yaml",
+    "devices/hotshoe-flash.yaml",
     "devices/i2c-bus.yaml",
     "devices/lens.yaml",
     "devices/max17048.yaml",

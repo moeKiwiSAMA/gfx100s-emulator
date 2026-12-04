@@ -77,7 +77,7 @@ class I18nTest {
         assertTrue(enKeys.isNotEmpty(), "messages_en.properties must not be empty")
 
         // Pre-populated namespaces required for Part 1 & Part 2
-        for (prefix in listOf("app.", "theme.", "controls.", "lens.", "filter.", "source.", "audio.", "orientation.", "evf.")) {
+        for (prefix in listOf("app.", "theme.", "controls.", "lens.", "filter.", "source.", "audio.", "orientation.", "evf.", "hotshoe.")) {
             assertTrue(enKeys.any { it.startsWith(prefix) }, "Expected pre-populated '$prefix*' keys in resource bundles")
         }
 
@@ -195,6 +195,7 @@ class I18nTest {
             "panels/EmulationSpeedPanel.kt",
             "panels/SliderDragGuard.kt",
             "panels/OrientationIbisPane.kt",
+            "panels/HotShoeFlashPanel.kt",
             "panels/EvfViewfinderController.kt",
             "panels/LensProfilePanel.kt",
             "panels/OpticalFilterPane.kt",

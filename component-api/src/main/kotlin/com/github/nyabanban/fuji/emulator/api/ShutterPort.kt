@@ -16,6 +16,27 @@ enum class ShutterMode {
 }
 
 /**
+ * Focal-plane / electronic shutter synchronization phase emitted for hot-shoe X-sync timing.
+ */
+enum class ShutterXSyncCurtain {
+    FRONT_CURTAIN_START,
+    FRONT_CURTAIN_OPEN,
+    REAR_CURTAIN_START,
+    ELECTRONIC_EXPOSURE_START,
+}
+
+/**
+ * Hardware synchronization event emitted by `:components:shutter` during shutter curtain transit.
+ */
+data class ShutterXSyncEvent(
+    val tick: Long,
+    val curtain: ShutterXSyncCurtain,
+    val mode: ShutterMode,
+    val curtainTravelUs: Long,
+    val rollingReadoutUs: Long,
+)
+
+/**
  * Snapshot telemetry for the standalone GFX100S focal-plane shutter component (`:components:shutter`).
  */
 data class ShutterTelemetry(
@@ -93,4 +114,7 @@ interface ShutterPort {
 
     /** Current shutter mechanism telemetry snapshot. */
     fun telemetry(): ShutterTelemetry
+
+    /** Register an owner-thread listener for focal-plane/electronic X-sync timing edges. */
+    fun addXSyncListener(listener: (ShutterXSyncEvent) -> Unit): AutoCloseable = AutoCloseable {}
 }

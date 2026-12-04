@@ -76,4 +76,28 @@ class DiagnosticsRefreshControllerTest {
         now += 250_000_000L
         assertTrue(controller.shouldFetchAudio(audioTabVisible = false, nowNanos = now))
     }
+
+    @Test
+    fun selectUiStateComponentIdsIncludesHotShoeFlashOnlyWhenRequested() {
+        val base = setOf("buttons", "cmos")
+        assertEquals(
+            base,
+            DiagnosticsRefreshController.selectUiStateComponentIds(
+                baseIds = base,
+                includeVglib = false,
+                includeLens = false,
+                includeOrientationIbis = false,
+            ),
+        )
+        assertEquals(
+            setOf("buttons", "cmos", "hotshoe-flash"),
+            DiagnosticsRefreshController.selectUiStateComponentIds(
+                baseIds = base,
+                includeVglib = false,
+                includeLens = false,
+                includeOrientationIbis = false,
+                includeHotShoeFlash = true,
+            ),
+        )
+    }
 }

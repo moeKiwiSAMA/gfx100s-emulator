@@ -3,6 +3,8 @@ package com.github.nyabanban.fuji.emulator.components.shutter
 import com.github.nyabanban.fuji.emulator.api.InterruptSink
 import com.github.nyabanban.fuji.emulator.api.ShutterMode
 import com.github.nyabanban.fuji.emulator.api.ShutterTelemetry
+import com.github.nyabanban.fuji.emulator.api.ShutterXSyncCurtain
+import com.github.nyabanban.fuji.emulator.api.ShutterXSyncEvent
 
 /**
  * Authentic GFX100S focal-plane / electronic shutter hardware state machine.
@@ -146,6 +148,26 @@ class ShutterMechanism(
     private var motor2StrokesInWindow: Int = 0
     private var lastActuationTick: Long? = null
     private var readoutCompleteTick: Long? = null
+    private val xSyncListeners = ArrayList<(ShutterXSyncEvent) -> Unit>()
+
+    fun addXSyncListener(listener: (ShutterXSyncEvent) -> Unit): AutoCloseable {
+        xSyncListeners.add(listener)
+        return AutoCloseable { xSyncListeners.remove(listener) }
+    }
+
+    private fun emitXSync(tick: Long, curtain: ShutterXSyncCurtain, eventMode: ShutterMode) {
+        if (xSyncListeners.isEmpty()) return
+        val event = ShutterXSyncEvent(
+            tick = tick,
+            curtain = curtain,
+            mode = eventMode,
+            curtainTravelUs = curtainTravelUs,
+            rollingReadoutUs = rollingReadoutUs,
+        )
+        for (listener in xSyncListeners.toList()) {
+            listener(event)
+        }
+    }
 
     private var cam1HighIrq: Boolean = false
     private var cam1LowIrq: Boolean = false
@@ -199,6 +221,10 @@ class ShutterMechanism(
             motor2StrokesInWindow++
             lastActuationTick = tick
             scheduleMechanicalCurtainStroke(tick)
+            when (motor2StrokesInWindow) {
+                1 -> emitXSync(tick, ShutterXSyncCurtain.FRONT_CURTAIN_START, ShutterMode.MECHANICAL)
+                2 -> emitXSync(tick, ShutterXSyncCurtain.REAR_CURTAIN_START, ShutterMode.MECHANICAL)
+            }
         } else if (!running && motor2Running) {
             motor2Running = false
             motor2Direction = 0
@@ -231,6 +257,7 @@ class ShutterMechanism(
             } else {
                 mode = ShutterMode.EFCS
                 efcsCount++
+                emitXSync(tick, ShutterXSyncCurtain.FRONT_CURTAIN_OPEN, ShutterMode.EFCS)
             }
             shutterCount++
             motor2StrokesInWindow = 0
@@ -240,6 +267,7 @@ class ShutterMechanism(
             mode = ShutterMode.ELECTRONIC
             electronicCount++
             shutterCount++
+            emitXSync(tick, ShutterXSyncCurtain.ELECTRONIC_EXPOSURE_START, ShutterMode.ELECTRONIC)
         }
     }
 
@@ -287,6 +315,9 @@ class ShutterMechanism(
                 pinChanged = true
                 syncCurtainIrqLines()
                 curtainDeadline = if (curtainEdgesRemaining > 0) tick + curtainEdgeTicks else null
+                if (curtainEdgesRemaining == 0 && motor2StrokesInWindow == 1) {
+                    emitXSync(tick, ShutterXSyncCurtain.FRONT_CURTAIN_OPEN, ShutterMode.MECHANICAL)
+                }
             } else {
                 curtainDeadline = null
             }

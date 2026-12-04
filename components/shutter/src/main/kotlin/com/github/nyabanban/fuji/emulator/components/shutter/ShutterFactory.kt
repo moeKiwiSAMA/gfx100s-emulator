@@ -167,6 +167,9 @@ class ShutterFactory : ComponentFactory {
 
         override fun telemetry(): ShutterTelemetry = mechanism.telemetry()
 
+        override fun addXSyncListener(listener: (ShutterXSyncEvent) -> Unit): AutoCloseable =
+            mechanism.addXSyncListener(listener)
+
         override fun applySettings(settings: Map<String, Any>) {
             check(!closed) { "shutter closed" }
             super.applySettings(settings)

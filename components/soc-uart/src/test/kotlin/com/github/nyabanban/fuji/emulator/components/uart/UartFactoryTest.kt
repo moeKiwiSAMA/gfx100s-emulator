@@ -465,4 +465,59 @@ class UartFactoryTest {
         comp.close()
         comp2.close()
     }
+
+    @Test
+    fun multiplePeersCoexistOnUart0AndReceiveTxAndLineConfigUpdates() {
+        val ctx = TestContext()
+        val cfg = mapOf(
+            "profile" to UartFactory.PL011_MULTI_UART_PROFILE,
+            "initialFill" to 0L,
+            "uart0IrqEnabled" to true,
+        )
+        val comp = UartFactory().create(ctx, cfg) as StatefulComponent
+        comp.start()
+        val u0 = port(ctx, UartFactory.PORT_UART0)
+        val serial0 = ctx.ports.find(UartFactory.PORT_UART0_SERIAL, UartSerialPort::class.java)
+            ?: error("Missing ${UartFactory.PORT_UART0_SERIAL}")
+
+        val seenA = mutableListOf<Int>()
+        val seenB = mutableListOf<Int>()
+        var lineUpdatesB = 0
+        val peerA = object : UartSerialPeer {
+            override fun onHostTx(byte: Byte) {
+                val v = byte.toInt() and 0xff
+                seenA += v
+                if (v == 0x55) serial0.pushRxBytes(byteArrayOf(0xAA.toByte()))
+            }
+        }
+        val peerB = object : UartSerialPeer {
+            override fun onHostTx(byte: Byte) {
+                val v = byte.toInt() and 0xff
+                seenB += v
+                if (v == 0x01) serial0.pushRxBytes(byteArrayOf(0x06))
+            }
+
+            override fun onLineConfigChanged(ibrd: Int, fbrd: Int, lcrH: Long, uartCr: Long) {
+                lineUpdatesB++
+            }
+        }
+        serial0.attachPeer(peerA)
+        serial0.attachPeer(peerB)
+        assertEquals(true, comp.state()["uart0PeerAttached"])
+
+        u0.write(0x24, 4, 3L)
+        assertTrue(lineUpdatesB >= 2)
+        u0.write(0x00, 4, 0x55L)
+        u0.write(0x00, 4, 0x01L)
+        assertEquals(listOf(0x55, 0x01), seenA)
+        assertEquals(listOf(0x55, 0x01), seenB)
+        assertEquals(0xAAL, u0.read(0x00, 4))
+        assertEquals(0x06L, u0.read(0x00, 4))
+
+        serial0.detachPeer(peerA)
+        assertEquals(true, comp.state()["uart0PeerAttached"])
+        serial0.detachPeer(peerB)
+        assertEquals(false, comp.state()["uart0PeerAttached"])
+        comp.close()
+    }
 }

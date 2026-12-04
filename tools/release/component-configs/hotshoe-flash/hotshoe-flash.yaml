@@ -1,0 +1,20 @@
+# ==============================================================================
+# Hot-Shoe External Flash Subsystem (EF-X500 / EF-60 / EF-42 / X-Sync)
+# File: configs/components/hotshoe-flash/hotshoe-flash.yaml
+#
+# Models the GFX100S dual-bus hot-shoe flash controller (SPI3 0xFFF35000 +
+# UART0 0xFFF39000 + GPIO(12,4)/(11,10) + focal-plane X-sync), physical RC
+# capacitor/IGBT/HSS emission dynamics, and deterministic fault injection.
+# Default is DETACHED so camera boots without a flash attached unless mounted.
+# ==============================================================================
+
+# Flash profile: DETACHED, EF_X500_TTL_HSS, EF_60_TTL_HSS, EF_42_LEGACY, MANUAL_XSYNC_ONLY
+profile: "DETACHED"
+mode: "TTL"
+syncMode: "FRONT_CURTAIN"
+manualPowerRatio: 1.0
+fecEv: 0.0
+zoomMm: 50
+autoFollowLensZoom: true
+headPitchDeg: 0.0
+initialChargeFraction: 1.0

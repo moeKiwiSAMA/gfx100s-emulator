@@ -2,7 +2,7 @@
 
 Generated from `catalog/flash/gfx100s-213.yaml` by `:address-catalog:compileCatalog`. Do not edit.
 
-Dictionary `gfx100s-213-flash-layout-v1` / Catalog `gfx100s-213-discovery-v1` / SHA256 `80d71739ec33321e8abb9298d5554c963d8504b2ddbcefe809990136d3757704`. Firmware `gfx100s-213` / `ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12`.
+Dictionary `gfx100s-213-flash-layout-v1` / Catalog `gfx100s-213-discovery-v1` / SHA256 `5d6ecd83e7b04b96b06f47d66327b917e6ae5e87775176bdcc4e2e7b60971213`. Firmware `gfx100s-213` / `ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12`.
 
 - **Total NOR Flash size**: `0x4000000` (64 MiB)
 - **Erase block size**: `0x20000` (128 KiB)

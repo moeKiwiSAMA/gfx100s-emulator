@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "device.hotshoe-flash",
+  "componentId": "hotshoe-flash",
+  "depends": [],
+  "version": "0.0.1",
+  "name": "hotshoe-flash",
+  "physicalIdentity": "GFX100S Hot-Shoe External Flash Subsystem (SPI3 0xFFF35000 CPOL=1/CPHA=1 8-bit TTL/HSS Mode 1 & Mode 2 + UART0 0xFFF39000 1.5 Mbps auxiliary 0x55 bus + GPIO(12,4) attach/CS & GPIO(11,10) Ready/CLK-ACK/trigger handshake + Shutter X-Sync)",
+  "implementationStatus": "PARTIAL",
+  "implementationSources": [
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeFlashConfig.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FlashFaultConfig.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FlashEmissionEvent.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FlashPhysicsEngine.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeUartDevice.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeSpiCodec.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/FujifilmHotShoeFlashDevice.kt",
+    "components/hotshoe-flash/src/main/kotlin/com/github/nyabanban/fuji/emulator/components/flash/HotShoeFlashFactory.kt"
+  ],
+  "ports": [],
+  "unknowns": [
+    "SPI3 0xFFF35000 Mode 1/Mode 2 protocol framing, CRC-16-CCITT (poly 0x1021, init 0xFFFF), UART0 0x55 packet framing, and GPIO(12,4)/(11,10) handshake follow GXUP0004.DAT section4 verification; HV capacitor RC recharge/IGBT quench/HSS pulse-train/thermal physics and deterministic fault injection are calibrated electromechanical models."
+  ],
+  "nextValidation": "Verify live GXUP0004.DAT TTL pre-flash metering, HSS focal-plane curtain sync illumination, and deterministic SPI/UART retry behavior."
+}

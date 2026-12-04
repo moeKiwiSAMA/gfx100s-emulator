@@ -60,7 +60,7 @@ httpPort: 8787
 
 ---
 
-## 2. 全エンドポイント一覧（全48エンドポイント）
+## 2. 全エンドポイント一覧（全52エンドポイント）
 
 ### 2.1 コア状態＆アドレスカタログ（Core & Catalog：4）
 
@@ -124,7 +124,7 @@ httpPort: 8787
 
 ---
 
-### 2.5 オーディオ・無線・電源＆バッテリー・テレメトリ・UI言語／テーマ・NOR Flash（17）
+### 2.5 オーディオ・無線・電源＆バッテリー・テレメトリ・UI言語／テーマ・ホットシューフラッシュ・NOR Flash（21）
 
 | カテゴリ | メソッド＆パス | リクエスト / パラメータ | レスポンス＆動作 |
 | --- | --- | --- | --- |
@@ -143,8 +143,12 @@ httpPort: 8787
 | **テーマ** | `GET /api/theme` | *（なし）* | `200` 現在の `body`・`ui` テーマと利用可能なパック一覧（ヘッドレス時は `404`）。 |
 | **テーマ** | `POST /api/theme` | 非空サブセット：`{"body": "<id>", "ui": "<id>"}`（内蔵ボディ：`origin`、`hasselblad-x2d2`、`hasselblad-907x`、`compact-rangefinder`／内蔵UI：`origin`、`nordic-minimal`、`daylight-studio`、`vintage-brass`、`olive-field`）。 | `200` ボディ外装とスタジオCSSテーマを全ウィンドウへ即時反映。 |
 | **テーマ** | `POST /api/theme/reload` | 空ボディまたは `{}`。 | `200` ディスク上の `themes/body/` と `themes/ui/` を再スキャンしてホットリロード。 |
-| **NOR Flash** | `GET /api/flash` | *（なし）* | `200` 64 MiB QSPI NOR Flash のパス・起動経路（`bootPath`）・SHA-256・消去／書込回数を返却。 |
+| **NOR Flash** | `GET /api/flash` | *（なし）* | `200` 64 MiB QSPI NOR Flash のパス・起動経路（`bootPath`）・SHA-256・消去／書込回数を返却（`hotshoe-flash` 有効時は `hotshoeFlash` も統合）。 |
 | **NOR Flash** | `POST /api/flash` | `{"action": "write-dat"\|"export"\|"import"\|"restore-factory", "path": "...", "preserveCalibration": true}`。 | `200` `.DAT` 書き込み・RAWエクスポート／インポート・工場出荷状態復元を実行（変更操作後は自動でコールドリブート）。 |
+| **ホットシューフラッシュ** | `GET /api/hotshoe-flash` | *（なし）* | `200` `hotshoe-flash` のライブテレメトリ（プロファイル、通信モード、コンデンサ充電／電圧、管温度、SPI3/UART0/発光カウンタ、障害注入設定）。 |
+| **ホットシューフラッシュ** | `POST /api/flash/config` | 非空サブセット：`profile`、`detach`、`mode`、`syncMode`/`sync`、`manualPowerRatio`/`power`、`fecEv`/`fec`、`zoomMm`/`zoom`、`autoFollowLensZoom`、`headPitchDeg`/`pitch`、`multiCount`、`multiFrequencyHz`、`recycleMultiplier`、`forceRechargeFull`。 | `200` ホットシューフラッシュの着脱・発光モード・同期・ズーム・バウンス角を更新。 |
+| **ホットシューフラッシュ** | `POST /api/flash/faults` | `reset: true` または `seed`/`faultSeed`、`mainMisfireRate`、`preFlashMisfireRate`、`spiPacketDropRate`、`spiCrcErrorRate`、`uartPacketDropRate`、`uartChecksumErrorRate`、`readyStallRate`、`extraRecycleDelayMs`、`syncJitterUs`、`syncOffsetUs`、`contactBounceRate`。 | `200` 決定論的フラッシュ障害注入設定を更新。 |
+| **ホットシューフラッシュ** | `POST /api/flash/fire` | 空ボディ、`{}`、または任意の `{"preFlash": bool, "rechargeFirst": bool}`。 | `200` 手動テスト発光（またはプリ発光）を実行し `emission` と `telemetry` を返却。 |
 
 *（加えて自己ドキュメント配信用の `GET /api/openapi.json` と `GET /api/docs` を備えています。）*
 

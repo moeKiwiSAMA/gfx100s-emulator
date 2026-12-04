@@ -60,7 +60,7 @@ httpPort: 8787
 
 ---
 
-## 2. 全量接口完整参考（共 48 个端点）
+## 2. 全量接口完整参考（共 52 个端点）
 
 ### 2.1 核心状态与地址字典（Core & Catalog，4 个）
 
@@ -125,7 +125,7 @@ httpPort: 8787
 
 ---
 
-### 2.5 音频、无线、电源与电池、遥测、语言/主题与 NOR Flash（17 个）
+### 2.5 音频、无线、电源与电池、遥测、语言/主题、热靴闪光灯与 NOR Flash（21 个）
 
 | 分类 | 方法与路径 | 请求参数 / JSON 字段 | 响应与行为 |
 | --- | --- | --- | --- |
@@ -144,8 +144,12 @@ httpPort: 8787
 | **外观主题** | `GET /api/theme` | *（无）* | `200` 当前激活的 `body` 与 `ui` 主题及可用主题列表（无头模式返回 `404`）。 |
 | **外观主题** | `POST /api/theme` | 非空子集：`{"body": "<id>", "ui": "<id>"}`（机身内置：`origin`、`hasselblad-x2d2`、`hasselblad-907x`、`compact-rangefinder`；UI 内置：`origin`、`nordic-minimal`、`daylight-studio`、`vintage-brass`、`olive-field`）。 | `200` 实时切换相机机身面板与工作台样式表。 |
 | **外观主题** | `POST /api/theme/reload` | 空请求体或 `{}`。 | `200` 重新扫描磁盘 `themes/body/` 与 `themes/ui/` 并实时刷新所有打开窗口。 |
-| **NOR Flash** | `GET /api/flash` | *（无）* | `200` 64 MiB QSPI NOR Flash 状态（路径、`bootPath`、`bootRomPresent`、`sha256`、擦写计数）。 |
+| **NOR Flash** | `GET /api/flash` | *（无）* | `200` 64 MiB QSPI NOR Flash 状态（路径、`bootPath`、`bootRomPresent`、`sha256`、擦写计数），当加载 `hotshoe-flash` 时合并返回 `hotshoeFlash` 状态。 |
 | **NOR Flash** | `POST /api/flash` | `{"action": "write-dat"\|"export"\|"import"\|"restore-factory", "path": "...", "preserveCalibration": true}`。 | `200` 执行在线刷写 `.DAT`、导出/导入镜像或恢复出厂 Flash（写操作会自动重载硬件并冷重启相机）。 |
+| **热靴闪光灯** | `GET /api/hotshoe-flash` | *（无）* | `200` 返回 `hotshoe-flash` 实时遥测（灯型、协议模式、电容电压/充电态、灯管温度、SPI3/UART0/闪光计数及故障注入配置）。 |
+| **热靴闪光灯** | `POST /api/flash/config` | 非空子集：`profile`、`detach`、`mode`、`syncMode`/`sync`、`manualPowerRatio`/`power`、`fecEv`/`fec`、`zoomMm`/`zoom`、`autoFollowLensZoom`、`headPitchDeg`/`pitch`、`multiCount`、`multiFrequencyHz`、`recycleMultiplier`、`forceRechargeFull`。 | `200` 实时更新并热插拔热靴闪光灯配置。 |
+| **热靴闪光灯** | `POST /api/flash/faults` | `reset: true` 或 `seed`/`faultSeed`、`mainMisfireRate`、`preFlashMisfireRate`、`spiPacketDropRate`、`spiCrcErrorRate`、`uartPacketDropRate`、`uartChecksumErrorRate`、`readyStallRate`、`extraRecycleDelayMs`、`syncJitterUs`、`syncOffsetUs`、`contactBounceRate`。 | `200` 配置确定性闪光灯硬件故障注入。 |
+| **热靴闪光灯** | `POST /api/flash/fire` | 空请求体、`{}` 或可选 `{"preFlash": bool, "rechargeFirst": bool}`。 | `200` 触发手动试闪或 TTL 预闪并返回 `emission` 与 `telemetry`。 |
 
 *（另含内置文档端点 `GET /api/openapi.json` 与 `GET /api/docs`。）*
 

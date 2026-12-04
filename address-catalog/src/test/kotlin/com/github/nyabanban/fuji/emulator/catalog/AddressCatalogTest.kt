@@ -12,8 +12,8 @@ class AddressCatalogTest {
         val c=catalog()
         val old=CatalogIO.readYaml(root.resolve("configurations/jvm/firmware/gfx100s-213.yaml"))
         assertEquals(CatalogIO.json.writeValueAsString(old),CatalogIO.json.writeValueAsString(c.legacyFirmwareMetadata()))
-        // P951 (8f7c5c6bd) + M2/M3/M6.1/M6.2/M6.3 + F8/O4 + CONN-BT-WIFI + CHIP-DECOUPLE-I2C + ARCH-SHUTTER promoted components & optional windows.
-        assertEquals(212,c.windows.size);assertTrue("optical-filter" in c.componentIds);assertEquals(49,c.componentIds.size)
+        // P951 (8f7c5c6bd) + M2/M3/M6.1/M6.2/M6.3 + F8/O4 + CONN-BT-WIFI + CHIP-DECOUPLE-I2C + ARCH-SHUTTER + HOTSHOE-FLASH promoted components & optional windows.
+        assertEquals(212,c.windows.size);assertTrue("optical-filter" in c.componentIds);assertTrue("hotshoe-flash" in c.componentIds);assertEquals(50,c.componentIds.size)
         assertEquals(13,c.memoryProfiles.getValue(c.defaultMemoryProfile).size)
         c.verifyPorts(c.windows.map{PortBinding(it.componentId,it.portId,it.base,it.size)})
         val binding=PortBinding("soc-sd-host","soc-sd-host.word80-0",0xfffc6080,4)

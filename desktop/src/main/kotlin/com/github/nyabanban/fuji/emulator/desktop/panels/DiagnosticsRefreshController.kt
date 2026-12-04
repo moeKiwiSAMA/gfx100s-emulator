@@ -89,17 +89,19 @@ class DiagnosticsRefreshController(
 
         /**
          * Selects the minimal component ID subset required for a periodic UI snapshot so hidden
-         * tabs (`镜头光学` / IBIS `soc-spi` / `mma8452q`, floating `LensProfileWindow`, and
-         * `soc-vglib-init`) are never polled unnecessarily on `emulation-owner` at 4 Hz.
+         * tabs (`镜头光学` / IBIS `soc-spi` / `mma8452q`, hot-shoe flash, floating
+         * `LensProfileWindow`, and `soc-vglib-init`) are never polled unnecessarily on
+         * `emulation-owner` at 4 Hz.
          */
         fun selectUiStateComponentIds(
             baseIds: Set<String>,
             includeVglib: Boolean,
             includeLens: Boolean,
             includeOrientationIbis: Boolean,
+            includeHotShoeFlash: Boolean = false,
         ): Set<String> {
-            if (!includeVglib && !includeLens && !includeOrientationIbis) return baseIds
-            val result = LinkedHashSet<String>(baseIds.size + 4)
+            if (!includeVglib && !includeLens && !includeOrientationIbis && !includeHotShoeFlash) return baseIds
+            val result = LinkedHashSet<String>(baseIds.size + 5)
             result.addAll(baseIds)
             if (includeVglib) result.add("soc-vglib-init")
             if (includeLens) result.add("lens")
@@ -107,6 +109,7 @@ class DiagnosticsRefreshController(
                 result.add("soc-spi")
                 result.add("mma8452q")
             }
+            if (includeHotShoeFlash) result.add("hotshoe-flash")
             return result
         }
     }
