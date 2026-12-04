@@ -55,6 +55,7 @@ internal class IspStatsSramEngine {
 
     internal var aeFramesUpdated: Long = 0L
         private set
+    @Volatile
     internal var histFramesUpdated: Long = 0L
         private set
     internal var gpuStatsFramesUpdated: Long = 0L

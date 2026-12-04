@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.Exposure
@@ -136,6 +137,85 @@ internal class ImageScalerE000 private constructor(
     fun nextDeadline(): Long? = if (profile == IRQ132_PROFILE) pendingCompletionTick else null
     fun nextDeadlinePrimitive(): Long = if (profile == IRQ132_PROFILE) (pendingCompletionTick ?: Long.MAX_VALUE) else Long.MAX_VALUE
 
+    private fun applyWrite(
+        address: Long,
+        slot: Int,
+        value: Long,
+        tick: Long,
+        onAckIrq132: (() -> Unit)?,
+    ) {
+        if (profile == IRQ132_PROFILE) {
+            when {
+                address == 0xfff7e000L && value == 0L -> {
+                    pendingCompletionTick = null
+                    if (irqAsserted) {
+                        irqAsserted = false
+                        onAckIrq132?.invoke()
+                    }
+                    registerValues[E004_SLOT] = registerValues[E004_SLOT] and 1L.inv()
+                    e014Written = false
+                    registerValues[slot] = value
+                }
+                address == 0xfff7e10cL -> {
+                    if ((value and 1L) != 0L && irqAsserted) {
+                        irqAsserted = false
+                        onAckIrq132?.invoke()
+                    }
+                    registerValues[slot] = value and 1L.inv()
+                }
+                address == 0xfff7e004L -> {
+                    registerValues[slot] = value
+                    if ((value and 1L) != 0L) {
+                        pullDirtyMirrors()
+                        if (registerValues[E0C4_SLOT] != 0L || registerValues[E0D8_SLOT] != 0L || registerValues[E0EC_SLOT] != 0L) {
+                            pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
+                        }
+                    }
+                }
+                address == 0xfff7e014L -> {
+                    e014Written = true
+                    registerValues[slot] = value
+                }
+                else -> registerValues[slot] = value
+            }
+        } else {
+            when {
+                address == 0xfff7e000L && value == 0L -> {
+                    registerValues[E004_SLOT] = registerValues[E004_SLOT] and 1L.inv()
+                    e014Written = false
+                    registerValues[slot] = value
+                }
+                address == 0xfff7e014L -> {
+                    e014Written = true
+                    registerValues[slot] = value
+                }
+                else -> registerValues[slot] = value
+            }
+        }
+        if (address == 0xfff7e000L || address == 0xfff7e004L || address == 0xfff7e100L ||
+            address == 0xfff7e104L || address == 0xfff7e10cL
+        ) {
+            syncStatusSlots()
+        } else {
+            mirrors[slot ushr 6]?.writeSlotRaw(slot and 63, registerValues[slot].toInt())
+        }
+    }
+
+    /** Allocation-free 32-bit aligned access fast path for overflowing relaxed-mode discovery journals. */
+    fun accessFast(
+        address: Long,
+        write: Boolean,
+        value: Long,
+        tick: Long,
+        onAckIrq132: () -> Unit,
+    ): Long {
+        val slot = ((address - BASE) ushr 2).toInt()
+        pullDirtyWindow(slot ushr 6)
+        if (!write) return observableWord(address, slot)
+        applyWrite(address, slot, value, tick, onAckIrq132)
+        return value
+    }
+
     fun access(
         address: Long,
         write: Boolean,
@@ -149,60 +229,7 @@ internal class ImageScalerE000 private constructor(
         pullDirtyMirrors()
         val prior = observableWord(address, slot)
         if (write) {
-            if (profile == IRQ132_PROFILE) {
-                when {
-                    address == 0xfff7e000L && value == 0L -> {
-                        pendingCompletionTick = null
-                        if (irqAsserted) {
-                            irqAsserted = false
-                            onAckIrq132?.invoke()
-                        }
-                        registerValues[E004_SLOT] = registerValues[E004_SLOT] and 1L.inv()
-                        e014Written = false
-                        registerValues[slot] = value
-                    }
-                    address == 0xfff7e10cL -> {
-                        if ((value and 1L) != 0L && irqAsserted) {
-                            irqAsserted = false
-                            onAckIrq132?.invoke()
-                        }
-                        registerValues[slot] = value and 1L.inv()
-                    }
-                    address == 0xfff7e004L -> {
-                        registerValues[slot] = value
-                        if ((value and 1L) != 0L &&
-                            (registerValues[E0C4_SLOT] != 0L || registerValues[E0D8_SLOT] != 0L || registerValues[E0EC_SLOT] != 0L)
-                        ) {
-                            pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
-                        }
-                    }
-                    address == 0xfff7e014L -> {
-                        e014Written = true
-                        registerValues[slot] = value
-                    }
-                    else -> registerValues[slot] = value
-                }
-            } else {
-                when {
-                    address == 0xfff7e000L && value == 0L -> {
-                        registerValues[E004_SLOT] = registerValues[E004_SLOT] and 1L.inv()
-                        e014Written = false
-                        registerValues[slot] = value
-                    }
-                    address == 0xfff7e014L -> {
-                        e014Written = true
-                        registerValues[slot] = value
-                    }
-                    else -> registerValues[slot] = value
-                }
-            }
-            if (address == 0xfff7e000L || address == 0xfff7e004L || address == 0xfff7e100L ||
-                address == 0xfff7e104L || address == 0xfff7e10cL
-            ) {
-                syncStatusSlots()
-            } else {
-                mirrors[slot ushr 6]?.writeSlotRaw(slot and 63, registerValues[slot].toInt())
-            }
+            applyWrite(address, slot, value, tick, onAckIrq132)
             val next = observableWord(address, slot)
             return Triple(value, prior, next)
         }
@@ -218,6 +245,7 @@ internal class ImageScalerE000 private constructor(
         sensor: SensorPort? = null,
         lens: LensParameters? = null,
         exposurePort: Imx461ExposurePort? = null,
+        asyncAllowed: Boolean = false,
         assertIrq132: () -> Unit,
     ) {
         if (profile != IRQ132_PROFILE) return
@@ -225,7 +253,7 @@ internal class ImageScalerE000 private constructor(
         if (tick < due) return
         pendingCompletionTick = null
         pullDirtyMirrors()
-        performPixelDma(tick, dmaMemory, sensor, lens, exposurePort)
+        performPixelDma(tick, dmaMemory, sensor, lens, exposurePort, asyncAllowed)
         scaleCount++
         irqAsserted = true
         registerValues[E004_SLOT] = registerValues[E004_SLOT] and 1L.inv()
@@ -239,6 +267,7 @@ internal class ImageScalerE000 private constructor(
         sensor: SensorPort?,
         lens: LensParameters?,
         exposurePort: Imx461ExposurePort? = null,
+        asyncAllowed: Boolean = false,
     ) {
         val srcAddr = ((registerValues[E0C0_SLOT] and 3L) shl 32) or (registerValues[E0C4_SLOT] and 0xffffffffL)
         val dstAddr = ((registerValues[E0D4_SLOT] and 3L) shl 32) or (registerValues[E0D8_SLOT] and 0xffffffffL)
@@ -270,19 +299,23 @@ internal class ImageScalerE000 private constructor(
         }
         if (e008 == 0x133L) {
             scaleMovieTiles(memory, srcAddr, srcStrideBytes, cropX, cropY, cropW, cropH,
-                dstAddr, dstStrideBytes, dstW, dstH)
+                dstAddr, dstStrideBytes, dstW, dstH, asyncAllowed)
             return
         }
         if (e008 == 0x103L) {
+            AsyncPipelineFences.awaitIsp()
+            AsyncPipelineFences.awaitScaler()
             readMovieTiles(memory, srcAddr, srcStrideBytes, cropX, cropY, cropW, cropH,
                 dstAddr, dstStrideBytes, dstW, dstH)
             return
         }
         if (e008 == 0x131L && dstAddr >= 0x1_0000_0000L) {
             writeMovieTiles(memory, srcAddr, srcStrideBytes, cropX, cropY, cropW, cropH,
-                dstAddr, dstStrideBytes, dstW, dstH)
+                dstAddr, dstStrideBytes, dstW, dstH, asyncAllowed)
             return
         }
+        AsyncPipelineFences.awaitIsp()
+        AsyncPipelineFences.awaitScaler()
         val maxStridePixels = srcStrideBytes / 2
         require(srcStrideBytes >= 2 && cropX < maxStridePixels && dstStrideBytes >= dstW * 2) {
             "RESZ stride too small: srcStride=$srcStrideBytes dstStride=$dstStrideBytes"
@@ -741,7 +774,7 @@ internal class ImageScalerE000 private constructor(
     /** Movie RECC_S feeds RESZ a 10-bit Y0L2 surface. Each pixel quad occupies two LE words. */
     private fun scaleMovieTiles(
         memory: DmaMemory, srcAddr: Long, srcStride: Int, cropX: Int, cropY: Int, cropW: Int, cropH: Int,
-        dstAddr: Long, dstStride: Int, width: Int, height: Int,
+        dstAddr: Long, dstStride: Int, width: Int, height: Int, asyncAllowed: Boolean = false,
     ) {
         val firstTileX = cropX / 2
         val firstTileY = cropY / 2
@@ -759,6 +792,39 @@ internal class ImageScalerE000 private constructor(
         val directSrc = direct?.sliceDirect(sourceStart, sourceSpan, write = false)
         val directDst = direct?.sliceDirect(dstAddr, targetSpan, write = true)
         val disjoint = sourceStart + sourceSpan <= dstAddr || dstAddr + targetSpan <= sourceStart
+        if (asyncAllowed && directSrc != null && directDst != null && disjoint && NativeRuntimeSimdBridge.isScaleMovieTilesAvailable) {
+            val worker = AsyncPipelineFences.scalerE000Thread()
+            if (directSrc.isAccessibleBy(worker) && directDst.isAccessibleBy(worker)) {
+                val ispTicket = AsyncPipelineFences.currentIspTicket()
+                val f000Ticket = maxOf(
+                    AsyncPipelineFences.overlappingScalerF000Ticket(sourceStart, sourceSpan),
+                    AsyncPipelineFences.overlappingScalerF000Ticket(dstAddr, targetSpan),
+                )
+                direct.notifyDirectWrite(dstAddr, targetSpan)
+                AsyncPipelineFences.submitScalerE000(sourceStart, sourceSpan, dstAddr, targetSpan) {
+                    AsyncPipelineFences.awaitIspTicket(ispTicket)
+                    if (f000Ticket > 0L) AsyncPipelineFences.awaitScalerF000Ticket(f000Ticket)
+                    check(
+                        NativeRuntimeSimdBridge.scaleMovieTilesDirect(
+                            src = directSrc,
+                            dst = directDst,
+                            srcStride = srcStride,
+                            dstStride = dstStride,
+                            cropX = cropX,
+                            cropY = cropY,
+                            cropW = cropW,
+                            cropH = cropH,
+                            width = width,
+                            height = height,
+                            threads = 4,
+                        ),
+                    ) { "Async scaleMovieTilesDirect failed" }
+                }
+                return
+            }
+        }
+        AsyncPipelineFences.awaitIsp()
+        AsyncPipelineFences.awaitScaler()
         if (directSrc != null && directDst != null && disjoint &&
             NativeRuntimeSimdBridge.scaleMovieTilesDirect(
                 src = directSrc,
@@ -912,7 +978,7 @@ internal class ImageScalerE000 private constructor(
 
     private fun writeMovieTiles(
         memory: DmaMemory, srcAddr: Long, srcStride: Int, cropX: Int, cropY: Int, cropW: Int, cropH: Int,
-        dstAddr: Long, dstStride: Int, width: Int, height: Int,
+        dstAddr: Long, dstStride: Int, width: Int, height: Int, asyncAllowed: Boolean = false,
     ) {
         val tileRowBytes = ((width + 1) / 2) * 8
         val srcRowBytes = ((cropX + cropW + 1) and -2) * 2
@@ -927,6 +993,33 @@ internal class ImageScalerE000 private constructor(
         val directSrc = direct?.sliceDirect(srcBase, srcSpan, write = false)
         val directDst = direct?.sliceDirect(dstAddr, dstSpan, write = true)
         val disjoint = srcBase + srcSpan <= dstAddr || dstAddr + dstSpan <= srcBase
+        if (asyncAllowed && directSrc != null && directDst != null && disjoint && NativeRuntimeSimdBridge.isAvailable) {
+            val worker = AsyncPipelineFences.scalerE000Thread()
+            if (directSrc.isAccessibleBy(worker) && directDst.isAccessibleBy(worker)) {
+                val ispTicket = AsyncPipelineFences.currentIspTicket()
+                direct.notifyDirectWrite(dstAddr, dstSpan)
+                AsyncPipelineFences.submitScalerE000(srcBase, srcSpan, dstAddr, dstSpan) {
+                    AsyncPipelineFences.awaitIspTicket(ispTicket)
+                    check(
+                        NativeRuntimeSimdBridge.packMovieTilesDirect(
+                            src = directSrc,
+                            dst = directDst,
+                            srcStride = srcStride,
+                            dstStride = dstStride,
+                            cropX = cropX,
+                            cropW = cropW,
+                            cropH = cropH,
+                            width = width,
+                            height = height,
+                            threads = 4,
+                        ),
+                    ) { "Async packMovieTilesDirect failed" }
+                }
+                return
+            }
+        }
+        AsyncPipelineFences.awaitIsp()
+        AsyncPipelineFences.awaitScalerE000()
         if (directSrc != null && directDst != null && disjoint &&
             NativeRuntimeSimdBridge.packMovieTilesDirect(
                 src = directSrc,

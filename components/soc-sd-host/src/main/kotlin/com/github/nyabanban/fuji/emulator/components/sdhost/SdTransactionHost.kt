@@ -7,7 +7,7 @@ import java.util.Base64
 
 /** Selected SDHCI memory-card model. Card instances, GFX applicability and tick delays are HYP. */
 internal class SdTransactionHost(context: ComponentContext, config: Map<String, Any>) :
-    ScalarComponent("soc-sd-host", context, config), StatefulComponent {
+    ScalarComponent("soc-sd-host", context, config), StatefulComponent, NativeMmioMirrorPort {
     companion object {
         fun port(slot: Int, addressExtension: Boolean = false) =
             if (addressExtension) "soc-sd-host.transaction-address-$slot" else "soc-sd-host.transaction-$slot"
@@ -61,6 +61,38 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         private fun suppressed(name: String) = (0..1).any { s -> name in setOf(
             "soc-sd-host.block4006-$s", "soc-sd-host.present4024-$s", "soc-sd-host.host4028-$s",
             "soc-sd-host.clock-$s-0", "soc-sd-host.control403e-$s") }
+        private val MIRROR_SLOT_SPECS = listOf(
+            MmioMirrorSlotSpec(0x00L, 4), // 0: dmaAddress (RW idle)
+            MmioMirrorSlotSpec(0x04L, 2), // 1: blockSizeWord
+            MmioMirrorSlotSpec(0x06L, 2), // 2: blockCount (RW idle)
+            MmioMirrorSlotSpec(0x08L, 2), // 3: argument lo (WO idle)
+            MmioMirrorSlotSpec(0x0AL, 2), // 4: argument hi (WO idle)
+            MmioMirrorSlotSpec(0x0CL, 4), // 5: command
+            MmioMirrorSlotSpec(0x10L, 2), // 6..13: response[0..3] halves
+            MmioMirrorSlotSpec(0x12L, 2),
+            MmioMirrorSlotSpec(0x14L, 2),
+            MmioMirrorSlotSpec(0x16L, 2),
+            MmioMirrorSlotSpec(0x18L, 2),
+            MmioMirrorSlotSpec(0x1AL, 2),
+            MmioMirrorSlotSpec(0x1CL, 2),
+            MmioMirrorSlotSpec(0x1EL, 2),
+            MmioMirrorSlotSpec(0x24L, 4), // 14: present
+            MmioMirrorSlotSpec(0x26L, 2), // 15: present >> 16
+            MmioMirrorSlotSpec(0x28L, 2), // 16: hostControl
+            MmioMirrorSlotSpec(0x2CL, 2), // 17: clockControl
+            MmioMirrorSlotSpec(0x2EL, 2), // 18: timeout | (reset << 8)
+            MmioMirrorSlotSpec(0x30L, 2), // 19: normalStatus (2B read)
+            MmioMirrorSlotSpec(0x32L, 2), // 20: errorStatus
+            MmioMirrorSlotSpec(0x34L, 2), // 21: normalEnable
+            MmioMirrorSlotSpec(0x36L, 2), // 22: errorEnable
+            MmioMirrorSlotSpec(0x38L, 2), // 23: normalSignal
+            MmioMirrorSlotSpec(0x3AL, 2), // 24: errorSignal
+            MmioMirrorSlotSpec(0x3EL, 2), // 25: control2 (RW idle)
+        )
+        private val MIRROR_WRITE_ONLY_BITS: Long = (1L shl 3) or (1L shl 4)
+        private val MIRROR_PRESENT_BITS: Long = (1L shl 14) or (1L shl 15)
+        private val MIRROR_IDLE_WRITABLE_BITS: Long =
+            (1L shl 0) or (1L shl 2) or (1L shl 3) or (1L shl 4) or (1L shl 25)
     }
     private val legacy: SdInitHost
     private val profileName = config["profile"] as String
@@ -240,7 +272,27 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             }
         }.getOrNull()
         slots.forEach { it.startClock() }
+        slots.forEach { it.syncMirror() }
         initialSlots = slots.map { it.snapshot() }
+    }
+    override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = (0..1).map { s ->
+        MmioMirrorWindowSpec(
+            portName = portForProfile(s, profileName),
+            windowSize = 0x40L,
+            slots = MIRROR_SLOT_SPECS,
+            writableMask = 0L,
+        )
+    }
+    override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
+        for (s in slots) {
+            if (portName == portForProfile(s.slot, profileName)) {
+                s.attachMirror(handle)
+                return
+            }
+        }
+    }
+    override fun detachMmioMirrors() {
+        slots.forEach { it.detachMirror() }
     }
     override fun additionalMmioPorts() = claims
     override fun interruptRoutes() = lines.map { InterruptRoute("soc-gic.lines", it..it) }
@@ -248,13 +300,16 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
     override fun applySettings(settings: Map<String, Any>) = validateSettings(settings)
     override fun close() {
         if (closed) return
+        detachMmioMirrors()
         runCatching { eventSubscription?.close() }
         eventSubscription = null
         slots.forEach { it.cancelHost() }
         if (started) lines.forEach { sink!!.setLine(it, false) }
         legacy.close(); closed = true
     }
-    override fun state(): Map<String, Any?> = super.state() + mapOf(
+    override fun state(): Map<String, Any?> {
+        slots.forEach { it.pullDirtyMirror() }
+        return super.state() + mapOf(
         "enabled" to true, "closed" to closed, "started" to started, "legacyState" to legacy.state(),
         "cards" to identitySnapshots, "commandTicks" to commandTicks, "blockTicks" to blockTicks, "resetTicks" to resetTicks,
         "inputCanonicalSha256" to inputHash, "initialSlots" to initialSlots, "slots" to slots.map { it.snapshot() },
@@ -275,6 +330,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         "uhsPhyWords" to slots.associate { it.slot.toString() to it.uhsPhyMap() },
         "uhsPhyBasis" to "DAT UHS-I tuning/1.8V (0xFFFC4100..0xFFFC4124), PHY analog trim (0xFFFC6020..0xFFFC6024), and UHS-II Bank B (0xFFFC6258..0xFFFC62CC) registers promoted under opt-in v9. Explicit initial words, full-width retention, and reset persistence remain HYPOTHESIS; unmodeled gap addresses stay strictly refused."
     ) else emptyMap())
+    }
 
     private inner class Pending(val plan: SdCardCommand, val transferMode: Int, val blockSize: Int, val autoStop: Boolean) {
         var done = 0L
@@ -390,6 +446,79 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         private var pending: Pending? = null
         private var fault: String? = null
         private var bulkScratch = ByteArray(0)
+        private var mirror: MmioMirrorHandle? = null
+
+        fun attachMirror(handle: MmioMirrorHandle) {
+            mirror = handle
+            syncMirror()
+        }
+
+        fun detachMirror() {
+            pullDirtyMirror()
+            mirror?.invalidateAll()
+            mirror = null
+        }
+
+        fun pullDirtyMirror() {
+            val h = mirror ?: return
+            var d = h.consumeDirtyMask()
+            if (d == 0L) return
+            while (d != 0L) {
+                val slotIdx = java.lang.Long.numberOfTrailingZeros(d)
+                d = d and (d - 1L)
+                when (slotIdx) {
+                    0 -> dmaAddress = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                    2 -> blockCount = h.readSlot(2) and 0xFFFF
+                    3 -> argument = (argument and 0xFFFF_0000L) or (h.readSlot(3).toLong() and 0xFFFFL)
+                    4 -> argument = (argument and 0xFFFFL) or ((h.readSlot(4).toLong() and 0xFFFFL) shl 16)
+                    25 -> control2 = h.readSlot(25) and 0xFFFF
+                }
+            }
+        }
+
+        fun syncMirror() {
+            val h = mirror ?: return
+            pullDirtyMirror()
+            if (!started || closed || pending != null || reset != 0 || clockDeadline != null || deadline != null) {
+                h.invalidateAll()
+                return
+            }
+            val pres = present()
+            h.writeSlotRaw(0, dmaAddress.toInt())
+            h.writeSlotRaw(1, blockSizeWord)
+            h.writeSlotRaw(2, blockCount)
+            h.writeSlotRaw(3, (argument and 0xFFFFL).toInt())
+            h.writeSlotRaw(4, ((argument ushr 16) and 0xFFFFL).toInt())
+            h.writeSlotRaw(5, command.toInt())
+            for (w in 0..3) {
+                val rv = response[w]
+                h.writeSlotRaw(6 + w * 2, (rv and 0xFFFFL).toInt())
+                h.writeSlotRaw(7 + w * 2, ((rv ushr 16) and 0xFFFFL).toInt())
+            }
+            h.writeSlotRaw(14, pres.toInt())
+            h.writeSlotRaw(15, (pres ushr 16).toInt())
+            h.writeSlotRaw(16, hostControl)
+            h.writeSlotRaw(17, clockControl)
+            h.writeSlotRaw(18, timeoutControl or (reset shl 8))
+            h.writeSlotRaw(19, status())
+            h.writeSlotRaw(20, errorStatus)
+            h.writeSlotRaw(21, normalEnable)
+            h.writeSlotRaw(22, errorEnable)
+            h.writeSlotRaw(23, normalSignal)
+            h.writeSlotRaw(24, errorSignal)
+            h.writeSlotRaw(25, control2)
+            val hotPlug = storage as? HotPlugCardControlPort
+            val presentStable = if (hotPlug != null) {
+                val st = hotPlug.slotHotPlugStatus(slot + 1)
+                !st.cardDetectAsserted || st.mediaReady
+            } else {
+                true
+            }
+            val valid = h.allSlotsMask and MIRROR_WRITE_ONLY_BITS.inv() and
+                (if (presentStable) -1L else MIRROR_PRESENT_BITS.inv())
+            if (h.hasRwControl) h.setWritableMask(MIRROR_IDLE_WRITABLE_BITS)
+            h.setValidMask(valid)
+        }
         fun vendorPhyMap(): Map<String, Long> = linkedMapOf(
             "vendor41e0" to vendor41e0,
             "vendor41e4" to vendor41e4,
@@ -709,17 +838,20 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             cancelHost()
             card?.resetToIdle()
             latch(0x80) // SDHCI CARD_REMOVAL
+            syncMirror()
         }
         fun onCardInserted(media: CheckedBlockStoragePort, hotPlug: HotPlugCardControlPort?) {
             cancelHost()
             reconcileWithMedia(media, hotPlug)
             card?.resetToIdle()
             latch(0x40) // SDHCI CARD_INSERTION
+            syncMirror()
         }
         fun onWriteProtectChanged() {
             // PRESENT_STATE bit 19, CSD bit 13, and CMD24/25 query isSlotReadOnly() live.
             // Also keep slot identity snapshot in sync for HTTP/UI telemetry.
             identity = identity?.let { it.withMediaProperties(it.capacityBytes, isSlotReadOnly()) }
+            syncMirror()
         }
         private fun present(): Long {
             val p = pending
@@ -770,6 +902,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         }
         override fun read(offset: Long, size: Int): Long {
             checkRead(offset, size)
+            pullDirtyMirror()
             if (uhsPhy) {
                 val due = deadline
                 if (due != null) {
@@ -803,6 +936,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         }
         override fun write(offset: Long, size: Int, value: Long) {
             checkWrite(offset, size, value)
+            pullDirtyMirror()
             if (uhsPhy) {
                 val due = deadline
                 if (due != null) {
@@ -853,6 +987,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 0x3a -> { errorSignal = v; recomputeIrq() }
                 0x3e -> { require(pending == null); control2 = v }
             }
+            syncMirror()
         }
         private fun prepareReset(request: Int): Long? {
             require(request in 0..7 && (request == 0 || reset == 0)) { "Unsupported/overlapping SD reset" }
@@ -864,6 +999,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             if (request and 5 != 0 || pending?.phase == 0) cancelHost()
         }
         private fun issue(word: Long) {
+            pullDirtyMirror()
             val mode = (word and 0xffff).toInt(); val cmd = (word ushr 16).toInt()
             val index = (cmd ushr 8) and 63
             val abort = index == 12 && pending?.phase == 1
@@ -917,6 +1053,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             val accepted = Pending(plan, if (rejectedWrite) 0 else mode, if (hasData) size else 0, auto && hasData)
             plan.accept()
             command = word; pending = accepted; deadline = next; commandCount++
+            mirror?.invalidateAll()
         }
         private fun coalescedDataDeadline(): Long? {
             var earliest = deadline
@@ -977,6 +1114,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                     }
                 }
             }
+            if (events > 0) syncMirror()
         }
         private fun advanceBulkSdma(p: Pending, at: Long, tick: Long): Int {
             val boundary = 4096L shl ((blockSizeWord ushr 12) and 7)
@@ -1144,7 +1282,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             if (p.plan.direction != SdDataDirection.NONE) transferCount++
             pending = null; deadline = null; latch(2)
         }
-        fun cancelHost() { pending = null; deadline = null; fault = null }
+        fun cancelHost() { pending = null; deadline = null; fault = null; mirror?.invalidateAll() }
         private fun finishReset() {
             val request = reset
             if (request and 1 != 0) {
@@ -1156,7 +1294,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 if (request and 2 != 0) { normalStatus = normalStatus and 1.inv(); command = 0 }
                 if (request and 4 != 0) { normalStatus = normalStatus and 0x3e.inv(); errorStatus = 0; autoError = 0 }
             }
-            reset = 0; resetDeadline = null; recomputeIrq()
+            reset = 0; resetDeadline = null; recomputeIrq(); syncMirror()
         }
         fun buildInitialSnapshot(initialClockDeadline: Long?): Map<String, Any?> = mapOf(
             "slot" to slot, "dmaAddress" to 0L, "blockSize" to 0, "blockCount" to initialCount,
@@ -1175,7 +1313,9 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             mapOf("uhsPhyWords" to initialUhsPhy)
         } else emptyMap())
         fun expectsInitialClockDeadline(): Boolean = (initialClock and 1) != 0 && (initialClock and 2) == 0
-        fun saveSlotSnapshot(): Map<String, Any?> = linkedMapOf<String, Any?>(
+        fun saveSlotSnapshot(): Map<String, Any?> {
+            pullDirtyMirror()
+            return linkedMapOf<String, Any?>(
             "slot" to slot,
             "dmaAddress" to dmaAddress,
             "addressHighBit" to addressHighBit,
@@ -1229,6 +1369,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         ).also { map ->
             if (vendorPhy) map["vendorPhyWords"] = vendorPhyMap()
             if (uhsPhy) map["uhsPhyWords"] = uhsPhyMap()
+        }
         }
         fun parseSlotSnapshot(rawSlot: Any?, savedStarted: Boolean): ParsedSlotState {
             val slotMap = rawSlot as? Map<*, *> ?: throw IllegalArgumentException("Invalid SD transaction slot $slot snapshot")
@@ -1640,6 +1781,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         failedTransactions = nextFailedTransactions
         for (slotIndex in 0..1) {
             slots[slotIndex].applySlotSnapshot(parsedSlots[slotIndex])
+            slots[slotIndex].syncMirror()
         }
     }
 }

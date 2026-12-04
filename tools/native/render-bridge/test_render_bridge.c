@@ -1035,6 +1035,145 @@ static int test_phase8_mt_pillarbox_and_stroke_stress(void) {
     return 0;
 }
 
+static int test_iter8_uyvy_evf_and_divfree_blend(void) {
+    /* 1. UYVY422 1:1 (1024x384, >=360 rows -> 8-thread AVX-512 32px fastpath) + EVF upscale (1600x480) */
+    const int32_t w = 1024, h = 384, evf_w = 1600, evf_h = 480;
+    const int32_t p1x = 128, p1y = 16, p1w = 768, p1h = 352, p1_stride = p1w * 2;
+    uint8_t* osd = (uint8_t*)calloc((size_t)w * (size_t)h * 4u, 1);
+    uint8_t* pic1 = (uint8_t*)malloc((size_t)p1h * (size_t)p1_stride);
+    uint32_t* got1 = (uint32_t*)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    uint32_t* got_evf = (uint32_t*)calloc((size_t)evf_w * (size_t)evf_h, sizeof(uint32_t));
+    int32_t* srows = (int32_t*)malloc((size_t)evf_h * sizeof(int32_t));
+    int32_t* scols = (int32_t*)malloc((size_t)evf_w * sizeof(int32_t));
+    if (!osd || !pic1 || !got1 || !got_evf || !srows || !scols) return 1;
+    for (int32_t r = 0; r < p1h; ++r) {
+        for (int32_t c = 0; c < p1w; c += 2) {
+            uint8_t* p = pic1 + (size_t)r * (size_t)p1_stride + (size_t)c * 2u;
+            if (c == 0) { p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 0; }
+            else if (c == 2) { p[0] = 0; p[1] = 0; p[2] = 0x80; p[3] = 0x80; }
+            else if (c == 4) { p[0] = 0x80; p[1] = 0x80; p[2] = 0; p[3] = 0; }
+            else if (c == 6) { p[0] = 0x80; p[1] = 0; p[2] = 0x80; p[3] = 0; }
+            else {
+                p[0] = (uint8_t)((c * 3 + r * 5) & 0xff);
+                p[1] = (uint8_t)((r * 7 + c) & 0xff);
+                p[2] = (uint8_t)((255 - ((c + r * 3) & 0xff)) & 0xff);
+                p[3] = (uint8_t)((c * 5 + r * 2 + 19) & 0xff);
+            }
+        }
+    }
+    /* Mix transparent, opaque, and translucent OSD pixels across 32px blocks */
+    for (int32_t r = 10; r < 60; ++r) {
+        for (int32_t c = 120; c < 300; ++c) {
+            uint8_t* o = osd + ((size_t)r * (size_t)w + (size_t)c) * 4u;
+            o[0] = (c < 180) ? 0xffu : 0x77u;
+            o[1] = (uint8_t)(c & 0xff);
+            o[2] = (uint8_t)(r & 0xff);
+            o[3] = (uint8_t)((c + r) & 0xff);
+        }
+    }
+    const int32_t cfg1[20] = {
+        0, w * 4, 0, 0, 0, 0, 0,
+        p1x, p1y, p1w, p1h, p1_stride,
+        255, 0, (int32_t)0xff102030u,
+        w, h, w, h, 0
+    };
+    fuji_render_composite_planes_matrix(osd, NULL, pic1, NULL, NULL, NULL, cfg1, got1);
+    for (int32_t r = 0; r < h; ++r) {
+        for (int32_t c = 0; c < w; ++c) {
+            uint32_t bg = 0xff102030u;
+            if (r >= p1y && r < p1y + p1h && c >= p1x && c < p1x + p1w) {
+                int lx = c - p1x;
+                bg = 0xff000000u | ref_uyvy_to_rgb(pic1 + (size_t)(r - p1y) * (size_t)p1_stride + (size_t)(lx & ~1) * 2u, lx & 1);
+            }
+            uint32_t argb = ref_ror32_8(ref_load_u32(osd + ((size_t)r * (size_t)w + (size_t)c) * 4u));
+            uint32_t a = argb >> 24, exp = bg;
+            if (a == 255u) exp = argb;
+            else if (a != 0u) {
+                uint32_t inv = 255u - a;
+                uint32_t rr = ref_div255_rounded(((argb >> 16) & 0xffu) * a + ((bg >> 16) & 0xffu) * inv);
+                uint32_t gg = ref_div255_rounded(((argb >> 8) & 0xffu) * a + ((bg >> 8) & 0xffu) * inv);
+                uint32_t bb = ref_div255_rounded((argb & 0xffu) * a + (bg & 0xffu) * inv);
+                exp = 0xff000000u | (rr << 16) | (gg << 8) | bb;
+            }
+            if (got1[(size_t)r * (size_t)w + (size_t)c] != exp) {
+                fprintf(stderr, "FAIL iter8 uyvy 1:1 (%d,%d) got=0x%08x exp=0x%08x\n", c, r, got1[(size_t)r * (size_t)w + (size_t)c], exp);
+                free(osd); free(pic1); free(got1); free(got_evf); free(srows); free(scols);
+                return 1;
+            }
+        }
+    }
+    for (int32_t r = 0; r < evf_h; ++r) srows[r] = (r * h) / evf_h;
+    for (int32_t c = 0; c < evf_w; ++c) scols[c] = (c * w) / evf_w;
+    const int32_t cfg_evf[20] = {
+        0, w * 4, 0, 0, 0, 0, 0,
+        p1x, p1y, p1w, p1h, p1_stride,
+        255, 0, (int32_t)0xff102030u,
+        w, h, evf_w, evf_h, 0
+    };
+    fuji_render_composite_planes_matrix(osd, NULL, pic1, srows, scols, NULL, cfg_evf, got_evf);
+    for (int32_t r = 0; r < evf_h; ++r) {
+        const int32_t sr = srows[r];
+        for (int32_t c = 0; c < evf_w; ++c) {
+            uint32_t exp = got1[(size_t)sr * (size_t)w + (size_t)scols[c]];
+            uint32_t act = got_evf[(size_t)r * (size_t)evf_w + (size_t)c];
+            if (act != exp) {
+                fprintf(stderr, "FAIL iter8 uyvy evf (%d,%d) got=0x%08x exp=0x%08x\n", c, r, act, exp);
+                free(osd); free(pic1); free(got1); free(got_evf); free(srows); free(scols);
+                return 1;
+            }
+        }
+    }
+    free(osd); free(pic1); free(got1); free(got_evf); free(srows); free(scols);
+
+    /* 2. Exhaustive 0..255 old_alpha parity check for division-free polygon & stroke src_over blend */
+    const int32_t bw = 256, bh = 16;
+    uint8_t* pgot = (uint8_t*)malloc((size_t)bw * (size_t)bh * 4u);
+    uint8_t* pref = (uint8_t*)malloc((size_t)bw * (size_t)bh * 4u);
+    if (!pgot || !pref) return 1;
+    const uint32_t alphas[4] = { 1u, 64u, 128u, 254u };
+    const double px0[4] = { 0.0, 256.0, 256.0, 0.0 };
+    const double py0[4] = { 0.0, 0.0, 16.0, 16.0 };
+    const double px1[4] = { 256.0, 256.0, 0.0, 0.0 };
+    const double py1[4] = { 0.0, 16.0, 16.0, 0.0 };
+    for (int ai = 0; ai < 4; ++ai) {
+        const uint32_t a = alphas[ai], b = 213u, g = 97u, red = 41u;
+        const uint32_t col = (a << 24) | (b << 16) | (g << 8) | red;
+        for (int32_t r = 0; r < bh; ++r) {
+            for (int32_t c = 0; c < bw; ++c) {
+                uint8_t* d = pgot + ((size_t)r * (size_t)bw + (size_t)c) * 4u;
+                d[0] = (uint8_t)c;
+                d[1] = (uint8_t)((c * 7 + r * 13) & 0xff);
+                d[2] = (uint8_t)((255 - c + r * 17) & 0xff);
+                d[3] = (uint8_t)((c * 3 + r * 29) & 0xff);
+            }
+        }
+        memcpy(pref, pgot, (size_t)bw * (size_t)bh * 4u);
+        fuji_render_fill_polygon_rgba(pgot, bw, px0, py0, px1, py1, 4, 0, bh, 0, bw, col, 1);
+        for (int32_t r = 0; r < bh; ++r) {
+            for (int32_t c = 0; c < bw; ++c) {
+                uint8_t* d = pref + ((size_t)r * (size_t)bw + (size_t)c) * 4u;
+                uint32_t oa = d[0];
+                if (oa == 0u) {
+                    d[0] = (uint8_t)a; d[1] = (uint8_t)b; d[2] = (uint8_t)g; d[3] = (uint8_t)red;
+                } else {
+                    uint32_t inv = 255u - a, ow = oa * inv, cov = a * 255u + ow, hc = cov >> 1;
+                    d[0] = (uint8_t)ref_div255_rounded(cov);
+                    d[1] = (uint8_t)((b * a * 255u + d[1] * ow + hc) / cov);
+                    d[2] = (uint8_t)((g * a * 255u + d[2] * ow + hc) / cov);
+                    d[3] = (uint8_t)((red * a * 255u + d[3] * ow + hc) / cov);
+                }
+            }
+        }
+        if (memcmp(pgot, pref, (size_t)bw * (size_t)bh * 4u) != 0) {
+            fprintf(stderr, "FAIL iter8 divfree fill_polygon alpha=%u\n", a);
+            free(pgot); free(pref);
+            return 1;
+        }
+    }
+    free(pgot); free(pref);
+    return 0;
+}
+
 int main(void) {
     printf("[test_render_bridge] abi=%d simd=%d backend=%s\n",
            fuji_render_abi_version(), fuji_render_simd_level(), fuji_render_backend_name());
@@ -1053,6 +1192,7 @@ int main(void) {
     if (test_isp_bayer_border_cfa_parity() != 0) return 1;
     if (test_stroke_path_rgba() != 0) return 1;
     if (test_phase8_mt_pillarbox_and_stroke_stress() != 0) return 1;
+    if (test_iter8_uyvy_evf_and_divfree_blend() != 0) return 1;
     printf("[test_render_bridge] ALL PASS\n");
     return 0;
 }

@@ -409,4 +409,81 @@ class RuntimeTest {
             owner.close()
         }
     }
+
+    @Test fun mmioRouterSchedulesAnonymousTickAwareAndPollsAsyncInExclusionsWithNonEmptyDevLabel() {
+        var combinedDeadline: Long? = null
+        val fired = mutableListOf<Long>()
+        // Regression test for Bug #2: anonymous TickAwareMmioDevice implementing RetainedMmioBank
+        // must still be scheduled by MmioRouter on writes instead of being treated as SCHEDULE_NONE.
+        val combinedDev = object : TickAwareMmioDevice, RetainedMmioBank {
+            override fun read(offset: Long, size: Int) = 0L
+            override fun write(offset: Long, size: Int, value: Long) {
+                combinedDeadline = value
+            }
+            override fun nextDeadline(): Long? = combinedDeadline
+            override fun nextInterestedTick(): Long = combinedDeadline ?: Long.MAX_VALUE
+            override fun beforeInstruction(tick: Long) {
+                val due = combinedDeadline ?: return
+                if (tick >= due) {
+                    fired += tick
+                    combinedDeadline = null
+                }
+            }
+        }
+        var timerDeadline = 100L
+        val timerDev = object : TickAwareMmioDevice {
+            override fun read(offset: Long, size: Int) = 0L
+            override fun write(offset: Long, size: Int, value: Long) {}
+            override fun nextDeadline(): Long? = timerDeadline
+            override fun nextInterestedTick(): Long = timerDeadline
+            override fun beforeInstruction(tick: Long) {}
+        }
+        var asyncSdioDeadline = 500L
+        val sdioAsync = object : TickAwareMmioDevice {
+            override fun read(offset: Long, size: Int) = 0L
+            override fun write(offset: Long, size: Int, value: Long) {}
+            override fun nextDeadline(): Long? = asyncSdioDeadline
+            override fun nextInterestedTick(): Long = asyncSdioDeadline
+            override fun beforeInstruction(tick: Long) {}
+        }
+        val router = MmioRouter(listOf(
+            MmioWindow("soc-timer", 0x100, 4, timerDev),
+            MmioWindow("soc-isp", 0x200, 4, combinedDev),
+            MmioWindow("soc-sdio", 0x300, 4, sdioAsync),
+        ))
+        assertEquals(100L, router.refreshNextScheduledTick())
+        combinedDev.write(0L, 4, 200L) // before router write
+        router.write(0x200, 4, 200L)
+        // Must have dirtied combinedDev even though it implements RetainedMmioBank.
+        router.beforeInstruction(200L)
+        assertEquals(listOf(200L), fired)
+
+        // Updating soc-sdio asynchronously without MMIO access must be seen by nextScheduledTickExcluding(timer),
+        // and async now+1 nextDeadline(now) overrides never yield at=0 in MmioRouter.nextDeadline(now).
+        asyncSdioDeadline = 120L
+        assertEquals(120L, router.nextScheduledTickExcluding(timerDev))
+
+        var asyncPending = false
+        val asyncEventSdio = object : TickAwareMmioDevice {
+            override fun read(offset: Long, size: Int) = 0L
+            override fun write(offset: Long, size: Int, value: Long) {}
+            override fun nextDeadline(): Long? = null
+            override fun nextDeadline(now: Long): Long? = if (asyncPending) now + 1L else null
+            override fun nextInterestedTick(): Long = if (asyncPending) 0L else Long.MAX_VALUE
+            override fun beforeInstruction(tick: Long) { asyncPending = false }
+        }
+        val asyncRouter = MmioRouter(listOf(MmioWindow("soc-sdio", 0x300, 4, asyncEventSdio)))
+        assertNull(asyncRouter.nextDeadline(3_387_718_712L))
+        asyncPending = true
+        assertEquals(3_387_718_713L, asyncRouter.nextDeadline(3_387_718_712L))
+        asyncRouter.beforeInstruction(3_387_718_713L)
+        assertNull(asyncRouter.nextDeadline(3_387_718_713L))
+
+        // Overdue anonymous TickAwareMmioDevice must produce a non-empty `dev=` label in nextDeadline().
+        router.write(0x200, 4, 150L)
+        val err = assertFailsWith<IllegalArgumentException> { router.nextDeadline(150L) }
+        val msg = checkNotNull(err.message)
+        assertTrue(!msg.contains("(dev= "), "Expected non-empty dev label in: $msg")
+        assertTrue(msg.contains("dev="), "Expected dev= in: $msg")
+    }
 }

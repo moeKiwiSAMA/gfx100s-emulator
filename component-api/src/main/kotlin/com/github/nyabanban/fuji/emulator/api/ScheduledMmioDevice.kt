@@ -3,6 +3,8 @@ package com.github.nyabanban.fuji.emulator.api
 /** Owner-only, observational deadline query. Null means no known timed event, never ready/ACK. */
 interface ScheduledMmioDevice : MmioDevice {
     fun nextDeadline(): Long?
+    /** Tick-aware variant allowing async-event devices to request immediate next-tick service (`now + 1`). */
+    fun nextDeadline(now: Long): Long? = nextDeadline()
     override fun readMayMutateSchedule(): Boolean = true
 }
 

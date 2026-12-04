@@ -37,26 +37,40 @@
 typedef void (*fuji_render_task_fn)(int32_t task_idx, int32_t num_tasks, void* ctx);
 
 typedef struct {
+    _Alignas(64) uint64_t gen;
+} fuji_render_padded_gen;
+
+static inline void fuji_render_pause(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    __asm__ __volatile__("pause");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+typedef struct {
 #if defined(_WIN32)
     CRITICAL_SECTION submit_cs;
     CRITICAL_SECTION cs;
-    CONDITION_VARIABLE start_cv;
+    CONDITION_VARIABLE wake_cv[FUJI_RENDER_MAX_THREADS - 1];
     CONDITION_VARIABLE done_cv;
     HANDLE workers[FUJI_RENDER_MAX_THREADS - 1];
 #else
     pthread_mutex_t submit_mu;
     pthread_mutex_t mu;
-    pthread_cond_t start_cv;
+    pthread_cond_t wake_cv[FUJI_RENDER_MAX_THREADS - 1];
     pthread_cond_t done_cv;
     pthread_t workers[FUJI_RENDER_MAX_THREADS - 1];
 #endif
     int num_workers;
     int shutdown;
-    uint64_t generation;
     fuji_render_task_fn fn;
     void* ctx;
     int32_t active_tasks;
-    int32_t remaining;
+    fuji_render_padded_gen worker_gen[FUJI_RENDER_MAX_THREADS - 1];
+    _Alignas(64) int32_t remaining;
+    _Alignas(64) uint32_t parked_mask;
+    _Alignas(64) uint32_t caller_parked;
 } fuji_render_pool;
 
 static fuji_render_pool g_render_pool;
@@ -66,32 +80,48 @@ static INIT_ONCE g_render_pool_once = INIT_ONCE_STATIC_INIT;
 
 static DWORD WINAPI render_pool_worker_main(LPVOID arg) {
     int32_t slot = (int32_t)(intptr_t)arg;
+    int32_t idx = slot - 1;
+    uint32_t my_bit = 1u << (uint32_t)idx;
     uint64_t seen = 0;
     for (;;) {
-        EnterCriticalSection(&g_render_pool.cs);
-        while (!g_render_pool.shutdown && g_render_pool.generation == seen) {
-            SleepConditionVariableCS(&g_render_pool.start_cv, &g_render_pool.cs, INFINITE);
+        uint64_t cur = __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_ACQUIRE);
+        if (cur == seen && !__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) {
+            for (uint32_t s = 0u; s < 2500u; ++s) {
+                fuji_render_pause();
+                cur = __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_ACQUIRE);
+                if (cur != seen || __atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) break;
+            }
         }
-        if (g_render_pool.shutdown) {
+        if (cur == seen && !__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) {
+            EnterCriticalSection(&g_render_pool.cs);
+            __atomic_fetch_or(&g_render_pool.parked_mask, my_bit, __ATOMIC_SEQ_CST);
+            while (!__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_SEQ_CST) == seen) {
+                SleepConditionVariableCS(&g_render_pool.wake_cv[idx], &g_render_pool.cs, INFINITE);
+            }
+            __atomic_fetch_and(&g_render_pool.parked_mask, ~my_bit, __ATOMIC_RELAXED);
             LeaveCriticalSection(&g_render_pool.cs);
+            cur = __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_ACQUIRE);
+        }
+        if (__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) {
             return 0;
         }
-        seen = g_render_pool.generation;
+        seen = cur;
         fuji_render_task_fn fn = g_render_pool.fn;
         void* ctx = g_render_pool.ctx;
         int32_t ntasks = g_render_pool.active_tasks;
-        LeaveCriticalSection(&g_render_pool.cs);
 
         if (slot < ntasks && fn != NULL) {
             fn(slot, ntasks, ctx);
         }
 
-        EnterCriticalSection(&g_render_pool.cs);
-        g_render_pool.remaining--;
-        if (g_render_pool.remaining == 0) {
-            WakeConditionVariable(&g_render_pool.done_cv);
+        if (__atomic_sub_fetch(&g_render_pool.remaining, 1, __ATOMIC_SEQ_CST) == 0) {
+            if (__atomic_load_n(&g_render_pool.caller_parked, __ATOMIC_SEQ_CST) != 0u) {
+                EnterCriticalSection(&g_render_pool.cs);
+                WakeConditionVariable(&g_render_pool.done_cv);
+                LeaveCriticalSection(&g_render_pool.cs);
+            }
         }
-        LeaveCriticalSection(&g_render_pool.cs);
     }
 }
 
@@ -99,12 +129,15 @@ static BOOL CALLBACK render_pool_init_cb(PINIT_ONCE once, PVOID param, PVOID* co
     (void)once; (void)param; (void)context;
     InitializeCriticalSection(&g_render_pool.submit_cs);
     InitializeCriticalSection(&g_render_pool.cs);
-    InitializeConditionVariable(&g_render_pool.start_cv);
     InitializeConditionVariable(&g_render_pool.done_cv);
     g_render_pool.shutdown = 0;
-    g_render_pool.generation = 0;
+    g_render_pool.remaining = 0;
+    g_render_pool.parked_mask = 0u;
+    g_render_pool.caller_parked = 0u;
     g_render_pool.num_workers = FUJI_RENDER_MAX_THREADS - 1;
     for (int i = 0; i < g_render_pool.num_workers; ++i) {
+        g_render_pool.worker_gen[i].gen = 0u;
+        InitializeConditionVariable(&g_render_pool.wake_cv[i]);
         g_render_pool.workers[i] = CreateThread(NULL, 0, render_pool_worker_main, (LPVOID)(intptr_t)(i + 1), 0, NULL);
         if (g_render_pool.workers[i] == NULL) {
             g_render_pool.num_workers = i;
@@ -126,22 +159,44 @@ static void render_pool_run(int32_t num_tasks, fuji_render_task_fn fn, void* ctx
     }
     int32_t clamped = num_tasks;
     if (clamped > g_render_pool.num_workers + 1) clamped = g_render_pool.num_workers + 1;
-    EnterCriticalSection(&g_render_pool.cs);
+    int32_t need_workers = clamped - 1;
+
     g_render_pool.fn = fn;
     g_render_pool.ctx = ctx;
     g_render_pool.active_tasks = clamped;
-    g_render_pool.remaining = g_render_pool.num_workers;
-    g_render_pool.generation++;
-    WakeAllConditionVariable(&g_render_pool.start_cv);
-    LeaveCriticalSection(&g_render_pool.cs);
+    __atomic_store_n(&g_render_pool.remaining, need_workers, __ATOMIC_RELEASE);
+    uint32_t active_mask = 0u;
+    for (int32_t i = 0; i < need_workers; ++i) {
+        active_mask |= (1u << (uint32_t)i);
+        uint64_t next_g = __atomic_load_n(&g_render_pool.worker_gen[i].gen, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&g_render_pool.worker_gen[i].gen, next_g, __ATOMIC_RELEASE);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t wake_mask = __atomic_load_n(&g_render_pool.parked_mask, __ATOMIC_RELAXED) & active_mask;
+    if (wake_mask != 0u) {
+        EnterCriticalSection(&g_render_pool.cs);
+        for (int32_t i = 0; i < need_workers; ++i) {
+            if ((wake_mask & (1u << (uint32_t)i)) != 0u) {
+                WakeConditionVariable(&g_render_pool.wake_cv[i]);
+            }
+        }
+        LeaveCriticalSection(&g_render_pool.cs);
+    }
 
     fn(0, clamped, ctx);
 
-    EnterCriticalSection(&g_render_pool.cs);
-    while (g_render_pool.remaining > 0) {
-        SleepConditionVariableCS(&g_render_pool.done_cv, &g_render_pool.cs, INFINITE);
+    for (uint32_t s = 0u; s < 4000u && __atomic_load_n(&g_render_pool.remaining, __ATOMIC_ACQUIRE) > 0; ++s) {
+        fuji_render_pause();
     }
-    LeaveCriticalSection(&g_render_pool.cs);
+    if (__atomic_load_n(&g_render_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
+        EnterCriticalSection(&g_render_pool.cs);
+        __atomic_store_n(&g_render_pool.caller_parked, 1u, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&g_render_pool.remaining, __ATOMIC_SEQ_CST) > 0) {
+            SleepConditionVariableCS(&g_render_pool.done_cv, &g_render_pool.cs, INFINITE);
+        }
+        __atomic_store_n(&g_render_pool.caller_parked, 0u, __ATOMIC_RELAXED);
+        LeaveCriticalSection(&g_render_pool.cs);
+    }
     LeaveCriticalSection(&g_render_pool.submit_cs);
 }
 #else
@@ -149,45 +204,65 @@ static pthread_once_t g_render_pool_once = PTHREAD_ONCE_INIT;
 
 static void* render_pool_worker_main(void* arg) {
     int32_t slot = (int32_t)(intptr_t)arg;
+    int32_t idx = slot - 1;
+    uint32_t my_bit = 1u << (uint32_t)idx;
     uint64_t seen = 0;
     for (;;) {
-        pthread_mutex_lock(&g_render_pool.mu);
-        while (!g_render_pool.shutdown && g_render_pool.generation == seen) {
-            pthread_cond_wait(&g_render_pool.start_cv, &g_render_pool.mu);
+        uint64_t cur = __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_ACQUIRE);
+        if (cur == seen && !__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) {
+            for (uint32_t s = 0u; s < 2500u; ++s) {
+                fuji_render_pause();
+                cur = __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_ACQUIRE);
+                if (cur != seen || __atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) break;
+            }
         }
-        if (g_render_pool.shutdown) {
+        if (cur == seen && !__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&g_render_pool.mu);
+            __atomic_fetch_or(&g_render_pool.parked_mask, my_bit, __ATOMIC_SEQ_CST);
+            while (!__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_SEQ_CST) == seen) {
+                pthread_cond_wait(&g_render_pool.wake_cv[idx], &g_render_pool.mu);
+            }
+            __atomic_fetch_and(&g_render_pool.parked_mask, ~my_bit, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&g_render_pool.mu);
+            cur = __atomic_load_n(&g_render_pool.worker_gen[idx].gen, __ATOMIC_ACQUIRE);
+        }
+        if (__atomic_load_n(&g_render_pool.shutdown, __ATOMIC_ACQUIRE)) {
             return NULL;
         }
-        seen = g_render_pool.generation;
+        seen = cur;
         fuji_render_task_fn fn = g_render_pool.fn;
         void* ctx = g_render_pool.ctx;
         int32_t ntasks = g_render_pool.active_tasks;
-        pthread_mutex_unlock(&g_render_pool.mu);
 
         if (slot < ntasks && fn != NULL) {
             fn(slot, ntasks, ctx);
         }
 
-        pthread_mutex_lock(&g_render_pool.mu);
-        g_render_pool.remaining--;
-        if (g_render_pool.remaining == 0) {
-            pthread_cond_signal(&g_render_pool.done_cv);
+        if (__atomic_sub_fetch(&g_render_pool.remaining, 1, __ATOMIC_SEQ_CST) == 0) {
+            if (__atomic_load_n(&g_render_pool.caller_parked, __ATOMIC_SEQ_CST) != 0u) {
+                pthread_mutex_lock(&g_render_pool.mu);
+                pthread_cond_signal(&g_render_pool.done_cv);
+                pthread_mutex_unlock(&g_render_pool.mu);
+            }
         }
-        pthread_mutex_unlock(&g_render_pool.mu);
     }
 }
 
 static void render_pool_init_cb(void) {
     pthread_mutex_init(&g_render_pool.submit_mu, NULL);
     pthread_mutex_init(&g_render_pool.mu, NULL);
-    pthread_cond_init(&g_render_pool.start_cv, NULL);
     pthread_cond_init(&g_render_pool.done_cv, NULL);
     g_render_pool.shutdown = 0;
-    g_render_pool.generation = 0;
+    g_render_pool.remaining = 0;
+    g_render_pool.parked_mask = 0u;
+    g_render_pool.caller_parked = 0u;
     g_render_pool.num_workers = FUJI_RENDER_MAX_THREADS - 1;
     for (int i = 0; i < g_render_pool.num_workers; ++i) {
+        g_render_pool.worker_gen[i].gen = 0u;
+        pthread_cond_init(&g_render_pool.wake_cv[i], NULL);
         if (pthread_create(&g_render_pool.workers[i], NULL, render_pool_worker_main, (void*)(intptr_t)(i + 1)) != 0) {
+            pthread_cond_destroy(&g_render_pool.wake_cv[i]);
             g_render_pool.num_workers = i;
             break;
         }
@@ -206,22 +281,44 @@ static void render_pool_run(int32_t num_tasks, fuji_render_task_fn fn, void* ctx
     }
     int32_t clamped = num_tasks;
     if (clamped > g_render_pool.num_workers + 1) clamped = g_render_pool.num_workers + 1;
-    pthread_mutex_lock(&g_render_pool.mu);
+    int32_t need_workers = clamped - 1;
+
     g_render_pool.fn = fn;
     g_render_pool.ctx = ctx;
     g_render_pool.active_tasks = clamped;
-    g_render_pool.remaining = g_render_pool.num_workers;
-    g_render_pool.generation++;
-    pthread_cond_broadcast(&g_render_pool.start_cv);
-    pthread_mutex_unlock(&g_render_pool.mu);
+    __atomic_store_n(&g_render_pool.remaining, need_workers, __ATOMIC_RELEASE);
+    uint32_t active_mask = 0u;
+    for (int32_t i = 0; i < need_workers; ++i) {
+        active_mask |= (1u << (uint32_t)i);
+        uint64_t next_g = __atomic_load_n(&g_render_pool.worker_gen[i].gen, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&g_render_pool.worker_gen[i].gen, next_g, __ATOMIC_RELEASE);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t wake_mask = __atomic_load_n(&g_render_pool.parked_mask, __ATOMIC_RELAXED) & active_mask;
+    if (wake_mask != 0u) {
+        pthread_mutex_lock(&g_render_pool.mu);
+        for (int32_t i = 0; i < need_workers; ++i) {
+            if ((wake_mask & (1u << (uint32_t)i)) != 0u) {
+                pthread_cond_signal(&g_render_pool.wake_cv[i]);
+            }
+        }
+        pthread_mutex_unlock(&g_render_pool.mu);
+    }
 
     fn(0, clamped, ctx);
 
-    pthread_mutex_lock(&g_render_pool.mu);
-    while (g_render_pool.remaining > 0) {
-        pthread_cond_wait(&g_render_pool.done_cv, &g_render_pool.mu);
+    for (uint32_t s = 0u; s < 4000u && __atomic_load_n(&g_render_pool.remaining, __ATOMIC_ACQUIRE) > 0; ++s) {
+        fuji_render_pause();
     }
-    pthread_mutex_unlock(&g_render_pool.mu);
+    if (__atomic_load_n(&g_render_pool.remaining, __ATOMIC_ACQUIRE) > 0) {
+        pthread_mutex_lock(&g_render_pool.mu);
+        __atomic_store_n(&g_render_pool.caller_parked, 1u, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&g_render_pool.remaining, __ATOMIC_SEQ_CST) > 0) {
+            pthread_cond_wait(&g_render_pool.done_cv, &g_render_pool.mu);
+        }
+        __atomic_store_n(&g_render_pool.caller_parked, 0u, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_render_pool.mu);
+    }
     pthread_mutex_unlock(&g_render_pool.submit_mu);
 }
 #endif
@@ -1586,6 +1683,7 @@ typedef struct {
     double y0;
     double dx;
     double dy;
+    double inv_dy;
 } poly_edge_t;
 
 FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
@@ -1614,9 +1712,14 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
     const int opaque_write = (!src_over || alpha == 255u);
     const uint32_t inv_alpha = 255u - alpha;
     const uint32_t alpha_weight = alpha * 255u;
+    const uint32_t blue_a  = blue * alpha;
+    const uint32_t green_a = green * alpha;
+    const uint32_t red_a   = red * alpha;
     const uint32_t blue_w  = blue * alpha_weight;
     const uint32_t green_w = green * alpha_weight;
     const uint32_t red_w   = red * alpha_weight;
+    uint32_t cached_oa = 0u, cached_ow = 0u, cached_hc = 0u, cached_out_a = 0u;
+    uint64_t cached_recip = 0ull;
     const size_t row_stride = (size_t)canvas_width << 2;
 
     const double top_yc = (double)top + 0.5;
@@ -1651,6 +1754,7 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
         pe.y0 = y0;
         pe.dx = edge_x1[e] - pe.x0;
         pe.dy = y1 - y0;
+        pe.inv_dy = 1.0 / pe.dy;
         edges[active_total++] = pe;
     }
     if (active_total < 2) {
@@ -1680,7 +1784,7 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
         for (int32_t e = live_start; e < active_total; ++e) {
             if (edges[e].ymin > yc) break;
             if (edges[e].ymax > yc) {
-                xs[n++] = edges[e].x0 + (yc - edges[e].y0) * edges[e].dx / edges[e].dy;
+                xs[n++] = edges[e].x0 + (yc - edges[e].y0) * edges[e].dx * edges[e].inv_dy;
             }
         }
         if (n < 2) continue;
@@ -1721,15 +1825,25 @@ FUJI_RENDER_EXPORT void fuji_render_fill_polygon_rgba(
                     const uint32_t old_alpha = d[0];
                     if (old_alpha == 0u) {
                         store_u32_le(d, packed_le);
-                        continue;
+                    } else if (old_alpha == 255u) {
+                        d[0] = 255u;
+                        d[1] = (uint8_t)div255_rounded_u32(blue_a  + d[1] * inv_alpha);
+                        d[2] = (uint8_t)div255_rounded_u32(green_a + d[2] * inv_alpha);
+                        d[3] = (uint8_t)div255_rounded_u32(red_a   + d[3] * inv_alpha);
+                    } else {
+                        if (old_alpha != cached_oa) {
+                            cached_oa = old_alpha;
+                            cached_ow = old_alpha * inv_alpha;
+                            const uint32_t coverage = alpha_weight + cached_ow;
+                            cached_hc = coverage >> 1;
+                            cached_out_a = div255_rounded_u32(coverage);
+                            cached_recip = ((1ull << 42) + (uint64_t)coverage - 1ull) / (uint64_t)coverage;
+                        }
+                        d[0] = (uint8_t)cached_out_a;
+                        d[1] = (uint8_t)(((uint64_t)(blue_w  + d[1] * cached_ow + cached_hc) * cached_recip) >> 42);
+                        d[2] = (uint8_t)(((uint64_t)(green_w + d[2] * cached_ow + cached_hc) * cached_recip) >> 42);
+                        d[3] = (uint8_t)(((uint64_t)(red_w   + d[3] * cached_ow + cached_hc) * cached_recip) >> 42);
                     }
-                    const uint32_t old_weight = old_alpha * inv_alpha;
-                    const uint32_t coverage = alpha_weight + old_weight;
-                    const uint32_t half_cov = coverage >> 1;
-                    d[0] = (uint8_t)div255_rounded_u32(coverage);
-                    d[1] = (uint8_t)((blue_w  + d[1] * old_weight + half_cov) / coverage);
-                    d[2] = (uint8_t)((green_w + d[2] * old_weight + half_cov) / coverage);
-                    d[3] = (uint8_t)((red_w   + d[3] * old_weight + half_cov) / coverage);
                 }
             }
         }
@@ -3250,6 +3364,60 @@ static inline void yyuv16_to_argb32_avx512(const uint8_t* yyuv64, __m512i* out_l
 }
 
 FUJI_AVX512_TARGET
+static inline void uyvy16_to_argb32_avx512(const uint8_t* uyvy64, __m512i* out_lo, __m512i* out_hi) {
+    /* Bit-exact 16-bit integer BT.601 UYVY422 -> ARGB8888 (32 pixels per call, <1 inst/px). */
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i v_blk1 = _mm512_set1_epi32((int)0x80800000u);
+    const __m512i v_blk2 = _mm512_set1_epi32((int)0x00008080u);
+    const __m512i v_nat_blk = _mm512_set1_epi32((int)0x00800080u);
+    __m512i raw = _mm512_loadu_si512((const void*)uyvy64);
+    __mmask16 m_blk = _mm512_cmpeq_epi32_mask(raw, zero)
+                    | _mm512_cmpeq_epi32_mask(raw, v_blk1)
+                    | _mm512_cmpeq_epi32_mask(raw, v_blk2);
+    raw = _mm512_mask_mov_epi32(raw, m_blk, v_nat_blk);
+
+    const __m512i shuf_y16 = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        1, -1, 3, -1,  5, -1, 7, -1,  9, -1, 11, -1,  13, -1, 15, -1
+    ));
+    const __m512i shuf_u16 = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        0, -1, 0, -1,  4, -1, 4, -1,  8, -1, 8, -1,  12, -1, 12, -1
+    ));
+    const __m512i shuf_v16 = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        2, -1, 2, -1,  6, -1, 6, -1,  10, -1, 10, -1,  14, -1, 14, -1
+    ));
+    const __m512i c128 = _mm512_set1_epi16(128);
+    const __m512i c255 = _mm512_set1_epi16(255);
+    __m512i y16 = _mm512_shuffle_epi8(raw, shuf_y16);
+    __m512i d16 = _mm512_sub_epi16(_mm512_shuffle_epi8(raw, shuf_u16), c128);
+    __m512i e16 = _mm512_sub_epi16(_mm512_shuffle_epi8(raw, shuf_v16), c128);
+
+    __m512i dr16 = _mm512_add_epi16(e16, _mm512_srai_epi16(_mm512_add_epi16(_mm512_mullo_epi16(e16, _mm512_set1_epi16(103)), c128), 8));
+    __m512i dg16 = _mm512_sub_epi16(_mm512_srai_epi16(_mm512_add_epi16(_mm512_sub_epi16(c128, _mm512_mullo_epi16(d16, _mm512_set1_epi16(88))), _mm512_mullo_epi16(e16, _mm512_set1_epi16(73))), 8), e16);
+    __m512i db16 = _mm512_add_epi16(_mm512_slli_epi16(d16, 1), _mm512_srai_epi16(_mm512_sub_epi16(c128, _mm512_mullo_epi16(d16, _mm512_set1_epi16(58))), 8));
+
+    __m512i r16 = _mm512_add_epi16(y16, dr16);
+    __m512i g16 = _mm512_add_epi16(y16, dg16);
+    __m512i b16 = _mm512_add_epi16(y16, db16);
+
+    __m512i b_g = _mm512_packus_epi16(b16, g16);
+    __m512i r_a = _mm512_packus_epi16(r16, c255);
+    __m512i bg_lo = _mm512_unpacklo_epi8(b_g, _mm512_bsrli_epi128(b_g, 8));
+    __m512i ra_lo = _mm512_unpacklo_epi8(r_a, _mm512_bsrli_epi128(r_a, 8));
+    __m512i lo_pair = _mm512_unpacklo_epi16(bg_lo, ra_lo);
+    __m512i hi_pair = _mm512_unpackhi_epi16(bg_lo, ra_lo);
+    __m512i t0 = _mm512_shuffle_i32x4(lo_pair, hi_pair, 0x44);
+    __m512i t1 = _mm512_shuffle_i32x4(lo_pair, hi_pair, 0xEE);
+    *out_lo = _mm512_shuffle_i32x4(t0, t0, 0xD8);
+    *out_hi = _mm512_shuffle_i32x4(t1, t1, 0xD8);
+}
+
+FUJI_AVX512_TARGET
+static inline void pic422_16_to_argb32_avx512(const uint8_t* src64, int32_t pic_yyuv422, __m512i* out_lo, __m512i* out_hi) {
+    if (pic_yyuv422) yyuv16_to_argb32_avx512(src64, out_lo, out_hi);
+    else uyvy16_to_argb32_avx512(src64, out_lo, out_hi);
+}
+
+FUJI_AVX512_TARGET
 static int32_t composite_planes_matrix_avx512_impl(
     const uint8_t* osd_base, int32_t osd_stride,
     const uint8_t* pic0_bytes, int32_t p0x, int32_t p0y, int32_t p0r, int32_t p0b, int32_t p0s, int32_t p0_active,
@@ -3353,10 +3521,10 @@ static int32_t composite_planes_matrix_avx512_impl(
                 continue;
             }
 
-            /* Hot 32-pixel Movie/LiveView/Playback fastpath: opaque YYUV422 PIC1 or PIC0 (full or pillarboxed) */
+            /* Hot 32-pixel Movie/LiveView/Playback fastpath: opaque YYUV422/UYVY422 PIC1 or PIC0 (full or pillarboxed) */
             const uint8_t* fast_yyuv_row = NULL;
             int32_t fast_x0 = 0, fast_x1 = 0;
-            if (pic_yyuv422 && !need_premul) {
+            if (!need_premul) {
                 if (in_p1_y && p1_alpha >= 255 && (!in_p0_y || (p1x <= p0x && p1r >= p0r)) && ((p1x & 1) == 0)) {
                     fast_yyuv_row = p1_row;
                     fast_x0 = p1x;
@@ -3402,7 +3570,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                         __m512i raw1 = _mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2)));
                         if (_mm512_test_epi32_mask(_mm512_or_si512(raw0, raw1), low_alpha_mask) == 0) {
                             __m512i bg0, bg1;
-                            yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                            pic422_16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), pic_yyuv422, &bg0, &bg1);
                             if (mmode != 0) {
                                 bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
                                 bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
@@ -3425,7 +3593,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                             continue;
                         }
                         __m512i bg0, bg1;
-                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        pic422_16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), pic_yyuv422, &bg0, &bg1);
                         __m512i out0 = (op0 == 0xffffu) ? osd0 : ((_mm512_test_epi32_mask(raw0, low_alpha_mask) == 0) ? bg0 : blend16_argb_over_bg_avx512(osd0, bg0));
                         __m512i out1 = (op1 == 0xffffu) ? osd1 : ((_mm512_test_epi32_mask(raw1, low_alpha_mask) == 0) ? bg1 : blend16_argb_over_bg_avx512(osd1, bg1));
                         if (mmode != 0) {
@@ -3438,7 +3606,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                 } else {
                     for (; col < fast_lim32; col += 32) {
                         __m512i bg0, bg1;
-                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        pic422_16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), pic_yyuv422, &bg0, &bg1);
                         if (mmode != 0) {
                             bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
                             bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
@@ -3459,7 +3627,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                         }
                     }
                     int32_t lx = col - fast_x0;
-                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1);
+                    uint32_t bg = 0xff000000u | pic422_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1, pic_yyuv422);
                     uint32_t out = (osd_a == 0u) ? bg : blend_osd_over_bg(osd_argb, bg);
                     drow[col] = apply_color_matrix_scalar(out, cmat, mmode);
                 }
@@ -3568,7 +3736,7 @@ static int32_t composite_planes_matrix_avx512_impl(
      * Fast path for EVF upscaling (e.g. 1024x768 or 1280x960 -> 1600x1200): linearly composite each
      * unique source row at canvas_width (32px/iter yyuv16_to_argb32 + zero-alpha OSD skip) into an L1
      * stack line, then stretch via L1-cached AVX-512 gather + memcpy duplicate source rows. */
-    int can_linear_stretch = (canvas_width > 0 && canvas_width <= 2048 && out_width >= canvas_width && !need_premul && pic_yyuv422);
+    int can_linear_stretch = (canvas_width > 0 && canvas_width <= 2048 && out_width >= canvas_width && !need_premul);
     if (can_linear_stretch) {
         for (int32_t c = 0; c < out_width; ++c) {
             if ((uint32_t)source_cols[c] >= (uint32_t)canvas_width) {
@@ -3697,7 +3865,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                         __m512i raw1 = _mm512_loadu_si512((const void*)(osd_row + ((col + 16) << 2)));
                         if (_mm512_test_epi32_mask(_mm512_or_si512(raw0, raw1), low_alpha_mask) == 0) {
                             __m512i bg0, bg1;
-                            yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                            pic422_16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), pic_yyuv422, &bg0, &bg1);
                             if (mmode != 0) {
                                 bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
                                 bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
@@ -3720,7 +3888,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                             continue;
                         }
                         __m512i bg0, bg1;
-                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        pic422_16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), pic_yyuv422, &bg0, &bg1);
                         __m512i out0 = (op0 == 0xffffu) ? osd0 : ((_mm512_test_epi32_mask(raw0, low_alpha_mask) == 0) ? bg0 : blend16_argb_over_bg_avx512(osd0, bg0));
                         __m512i out1 = (op1 == 0xffffu) ? osd1 : ((_mm512_test_epi32_mask(raw1, low_alpha_mask) == 0) ? bg1 : blend16_argb_over_bg_avx512(osd1, bg1));
                         if (mmode != 0) {
@@ -3733,7 +3901,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                 } else {
                     for (; col < fast_lim32; col += 32) {
                         __m512i bg0, bg1;
-                        yyuv16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), &bg0, &bg1);
+                        pic422_16_to_argb32_avx512(fast_yyuv_row + ((col - fast_x0) << 1), pic_yyuv422, &bg0, &bg1);
                         if (mmode != 0) {
                             bg0 = apply_color_matrix_16_avx512(bg0, cmat, mmode);
                             bg1 = apply_color_matrix_16_avx512(bg1, cmat, mmode);
@@ -3753,7 +3921,7 @@ static int32_t composite_planes_matrix_avx512_impl(
                         }
                     }
                     int32_t lx = col - fast_x0;
-                    uint32_t bg = 0xff000000u | yyuv_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1);
+                    uint32_t bg = 0xff000000u | pic422_pair_to_rgb(fast_yyuv_row + ((lx & ~1) * 2), lx & 1, pic_yyuv422);
                     src_line[col] = apply_color_matrix_scalar((osd_a == 0u) ? bg : blend_osd_over_bg(osd_argb, bg), cmat, mmode);
                 }
                 if (col < cw) {
@@ -5487,6 +5655,11 @@ FUJI_RENDER_EXPORT void fuji_render_stroke_path_rgba(
                 }
             }
         } else {
+            const uint32_t blue_a  = blue * alpha;
+            const uint32_t green_a = green * alpha;
+            const uint32_t red_a   = red * alpha;
+            uint32_t cached_oa = 0u, cached_ow = 0u, cached_hc = 0u, cached_out_a = 0u;
+            uint64_t cached_recip = 0ull;
             for (int32_t row = seg_t; row < seg_b; ++row) {
                 const double py = ((double)row + 0.5) * inv_ry;
                 int32_t c_lo, c_hi;
@@ -5504,14 +5677,24 @@ FUJI_RENDER_EXPORT void fuji_render_stroke_path_rgba(
                     const uint32_t old_alpha = d[0];
                     if (old_alpha == 0u) {
                         store_u32_le(d, packed_le);
+                    } else if (old_alpha == 255u) {
+                        d[0] = 255u;
+                        d[1] = (uint8_t)div255_rounded_u32(blue_a  + d[1] * inv_alpha);
+                        d[2] = (uint8_t)div255_rounded_u32(green_a + d[2] * inv_alpha);
+                        d[3] = (uint8_t)div255_rounded_u32(red_a   + d[3] * inv_alpha);
                     } else {
-                        const uint32_t old_weight = old_alpha * inv_alpha;
-                        const uint32_t coverage = alpha_weight + old_weight;
-                        const uint32_t half_cov = coverage >> 1;
-                        d[0] = (uint8_t)div255_rounded_u32(coverage);
-                        d[1] = (uint8_t)((blue_w  + d[1] * old_weight + half_cov) / coverage);
-                        d[2] = (uint8_t)((green_w + d[2] * old_weight + half_cov) / coverage);
-                        d[3] = (uint8_t)((red_w   + d[3] * old_weight + half_cov) / coverage);
+                        if (old_alpha != cached_oa) {
+                            cached_oa = old_alpha;
+                            cached_ow = old_alpha * inv_alpha;
+                            const uint32_t coverage = alpha_weight + cached_ow;
+                            cached_hc = coverage >> 1;
+                            cached_out_a = div255_rounded_u32(coverage);
+                            cached_recip = ((1ull << 42) + (uint64_t)coverage - 1ull) / (uint64_t)coverage;
+                        }
+                        d[0] = (uint8_t)cached_out_a;
+                        d[1] = (uint8_t)(((uint64_t)(blue_w  + d[1] * cached_ow + cached_hc) * cached_recip) >> 42);
+                        d[2] = (uint8_t)(((uint64_t)(green_w + d[2] * cached_ow + cached_hc) * cached_recip) >> 42);
+                        d[3] = (uint8_t)(((uint64_t)(red_w   + d[3] * cached_ow + cached_hc) * cached_recip) >> 42);
                     }
                 }
             }

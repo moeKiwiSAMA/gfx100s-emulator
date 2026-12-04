@@ -156,6 +156,7 @@ class LiveViewIspFusionRequest(
     val peakingHiCr: Int = 0x80,
     val statsRequest: LiveViewIspStatsRequest? = null,
     val outStatsWords: IntArray? = null,
+    val asyncAllowed: Boolean = false,
 ) {
     @JvmField
     var statsProduced: Boolean = false
@@ -188,6 +189,19 @@ interface LiveSensorReadout {
 /** Sensor-side packed sample bytes feed modeled electronics/DMA/ISP, never a host-made camera output file. */
 interface SensorPort {
     fun expose(exposure: Exposure, destination: ByteBuffer): Int
+
+    /**
+     * Optional zero-copy exposure variant: when [cachedGeneration] is non-negative and matches
+     * the sensor's current ready output with no exposure change requiring new bytes, the sensor
+     * may still enqueue any async background refresh and return [EXPOSE_UNCHANGED] without
+     * copying the full Bayer frame into [destination].
+     */
+    fun exposeIfChanged(exposure: Exposure, cachedGeneration: Long, destination: ByteBuffer): Int =
+        expose(exposure, destination)
+
+    companion object {
+        const val EXPOSE_UNCHANGED = -2
+    }
 
     /**
      * Monotonic frame generation token bumped whenever the sensor's rendered Bayer output changes

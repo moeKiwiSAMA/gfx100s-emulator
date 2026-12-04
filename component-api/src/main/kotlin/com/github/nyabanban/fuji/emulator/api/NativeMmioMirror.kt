@@ -108,6 +108,8 @@ class MmioMirrorHandle @JvmOverloads constructor(
     val hasRwControl: Boolean = rwControlSegment != null
     private var validMask: Long = 0L
     private var writableMask: Long = 0L
+    var rwFlags: Int = 0
+        private set
     private var timedMask: Long = 0L
 
     init {
@@ -186,6 +188,24 @@ class MmioMirrorHandle @JvmOverloads constructor(
         if (masked != writableMask) {
             writableMask = masked
             LONG_VH.setRelease(rw, RW_OFF_WRITABLE_MASK, masked)
+        }
+    }
+
+    /** Atomically replaces the raw 64-bit `writableMask` without masking to `allSlotsMask` (for custom `rwFlags` layouts). */
+    fun setWritableMaskRaw(mask: Long) {
+        val rw = rwControlSegment ?: return
+        if (mask != writableMask) {
+            writableMask = mask
+            LONG_VH.setRelease(rw, RW_OFF_WRITABLE_MASK, mask)
+        }
+    }
+
+    /** Atomically updates the opt-in native RW mirror behavior flags (`RW_FLAG_*`). */
+    fun setRwFlags(flags: Int) {
+        val rw = rwControlSegment ?: return
+        if (flags != rwFlags) {
+            rwFlags = flags
+            INT_VH.setRelease(rw, RW_OFF_RW_FLAGS, flags)
         }
     }
 
@@ -299,6 +319,14 @@ class MmioMirrorHandle @JvmOverloads constructor(
         const val RW_OFF_TIMED_EXPIRED_VALUE: Long = 32L
         const val RW_OFF_TIMED_UPCALL_ON_EXPIRE: Long = 36L
         const val RW_OFF_WRITE_VALUE_MAX: Long = 40L
+        const val RW_OFF_RW_FLAGS: Long = 44L
+
+        const val RW_FLAG_BLOCK_WRITE_WHILE_TIMED_BUSY: Int = 1
+        const val RW_FLAG_IDEMPOTENT_DMA_MUX: Int = 2
+        const val RW_FLAG_READ_CLEAR_BIT0_SLOT0: Int = 4
+        const val RW_FLAG_DMA_IDLE_CHANNEL_FASTPATH: Int = 8
+        const val RW_FLAG_SPI_IDLE_NOOP: Int = 16
+        const val RW_FLAG_WRITE_ALLOWED_BITMASK: Int = 32
 
         private val LONG_VH: VarHandle =
             ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle()

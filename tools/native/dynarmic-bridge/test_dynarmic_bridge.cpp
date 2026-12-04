@@ -2890,8 +2890,8 @@ static void test_jit_cache_and_fastmem_invalidation_stats(FujiDynEngine* eng) {
     fuji_dyn_invalidate_range(eng, CODE_PA, sizeof(prog));
     FujiDynJitStats s3{};
     CHECK(fuji_dyn_get_jit_stats(eng, &s3) == 0, "after invalidate_range");
-    CHECK(s3.jit_invalidate_range_total - s2b.jit_invalidate_range_total == 4u,
-          "fuji_dyn_invalidate_range must add 4 local range invalidations");
+    CHECK(s3.jit_invalidate_range_total - s2b.jit_invalidate_range_total == 1u,
+          "fuji_dyn_invalidate_range must add 1 local range invalidation (Core 0 only, skipping uncompiled peers)");
     CHECK(s3.fastmem_invalidate_all_total - s2b.fastmem_invalidate_all_total == 1u,
           "fuji_dyn_invalidate_range on code page must increment fastmem_invalidate_all_total");
 
@@ -3309,6 +3309,2723 @@ static void test_smp_mt_non_gic_mmio_mirror_lock_free(FujiDynEngine* eng, TestMm
     std::printf("  [PASS] 30. SMP-MT lock-free non-GIC RW/RO MMIO mirror concurrency while owner holds gic_lock\n");
 }
 
+static void test_inline_timer_writes_and_bitmask_rw_flag(FujiDynEngine* eng, TestMmioState* mmio) {
+    /* 1) Bitmask RW mirror validation: allowed bits pass lock-free, disallowed fall back */
+    constexpr uint32_t MASK_BASE = 0x40003000u;
+    struct {
+        FujiDynMmioMirrorHeader hdr{};
+        FujiDynMmioMirrorSlot slots[1]{};
+    } blk{};
+    blk.hdr.valid_mask = 1ull;
+    blk.hdr.slot_count = 1u;
+    blk.slots[0] = FujiDynMmioMirrorSlot{0x00u, 4u, 0u, 0u};
+    FujiDynMmioRwControl rw{};
+    rw.writable_mask = 1ull;
+    rw.write_value_max = 0x1F1F1F1Fu;
+    rw.rw_flags = FUJI_DYN_MMIO_RW_FLAG_WRITE_ALLOWED_BITMASK;
+    CHECK(fuji_dyn_register_mmio_rw_mirror(eng, MASK_BASE, 0x10u, &blk, &rw) == 0, "reg bitmask mirror");
+
+    /* 2) Native soc-timer write fastpath + GIC inline IRQ */
+    constexpr uint32_t GICD_BASE = 0x40008000u;
+    constexpr uint32_t GICC_BASE = 0x40009000u;
+    constexpr uint32_t TMR_BASE = 0x40004000u;
+    FujiDynGicShadow gic{};
+    gic.active = 1u;
+    gic.core_count = 1u;
+    gic.dist_ctrl = 1u;
+    gic.cores[0].cpu_ctrl = 1u;
+    gic.cores[0].pmr = 0xFFu;
+    gic.shared_edge[0] = (1ull << 48);
+    gic.shared_enabled[0] = (1ull << 48);
+    gic.target_core_bits[0][0] = (1ull << 48);
+    gic.shared_targets[48 - 32] = 1u;
+
+    FujiDynTimerShadow tsh{};
+    tsh.active = 1u;
+    FujiDynTimerIrqShadow tirq{};
+    tirq.active = 3u;
+    for (uint32_t i = 0u; i < FUJI_DYN_TIMER_CHANNELS; ++i) tirq.irq_routes[i] = -1;
+    tirq.irq_routes[7] = 48;
+    tirq.next_other_deadline = 0xFFFFFFFFFFFFFFFFull;
+
+    fuji_dyn_set_gic_shadow_ptr(eng, GICD_BASE, GICC_BASE, &gic);
+    fuji_dyn_set_timer_shadow_ptr(eng, TMR_BASE, &tsh);
+    fuji_dyn_set_timer_irq_shadow_ptr(eng, &tsh, &tirq);
+
+    mmio->write_count = 0u;
+    const uint32_t CODE = 0x0001E000u;
+    const uint32_t prog[] = {
+        /* 0x00 */ 0xE59F0030u, /* ldr r0, [pc, #48] ; 0x38 MASK_BASE */
+        /* 0x04 */ 0xE59F1030u, /* ldr r1, [pc, #48] ; 0x3C 0x12031F01 */
+        /* 0x08 */ 0xE5801000u, /* str r1, [r0] */
+        /* 0x0C */ 0xE3A02202u, /* mov r2, #0x20000000 */
+        /* 0x10 */ 0xE5802000u, /* str r2, [r0] */
+        /* 0x14 */ 0xE59F3024u, /* ldr r3, [pc, #36] ; 0x40 TMR_BASE */
+        /* 0x18 */ 0xE3A04032u, /* mov r4, #50 */
+        /* 0x1C */ 0xE583404Cu, /* str r4, [r3, #0x4C] ; ch7 reload */
+        /* 0x20 */ 0xE3A04014u, /* mov r4, #20 */
+        /* 0x24 */ 0xE5834048u, /* str r4, [r3, #0x48] ; ch7 load */
+        /* 0x28 */ 0xE59F4014u, /* ldr r4, [pc, #20] ; 0x44 0x00800080 */
+        /* 0x2C */ 0xE5834000u, /* str r4, [r3, #0x00] ; ch7 enable -> short deadline triggers resched */
+        /* 0x30 */ 0xE320F003u, /* wfi */
+        /* 0x34 */ 0xEAFFFFFDu, /* b wfi */
+        /* 0x38 */ MASK_BASE,
+        /* 0x3C */ 0x12031F01u,
+        /* 0x40 */ TMR_BASE,
+        /* 0x44 */ 0x00800080u,
+    };
+    CHECK(fuji_dyn_mem_write(eng, CODE, prog, sizeof(prog)) == 0, "write prog t32");
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_set_cpsr(eng, 0u, FUJI_DYN_MODE_SVC | 0x40u);
+    fuji_dyn_set_reg(eng, 0u, 15u, CODE);
+
+    FujiDynClusterRequest req{};
+    req.max_total_ticks = 200u;
+    req.start_vtick = 1000u;
+    req.runnable_mask = 0x1u;
+    req.quantum = 64u;
+    FujiDynClusterResult res{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &req, &res) == 0, "cluster t32");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_IRQ, "t32 expected STOP_IRQ on inline timer fire");
+    CHECK(mmio->write_count == 1u, "only invalid bitmask write (0x20000000) should upcall");
+    CHECK((rw.dirty_mask & 1ull) == 1ull && blk.slots[0].value == 0x12031F01u, "valid bitmask write missed mirror");
+    CHECK(tsh.channels[7].reload == 50ull && tsh.channels[7].stored == 20ull && tsh.channels[7].enabled == 1u,
+          "native timer write shadow state mismatch");
+    CHECK((tsh.reserved & 3u) == 3u, "native timer write dirty bits not set");
+    CHECK(tirq.fired_periods[7] >= 1ull, "native armed ch7 must fire inline within quantum");
+
+    fuji_dyn_unregister_mmio_mirror(eng, MASK_BASE);
+    fuji_dyn_clear_timer_irq_shadow(eng);
+    fuji_dyn_clear_timer_shadow(eng);
+    fuji_dyn_clear_gic_shadow(eng);
+    fuji_dyn_reset_core(eng, 0u);
+    std::printf("  [PASS] 32. Native inline timer writes + bitmask RW mirror flag\n");
+}
+
+static void test_inline_timer_due_at_vtick_wfi_and_mt_race(FujiDynEngine* eng, TestMmioState* mmio) {
+    constexpr uint32_t GICD_BASE = 0x40008000u;
+    constexpr uint32_t GICC_BASE = 0x40009000u;
+    constexpr uint32_t TMR_BASE = 0x40004000u;
+
+    FujiDynGicShadow gic{};
+    auto reset_gic = [&]() {
+        gic = FujiDynGicShadow{};
+        gic.active = 1u;
+        gic.core_count = 4u;
+        gic.dist_ctrl = 1u;
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            gic.cores[c].cpu_ctrl = 1u;
+            gic.cores[c].pmr = 0xFFu;
+        }
+        gic.shared_edge[0] = (1ull << 48);
+        gic.shared_enabled[0] = (1ull << 48);
+        gic.target_core_bits[3][0] = (1ull << 48);
+        gic.shared_targets[48 - 32] = (1u << 3); /* Target Core 3 */
+        fuji_dyn_set_gic_shadow_ptr(eng, GICD_BASE, GICC_BASE, &gic);
+    };
+    reset_gic();
+
+    FujiDynTimerShadow tsh{};
+    tsh.active = 1u;
+    FujiDynTimerIrqShadow tirq{};
+    for (uint32_t i = 0u; i < FUJI_DYN_TIMER_CHANNELS; ++i) tirq.irq_routes[i] = -1;
+    tirq.irq_routes[7] = 48;
+    tirq.irq_routes[6] = -1; /* Intentionally unrouted for fallback check */
+    tirq.next_other_deadline = 0xFFFFFFFFFFFFFFFFull;
+
+    fuji_dyn_set_timer_shadow_ptr(eng, TMR_BASE, &tsh);
+    fuji_dyn_set_timer_irq_shadow_ptr(eng, &tsh, &tirq);
+    fuji_dyn_set_vtick_divider(eng, 7u);
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+
+    const uint32_t WFI_IDLE_CODE = 0x0001F000u;
+    const uint32_t wfi_idle_prog[] = {
+        0xE320F003u, /* wfi */
+        0xEAFFFFFDu, /* b wfi */
+    };
+    const uint32_t MT_WORKER_CODE = 0x0001F020u;
+    const uint32_t mt_worker_prog[] = {
+        0xE3A00018u, /* mov r0, #24 */
+        0xE2500001u, /* subs r0, r0, #1 */
+        0x1AFFFFFDu, /* bne -12 */
+        0xE320F003u, /* wfi */
+        0xEAFFFFFDu, /* b -12 */
+    };
+    const uint32_t CORE3_DUE_CODE = 0x0001F040u;
+    const uint32_t core3_due_prog[] = {
+        /* 0x00 */ 0xE59F302Cu, /* ldr r3, [pc, #44] ; 0x34 TMR_BASE */
+        /* 0x04 */ 0xE3A04064u, /* mov r4, #100 */
+        /* 0x08 */ 0xE583404Cu, /* str r4, [r3, #0x4C] ; ch7 reload = 100 */
+        /* 0x0C */ 0xE3A04000u, /* mov r4, #0 */
+        /* 0x10 */ 0xE5834048u, /* str r4, [r3, #0x48] ; ch7 load = 0 (dl = now + 1) */
+        /* 0x14 */ 0xE59F401Cu, /* ldr r4, [pc, #28] ; 0x38 0x00800080 */
+        /* 0x18 */ 0xE5834000u, /* str r4, [r3, #0x00] ; ch7 enable */
+        /* 0x1C */ 0xE3A00014u, /* mov r0, #20 ; advance vtick >= dl before WFI */
+        /* 0x20 */ 0xE2500001u, /* subs r0, r0, #1 */
+        /* 0x24 */ 0x1AFFFFFDu, /* bne 0x20 */
+        /* 0x28 */ 0xE320F003u, /* wfi */
+        /* 0x2C */ 0xEAFFFFFDu, /* b 0x28 */
+        /* 0x30 */ 0xE1A00000u, /* nop */
+        /* 0x34 */ TMR_BASE,
+        /* 0x38 */ 0x00800080u,
+    };
+    const uint32_t CORE3_UNROUTED_CODE = 0x0001F090u;
+    const uint32_t core3_unrouted_prog[] = {
+        /* 0x00 */ 0xE59F3020u, /* ldr r3, [pc, #32] ; 0x28 TMR_BASE */
+        /* 0x04 */ 0xE3A04064u, /* mov r4, #100 */
+        /* 0x08 */ 0xE5834044u, /* str r4, [r3, #0x44] ; ch6 reload = 100 */
+        /* 0x0C */ 0xE3A04001u, /* mov r4, #1 */
+        /* 0x10 */ 0xE5834040u, /* str r4, [r3, #0x40] ; ch6 load = 1 (dl = now + 2) */
+        /* 0x14 */ 0xE59F4010u, /* ldr r4, [pc, #16] ; 0x2C 0x00400040 */
+        /* 0x18 */ 0xE5834000u, /* str r4, [r3, #0x00] ; ch6 enable */
+        /* 0x1C */ 0xE320F003u, /* wfi */
+        /* 0x20 */ 0xEAFFFFFDu, /* b 0x1C */
+        /* 0x24 */ 0xE1A00000u, /* nop */
+        /* 0x28 */ TMR_BASE,
+        /* 0x2C */ 0x00400040u,
+    };
+    CHECK(fuji_dyn_mem_write(eng, WFI_IDLE_CODE, wfi_idle_prog, sizeof(wfi_idle_prog)) == 0, "write wfi idle t33");
+    CHECK(fuji_dyn_mem_write(eng, MT_WORKER_CODE, mt_worker_prog, sizeof(mt_worker_prog)) == 0, "write mt worker t33");
+    CHECK(fuji_dyn_mem_write(eng, CORE3_DUE_CODE, core3_due_prog, sizeof(core3_due_prog)) == 0, "write c3 due t33");
+    CHECK(fuji_dyn_mem_write(eng, CORE3_UNROUTED_CODE, core3_unrouted_prog, sizeof(core3_unrouted_prog)) == 0, "write c3 unrouted t33");
+    fuji_dyn_clear_cache(eng);
+
+    /* Case A: Core 3 runs alone (cores 0..2 already WFI), active=1 (WFI time-skip OFF), vtick reaches ch7 dl before WFI */
+    std::memset(tsh.channels, 0, sizeof(tsh.channels));
+    tsh.reserved = 0u;
+    tirq.active = 1u;
+    tirq.dirty = 0u;
+    std::memset(tirq.fired_periods, 0, sizeof(tirq.fired_periods));
+    mmio->write_count = 0u;
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cpsr(eng, c, FUJI_DYN_MODE_SVC | 0x40u);
+        fuji_dyn_set_reg(eng, c, 15u, (c == 3u) ? CORE3_DUE_CODE : WFI_IDLE_CODE);
+    }
+    FujiDynClusterRequest req{};
+    req.max_total_ticks = 200u;
+    req.start_vtick = 5861740u;
+    req.runnable_mask = 0x8u; /* Only Core 3 runnable */
+    req.start_core = 3u;
+    req.quantum = 1024u;
+    req.wfe_waiting_mask = 0x70u; /* Cores 0..2 in WFI */
+    FujiDynClusterResult res{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &req, &res) == 0, "cluster t33 A");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_IRQ, "t33 Case A must fire due ch7 on WFI and raise STOP_IRQ instead of STOP_ALL_WAITING");
+    CHECK(res.active_core == 3u, "t33 Case A expected core 3 active after IRQ wakeup");
+    CHECK(tirq.fired_periods[7] >= 1ull, "t33 Case A ch7 must fire inline");
+    CHECK(tsh.channels[7].deadline > res.virtual_tick, "t33 Case A ch7 deadline must advance past virtual_tick");
+    CHECK(mmio->write_count == 0u, "t33 Case A expected 0 Java write upcalls for inline ch7");
+
+    /* Case B: All 4 cores active under smpHostThreads=1 & vtick_divider=7, Core 3 arms ch7 load=0 and hits WFI */
+    std::memset(tsh.channels, 0, sizeof(tsh.channels));
+    tsh.reserved = 0u;
+    tirq.active = 3u;
+    tirq.dirty = 0u;
+    std::memset(tirq.fired_periods, 0, sizeof(tirq.fired_periods));
+    reset_gic();
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cpsr(eng, c, FUJI_DYN_MODE_SVC | 0x40u);
+        fuji_dyn_set_reg(eng, c, 15u, (c == 3u) ? CORE3_DUE_CODE : MT_WORKER_CODE);
+    }
+    FujiDynClusterRequest req_b{};
+    req_b.max_total_ticks = 4096u;
+    req_b.start_vtick = 5861740u;
+    req_b.runnable_mask = 0xFu;
+    req_b.start_core = 0u;
+    req_b.quantum = 1024u;
+    FujiDynClusterResult res_b{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &req_b, &res_b) == 0, "cluster t33 B");
+    CHECK(res_b.stop_reason != FUJI_DYN_STOP_ALL_WAITING, "t33 Case B MT race must not strand due ch7 in STOP_ALL_WAITING");
+    CHECK(tirq.fired_periods[7] >= 1ull && tsh.channels[7].deadline > res_b.virtual_tick,
+          "t33 Case B expected ch7 inline fire and future deadline");
+
+    /* Case C: Unrouted ch6 becomes due before WFI -> try_fire_inline_timers returns -1, exits STOP_ALL_WAITING
+     * with dirty bits intact so JVM pulls and flushes ch6 before IdleClock */
+    std::memset(tsh.channels, 0, sizeof(tsh.channels));
+    tsh.reserved = 0u;
+    tirq.active = 3u;
+    tirq.dirty = 0u;
+    std::memset(tirq.fired_periods, 0, sizeof(tirq.fired_periods));
+    reset_gic();
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cpsr(eng, c, FUJI_DYN_MODE_SVC | 0x40u);
+        fuji_dyn_set_reg(eng, c, 15u, (c == 3u) ? CORE3_UNROUTED_CODE : WFI_IDLE_CODE);
+    }
+    FujiDynClusterRequest req_c{};
+    req_c.max_total_ticks = 200u;
+    req_c.start_vtick = 5861740u;
+    req_c.runnable_mask = 0x8u;
+    req_c.start_core = 3u;
+    req_c.quantum = 1024u;
+    req_c.wfe_waiting_mask = 0x70u;
+    FujiDynClusterResult res_c{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &req_c, &res_c) == 0, "cluster t33 C");
+    CHECK(res_c.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t33 Case C unrouted ch6 must hand off cleanly via STOP_ALL_WAITING");
+    CHECK((tsh.reserved & 3u) == 3u && tsh.channels[6].enabled == 1u && tsh.channels[6].deadline <= res_c.virtual_tick,
+          "t33 Case C expected ch6 dirty state and due deadline preserved for Java pull");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    fuji_dyn_set_vtick_divider(eng, 1u);
+    fuji_dyn_clear_timer_irq_shadow(eng);
+    fuji_dyn_clear_timer_shadow(eng);
+    fuji_dyn_clear_gic_shadow(eng);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    std::printf("  [PASS] 33. Inline timer due<=vtick on WFI, 4-core MT vtickDiv=7 race, and unrouted handoff\n");
+}
+
+static void write_u64(FujiDynEngine* eng, uint64_t pa, uint64_t val) {
+    CHECK(fuji_dyn_mem_write64(eng, pa, &val, 8u) == 0, "write_u64 failed");
+}
+
+static void test_mmu_lpae_translation_permissions_and_ats(FujiDynEngine* eng) {
+    /* Verify ARMv7-A VMSAv7 Long-Descriptor (LPAE, TTBCR.EAE == 1):
+     *   - 3-level walk (1 GiB L1 Block + 40-bit high PA, 2 MiB L2 Block, 4 KiB L3 Page)
+     *   - 64-bit TTBR0/TTBR1/PAR via MCRR/MRRC & ATS1CPR/ATS1CPW
+     *   - TTBCR T0SZ=0/T1SZ=1 (Linux 6.6 2G/2G) and T0SZ=2/T1SZ=2 (L2 start + gap + EPD1 fault)
+     *   - AF==0, L3 type=1 invalid, PXN vs XN, APTable/PXNTable hierarchical attrs, LPAE alignment (0x221) */
+    const uint64_t high_pa = 0x0140000000ull; /* 40-bit PA[32]=1, PA[30]=1 */
+    const uint32_t high_sz = 16u * 1024u * 1024u;
+    CHECK(fuji_dyn_map_ram64(eng, high_pa, high_sz, nullptr, FUJI_DYN_PERM_ALL) == 0, "lpae map high_pa");
+
+    const uint32_t PT_BASE = 0x00180000u;
+    std::vector<uint8_t> zeros(0x8000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT_BASE, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero lpae pts");
+
+    const uint32_t PGD    = PT_BASE + 0x0000u; /* 32 bytes for TTBR0; PGD+16 for TTBR1 */
+    const uint32_t L2_0   = PT_BASE + 0x1000u;
+    const uint32_t L2_3   = PT_BASE + 0x2000u;
+    const uint32_t L3_0   = PT_BASE + 0x3000u;
+    const uint32_t L3_1   = PT_BASE + 0x4000u;
+    const uint32_t L3_3   = PT_BASE + 0x5000u;
+    const uint32_t L2_T1S = PT_BASE + 0x6000u; /* L2 root for T1SZ=2 test (VA 0xC0000000..0xFFFFFFFF) */
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_AP_RW_PL0 = 1ull << 6; /* AP[2:1]=01 => PL1+PL0 RW */
+    constexpr uint64_t ATTR_AP_RO     = 1ull << 7; /* AP[2]=1 => RO */
+    constexpr uint64_t ATTR_PXN   = 1ull << 53;
+    constexpr uint64_t ATTR_XN    = 1ull << 54;
+    constexpr uint64_t TBL_AP_RO  = 2ull << 61;    /* APTable[1]=1 => read-only override */
+    constexpr uint64_t TBL_PXN    = 1ull << 59;    /* PXNTable=1 */
+    auto mair_idx = [](uint32_t idx) -> uint64_t { return static_cast<uint64_t>(idx & 7u) << 2; };
+
+    /* PGD[0]: VA 0x00000000..0x3FFFFFFF -> L2_0 */
+    write_u64(eng, PGD + 0u,  L2_0 | DESC_TABLE);
+    /* PGD[1]: VA 0x40000000..0x7FFFFFFF -> 1 GiB Block -> 40-bit PA 0x01_40000000 (MAIR idx 7 = 0xFF, SH=3) */
+    write_u64(eng, PGD + 8u,  high_pa | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | mair_idx(7u));
+    /* PGD[2] (TTBR1 idx 0): VA 0x80000000..0xBFFFFFFF -> L2_0 (wait: use L2_0 via TTBR1 2MiB block test) */
+    write_u64(eng, PGD + 16u, L2_0 | DESC_TABLE);
+    /* PGD[3] (TTBR1 idx 1): VA 0xC0000000..0xFFFFFFFF -> L2_3 with APTable=RO + PXNTable=1 */
+    write_u64(eng, PGD + 24u, L2_3 | DESC_TABLE | TBL_AP_RO | TBL_PXN);
+
+    /* L2_0[0] (VA 0x00000000..0x001FFFFF -> L3_0) and L2_0[1] (2 MiB Block -> PA 0x00200000) */
+    write_u64(eng, L2_0 + 0u, L3_0 | DESC_TABLE);
+    write_u64(eng, L2_0 + 8u, 0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_AP_RW_PL0 | mair_idx(7u));
+    /* L2_0[2] (VA 0x00400000..0x005FFFFF -> L3_1 test pages) */
+    write_u64(eng, L2_0 + 16u, L3_1 | DESC_TABLE);
+
+    /* Identity map low 2 MiB code & stack (0x00000000..0x001FFFFF) RWX Normal WBWA in L3_0 */
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        write_u64(eng, L3_0 + i * 8u, (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_AP_RW_PL0 | mair_idx(7u));
+    }
+    /* L3_1 test pages at VA 0x00400000..:
+     *   [0] 0x00400000 -> PA 0x00090000 (PL0+PL1 RW, PXN=1, XN=0)
+     *   [1] 0x00401000 -> PA 0x00091000 (PL0+PL1 RW, PXN=0, XN=1)
+     *   [2] 0x00402000 -> PA 0x00092000 (AF=0 => Access Flag fault)
+     *   [3] 0x00403000 -> PA 0x00093000 (type=1 block invalid at L3 => Translation fault)
+     *   [4] 0x00404000 -> PA 0x00094000 (Device idx=4, AF=1, AP_RW_PL0)
+     *   [5] 0x00405000 -> PA 0x00095000 (Normal NC idx=1, AF=1, AP_RW_PL0) */
+    write_u64(eng, L3_1 + 0u,  0x00090000ull | DESC_PAGE | ATTR_AF | ATTR_AP_RW_PL0 | ATTR_PXN | mair_idx(7u));
+    write_u64(eng, L3_1 + 8u,  0x00091000ull | DESC_PAGE | ATTR_AF | ATTR_AP_RW_PL0 | ATTR_XN  | mair_idx(7u));
+    write_u64(eng, L3_1 + 16u, 0x00092000ull | DESC_PAGE | ATTR_AP_RW_PL0 | mair_idx(7u)); /* AF=0 */
+    write_u64(eng, L3_1 + 24u, 0x00093000ull | DESC_BLOCK | ATTR_AF | ATTR_AP_RW_PL0 | mair_idx(7u)); /* bad L3 type=1 */
+    write_u64(eng, L3_1 + 32u, 0x00094000ull | DESC_PAGE | ATTR_AF | ATTR_AP_RW_PL0 | mair_idx(4u));
+    write_u64(eng, L3_1 + 40u, 0x00095000ull | DESC_PAGE | ATTR_AF | ATTR_AP_RW_PL0 | mair_idx(1u));
+    write_u64(eng, L3_1 + 48u, 0x00096000ull | DESC_PAGE | ATTR_AF | ATTR_AP_RW_PL0 | ATTR_AP_RO | mair_idx(7u));
+
+    /* L2_3[0] -> L3_3[0] -> PA 0x00210000 (leaf allows RWX, PGD[3] enforces APTable=RO & PXNTable=1) */
+    write_u64(eng, L2_3 + 0u, L3_3 | DESC_TABLE);
+    write_u64(eng, L3_3 + 0u, 0x00210000ull | DESC_PAGE | ATTR_AF | ATTR_AP_RW_PL0 | mair_idx(7u));
+    /* L2_T1S[1] -> VA 0xC0200000 (2 MiB Block -> PA 0x00200000) for T1SZ=2 L2 start test */
+    write_u64(eng, L2_T1S + 8u, 0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | mair_idx(7u));
+
+    const uint32_t low_sentinel = 0x1234ABCDu;
+    write_u32(eng, 0x00000040u, low_sentinel);
+    write_u32(eng, 0x00200020u, 0xCAFE55AAu);
+    write_u32(eng, 0x00210000u, 0x87654321u);
+    /* Executable stub at 0x00090000 and 0x00091000: mov r0, #77; wfi */
+    write_u32(eng, 0x00090000u, 0xE3A0004Du);
+    write_u32(eng, 0x00090004u, 0xE320F003u);
+    write_u32(eng, 0x00091000u, 0xE3A00058u);
+    write_u32(eng, 0x00091004u, 0xE320F003u);
+
+    /* Driver @ 0x0006C000: tests MCRR/MRRC TTBR0/TTBR1, ATS1CPR/ATS1CPW + MRRC PAR, L1 40-bit Block R/W, TTBR1 L2 block read */
+    const uint32_t CODE_PA = 0x0006C000u;
+    const uint32_t prog[] = {
+        /* Enable LPAE: MAIR0(r4), MAIR1(r5), TTBCR(r6), MCRR TTBR0(r0,r1), MCRR TTBR1(r2,r3) */
+        0xEE0A4F12u, /* mcr p15, 0, r4, c10, c2, 0 (MAIR0/PRRR) */
+        0xEE0A5F32u, /* mcr p15, 0, r5, c10, c2, 1 (MAIR1/NMRR) */
+        0xEE026F50u, /* mcr p15, 0, r6, c2, c0, 2 (TTBCR) */
+        0xEC410F02u, /* mcrr p15, 0, r0, r1, c2 (TTBR0 64-bit) */
+        0xEC432F12u, /* mcrr p15, 1, r2, r3, c2 (TTBR1 64-bit) */
+        0xEC587F02u, /* mrrc p15, 0, r7, r8, c2 (read back TTBR0) */
+        0xEE119F10u, /* mrc p15, 0, r9, c1, c0, 0 (SCTLR) */
+        0xE3C99002u, /* bic r9, r9, #2 (A=0) */
+        0xE3899001u, /* orr r9, r9, #1 (M=1) */
+        0xEE019F10u, /* mcr p15, 0, r9, c1, c0, 0 (SCTLR) */
+        0xF57FF06Fu, /* isb sy */
+        /* VA 0x40000040 -> 1 GiB Block PA 0x1_4000_0040; write 0xBEEFBEEF and read back into r10 */
+        0xE3A0B101u, /* mov r11, #0x40000000 */
+        0xE58BA040u, /* str r10, [r11, #0x40] */
+        0xE59BA040u, /* ldr r10, [r11, #0x40] */
+        /* ATS1CPR on 0x40000040 -> MRRC PAR into (r0, r1) */
+        0xE28B2040u, /* add r2, r11, #0x40 */
+        0xEE072F18u, /* mcr p15, 0, r2, c7, c8, 0 (ATS1CPR) */
+        0xEC510F07u, /* mrrc p15, 0, r0, r1, c7 (PAR 64-bit) */
+        /* ATS1CPW on 0x00402000 (AF=0) -> MRRC PAR into (r2, r3) */
+        0xE3A02710u, /* mov r2, #0x00400000 */
+        0xE2822A02u, /* add r2, r2, #0x2000 */
+        0xEE072F38u, /* mcr p15, 0, r2, c7, c8, 1 (ATS1CPW) */
+        0xEC532F07u, /* mrrc p15, 0, r2, r3, c7 (PAR fault) */
+        /* Read VA 0x80200020 via TTBR1 L2 2 MiB Block into r4 */
+        0xE3A0B102u, /* mov r11, #0x80000000 */
+        0xE28BB502u, /* add r11, r11, #0x00200000? (0x2 << 20 = 0x200000 -> ror 22 -> #0x200000 is 2 rotated by 12 = 0xE28BB602!) */
+        0xE59B4020u, /* ldr r4, [r11, #0x20] */
+        /* Read VA 0xC0000000 (PGD[3] APTable=RO + PXNTable=1) into r5 */
+        0xE3A0B20Cu, /* mov r11, #0xC0000000 */
+        0xE59B5000u, /* ldr r5, [r11] */
+        0xE320F003u, /* wfi */
+    };
+    uint32_t prog_patched[sizeof(prog) / 4u];
+    std::memcpy(prog_patched, prog, sizeof(prog));
+    /* Encode add r11, r11, #0x00200000: rot=6 (shift right 12 -> 0x200 << 20? No, 2 << 20 => ror 12 = rot 6, imm8=2 -> 0xE28BB602) */
+    prog_patched[22] = 0xE28BB602u;
+    CHECK(fuji_dyn_mem_write(eng, CODE_PA, prog_patched, sizeof(prog_patched)) == 0, "write lpae prog");
+    fuji_dyn_clear_cache(eng);
+
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_set_reg(eng, 0u, 0u, PGD);                   /* TTBR0 lo */
+    fuji_dyn_set_reg(eng, 0u, 1u, 0x002A0000u);           /* TTBR0 hi: ASID = 0x2A */
+    fuji_dyn_set_reg(eng, 0u, 2u, PGD + 16u);             /* TTBR1 lo (16B aligned!) */
+    fuji_dyn_set_reg(eng, 0u, 3u, 0x00000000u);
+    fuji_dyn_set_reg(eng, 0u, 4u, 0xEEAA4400u);           /* MAIR0 */
+    fuji_dyn_set_reg(eng, 0u, 5u, 0xFF000004u);           /* MAIR1 */
+    fuji_dyn_set_reg(eng, 0u, 6u, 0xB5013500u);           /* Linux LPAE TTBCR: EAE=1, T0SZ=0, T1SZ=1 */
+    fuji_dyn_set_reg(eng, 0u, 10u, 0xBEEFBEEFu);
+    fuji_dyn_set_reg(eng, 0u, 15u, CODE_PA);
+
+    FujiDynRunResult res{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 20000ull, 0u, 0u, &res) == 0, "run lpae test");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_WFI, "lpae main prog WFI");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 7u) == PGD && fuji_dyn_get_reg(eng, 0u, 8u) == 0x002A0000u,
+          "MRRC TTBR0 64-bit roundtrip mismatch");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 10u) == 0xBEEFBEEFu, "LPAE L1 40-bit 1GiB block readback mismatch");
+    uint32_t hi_w = 0u;
+    CHECK(fuji_dyn_mem_read64(eng, high_pa + 0x40u, &hi_w, 4u) == 0 && hi_w == 0xBEEFBEEFu,
+          "high_pa mem_read64 mismatch");
+    CHECK(read_u32(eng, 0x00000040u) == low_sentinel, "LPAE 40-bit PA must not alias low 0x40");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 4u) == 0xCAFE55AAu, "LPAE TTBR1 2MiB block read mismatch");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 5u) == 0x87654321u, "LPAE APTable=RO read mismatch");
+
+    /* Check 64-bit PAR from ATS1CPR on 0x40000040 (PA=0x01_4000_0000, LPAE=1, SH=3, ATTR=0xFF) */
+    const uint64_t par_ok = static_cast<uint64_t>(fuji_dyn_get_reg(eng, 0u, 0u)) |
+                            (static_cast<uint64_t>(fuji_dyn_get_reg(eng, 0u, 1u)) << 32);
+    CHECK((par_ok & 1ull) == 0ull && (par_ok & (1ull << 11)) != 0ull, "LPAE PAR ok F=0 & LPAE=1");
+    CHECK((par_ok & 0x000000FFFFFFF000ull) == high_pa, "LPAE PAR 40-bit PA mismatch");
+    CHECK(((par_ok >> 7) & 3ull) == 3ull && ((par_ok >> 56) & 0xFFull) == 0xFFull, "LPAE PAR SH/ATTR mismatch");
+    /* Check faulting PAR from ATS1CPW on 0x00402000 (AF=0 at L3 => FST=0x0B) */
+    const uint64_t par_fault = static_cast<uint64_t>(fuji_dyn_get_reg(eng, 0u, 2u)) |
+                               (static_cast<uint64_t>(fuji_dyn_get_reg(eng, 0u, 3u)) << 32);
+    CHECK((par_fault & 1ull) == 1ull && ((par_fault >> 1) & 0x3Full) == 0x0Bu, "LPAE PAR AF=0 FST != 0x0B");
+
+    /* Check LPAE fault DFSR/IFSR encodings via short single-fault snippets under live LPAE MMU */
+    const uint32_t FAULT_SNIPPETS = 0x0006C200u;
+    const uint32_t fault_code[] = {
+        /* +0x00: write via [r0] (str r1, [r0]); wfi */
+        0xE5801000u, 0xE320F003u,
+        /* +0x08: read via [r0] (ldr r1, [r0]); wfi */
+        0xE5901000u, 0xE320F003u,
+        /* +0x10: ldrexd r6, r7, [r0]; strexd r2, r4, r5, [r0]; wfi */
+        0xE1B06F9Fu, 0xE1A02F94u, 0xE320F003u,
+    };
+    CHECK(fuji_dyn_mem_write(eng, FAULT_SNIPPETS, fault_code, sizeof(fault_code)) == 0, "write lpae fault snippets");
+
+    /* 1) Write to VA 0xC0000000 (PGD[3] APTable=RO) -> DFSR = 0xA0F (WnR=1, EAE=1, PERM_L3=0x0F) */
+    fuji_dyn_set_reg(eng, 0u, 0u, 0xC0000000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, FAULT_SNIPPETS + 0x00u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae aptable RO fault");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_DABT && res.fault_status == 0xA0Fu,
+          "LPAE APTable=RO write must report DFSR=0xA0F");
+
+    /* 2) Read VA 0x00402000 (AF=0 L3) -> DFSR = 0x20B (EAE=1, AF_L3=0x0B) */
+    fuji_dyn_set_reg(eng, 0u, 0u, 0x00402000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, FAULT_SNIPPETS + 0x08u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae AF fault");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_DABT && res.fault_status == 0x20Bu,
+          "LPAE AF=0 read must report DFSR=0x20B");
+
+    /* 3) Read VA 0x00403000 (invalid block type=1 at L3) -> DFSR = 0x207 (EAE=1, TRANS_L3=0x07) */
+    fuji_dyn_set_reg(eng, 0u, 0u, 0x00403000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, FAULT_SNIPPETS + 0x08u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae bad L3 type fault");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_DABT && res.fault_status == 0x207u,
+          "LPAE invalid L3 block entry must report DFSR=0x207");
+
+    /* 4) STREXD at word-aligned 0x00405004 (Normal NC) -> LPAE Alignment fault DFSR = 0xA21 (WnR | EAE | 0x21) */
+    fuji_dyn_set_reg(eng, 0u, 0u, 0x00405004u);
+    fuji_dyn_set_reg(eng, 0u, 15u, FAULT_SNIPPETS + 0x10u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae STREXD align fault");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_DABT && res.fault_status == 0xA21u,
+          "LPAE STREXD misalignment must report DFSR=0xA21");
+
+    /* 4b) Write to VA 0x00406000 (leaf AP[2]=1 RO) -> DFSR = 0xA0F */
+    fuji_dyn_set_reg(eng, 0u, 0u, 0x00406000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, FAULT_SNIPPETS + 0x00u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae leaf AP_RO fault");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_DABT && res.fault_status == 0xA0Fu,
+          "LPAE leaf AP[2]=1 RO write must report DFSR=0xA0F");
+
+    /* 5) PXN=1 at 0x00400000: PL1 (SVC) exec faults with IFSR=0x20F; PL0 (USR) exec succeeds! */
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00400000u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae PXN in SVC");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_PABT && res.fault_status == 0x20Fu,
+          "LPAE PXN=1 in PL1 must report IFSR=0x20F");
+
+    fuji_dyn_set_cpsr(eng, 0u, FUJI_DYN_MODE_USR);
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00400000u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae PXN=1 in USR");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_WFI && fuji_dyn_get_reg(eng, 0u, 0u) == 77u,
+          "LPAE PXN=1 XN=0 must allow PL0 execution");
+
+    /* 6) XN=1 at 0x00401000: PL0 (USR) exec faults with IFSR=0x20F */
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00401000u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae XN=1 in USR");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_PABT && res.fault_status == 0x20Fu,
+          "LPAE XN=1 in PL0 must report IFSR=0x20F");
+
+    /* 7) PXNTable=1 at 0xC0000000: PL1 exec faults with IFSR=0x20F */
+    fuji_dyn_set_cpsr(eng, 0u, FUJI_DYN_MODE_SVC | 0xC0u);
+    fuji_dyn_set_reg(eng, 0u, 15u, 0xC0000000u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000ull, 0u, 0u, &res) == 0, "run lpae PXNTable in SVC");
+    CHECK(res.stop_reason == FUJI_DYN_STOP_FAULT_PABT && res.fault_status == 0x20Fu,
+          "LPAE PXNTable=1 in PL1 must report IFSR=0x20F");
+
+    /* 8) T1SZ=2 L2-start & gap translation fault checks */
+    fuji_dyn_set_cp15_64(eng, 0u, 1u, 2u, static_cast<uint64_t>(L2_T1S)); /* TTBR1 = L2_T1S */
+    fuji_dyn_set_cp15(eng, 0u, 0u, 2u, 0u, 2u, 0x80020002u); /* EAE=1, T0SZ=2, T1SZ=2 */
+    uint64_t pa64 = 0ull;
+    CHECK(fuji_dyn_translate64(eng, 0u, 0xC0200020u, FUJI_DYN_PERM_READ, &pa64) == 0 && pa64 == 0x00200020ull,
+          "LPAE T1SZ=2 L2-start translation mismatch");
+    uint32_t out32 = 0u;
+    CHECK(fuji_dyn_translate(eng, 0u, 0x60000000u, FUJI_DYN_PERM_READ, &out32) < 0 && out32 == 0x205u,
+          "LPAE gap VA must raise L1 Translation fault (0x205)");
+    fuji_dyn_set_cp15(eng, 0u, 0u, 2u, 0u, 2u, 0x80820002u); /* EPD1=1 with T1SZ=2 */
+    CHECK(fuji_dyn_translate(eng, 0u, 0xC0200020u, FUJI_DYN_PERM_READ, &out32) < 0 && out32 == 0x206u,
+          "LPAE EPD1=1 with T1SZ=2 must raise start-level L2 Translation fault (0x206)");
+
+    fuji_dyn_reset_core(eng, 0u);
+    CHECK(fuji_dyn_unmap_ram64(eng, high_pa, high_sz) == 0, "lpae unmap high_pa");
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 34. ARMv7-A LPAE (TTBCR.EAE=1, 3-level 40-bit PA, MCRR/MRRC/PAR64, AF/PXN/Table attrs & faults)\n");
+}
+
+static void test_mmu_lpae_asid_smp_and_pt_updates(FujiDynEngine* eng) {
+    /* Verify LPAE 64-bit TTBR0[55:48] ASID context switching (MCRR p15, 0, r0, r1, c2) +
+     * 4-core SMP-MT concurrent LPAE guest 64-bit STRD PTE updates + TLBIMVAAIS + ICIALLUIS coherency. */
+    const uint32_t PT = 0x00190000u;
+    std::vector<uint8_t> zeros(0x8000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero lpae t35 pts");
+
+    const uint32_t PGD_A = PT + 0x0000u; /* ASID 1 */
+    const uint32_t PGD_B = PT + 0x1000u; /* ASID 2 */
+    const uint32_t L2_A  = PT + 0x2000u;
+    const uint32_t L2_B  = PT + 0x3000u;
+    const uint32_t L3_A  = PT + 0x4000u;
+    const uint32_t L3_B  = PT + 0x5000u;
+    const uint32_t L2_K  = PT + 0x6000u;
+    const uint32_t L3_K  = PT + 0x7000u;
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_NG    = 1ull << 11;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    /* Kernel space (TTBR1 = PGD_A + 16 = 0x00190010, VA 0x80000000..0xBFFFFFFF -> L2_K -> L3_K)
+     * plus shared identity 0x00000000..0x001FFFFF global mapping in both PGD_A & PGD_B */
+    write_u64(eng, PGD_A + 0u,  L2_A | DESC_TABLE);
+    write_u64(eng, PGD_B + 0u,  L2_B | DESC_TABLE);
+    write_u64(eng, PGD_A + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, PGD_B + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, L2_A + 0u,   L3_A | DESC_TABLE);
+    write_u64(eng, L2_B + 0u,   L3_B | DESC_TABLE);
+    write_u64(eng, L2_K + 0u,   L3_K | DESC_TABLE);
+    /* Shared kernel data 2 MiB block at VA 0x80200000 -> PA 0x00200000 (for sync flags) */
+    write_u64(eng, L2_K + 8u,   0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint64_t id_pte = (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+        write_u64(eng, L3_A + i * 8u, id_pte);
+        write_u64(eng, L3_B + i * 8u, id_pte);
+    }
+    /* Non-global VA 0x00100000 (L3 slot 256):
+     *   - PGD_A (ASID 1) -> PA 0x000A0000 (mov r0, #111; bx lr)
+     *   - PGD_B (ASID 2) -> PA 0x000A1000 (mov r0, #222; bx lr) */
+    write_u64(eng, L3_A + 256u * 8u, 0x000A0000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA);
+    write_u64(eng, L3_B + 256u * 8u, 0x000A1000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA);
+
+    const uint32_t fn_111[] = { 0xE3A0006Fu, 0xE12FFF1Eu }; /* mov r0, #111; bx lr */
+    const uint32_t fn_222[] = { 0xE3A000DEu, 0xE12FFF1Eu }; /* mov r0, #222; bx lr */
+    const uint32_t fn_333[] = { 0xE3A00C03u, 0xE2800033u, 0xE12FFF1Eu }; /* mov r0, #300; add r0, #33? no: movw r0,#333 = 0xE300014D; bx lr */
+    const uint32_t fn_333_fixed[] = { 0xE300014Du, 0xE12FFF1Eu };
+    CHECK(fuji_dyn_mem_write(eng, 0x000A0000u, fn_111, sizeof(fn_111)) == 0, "write fn_111");
+    CHECK(fuji_dyn_mem_write(eng, 0x000A1000u, fn_222, sizeof(fn_222)) == 0, "write fn_222");
+    CHECK(fuji_dyn_mem_write(eng, 0x000A2000u, fn_333_fixed, sizeof(fn_333_fixed)) == 0, "write fn_333");
+    (void)fn_333;
+
+    /* Kernel remappable L3_K[0] (VA 0x80000000 -> PA 0x000A0000) for SMP-MT 64-bit STRD PTE update */
+    write_u64(eng, L3_K + 0u, 0x000A0000ull | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    /* Part A: Rapid ASID context switch via MCRR p15, 0, r0, r1, c2 on Core 0 without TLBI */
+    const uint32_t ASID_PROG = 0x0006D000u;
+    const uint32_t asid_code[] = {
+        0xE3A06000u, /* 0x00: mov r6, #0 ; acc */
+        0xE3A07004u, /* 0x04: mov r7, #4 ; rounds */
+        0xE59F8028u, /* 0x08: ldr r8, [pc, #40] ; 0x38 -> target VA 0x00100000 */
+        /* loop (0x0C): */
+        0xEC414F02u, /* 0x0C: mcrr p15, 0, r4, r1, c2 ; PGD_A, ASID 1 */
+        0xF57FF06Fu, /* 0x10: isb sy */
+        0xE12FFF38u, /* 0x14: blx r8 */
+        0xE0866000u, /* 0x18: add r6, r6, r0 */
+        0xEC432F02u, /* 0x1C: mcrr p15, 0, r2, r3, c2 ; PGD_B, ASID 2 */
+        0xF57FF06Fu, /* 0x20: isb sy */
+        0xE12FFF38u, /* 0x24: blx r8 */
+        0xE0866000u, /* 0x28: add r6, r6, r0 */
+        0xE2577001u, /* 0x2C: subs r7, r7, #1 */
+        0x1AFFFFF5u, /* 0x30: bne loop (-11*4 from 0x38 -> 0x0C) */
+        0xE320F003u, /* 0x34: wfi */
+        0x00100000u, /* 0x38: literal */
+    };
+    CHECK(fuji_dyn_mem_write(eng, ASID_PROG, asid_code, sizeof(asid_code)) == 0, "write asid_code");
+    fuji_dyn_clear_cache(eng);
+
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 1u, 0xFF000004u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 2u, 0u, 2u, 0xB5013500u);
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD_A | (1ull << 48));
+    fuji_dyn_set_cp15_64(eng, 0u, 1u, 2u, PGD_A + 16u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    fuji_dyn_set_reg(eng, 0u, 4u, PGD_A);
+    fuji_dyn_set_reg(eng, 0u, 1u, 0x00010000u);
+    fuji_dyn_set_reg(eng, 0u, 2u, PGD_B);
+    fuji_dyn_set_reg(eng, 0u, 3u, 0x00020000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, ASID_PROG);
+
+    FujiDynRunResult res{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 40000ull, 0u, 0u, &res) == 0 && res.stop_reason == FUJI_DYN_STOP_WFI,
+          "LPAE ASID switch prog WFI");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 4u * (111u + 222u), "LPAE ASID context switch sum mismatch");
+
+    /* Part B: 2-core SMP-MT 64-bit STRD PTE update + TLBIMVAAIS + ICIALLUIS on shared kernel L3_K[0] */
+    const uint32_t SMP_C0 = 0x0006E000u;
+    const uint32_t SMP_C1 = 0x0006E100u;
+    const uint32_t SYNC_PA = 0x00200100u;
+    write_u32(eng, SYNC_PA + 0u, 0u);
+    write_u32(eng, SYNC_PA + 4u, 0u);
+
+    /* Core 0: Wait [r4]==1, overwrite L3_K[0] (r5) using STRD r6,r7 -> VA 0x80000000 maps PA 0x000A2000 (333),
+     * dsb, TLBIMVAAIS (0x80000000), ICIALLUIS, dsb, isb, [r4+4]=1, wfi */
+    const uint32_t smp_prog0[] = {
+        /* wait_rdy: */
+        0xE5940000u, /* ldr r0, [r4] */
+        0xE3500000u, /* cmp r0, #0 */
+        0x0AFFFFFCu, /* beq wait_rdy */
+        0xE1C560F0u, /* strd r6, r7, [r5] */
+        0xF57FF04Fu, /* dsb sy */
+        0xE3A01102u, /* mov r1, #0x80000000 */
+        0xEE081F73u, /* mcr p15, 0, r1, c8, c3, 3 (TLBIMVAAIS) */
+        0xEE070F11u, /* mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A00001u, /* mov r0, #1 */
+        0xE5840004u, /* str r0, [r4, #4] */
+        0xE320F003u, /* wfi */
+    };
+    /* Core 1: blx 0x80000000 (caches fn_111 in JIT), [r4]=1, wait [r4+4]!=0, blx 0x80000000 -> r0 (must be 333!), wfi */
+    const uint32_t smp_prog1[] = {
+        0xE12FFF38u, /* blx r8 */
+        0xE3A00001u, /* mov r0, #1 */
+        0xE5840000u, /* str r0, [r4] */
+        /* wait_done: */
+        0xE5940004u, /* ldr r0, [r4, #4] */
+        0xE3500000u, /* cmp r0, #0 */
+        0x0AFFFFFCu, /* beq wait_done */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF38u, /* blx r8 */
+        0xE5840008u, /* str r0, [r4, #8] */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, SMP_C0, smp_prog0, sizeof(smp_prog0)) == 0, "write smp_prog0 lpae");
+    CHECK(fuji_dyn_mem_write(eng, SMP_C1, smp_prog1, sizeof(smp_prog1)) == 0, "write smp_prog1 lpae");
+    fuji_dyn_clear_cache(eng);
+
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD_A);
+        fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD_A + 16u);
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+        fuji_dyn_set_reg(eng, c, 4u, 0x80200100u); /* VA to SYNC_PA */
+    }
+    const uint64_t new_pte = 0x000A2000ull | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    fuji_dyn_set_reg(eng, 0u, 5u, L3_K);
+    fuji_dyn_set_reg(eng, 0u, 6u, static_cast<uint32_t>(new_pte));
+    fuji_dyn_set_reg(eng, 0u, 7u, static_cast<uint32_t>(new_pte >> 32));
+    fuji_dyn_set_reg(eng, 0u, 15u, SMP_C0);
+    fuji_dyn_set_reg(eng, 1u, 8u, 0x80000000u);
+    fuji_dyn_set_reg(eng, 1u, 15u, SMP_C1);
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 200000ull;
+    creq.runnable_mask = 0x3u;
+    creq.quantum = 1024u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0 && cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING,
+          "LPAE SMP-MT STRD PTE cluster WFI");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 333u, "LPAE SMP-MT Core 1 must execute updated L3 PTE (333)");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 35. ARMv7-A LPAE 64-bit ASID context switching & SMP-MT STRD PTE + TLBIMVAAIS/ICIALLUIS coherency\n");
+}
+
+static void test_lpae_perf_zero_clear_and_icimvau_coherency(FujiDynEngine* eng) {
+    /* Verify LPAE steady-state Linux workloads avoid ClearCache / Fastmem rebuild storms:
+     * 1) Repeated TLBIMVAIS / TLBIMVAAIS & ICIMVAU on unexecuted data pages + ASID switches -> 0 jit_clear_total,
+     *    0 fastmem_invalidate_all_total, 0 fastmem_mprotect_calls (both ST and SMP-MT).
+     * 2) ICIMVAU on an actually executed code page invalidates coherently across SMP-MT cores via targeted range
+     *    invalidation (still 0 jit_clear_total!). */
+    const uint32_t PT    = 0x002B0000u; /* non-identity RAM (mapped via VA 0x802B0000) like Linux */
+    const uint32_t PGD_A = PT + 0x0000u;
+    const uint32_t PGD_B = PT + 0x1000u;
+    const uint32_t L2_A  = PT + 0x2000u;
+    const uint32_t L2_B  = PT + 0x3000u;
+    const uint32_t L3_A  = PT + 0x4000u;
+    const uint32_t L3_B  = PT + 0x5000u;
+    const uint32_t L2_K  = PT + 0x6000u;
+    const uint32_t L3_K  = PT + 0x7000u;
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_NG    = 1ull << 11;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD_A + 0u,  L2_A | DESC_TABLE);
+    write_u64(eng, PGD_B + 0u,  L2_B | DESC_TABLE);
+    write_u64(eng, PGD_A + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, PGD_B + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, L2_A + 0u,   L3_A | DESC_TABLE);
+    write_u64(eng, L2_B + 0u,   L3_B | DESC_TABLE);
+    write_u64(eng, L2_K + 0u,   L3_K | DESC_TABLE);
+    /* Shared kernel data 2 MiB block at VA 0x80200000 -> PA 0x00200000 */
+    write_u64(eng, L2_K + 8u,   0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint64_t id_pte = (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+        write_u64(eng, L3_A + i * 8u, id_pte);
+        write_u64(eng, L3_B + i * 8u, id_pte);
+        const uint64_t k_pte = (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+        write_u64(eng, L3_K + i * 8u, k_pte);
+    }
+    /* Non-global VA 0x00120000 (slot 288):
+     *   - PGD_A (ASID 1) -> PA 0x000A4000 (fn_111)
+     *   - PGD_B (ASID 2) -> PA 0x000A5000 (fn_222) */
+    write_u64(eng, L3_A + 288u * 8u, 0x000A4000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA);
+    write_u64(eng, L3_B + 288u * 8u, 0x000A5000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA);
+
+    const uint32_t fn_111[] = { 0xE3A0006Fu, 0xE12FFF1Eu }; /* mov r0, #111; bx lr */
+    const uint32_t fn_222[] = { 0xE3A000DEu, 0xE12FFF1Eu }; /* mov r0, #222; bx lr */
+    const uint32_t fn_333[] = { 0xE300014Du, 0xE12FFF1Eu }; /* movw r0, #333; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, 0x000A4000u, fn_111, sizeof(fn_111)) == 0, "write fn_111 t36");
+    CHECK(fuji_dyn_mem_write(eng, 0x000A5000u, fn_222, sizeof(fn_222)) == 0, "write fn_222 t36");
+    CHECK(fuji_dyn_mem_write(eng, 0x000A6000u, fn_333, sizeof(fn_333)) == 0, "write fn_333 t36");
+
+    /* Part A: SMP-MT 2 cores: Core 0 runs 512 iterations of TLBIMVAIS + TLBIMVAAIS + ICIMVAU on unexecuted
+     * data pages (VA 0x80210000..0x80230000) + ASID switches (PGD_A <-> PGD_B) while Core 1 spins concurrently. */
+    const uint32_t PROG_C0 = 0x00070000u;
+    const uint32_t PROG_C1 = 0x00071000u;
+    const uint32_t SYNC_PA = 0x00200200u;
+    const uint32_t zeros[4] = {0u, 0u, 0u, 0u};
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, zeros, sizeof(zeros)) == 0, "zero sync t36");
+
+    /* Core 0 Part A: r4=&sync, r5=loop count, r6/r1=PGD_A|ASID1, r2/r3=PGD_B|ASID2, r7=0x80210000 (data VA), r8=0x00120000 (ng code) */
+    const uint32_t prog_c0[] = {
+        /* wait c1 ready: */
+        0xE5940000u, /* 0x00: ldr r0, [r4, #0] */
+        0xE3500000u, /* 0x04: cmp r0, #0 */
+        0x0AFFFFFCu, /* 0x08: beq 0x00 */
+        0xE3A09000u, /* 0x0C: mov r9, #0 */
+        /* loop (0x10): */
+        0xE3550000u, /* 0x10: cmp r5, #0 */
+        0x0A00000Eu, /* 0x14: beq done (0x54) */
+        0xEE077F35u, /* 0x18: mcr p15, 0, r7, c7, c5, 1 (ICIMVAU on unexecuted data VA) */
+        0xEE087F33u, /* 0x1C: mcr p15, 0, r7, c8, c3, 1 (TLBIMVAIS) */
+        0xEE087F73u, /* 0x20: mcr p15, 0, r7, c8, c3, 3 (TLBIMVAAIS) */
+        0xF57FF04Fu, /* 0x24: dsb sy */
+        0xEC416F02u, /* 0x28: mcrr p15, 0, r6, r1, c2 (ASID 1) */
+        0xF57FF06Fu, /* 0x2C: isb sy */
+        0xE12FFF38u, /* 0x30: blx r8 */
+        0xE0899000u, /* 0x34: add r9, r9, r0 */
+        0xEC432F02u, /* 0x38: mcrr p15, 0, r2, r3, c2 (ASID 2) */
+        0xF57FF06Fu, /* 0x3C: isb sy */
+        0xE12FFF38u, /* 0x40: blx r8 */
+        0xE0899000u, /* 0x44: add r9, r9, r0 */
+        0xE2877A01u, /* 0x48: add r7, r7, #0x1000 */
+        0xE2455001u, /* 0x4C: sub r5, r5, #1 */
+        0xEAFFFFEEu, /* 0x50: b loop (0x10) */
+        /* done (0x54): */
+        0xE584900Cu, /* 0x54: str r9, [r4, #12] */
+        0xE3A00001u, /* 0x58: mov r0, #1 */
+        0xE5840004u, /* 0x5C: str r0, [r4, #4] */
+        0xE320F003u, /* 0x60: wfi */
+    };
+    const uint32_t prog_c1[] = {
+        0xE3A00001u, /* mov r0, #1 */
+        0xE5840000u, /* str r0, [r4, #0] */
+        /* spin: */
+        0xE5940004u, /* ldr r0, [r4, #4] */
+        0xE3500000u, /* cmp r0, #0 */
+        0x0AFFFFFCu, /* beq spin */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_C0, prog_c0, sizeof(prog_c0)) == 0, "write prog_c0 t36");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1, prog_c1, sizeof(prog_c1)) == 0, "write prog_c1 t36");
+    fuji_dyn_clear_cache(eng);
+
+    auto init_pair = [&](uint32_t loops, uint32_t c0_pc, uint32_t c1_pc) {
+        CHECK(fuji_dyn_mem_write(eng, SYNC_PA, zeros, sizeof(zeros)) == 0, "zero sync init t36");
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            fuji_dyn_reset_core(eng, c);
+            fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+            fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+            fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+            fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD_A | (1ull << 48));
+            fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD_A + 16u);
+            fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+            fuji_dyn_set_reg(eng, c, 4u, 0x80200200u);
+            fuji_dyn_set_reg(eng, c, 8u, 0x00120000u);
+        }
+        fuji_dyn_set_reg(eng, 0u, 5u, loops);
+        fuji_dyn_set_reg(eng, 0u, 6u, PGD_A);
+        fuji_dyn_set_reg(eng, 0u, 1u, 0x00010000u);
+        fuji_dyn_set_reg(eng, 0u, 2u, PGD_B);
+        fuji_dyn_set_reg(eng, 0u, 3u, 0x00020000u);
+        fuji_dyn_set_reg(eng, 0u, 7u, 0x80210000u);
+        fuji_dyn_set_reg(eng, 0u, 15u, c0_pc);
+        fuji_dyn_set_reg(eng, 1u, 15u, c1_pc);
+    };
+
+    auto run_pair = [&]() {
+        FujiDynClusterRequest creq{};
+        creq.max_total_ticks = 400000ull;
+        creq.runnable_mask = 0x3u;
+        creq.quantum = 2048u;
+        FujiDynClusterResult cres{};
+        CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t36 cluster run");
+        CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t36 cluster ALL_WAITING");
+    };
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    /* Warmup 2 loops so JIT blocks, Fastmem views & ng_code_vpages are already populated */
+    init_pair(2u, PROG_C0, PROG_C1);
+    run_pair();
+    CHECK(read_u32(eng, SYNC_PA + 12u) == 2u * (111u + 222u), "t36 warmup sum");
+
+    /* Measured steady-state run (no core reset between warmup and measurement):
+     * 64 iterations -> 0 JIT clears, 0 fastmem wipes, 0 mprotect calls! */
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, zeros, sizeof(zeros)) == 0, "zero sync measured t36");
+    fuji_dyn_set_reg(eng, 0u, 5u, 64u);
+    fuji_dyn_set_reg(eng, 0u, 7u, 0x80210000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_C0);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1);
+    FujiDynJitStats s0{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s0) == 0, "t36 stats before");
+    run_pair();
+    FujiDynJitStats s1{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s1) == 0, "t36 stats after");
+    CHECK(read_u32(eng, SYNC_PA + 12u) == 64u * (111u + 222u), "t36 measured sum");
+    CHECK(s1.jit_clear_total == s0.jit_clear_total,
+          "LPAE TLBIMVAIS/TLBIMVAAIS/ICIMVAU on data + ASID switches must trigger ZERO ClearCache");
+    CHECK(s1.fastmem_invalidate_all_total == s0.fastmem_invalidate_all_total,
+          "LPAE clean TLBI/ASID/ICIMVAU must trigger ZERO fastmem_invalidate_all");
+    CHECK(s1.fastmem_mprotect_calls == s0.fastmem_mprotect_calls,
+          "LPAE clean TLBI/ASID/ICIMVAU must trigger ZERO mprotect() calls");
+
+    /* Part B: Remap non-global user code (PGD_A L3 slot 288) -> fn_333 via STRD + TLBIMVAIS, AND overwrite
+     * kernel executed code at VA 0x800A0000 (PA 0x000A0000) + ICIMVAU only (NO ICIALLUIS).
+     * Core 1 must execute both updated functions while jit_clear_total STILL increases by 0! */
+    write_u64(eng, L3_K + 0xA0u * 8u, 0x000A0000ull | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    CHECK(fuji_dyn_mem_write(eng, 0x000A0000u, fn_111, sizeof(fn_111)) == 0, "write kcode 111 t36");
+
+    const uint32_t IC_C0 = 0x00072000u;
+    const uint32_t IC_C1 = 0x00072100u;
+    const uint32_t ic_c0[] = {
+        /* wait c1 cached fn_111: */
+        0xE5940000u, /* 0x00: ldr r0, [r4, #0] */
+        0xE3500000u, /* 0x04: cmp r0, #0 */
+        0x0AFFFFFCu, /* 0x08: beq 0x00 */
+        /* Rewrite first instruction at VA 0x800A0000 (r7) to mov r0, #222 (0xE3A000DE): */
+        0xE5872000u, /* 0x0C: str r2, [r7] */
+        /* Rewrite PGD_A L3[288] (r5) using STRD r6,r9 -> PA 0x000A6000 (fn_333): */
+        0xE1C560F0u, /* 0x10: strd r6, r9, [r5] */
+        0xF57FF04Fu, /* 0x14: dsb sy */
+        0xEE077F35u, /* 0x18: mcr p15, 0, r7, c7, c5, 1 (ICIMVAU on 0x800A0000) */
+        0xEE088F33u, /* 0x1C: mcr p15, 0, r8, c8, c3, 1 (TLBIMVAIS on 0x00120000) */
+        0xF57FF04Fu, /* 0x20: dsb sy */
+        0xF57FF06Fu, /* 0x24: isb sy */
+        0xE12FFF38u, /* 0x28: blx r8 -> should return 333 on Core 0 */
+        0xE5840008u, /* 0x2C: str r0, [r4, #8] */
+        0xE3A00001u, /* 0x30: mov r0, #1 */
+        0xE5840004u, /* 0x34: str r0, [r4, #4] */
+        0xE320F003u, /* 0x38: wfi */
+    };
+    const uint32_t ic_c1[] = {
+        0xE12FFF37u, /* blx r7 (0x800A0000 -> caches 111) */
+        0xE3A00001u, /* mov r0, #1 */
+        0xE5840000u, /* str r0, [r4, #0] */
+        /* wait_done: */
+        0xE5940004u, /* ldr r0, [r4, #4] */
+        0xE3500000u, /* cmp r0, #0 */
+        0x0AFFFFFCu, /* beq wait_done */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF37u, /* blx r7 (0x800A0000 -> must now execute 222!) */
+        0xE584000Cu, /* str r0, [r4, #12] */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, IC_C0, ic_c0, sizeof(ic_c0)) == 0, "write ic_c0 t36");
+    CHECK(fuji_dyn_mem_write(eng, IC_C1, ic_c1, sizeof(ic_c1)) == 0, "write ic_c1 t36");
+
+    init_pair(0u, IC_C0, IC_C1);
+    const uint64_t new_ng_pte = 0x000A6000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA;
+    fuji_dyn_set_reg(eng, 0u, 2u, 0xE3A000DEu);
+    fuji_dyn_set_reg(eng, 0u, 5u, (L3_A - 0x00200000u + 0x80200000u) + 288u * 8u);
+    fuji_dyn_set_reg(eng, 0u, 6u, static_cast<uint32_t>(new_ng_pte));
+    fuji_dyn_set_reg(eng, 0u, 9u, static_cast<uint32_t>(new_ng_pte >> 32));
+    fuji_dyn_set_reg(eng, 0u, 7u, 0x800A0000u);
+    fuji_dyn_set_reg(eng, 1u, 7u, 0x800A0000u);
+
+    FujiDynJitStats s2{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s2) == 0, "t36 partB stats before");
+    run_pair();
+    FujiDynJitStats s3{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &s3) == 0, "t36 partB stats after");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 333u, "t36 Core 0 must execute remapped non-global PTE (333)");
+    CHECK(read_u32(eng, SYNC_PA + 12u) == 222u, "t36 Core 1 must execute SMC after Core 0 ICIMVAU (222)");
+    CHECK(s3.jit_clear_total == s2.jit_clear_total,
+          "targeted ICIMVAU + TLBIMVAIS invalidation must trigger ZERO full ClearCache");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 36. LPAE TLBIMVAIS/ICIMVAU/ASID steady-state = 0 ClearCache/mprotect + targeted SMP-MT coherency\n");
+}
+
+static void test_lpae_icimvau_lines_aliases_and_inactive_pt_zero_clear(FujiDynEngine* eng) {
+    /* Targeted regression test for /init JIT cache thrash & SMP coherency:
+     * Part A: Full 4 KiB 64-line ICIMVAU loop + ICIALLUIS across an executed code page -> 0 ClearCache!
+     * Part B: Aliased VA overwrite + ICIMVAU(alias) + ICIALLUIS while peer Core 1 executed another VA
+     *         backed by the same PA -> coherent updated execution with 0 ClearCache / 0 xcoreApply!
+     * Part C: Inactive-process L3 PT writes (watched via prior ASID) referencing previously-executed PAs
+     *         + active PTE AP flag update + ICIALLUIS -> 0 pt_write_code_dirty_total and 0 ClearCache! */
+    const uint32_t PT    = 0x002B0000u;
+    const uint32_t PGD_A = PT + 0x0000u;
+    const uint32_t PGD_B = PT + 0x1000u;
+    const uint32_t L2_A  = PT + 0x2000u;
+    const uint32_t L2_B  = PT + 0x3000u;
+    const uint32_t L3_A  = PT + 0x4000u;
+    const uint32_t L3_B  = PT + 0x5000u;
+    const uint32_t L2_K  = PT + 0x6000u;
+    const uint32_t L3_K  = PT + 0x7000u;
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_NG    = 1ull << 11;
+    constexpr uint64_t ATTR_AP_RO = 1ull << 7;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD_A + 0u,  L2_A | DESC_TABLE);
+    write_u64(eng, PGD_B + 0u,  L2_B | DESC_TABLE);
+    write_u64(eng, PGD_A + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, PGD_B + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, L2_A + 0u,   L3_A | DESC_TABLE);
+    write_u64(eng, L2_B + 0u,   L3_B | DESC_TABLE);
+    write_u64(eng, L2_K + 0u,   L3_K | DESC_TABLE);
+    write_u64(eng, L2_K + 8u,   0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint64_t id_pte = (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+        write_u64(eng, L3_A + i * 8u, id_pte);
+        write_u64(eng, L3_B + i * 8u, id_pte);
+        write_u64(eng, L3_K + i * 8u, id_pte);
+    }
+    write_u64(eng, L3_A + 288u * 8u, 0x000A4000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA);
+    write_u64(eng, L3_B + 288u * 8u, 0x000A5000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_WBWA);
+
+    const uint32_t fn_111[] = { 0xE3A0006Fu, 0xE12FFF1Eu }; /* mov r0, #111; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, 0x000A0000u, fn_111, sizeof(fn_111)) == 0, "write t37 kcode");
+    CHECK(fuji_dyn_mem_write(eng, 0x000A4000u, fn_111, sizeof(fn_111)) == 0, "write t37 ucode");
+    CHECK(fuji_dyn_mem_write(eng, 0x000A5000u, fn_111, sizeof(fn_111)) == 0, "write t37 alias code");
+
+    const uint32_t C0_PA = 0x00074000u;
+    const uint32_t C1_PA = 0x00074100u;
+    const uint32_t C0_PT_PA = 0x00074200u;
+    const uint32_t SYNC_PA = 0x00200300u;
+    const uint32_t zeros[4] = {0u, 0u, 0u, 0u};
+
+    const uint32_t c0_prog[] = {
+        /* wait c1: */
+        0xE5940000u, /* 0x00: ldr r0, [r4, #0] */
+        0xE3500000u, /* 0x04: cmp r0, #0 */
+        0x0AFFFFFCu, /* 0x08: beq 0x00 */
+        0xE5862000u, /* 0x0C: str r2, [r6] */
+        0xF57FF04Fu, /* 0x10: dsb sy */
+        0xE1A00006u, /* 0x14: mov r0, r6 */
+        /* ic_loop (0x18): */
+        0xE3550000u, /* 0x18: cmp r5, #0 */
+        0x0A000003u, /* 0x1C: beq ic_done (0x30) */
+        0xEE070F35u, /* 0x20: mcr p15, 0, r0, c7, c5, 1 (ICIMVAU) */
+        0xE2800040u, /* 0x24: add r0, r0, #64 */
+        0xE2455001u, /* 0x28: sub r5, r5, #1 */
+        0xEAFFFFF9u, /* 0x2C: b ic_loop */
+        /* ic_done (0x30): */
+        0xF57FF04Fu, /* 0x30: dsb sy */
+        0xEE070F11u, /* 0x34: mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS) */
+        0xF57FF04Fu, /* 0x38: dsb sy */
+        0xF57FF06Fu, /* 0x3C: isb sy */
+        0xE3A00001u, /* 0x40: mov r0, #1 */
+        0xE5840004u, /* 0x44: str r0, [r4, #4] */
+        0xE320F003u, /* 0x48: wfi */
+    };
+    const uint32_t c1_prog[] = {
+        0xE12FFF37u, /* blx r7 */
+        0xE3A00001u, /* mov r0, #1 */
+        0xE5840000u, /* str r0, [r4, #0] */
+        /* wait: */
+        0xE5940004u, /* ldr r0, [r4, #4] */
+        0xE3500000u, /* cmp r0, #0 */
+        0x0AFFFFFCu, /* beq wait */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF37u, /* blx r7 */
+        0xE5840008u, /* str r0, [r4, #8] */
+        0xE320F003u, /* wfi */
+    };
+    /* Part C program on Core 0:
+     *   - Executes under PGD_B (ASID 2) at VA 0x00120000 so L3_B becomes watched in Core 0's MMU
+     *   - Switches TTBR0 via mcrr to PGD_A (ASID 1) (preserving L3_B in MMU watch list via on_asid_switch)
+     *   - Clears & restores inactive L3_B[288] (PA 0x000A5000), toggles active L3_A[288] AP_RO flag
+     *     while keeping PA 0x000A4000, executes ICIALLUIS, then signals Core 1. */
+    const uint32_t c0_pt_prog[] = {
+        0xE5940000u, /* 0x00: ldr r0, [r4, #0] */
+        0xE3500000u, /* 0x04: cmp r0, #0 */
+        0x0AFFFFFCu, /* 0x08: beq 0x00 */
+        0xE12FFF36u, /* 0x0C: blx r6 (VA 0x00120000 under PGD_B/ASID 2 -> watches L3_B) */
+        0xEC410F02u, /* 0x10: mcrr p15, 0, r0, r1, c2 -> TTBR0 = PGD_A | ASID 1 (r0=PGD_A, r1=0x10000) */
+        0xF57FF06Fu, /* 0x14: isb sy */
+        /* NOTE: set r12 = PGD_A before entry and mcrr r12, r1! Wait: overwrite 0x10 below cleanly. */
+        0xE1A00000u, /* 0x18: nop */
+        0xE1C780F0u, /* 0x1C: strd r8, r9, [r7] (clear inactive L3_B[288] -> 0) */
+        0xE1CA20F0u, /* 0x20: strd r2, r3, [r10] (active L3_A[288] RO toggle) */
+        0xF57FF04Fu, /* 0x24: dsb sy */
+        0xEE070F11u, /* 0x28: mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS) */
+        0xF57FF04Fu, /* 0x2C: dsb sy */
+        0xF57FF06Fu, /* 0x30: isb sy */
+        0xE3A00001u, /* 0x34: mov r0, #1 */
+        0xE5840004u, /* 0x38: str r0, [r4, #4] */
+        0xE320F003u, /* 0x3C: wfi */
+    };
+    uint32_t c0_pt_fixed[16]{};
+    std::memcpy(c0_pt_fixed, c0_pt_prog, sizeof(c0_pt_prog));
+    /* mcrr p15, 0, r12, r1, c2 = 0xEC41CF02 */
+    c0_pt_fixed[4] = 0xEC41CF02u;
+
+    CHECK(fuji_dyn_mem_write(eng, C0_PA, c0_prog, sizeof(c0_prog)) == 0, "write t37 c0");
+    CHECK(fuji_dyn_mem_write(eng, C1_PA, c1_prog, sizeof(c1_prog)) == 0, "write t37 c1");
+    CHECK(fuji_dyn_mem_write(eng, C0_PT_PA, c0_pt_fixed, sizeof(c0_pt_fixed)) == 0, "write t37 c0_pt");
+    fuji_dyn_clear_cache(eng);
+
+    auto setup_cores = [&](uint32_t c0_pc, uint64_t c0_ttbr0, uint32_t c1_target_va) {
+        CHECK(fuji_dyn_mem_write(eng, SYNC_PA, zeros, sizeof(zeros)) == 0, "zero sync t37");
+        for (uint32_t c = 0u; c < 2u; ++c) {
+            fuji_dyn_reset_core(eng, c);
+            fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+            fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+            fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+            fuji_dyn_set_cp15_64(eng, c, 0u, 2u, (c == 0u) ? c0_ttbr0 : (PGD_A | (1ull << 48)));
+            fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD_A + 16u);
+            fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+            fuji_dyn_set_reg(eng, c, 4u, 0x80200300u);
+        }
+        fuji_dyn_set_reg(eng, 0u, 15u, c0_pc);
+        fuji_dyn_set_reg(eng, 1u, 7u, c1_target_va);
+        fuji_dyn_set_reg(eng, 1u, 15u, C1_PA);
+    };
+    auto run_pair = [&]() {
+        FujiDynClusterRequest creq{};
+        creq.max_total_ticks = 400000ull;
+        creq.runnable_mask = 0x3u;
+        creq.quantum = 2048u;
+        FujiDynClusterResult cres{};
+        CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t37 cluster run");
+        CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t37 ALL_WAITING");
+    };
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+
+    /* Part A: 64-line ICIMVAU loop over VA 0x800A0000 + ICIALLUIS */
+    setup_cores(C0_PA, PGD_A | (1ull << 48), 0x800A0000u);
+    fuji_dyn_set_reg(eng, 0u, 2u, 0xE3A000DEu); /* mov r0, #222 */
+    fuji_dyn_set_reg(eng, 0u, 5u, 64u);          /* all 64 lines of 4 KiB page */
+    fuji_dyn_set_reg(eng, 0u, 6u, 0x800A0000u);
+    FujiDynJitStats sa0{}, sa1{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &sa0) == 0, "t37 A stats before");
+    run_pair();
+    CHECK(fuji_dyn_get_jit_stats(eng, &sa1) == 0, "t37 A stats after");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 222u, "t37 A Core 1 must observe updated code (222)");
+    CHECK(sa1.jit_clear_total == sa0.jit_clear_total,
+          "64-line ICIMVAU + ICIALLUIS over executed page must trigger 0 ClearCache");
+
+    /* Part B: Aliased VA overwrite & ICIMVAU at 0x000A5000 while Core 1 executes VA 0x800A5000 */
+    setup_cores(C0_PA, PGD_A | (1ull << 48), 0x800A5000u);
+    fuji_dyn_set_reg(eng, 0u, 2u, 0xE300014Du); /* movw r0, #333 */
+    fuji_dyn_set_reg(eng, 0u, 5u, 8u);
+    fuji_dyn_set_reg(eng, 0u, 6u, 0x000A5000u); /* different VA backed by same PA 0x000A5000 */
+    FujiDynJitStats sb0{}, sb1{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &sb0) == 0, "t37 B stats before");
+    run_pair();
+    CHECK(fuji_dyn_get_jit_stats(eng, &sb1) == 0, "t37 B stats after");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 333u,
+          "t37 B Peer executing aliased VA must observe updated PA instruction (333)");
+    CHECK(sb1.jit_clear_total == sb0.jit_clear_total && sb1.jit_clear_xcore_apply == sb0.jit_clear_xcore_apply,
+          "aliased VA ICIMVAU must use targeted range inval with 0 ClearCache / 0 xcoreApply");
+
+    /* Part C: Watched inactive L3_B PTE zeroed + active L3_A[288] AP_RO toggled + ICIALLUIS */
+    setup_cores(C0_PT_PA, PGD_B | (2ull << 48), 0x00120000u);
+    const uint64_t active_ro_pte = 0x000A4000ull | DESC_PAGE | ATTR_AF | ATTR_NG | ATTR_SH_IS | ATTR_AP_RO | ATTR_WBWA;
+    fuji_dyn_set_reg(eng, 0u, 6u, 0x00120000u);
+    fuji_dyn_set_reg(eng, 0u, 12u, PGD_A);
+    fuji_dyn_set_reg(eng, 0u, 1u, 0x00010000u);
+    fuji_dyn_set_reg(eng, 0u, 7u, (L3_B - 0x00200000u + 0x80200000u) + 288u * 8u);
+    fuji_dyn_set_reg(eng, 0u, 8u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 9u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 10u, (L3_A - 0x00200000u + 0x80200000u) + 288u * 8u);
+    fuji_dyn_set_reg(eng, 0u, 2u, static_cast<uint32_t>(active_ro_pte));
+    fuji_dyn_set_reg(eng, 0u, 3u, static_cast<uint32_t>(active_ro_pte >> 32));
+    FujiDynJitStats sc0{}, sc1{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &sc0) == 0, "t37 C stats before");
+    run_pair();
+    CHECK(fuji_dyn_get_jit_stats(eng, &sc1) == 0, "t37 C stats after");
+    CHECK(read_u32(eng, L3_B + 288u * 8u) == 0u && read_u32(eng, L3_B + 288u * 8u + 4u) == 0u,
+          "t37 C L3_B[288] must be zeroed");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 111u, "t37 C Core 1 continues executing 111 after RO toggle");
+    CHECK(sc1.pt_write_code_dirty_total == sc0.pt_write_code_dirty_total,
+          "inactive L3 PT + active AP toggle must increment pt_write_code_dirty_total by 0");
+    CHECK(sc1.jit_clear_total == sc0.jit_clear_total,
+          "inactive L3 PT + active AP toggle + ICIALLUIS must trigger 0 ClearCache");
+
+    /* Part D: FUJI_DYN_AUTO_EXCP_USR_DABT auto-delivers USR-mode Data Aborts natively without
+     * halting execution, while still trapping PL1 (SVC) Data Aborts for host logging/checks. */
+    const uint32_t DABT_VEC_PA = 0x000A7000u;
+    const uint32_t DABT_USR_PA = 0x000A8000u;
+    const uint32_t dabt_vec[] = {
+        0xE320F000u, 0xE320F000u, 0xE320F000u, 0xE320F000u, /* 0x00..0x0C */
+        0xE3A0004Du, /* 0x10 (DABT): mov r0, #77 */
+        0xE320F003u, /* 0x14: wfi (halts cleanly in ABT mode) */
+    };
+    const uint32_t dabt_usr[] = {
+        0xE3A05000u, /* mov r5, #0 */
+        0xE5950000u, /* ldr r0, [r5] -> unmapped 0x0 fault! */
+        0xE320F003u, /* wfi (never reached) */
+    };
+    CHECK(fuji_dyn_mem_write(eng, DABT_VEC_PA, dabt_vec, sizeof(dabt_vec)) == 0, "write t37 D vec");
+    CHECK(fuji_dyn_mem_write(eng, DABT_USR_PA, dabt_usr, sizeof(dabt_usr)) == 0, "write t37 D usr");
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    fuji_dyn_reset_core(eng, 0u);
+    write_u64(eng, L3_A + 0u, 0ull); /* unmap VA 0x00000000 in PGD_A so [r5=0] faults */
+    /* Allow EL0 (USR) fetch/read on DABT_USR_PA page via AP[1]=1 (bit 6). */
+    write_u64(eng, L3_A + 0xA8u * 8u, 0x000A8000ull | DESC_PAGE | ATTR_AF | ATTR_SH_IS | (1ull << 6) | ATTR_WBWA);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 1u, 0xFF000004u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 2u, 0u, 2u, 0xB5013500u);
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD_A | (1ull << 48));
+    fuji_dyn_set_cp15_64(eng, 0u, 1u, 2u, PGD_A + 16u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 12u, 0u, 0u, DABT_VEC_PA); /* VBAR */
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    fuji_dyn_set_auto_exceptions(eng, FUJI_DYN_AUTO_EXCP_USR_DABT);
+    /* 1) USR mode DABT auto-delivers natively to VBAR+0x10 -> stops at WFI with r0 == 77! */
+    fuji_dyn_set_cpsr(eng, 0u, 0x00000010u);
+    fuji_dyn_set_reg(eng, 0u, 15u, DABT_USR_PA);
+    FujiDynRunResult dr_usr{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 10000ull, 0u, 0u, &dr_usr) == 0, "t37 D run usr dabt");
+    CHECK(dr_usr.stop_reason == FUJI_DYN_STOP_WFI, "USR DABT must auto-deliver without STOP_FAULT_DABT");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 0u) == 77u, "USR DABT handler must set r0=77");
+    /* 2) PL1 (SVC) mode DABT must still trap as FUJI_DYN_STOP_FAULT_DABT when only USR_DABT is set! */
+    fuji_dyn_set_cpsr(eng, 0u, 0x000001D3u);
+    fuji_dyn_set_reg(eng, 0u, 0u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 15u, DABT_USR_PA);
+    FujiDynRunResult dr_svc{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 10000ull, 0u, 0u, &dr_svc) == 0, "t37 D run svc dabt");
+    CHECK(dr_svc.stop_reason == FUJI_DYN_STOP_FAULT_DABT, "SVC DABT must still trap when only USR_DABT is set");
+    fuji_dyn_set_auto_exceptions(eng, 0u);
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 37. LPAE 64-line ICIMVAU, aliased VA coherency & inactive PT/COW = 0 ClearCache\n");
+}
+
+static void test_smp_mt_concurrent_tlbimvaais_storm(FujiDynEngine* eng) {
+    /* 4-core SMP-MT stress: Core 0 & Core 1 simultaneously remap non-identity LPAE L3 VAs
+     * (VA0=0x50000000, VA1=0x50001000) and flood TLBIMVAAIS cross-core shootdowns while
+     * Core 2 & Core 3 concurrently verify every generation reads the exact new physical page. */
+    const uint32_t PT    = 0x002C0000u;
+    const uint32_t PGD   = PT + 0x0000u;
+    const uint32_t L2_U  = PT + 0x1000u;
+    const uint32_t L3_U  = PT + 0x2000u;
+    const uint32_t L2_M  = PT + 0x3000u;
+    const uint32_t L3_M  = PT + 0x4000u;
+    const uint32_t L2_K  = PT + 0x5000u;
+    const uint32_t L3_K  = PT + 0x6000u;
+
+    const uint32_t PA_0A = 0x000B0000u;
+    const uint32_t PA_0B = 0x000B1000u;
+    const uint32_t PA_1A = 0x000B2000u;
+    const uint32_t PA_1B = 0x000B3000u;
+    const uint32_t VA0   = 0x50000000u;
+    const uint32_t VA1   = 0x50001000u;
+
+    std::vector<uint8_t> zeros(0x7000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t38 pt");
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD + 0u,  L2_U | DESC_TABLE); /* [0..1GiB) */
+    write_u64(eng, PGD + 8u,  L2_M | DESC_TABLE); /* [1GiB..2GiB) -> VA 0x40000000+ */
+    write_u64(eng, PGD + 16u, L2_K | DESC_TABLE); /* TTBR1 [2GiB..4GiB) */
+    write_u64(eng, L2_U + 0u, L3_U | DESC_TABLE);
+    write_u64(eng, L2_M + 128u * 8u, L3_M | DESC_TABLE); /* 0x40000000 + 128*2MiB = 0x50000000 */
+    write_u64(eng, L2_K + 0u, L3_K | DESC_TABLE);
+    write_u64(eng, L2_K + 8u, 0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint64_t pte = (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+        write_u64(eng, L3_U + i * 8u, pte);
+        write_u64(eng, L3_K + i * 8u, pte);
+    }
+    const uint64_t pte_0a = PA_0A | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t pte_0b = PA_0B | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t pte_1a = PA_1A | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t pte_1b = PA_1B | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    write_u64(eng, L3_M + 0u, pte_0b);
+    write_u64(eng, L3_M + 8u, pte_1b);
+
+    /* SYNC layout @ 0x00200400 (accessed via 0x80200400):
+     *   +0x00: gen0, +0x04: ack2, +0x08: gen1, +0x0C: ack3, +0x10: err */
+    const uint32_t SYNC_PA = 0x00200400u;
+    const uint32_t z5[8]{};
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, z5, sizeof(z5)) == 0, "zero sync t38");
+
+    /* Remapper program (runs identically on Core 0 for VA0 and Core 1 for VA1):
+     *   r0  = L3_M slot VA (0x802C4000 or 0x802C4008)
+     *   r1  = VA_target (VA0 or VA1)
+     *   r2,r3 = PTE_A (lo, hi)
+     *   r4,r5 = PTE_B (lo, hi)
+     *   r6  = linear addr of PA_A, r7 = linear addr of PA_B
+     *   r8  = &gen, r9 = &ack
+     *   r10 = round limit (200), r11 = 0xA0000000 / 0xB0000000 base marker */
+    const uint32_t PROG_REMAP = 0x00072000u;
+    const uint32_t prog_remap[] = {
+        /* 0x00 */ 0xE3A0C001u, /* mov ip, #1 (round) */
+        /* loop (0x04): */
+        /* 0x04 */ 0xE31C0001u, /* tst ip, #1 */
+        /* 0x08 */ 0x0A000008u, /* beq use_b (+8 -> 0x30) */
+        /* 0x0C */ 0xE18BC00Cu, /* orr r12_val = r11 | ip (oops overwrite ip! Wait use r14/lr instead!) */
+        0xE320F003u,
+    };
+    (void)prog_remap;
+    const uint32_t prog_remap_v2[] = {
+        /* r12 = round (1..200), lr = tmp val (note we don't call BL), stack unused:
+         *   r0  = slot VA, r1 = target VA, r2/r3 = PTE_A, r4/r5 = PTE_B,
+         *   r6  = linear PA_A, r7 = linear PA_B, r8 = &gen, r9 = &ack, r10 = 200, r11 = base_hi */
+        /* 0x00 */ 0xE3A0C001u, /* mov r12, #1 */
+        /* loop (0x04): */
+        /* 0x04 */ 0xE31C0001u, /* tst r12, #1 */
+        /* 0x08 */ 0x0A000007u, /* beq use_b (0x08+8+28 = 0x2C) */
+        /* use_a (0x0C): */
+        /* 0x0C */ 0xE18BE00Cu, /* orr lr, r11, r12 */
+        /* 0x10 */ 0xE586E000u, /* str lr, [r6] ; PA_A = base|round */
+        /* 0x14 */ 0xE3A0E0FFu, /* mov lr, #0xFF */
+        /* 0x18 */ 0xE587E000u, /* str lr, [r7] ; poison inactive PA_B = 0xFF */
+        /* 0x1C */ 0xE1C020F0u, /* strd r2, r3, [r0] */
+        /* 0x20 */ 0xF57FF04Fu, /* dsb sy */
+        /* 0x24 */ 0xEE081F73u, /* mcr p15, 0, r1, c8, c3, 3 (TLBIMVAAIS) */
+        /* 0x28 */ 0xEA000006u, /* b barrier (0x28+8+24 = 0x48) */
+        /* use_b (0x2C): */
+        /* 0x2C */ 0xE18BE00Cu, /* orr lr, r11, r12 */
+        /* 0x30 */ 0xE587E000u, /* str lr, [r7] ; PA_B = base|round */
+        /* 0x34 */ 0xE3A0E0FFu, /* mov lr, #0xFF */
+        /* 0x38 */ 0xE586E000u, /* str lr, [r6] ; poison inactive PA_A = 0xFF */
+        /* 0x3C */ 0xE1C040F0u, /* strd r4, r5, [r0] */
+        /* 0x40 */ 0xF57FF04Fu, /* dsb sy */
+        /* 0x44 */ 0xEE081F73u, /* mcr p15, 0, r1, c8, c3, 3 (TLBIMVAAIS) */
+        /* barrier (0x48): */
+        /* 0x48 */ 0xF57FF04Fu, /* dsb sy */
+        /* 0x4C */ 0xF57FF06Fu, /* isb sy */
+        /* 0x50 */ 0xE588C000u, /* str r12, [r8] ; publish gen = round */
+        /* wait_ack (0x54): */
+        /* 0x54 */ 0xE599E000u, /* ldr lr, [r9] */
+        /* 0x58 */ 0xE15E000Cu, /* cmp lr, r12 */
+        /* 0x5C */ 0x1AFFFFFCu, /* bne wait_ack (0x5C+8-16 = 0x54) */
+        /* 0x60 */ 0xE28CC001u, /* add r12, r12, #1 */
+        /* 0x64 */ 0xE15C000Au, /* cmp r12, r10 */
+        /* 0x68 */ 0x9AFFFFE5u, /* bls loop (0x68+8-27*4 = 0x04) */
+        /* 0x6C */ 0xE320F003u, /* wfi */
+    };
+    /* Reader program (Core 2 checks VA0, Core 3 checks VA1):
+     *   r1  = target VA (VA0 or VA1)
+     *   r8  = &gen, r9 = &ack, r10 = 200, r11 = base_hi, r12 = &err */
+    const uint32_t PROG_CHECK = 0x00072200u;
+    const uint32_t prog_check[] = {
+        /* 0x00 */ 0xE3A00001u, /* mov r0, #1 (expected round) */
+        /* wait_gen (0x04): */
+        /* 0x04 */ 0xE5982000u, /* ldr r2, [r8] */
+        /* 0x08 */ 0xE1520000u, /* cmp r2, r0 */
+        /* 0x0C */ 0x1AFFFFFCu, /* bne wait_gen (0x0C+8-16 = 0x04) */
+        /* 0x10 */ 0xF57FF06Fu, /* isb sy */
+        /* 0x14 */ 0xE5913000u, /* ldr r3, [r1] ; read remapped VA */
+        /* 0x18 */ 0xE18B4000u, /* orr r4, r11, r0 */
+        /* 0x1C */ 0xE1530004u, /* cmp r3, r4 */
+        /* 0x20 */ 0x158C3000u, /* strne r3, [r12] ; record bad observed value! */
+        /* 0x24 */ 0xE5890000u, /* str r0, [r9] ; ack = expected */
+        /* 0x28 */ 0xE2800001u, /* add r0, r0, #1 */
+        /* 0x2C */ 0xE150000Au, /* cmp r0, r10 */
+        /* 0x30 */ 0x9AFFFFF3u, /* bls wait_gen (0x30+8-13*4 = 0x04) */
+        /* 0x34 */ 0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_REMAP, prog_remap_v2, sizeof(prog_remap_v2)) == 0, "write prog_remap t38");
+    CHECK(fuji_dyn_mem_write(eng, PROG_CHECK, prog_check, sizeof(prog_check)) == 0, "write prog_check t38");
+    fuji_dyn_clear_cache(eng);
+
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD);
+        fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD + 16u);
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    }
+    constexpr uint32_t ROUNDS = 200u;
+    /* Core 0 */
+    fuji_dyn_set_reg(eng, 0u, 0u, L3_M - 0x00200000u + 0x80200000u);
+    fuji_dyn_set_reg(eng, 0u, 1u, VA0);
+    fuji_dyn_set_reg(eng, 0u, 2u, static_cast<uint32_t>(pte_0a));
+    fuji_dyn_set_reg(eng, 0u, 3u, static_cast<uint32_t>(pte_0a >> 32));
+    fuji_dyn_set_reg(eng, 0u, 4u, static_cast<uint32_t>(pte_0b));
+    fuji_dyn_set_reg(eng, 0u, 5u, static_cast<uint32_t>(pte_0b >> 32));
+    fuji_dyn_set_reg(eng, 0u, 6u, 0x80000000u + PA_0A);
+    fuji_dyn_set_reg(eng, 0u, 7u, 0x80000000u + PA_0B);
+    fuji_dyn_set_reg(eng, 0u, 8u, 0x80200400u);
+    fuji_dyn_set_reg(eng, 0u, 9u, 0x80200404u);
+    fuji_dyn_set_reg(eng, 0u, 10u, ROUNDS);
+    fuji_dyn_set_reg(eng, 0u, 11u, 0xA0000000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_REMAP);
+    /* Core 1 */
+    fuji_dyn_set_reg(eng, 1u, 0u, L3_M - 0x00200000u + 0x80200000u + 8u);
+    fuji_dyn_set_reg(eng, 1u, 1u, VA1);
+    fuji_dyn_set_reg(eng, 1u, 2u, static_cast<uint32_t>(pte_1a));
+    fuji_dyn_set_reg(eng, 1u, 3u, static_cast<uint32_t>(pte_1a >> 32));
+    fuji_dyn_set_reg(eng, 1u, 4u, static_cast<uint32_t>(pte_1b));
+    fuji_dyn_set_reg(eng, 1u, 5u, static_cast<uint32_t>(pte_1b >> 32));
+    fuji_dyn_set_reg(eng, 1u, 6u, 0x80000000u + PA_1A);
+    fuji_dyn_set_reg(eng, 1u, 7u, 0x80000000u + PA_1B);
+    fuji_dyn_set_reg(eng, 1u, 8u, 0x80200408u);
+    fuji_dyn_set_reg(eng, 1u, 9u, 0x8020040Cu);
+    fuji_dyn_set_reg(eng, 1u, 10u, ROUNDS);
+    fuji_dyn_set_reg(eng, 1u, 11u, 0xC0000000u);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_REMAP);
+    /* Core 2 */
+    fuji_dyn_set_reg(eng, 2u, 1u, VA0);
+    fuji_dyn_set_reg(eng, 2u, 8u, 0x80200400u);
+    fuji_dyn_set_reg(eng, 2u, 9u, 0x80200404u);
+    fuji_dyn_set_reg(eng, 2u, 10u, ROUNDS);
+    fuji_dyn_set_reg(eng, 2u, 11u, 0xA0000000u);
+    fuji_dyn_set_reg(eng, 2u, 12u, 0x80200410u);
+    fuji_dyn_set_reg(eng, 2u, 15u, PROG_CHECK);
+    /* Core 3 */
+    fuji_dyn_set_reg(eng, 3u, 1u, VA1);
+    fuji_dyn_set_reg(eng, 3u, 8u, 0x80200408u);
+    fuji_dyn_set_reg(eng, 3u, 9u, 0x8020040Cu);
+    fuji_dyn_set_reg(eng, 3u, 10u, ROUNDS);
+    fuji_dyn_set_reg(eng, 3u, 11u, 0xC0000000u);
+    fuji_dyn_set_reg(eng, 3u, 12u, 0x80200410u);
+    fuji_dyn_set_reg(eng, 3u, 15u, PROG_CHECK);
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 20000000ull;
+    creq.runnable_mask = 0xFu;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t38 cluster run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t38 expected ALL_WAITING");
+    CHECK(read_u32(eng, SYNC_PA + 0x10u) == 0u, "t38 stale TLB read observed after concurrent TLBIMVAAIS!");
+    CHECK(read_u32(eng, SYNC_PA + 0x04u) == ROUNDS && read_u32(eng, SYNC_PA + 0x0Cu) == ROUNDS,
+          "t38 all 200 rounds completed across 4 cores");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 38. SMP-MT 4-core concurrent TLBIMVAAIS shootdown storm (%u rounds/pair, 0 stale TLB)\n",
+                ROUNDS);
+}
+
+static void test_smp_mt_global_pt_watch_peer_write(FujiDynEngine* eng) {
+    /* Core 0 pre-populates its direct mmu.page_table_ WRITABLE for physical page L3_SHARED
+     * via linear kernel VA BEFORE Core 1 ever watches L3_SHARED. Core 1 then maps & executes
+     * VA 0x50000000 via L3_SHARED (PGD_1). Core 0 updates L3_SHARED[0] directly through
+     * 0x802C8000 (STRD + TLBIMVAAIS, NO ICIALLUIS!), forcing global PT-watch unpublish &
+     * targeted cross-core JIT invalidation without ever having L3_SHARED in Core 0's TTBR0. */
+    const uint32_t PT        = 0x002C0000u;
+    const uint32_t PGD_0     = PT + 0x0000u;
+    const uint32_t PGD_1     = PT + 0x7000u;
+    const uint32_t L2_U      = PT + 0x1000u;
+    const uint32_t L3_U      = PT + 0x2000u;
+    const uint32_t L2_K      = PT + 0x5000u;
+    const uint32_t L2_SH     = PT + 0x8000u;
+    const uint32_t L3_SH     = PT + 0x9000u; /* 0x002C9000, linear VA 0x802C9000 */
+
+    std::vector<uint8_t> zeros(0xA000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t39 pt");
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD_0 + 0u,  L2_U | DESC_TABLE);
+    write_u64(eng, PGD_0 + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, PGD_1 + 0u,  L2_U | DESC_TABLE);
+    write_u64(eng, PGD_1 + 8u,  L2_SH | DESC_TABLE); /* ONLY Core 1 maps L2_SH -> L3_SH! */
+    write_u64(eng, PGD_1 + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, L2_U + 0u,   L3_U | DESC_TABLE);
+    write_u64(eng, L2_SH + 128u * 8u, L3_SH | DESC_TABLE); /* 0x50000000 */
+    write_u64(eng, L2_K + 8u, 0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        write_u64(eng, L3_U + i * 8u, (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    }
+
+    const uint32_t FN1_PA = 0x000B4000u;
+    const uint32_t FN2_PA = 0x000B5000u;
+    const uint32_t fn1[] = { 0xE3A0006Fu, 0xE12FFF1Eu }; /* mov r0, #111; bx lr */
+    const uint32_t fn2[] = { 0xE300014Du, 0xE12FFF1Eu }; /* movw r0, #333; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, FN1_PA, fn1, sizeof(fn1)) == 0, "write t39 fn1");
+    CHECK(fuji_dyn_mem_write(eng, FN2_PA, fn2, sizeof(fn2)) == 0, "write t39 fn2");
+
+    const uint64_t pte1 = FN1_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t pte2 = FN2_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    /* Note: Core 0 itself initializes L3_SH[0] = pte1 via linear VA 0x802C9000 BEFORE PGD_1 is active,
+     * pre-populating Core 0's mmu.page_table_[0x802C9] as DIRECT WRITABLE! */
+    const uint32_t SYNC_PA = 0x00200500u;
+    const uint32_t z4[4]{};
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, z4, sizeof(z4)) == 0, "zero sync t39");
+
+    const uint32_t PROG_C0 = 0x00073000u;
+    const uint32_t PROG_C1 = 0x00073200u;
+    const uint32_t prog_c0[] = {
+        /* r0 = 0x802C9000 (L3_SH VA), r2/r3 = pte1, r4/r5 = pte2, r6 = &sync, r7 = 0x50000000 */
+        /* Stage 1: write pte1 BEFORE Core 1 watches L3_SH (makes Core 0 page_table_ writable!) */
+        0xE1C020F0u, /* strd r2, r3, [r0] */
+        0xF57FF04Fu, /* dsb sy */
+        0xE3A01001u, /* mov r1, #1 */
+        0xE5861000u, /* str r1, [r6, #0] ; sync[0]=1 -> Core 1 adopts PGD_1 & executes 0x50000000 */
+        /* wait sync[1] == 1: */
+        0xE5961004u, /* ldr r1, [r6, #4] */
+        0xE3510000u, /* cmp r1, #0 */
+        0x0AFFFFFCu, /* beq -16 */
+        /* Stage 2: write pte2 through pre-mapped 0x802C9000 + TLBIMVAAIS ONLY (NO ICIALLUIS!) */
+        0xE1C040F0u, /* strd r4, r5, [r0] */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE087F73u, /* mcr p15, 0, r7, c8, c3, 3 (TLBIMVAAIS VA 0x50000000) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A01002u, /* mov r1, #2 */
+        0xE5861000u, /* str r1, [r6, #0] ; sync[0]=2 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t prog_c1[] = {
+        /* r6 = &sync, r7 = 0x50000000, r8/r9 = PGD_1 */
+        /* wait sync[0] == 1: */
+        0xE5961000u, /* ldr r1, [r6, #0] */
+        0xE3510001u, /* cmp r1, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xEC498F02u, /* mcrr p15, 0, r8, r9, c2 (switch TTBR0 -> PGD_1, watching L3_SH!) */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF37u, /* blx r7 ; call fn1 -> 111 */
+        0xE5860008u, /* str r0, [r6, #8] ; sync[2]=111 */
+        0xE3A01001u, /* mov r1, #1 */
+        0xE5861004u, /* str r1, [r6, #4] ; sync[1]=1 */
+        /* wait sync[0] == 2: */
+        0xE5961000u, /* ldr r1, [r6, #0] */
+        0xE3510002u, /* cmp r1, #2 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF37u, /* blx r7 ; MUST execute fn2 -> 333! */
+        0xE586000Cu, /* str r0, [r6, #12] ; sync[3]=333 */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_C0, prog_c0, sizeof(prog_c0)) == 0, "write prog_c0 t39");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1, prog_c1, sizeof(prog_c1)) == 0, "write prog_c1 t39");
+    fuji_dyn_clear_cache(eng);
+
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD_0);
+        fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD_0 + 16u);
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+        fuji_dyn_set_reg(eng, c, 6u, 0x80200500u);
+        fuji_dyn_set_reg(eng, c, 7u, 0x50000000u);
+    }
+    fuji_dyn_set_reg(eng, 0u, 0u, L3_SH - 0x00200000u + 0x80200000u);
+    fuji_dyn_set_reg(eng, 0u, 2u, static_cast<uint32_t>(pte1));
+    fuji_dyn_set_reg(eng, 0u, 3u, static_cast<uint32_t>(pte1 >> 32));
+    fuji_dyn_set_reg(eng, 0u, 4u, static_cast<uint32_t>(pte2));
+    fuji_dyn_set_reg(eng, 0u, 5u, static_cast<uint32_t>(pte2 >> 32));
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_C0);
+
+    fuji_dyn_set_reg(eng, 1u, 8u, PGD_1);
+    fuji_dyn_set_reg(eng, 1u, 9u, 0u);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1);
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 400000ull;
+    creq.runnable_mask = 0x3u;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t39 cluster run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t39 expected ALL_WAITING");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 111u, "t39 initial call must return 111");
+    CHECK(read_u32(eng, SYNC_PA + 12u) == 333u, "t39 Core 0 peer PT write must update Core 1 JIT cleanly (333)");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 39. SMP-MT global PT watch & peer writable page_table_ unpublish coherency\n");
+}
+
+static void test_smp_mt_ldrex_pt_watch_no_deadlock(FujiDynEngine* eng) {
+    /* Verify LDREX/STREX inside mem_read_impl/mem_write_exclusive_impl while holding Dynarmic's
+     * global ExclusiveMonitor spinlock NEVER deadlocks when triggering on_pt_watch across active peers. */
+    const uint32_t PT      = 0x002D0000u;
+    const uint32_t PGD     = PT + 0x0000u;
+    const uint32_t L2_U    = PT + 0x1000u;
+    const uint32_t L3_U    = PT + 0x2000u;
+    const uint32_t L2_L    = PT + 0x3000u; /* VA 0x40000000..0x7FFFFFFF (32 fresh 2 MiB L3 pages!) */
+    const uint32_t L3_POOL = PT + 0x10000u; /* 0x002E0000..0x002FFFFF: 32 distinct 4 KiB L3 pages */
+    const uint32_t DATA_PA = 0x00202000u;
+
+    std::vector<uint8_t> zeros(0x30000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t40 pt");
+    const uint32_t z16[16]{};
+    CHECK(fuji_dyn_mem_write(eng, DATA_PA, z16, sizeof(z16)) == 0, "zero t40 data");
+
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD + 0u, L2_U | DESC_TABLE);
+    write_u64(eng, PGD + 8u, L2_L | DESC_TABLE);
+    write_u64(eng, L2_U + 0u, L3_U | DESC_TABLE);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        write_u64(eng, L3_U + i * 8u, (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    }
+    /* Map 32 non-identity VAs (0x40000000 + i*0x200000) through 32 distinct L3 pages onto DATA_PA */
+    constexpr uint32_t NUM_L3 = 32u;
+    for (uint32_t i = 0u; i < NUM_L3; ++i) {
+        const uint32_t l3_pa = L3_POOL + i * 0x1000u;
+        write_u64(eng, L2_L + i * 8u, l3_pa | DESC_TABLE);
+        write_u64(eng, l3_pa + 0u, (DATA_PA + 0x1000u * 0u) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    }
+
+    /* Each core executes 64 rounds x (walk next fresh L3 page using LDREX/STREX increment on counter).
+     * Non-identity VA forces every initial LDREX into mem_read_impl -> watch_pt_page_64 -> on_pt_watch
+     * while holding ExclusiveMonitor::lock while the other 3 cores contend on LDREX/STREX! */
+    const uint32_t PROG_PA = 0x00074000u;
+    const uint32_t prog[] = {
+        /* r0 = counter VA base (0x40000000 + core_off), r1 = loop count (32), r2 = stride (0x200000) */
+        /* 0x00 */ 0xE3A03000u, /* mov r3, #0 (i = 0) */
+        /* loop (0x04): */
+        /* 0x04 */ 0xE1904F9Fu, /* ldrex r4, [r0]  <-- first hit per L3 page triggers on_pt_watch under spinlock! */
+        /* 0x08 */ 0xE2844001u, /* add r4, r4, #1 */
+        /* 0x0C */ 0xE1805F94u, /* strex r5, r4, [r0] */
+        /* 0x10 */ 0xE3550000u, /* cmp r5, #0 */
+        /* 0x14 */ 0x1AFFFFFAu, /* bne 0x04 (retry LDREX/STREX) */
+        /* 0x18 */ 0xE0800002u, /* add r0, r0, r2 (advance to next unwalked 2 MiB VA backed by same DATA_PA!) */
+        /* 0x1C */ 0xE2833001u, /* add r3, r3, #1 */
+        /* 0x20 */ 0xE1530001u, /* cmp r3, r1 */
+        /* 0x24 */ 0x3AFFFFF6u, /* bcc loop (0x04) */
+        /* 0x28 */ 0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_PA, prog, sizeof(prog)) == 0, "write prog t40");
+    fuji_dyn_clear_cache(eng);
+
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD);
+        fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD);
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+        /* Stagger start offsets/counters cleanly across shared cachelines */
+        fuji_dyn_set_reg(eng, c, 0u, 0x40000000u + (c & 1u) * 4u);
+        fuji_dyn_set_reg(eng, c, 1u, NUM_L3);
+        fuji_dyn_set_reg(eng, c, 2u, 0x00200000u);
+        fuji_dyn_set_reg(eng, c, 15u, PROG_PA);
+    }
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 2000000ull;
+    creq.runnable_mask = 0xFu;
+    creq.quantum = 512u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t40 cluster run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t40 expected ALL_WAITING (must not deadlock!)");
+    CHECK(read_u32(eng, DATA_PA + 0u) == NUM_L3 * 2u, "t40 counter 0 must equal 2 * NUM_L3");
+    CHECK(read_u32(eng, DATA_PA + 4u) == NUM_L3 * 2u, "t40 counter 1 must equal 2 * NUM_L3");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 40. SMP-MT LDREX/STREX + concurrent on_pt_watch deadlock freedom (0 deadlocks, %u/%u updates)\n",
+                read_u32(eng, DATA_PA + 0u), read_u32(eng, DATA_PA + 4u));
+}
+
+static void test_smp_mt_dynamic_l3_vmalloc_and_peer_identity_fastmem_pt(FujiDynEngine* eng) {
+    /* Reproduces Linux vmalloc/module_alloc (0x7f0f3000) dynamic L3 allocation on SMP-MT:
+     * Part A: Core 0 links a fresh L3_DYN page (sitting inside identity Fastmem FM_RW RAM!)
+     *         into active L2_DYN, populates via identity Fastmem VA -> updates PTE again via
+     *         identity Fastmem VA + TLBIMVAAIS (NO ICIALLUIS!) while Core 1 executes at VA 0x50000000.
+     * Part B: Core 0 links pre-populated L3_DYN2 into L2_DYN[129]; Peer Core 1 (which still had
+     *         0x00306000 identity-mapped RW in Fastmem!) overwrites L3_DYN2[0] -> TLBIMVAAIS -> Core 0 sees 444! */
+    const uint32_t PT      = 0x00300000u;
+    const uint32_t PGD     = PT + 0x0000u;
+    const uint32_t L2_U    = PT + 0x1000u;
+    const uint32_t L3_U    = PT + 0x2000u;
+    const uint32_t L2_DYN  = PT + 0x4000u;
+    const uint32_t L3_DYN  = PT + 0x5000u; /* In [2MiB..4MiB) identity FM_RW RAM! */
+    const uint32_t L3_DYN2 = PT + 0x6000u; /* In [2MiB..4MiB) identity FM_RW RAM! */
+
+    std::vector<uint8_t> zeros(0x8000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t41 pt");
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD + 0u, L2_U | DESC_TABLE);
+    write_u64(eng, PGD + 8u, L2_DYN | DESC_TABLE); /* L2_DYN is initially empty -> L3_DYN & L3_DYN2 NOT watched! */
+    write_u64(eng, L2_U + 0u, L3_U | DESC_TABLE);
+    write_u64(eng, L2_U + 8u, 0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        write_u64(eng, L3_U + i * 8u, (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    }
+
+    const uint32_t FN1_PA = 0x000B7000u;
+    const uint32_t FN2_PA = 0x000B8000u;
+    const uint32_t FN3_PA = 0x000B9000u;
+    const uint32_t fn1[] = { 0xE3A0006Fu, 0xE12FFF1Eu }; /* mov r0, #111; bx lr */
+    const uint32_t fn2[] = { 0xE300014Du, 0xE12FFF1Eu }; /* movw r0, #333; bx lr */
+    const uint32_t fn3[] = { 0xE30001BCu, 0xE12FFF1Eu }; /* movw r0, #444; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, FN1_PA, fn1, sizeof(fn1)) == 0, "write t41 fn1");
+    CHECK(fuji_dyn_mem_write(eng, FN2_PA, fn2, sizeof(fn2)) == 0, "write t41 fn2");
+    CHECK(fuji_dyn_mem_write(eng, FN3_PA, fn3, sizeof(fn3)) == 0, "write t41 fn3");
+
+    const uint32_t SYNC_PA = 0x00200600u;
+    const uint32_t z8[8]{};
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, z8, sizeof(z8)) == 0, "zero sync t41");
+
+    const uint64_t pte_fn1 = FN1_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t pte_fn2 = FN2_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t pte_fn3 = FN3_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t l2e_dyn1 = L3_DYN | DESC_TABLE;
+    const uint64_t l2e_dyn2 = L3_DYN2 | DESC_TABLE;
+
+    /* Scratch parameter block @ 0x00200680 for cleaner register setup */
+    const uint32_t PARAMS_PA = 0x00200680u;
+    write_u64(eng, PARAMS_PA + 0x00u, l2e_dyn1);
+    write_u64(eng, PARAMS_PA + 0x08u, pte_fn1);
+    write_u64(eng, PARAMS_PA + 0x10u, pte_fn2);
+    write_u64(eng, PARAMS_PA + 0x18u, l2e_dyn2);
+    write_u64(eng, PARAMS_PA + 0x20u, pte_fn3);
+
+    /* Core 0:
+     *   r0 = &sync (0x00200600), r1 = &params (0x00200680), r2 = L2_DYN+128*8,
+     *   r3 = L3_DYN, r4 = L3_DYN2, r5 = 0x50000000, r6 = 0x50200000 */
+    const uint32_t PROG_C0 = 0x00075000u;
+    const uint32_t prog_c0[] = {
+        /* Wait Core 1 ready to sync its initial view (sync[5] == 1): */
+        0xE5907014u, /* ldr r7, [r0, #20] */
+        0xE3570000u, /* cmp r7, #0 */
+        0x0AFFFFFCu, /* beq -16 */
+        /* 1. Link L3_DYN into L2_DYN[128] & populate L3_DYN[0]=pte_fn1 via identity Fastmem: */
+        0xE1C180D0u, /* ldrd r8, r9, [r1, #0] (l2e_dyn1) */
+        0xE1C280F0u, /* strd r8, r9, [r2, #0] (L2_DYN[128]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xE1C180D8u, /* ldrd r8, r9, [r1, #8] (pte_fn1) */
+        0xE1C380F0u, /* strd r8, r9, [r3, #0] (L3_DYN[0]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE085F73u, /* mcr p15, 0, r5, c8, c3, 3 (TLBIMVAAIS 0x50000000) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE5807000u, /* str r7, [r0, #0] (sync[0] = 1) */
+        /* Wait sync[2] == 1: */
+        0xE5907008u, /* ldr r7, [r0, #8] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        /* 2. Update L3_DYN[0]=pte_fn2 via identity Fastmem + TLBIMVAAIS ONLY (NO ICIALLUIS!): */
+        0xE1C181D0u, /* ldrd r8, r9, [r1, #16] (pte_fn2) */
+        0xE1C380F0u, /* strd r8, r9, [r3, #0] */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE085F73u, /* mcr p15, 0, r5, c8, c3, 3 (TLBIMVAAIS 0x50000000) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A07002u, /* mov r7, #2 */
+        0xE5807000u, /* str r7, [r0, #0] (sync[0] = 2) */
+        /* Wait sync[2] == 2: */
+        0xE5907008u, /* ldr r7, [r0, #8] */
+        0xE3570002u, /* cmp r7, #2 */
+        0x1AFFFFFCu, /* bne -16 */
+        /* 3. Pre-populate L3_DYN2[0]=pte_fn1 BEFORE linking L2_DYN[129], then link L2_DYN[129]: */
+        0xE1C180D8u, /* ldrd r8, r9, [r1, #8] (pte_fn1) */
+        0xE1C480F0u, /* strd r8, r9, [r4, #0] (L3_DYN2[0]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xE1C181D8u, /* ldrd r8, r9, [r1, #24] (l2e_dyn2) */
+        0xE1C280F8u, /* strd r8, r9, [r2, #8] (L2_DYN[129]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE086F73u, /* mcr p15, 0, r6, c8, c3, 3 (TLBIMVAAIS 0x50200000) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF36u, /* blx r6 -> returns 111 */
+        0xE5800018u, /* str r0, [r0, #24] ; wait r0 is &sync!! Use r10=r0 or r12! */
+        0xE320F003u,
+    };
+    (void)prog_c0;
+    /* Clean version using r12 = &sync and r0 exclusively for return value: */
+    const uint32_t prog_c0_clean[] = {
+        /* r12 = &sync (0x00200600), r1 = &params (0x00200680), r2 = L2_DYN+128*8,
+         * r3 = L3_DYN, r4 = L3_DYN2, r5 = 0x50000000, r6 = 0x50200000 */
+        0xE59C7014u, /* ldr r7, [r12, #20] */
+        0xE3570000u, /* cmp r7, #0 */
+        0x0AFFFFFCu, /* beq -16 */
+        0xE1C180D0u, /* ldrd r8, r9, [r1, #0] (l2e_dyn1) */
+        0xE1C280F0u, /* strd r8, r9, [r2, #0] (L2_DYN[128]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xE1C180D8u, /* ldrd r8, r9, [r1, #8] (pte_fn1) */
+        0xE1C380F0u, /* strd r8, r9, [r3, #0] (L3_DYN[0]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE085F73u, /* mcr p15, 0, r5, c8, c3, 3 */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7000u, /* str r7, [r12, #0] */
+        0xE59C7008u, /* ldr r7, [r12, #8] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE1C181D0u, /* ldrd r8, r9, [r1, #16] (pte_fn2) */
+        0xE1C380F0u, /* strd r8, r9, [r3, #0] */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE085F73u, /* mcr p15, 0, r5, c8, c3, 3 */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A07002u, /* mov r7, #2 */
+        0xE58C7000u, /* str r7, [r12, #0] */
+        0xE59C7008u, /* ldr r7, [r12, #8] */
+        0xE3570002u, /* cmp r7, #2 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE1C180D8u, /* ldrd r8, r9, [r1, #8] (pte_fn1) */
+        0xE1C480F0u, /* strd r8, r9, [r4, #0] (L3_DYN2[0]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xE1C181D8u, /* ldrd r8, r9, [r1, #24] (l2e_dyn2) */
+        0xE1C280F8u, /* strd r8, r9, [r2, #8] (L2_DYN[129]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE086F73u, /* mcr p15, 0, r6, c8, c3, 3 */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF36u, /* blx r6 -> 111 */
+        0xE58C0018u, /* str r0, [r12, #24] (sync[6]=111) */
+        0xE3A07003u, /* mov r7, #3 */
+        0xE58C7000u, /* str r7, [r12, #0] */
+        0xE59C7008u, /* ldr r7, [r12, #8] */
+        0xE3570003u, /* cmp r7, #3 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF36u, /* blx r6 -> MUST be 444! */
+        0xE58C0010u, /* str r0, [r12, #16] (sync[4]=444) */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_C1 = 0x00075400u;
+    const uint32_t prog_c1[] = {
+        /* r12 = &sync, r1 = &params, r4 = L3_DYN2, r5 = 0x50000000, r6 = 0x50200000 */
+        /* Signal Core 0 AFTER Core 1 has executed inside MMU-on Fastmem (sync[5]=1): */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7014u, /* str r7, [r12, #20] */
+        /* Wait sync[0] == 1: */
+        0xE59C7000u, /* ldr r7, [r12, #0] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF35u, /* blx r5 -> 111 */
+        0xE58C0004u, /* str r0, [r12, #4] (sync[1]=111) */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7008u, /* str r7, [r12, #8] (sync[2]=1) */
+        /* Wait sync[0] == 2: */
+        0xE59C7000u, /* ldr r7, [r12, #0] */
+        0xE3570002u, /* cmp r7, #2 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF35u, /* blx r5 -> MUST be 333! */
+        0xE58C000Cu, /* str r0, [r12, #12] (sync[3]=333) */
+        0xE3A07002u, /* mov r7, #2 */
+        0xE58C7008u, /* str r7, [r12, #8] (sync[2]=2) */
+        /* Wait sync[0] == 3: */
+        0xE59C7000u, /* ldr r7, [r12, #0] */
+        0xE3570003u, /* cmp r7, #3 */
+        0x1AFFFFFCu, /* bne -16 */
+        /* Peer Core 1 writes L3_DYN2[0] = pte_fn3 via Core 1's identity Fastmem + TLBIMVAAIS! */
+        0xE1C182D0u, /* ldrd r8, r9, [r1, #32] (pte_fn3) */
+        0xE1C480F0u, /* strd r8, r9, [r4, #0] (L3_DYN2[0]) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE086F73u, /* mcr p15, 0, r6, c8, c3, 3 (TLBIMVAAIS 0x50200000) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE3A07003u, /* mov r7, #3 */
+        0xE58C7008u, /* str r7, [r12, #8] (sync[2]=3) */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_C0, prog_c0_clean, sizeof(prog_c0_clean)) == 0, "write prog_c0 t41");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1, prog_c1, sizeof(prog_c1)) == 0, "write prog_c1 t41");
+    fuji_dyn_clear_cache(eng);
+
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD);
+        fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD);
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+        fuji_dyn_set_reg(eng, c, 12u, SYNC_PA);
+        fuji_dyn_set_reg(eng, c, 1u, PARAMS_PA);
+        fuji_dyn_set_reg(eng, c, 2u, L2_DYN + 128u * 8u);
+        fuji_dyn_set_reg(eng, c, 3u, L3_DYN);
+        fuji_dyn_set_reg(eng, c, 4u, L3_DYN2);
+        fuji_dyn_set_reg(eng, c, 5u, 0x50000000u);
+        fuji_dyn_set_reg(eng, c, 6u, 0x50200000u);
+    }
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_C0);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1);
+
+    FujiDynJitStats st_before{}, st_after{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &st_before) == 0, "t41 stats before");
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 800000ull;
+    creq.runnable_mask = 0x3u;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t41 cluster run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t41 expected ALL_WAITING");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st_after) == 0, "t41 stats after");
+    CHECK(read_u32(eng, SYNC_PA + 4u) == 111u, "t41 Part A initial call must return 111");
+    CHECK(read_u32(eng, SYNC_PA + 12u) == 333u, "t41 Part A updated identity Fastmem dynamic L3 PTE must return 333");
+    CHECK(read_u32(eng, SYNC_PA + 24u) == 111u, "t41 Part B initial pre-populated L3 call must return 111");
+    CHECK(read_u32(eng, SYNC_PA + 16u) == 444u, "t41 Part B peer identity Fastmem write to pre-populated L3 must return 444");
+    CHECK(st_after.jit_clear_total == st_before.jit_clear_total,
+          "t41 dynamic L3 PT updates + TLBIMVAAIS must trigger 0 global ClearCache");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 41. SMP-MT dynamic LPAE L3 PT linking + peer identity Fastmem PT protection\n");
+}
+
+static void test_smp_mt_usr_pabt_undef_fastmem_resync_and_alias_inval_range(FujiDynEngine* eng) {
+    /* Part A: Auto-delivered USR-mode PABT (NoExecuteFault) and UNDEF exceptions inside jit->Run()
+     *         must resync mode-sensitive Fastmem immediately for kernel PL1 handlers without DABTs.
+     * Part B: fuji_dyn_invalidate_range(phys_base) must invalidate non-identity virtual alias JIT blocks. */
+    const uint32_t PT   = 0x00310000u;
+    const uint32_t PGD  = PT + 0x0000u;
+    const uint32_t L2_U = PT + 0x1000u;
+    const uint32_t L3_U = PT + 0x2000u;
+    const uint32_t L2_K = PT + 0x3000u;
+    const uint32_t L3_K = PT + 0x4000u;
+
+    std::vector<uint8_t> zeros(0x6000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t42 pt");
+
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_AP1   = 1ull << 6; /* User accessible */
+    constexpr uint64_t ATTR_XN    = 1ull << 54;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD + 0u,  L2_U | DESC_TABLE);
+    write_u64(eng, PGD + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, L2_U + 0u, L3_U | DESC_TABLE);
+    write_u64(eng, L2_K + 0u, L3_K | DESC_TABLE);
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint64_t id_priv = (static_cast<uint64_t>(i) << 12) | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+        write_u64(eng, L3_U + i * 8u, id_priv);
+        write_u64(eng, L3_K + i * 8u, id_priv);
+    }
+
+    const uint32_t VEC_PA      = 0x000C0000u; /* PL1-only vector page */
+    const uint32_t USR_CODE_PA = 0x000C1000u; /* USR RWX */
+    const uint32_t KDATA_PA    = 0x000C2000u; /* PL1-only RW data page (USR -> PROT_NONE!) */
+    const uint32_t USR_NX_PA   = 0x000C3000u; /* USR RW + XN */
+    const uint32_t ALIAS_PA    = 0x000C4000u; /* Mapped at VA 0x800C4000 */
+
+    write_u64(eng, L3_U + (USR_CODE_PA >> 12) * 8u,
+              USR_CODE_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_AP1 | ATTR_WBWA);
+    write_u64(eng, L3_U + (USR_NX_PA >> 12) * 8u,
+              USR_NX_PA | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_AP1 | ATTR_XN | ATTR_WBWA);
+
+    /* Vector handlers at VBAR = VEC_PA:
+     *   +0x04 (UNDEF): ldr r0, [r8]; add r0, r0, #16; str r0, [r8]; wfi
+     *   +0x0C (PABT):  ldr r0, [r8]; add r0, r0, #1;  str r0, [r8]; wfi */
+    const uint32_t vec_prog[] = {
+        0xE320F000u, /* 0x00 Reset: nop */
+        0xE5980000u, /* 0x04 UNDEF: ldr r0, [r8] */
+        0xE2800010u, /* 0x08: add r0, r0, #16 */
+        0xE5880000u, /* 0x0C? Wait vector slots are only 4 bytes apart! Branch to handler stubs! */
+    };
+    (void)vec_prog;
+    const uint32_t vec_tbl[] = {
+        0xEA00000Eu, /* 0x00: b 0x40 (unused) */
+        0xEA00000Du, /* 0x04 UNDEF -> 0x04+8+0x34 = 0x40 */
+        0xEA00000Cu, /* 0x08 SVC */
+        0xEA000013u, /* 0x0C PABT  -> 0x0C+8+0x4C = 0x60 */
+        0xEA00000Au, /* 0x10 DABT */
+    };
+    const uint32_t vec_undef_stub[] = {
+        0xE5980000u, /* ldr r0, [r8] (PL1-only KDATA_PA via Fastmem!) */
+        0xE2800010u, /* add r0, r0, #16 */
+        0xE5880000u, /* str r0, [r8] */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t vec_pabt_stub[] = {
+        0xE5980000u, /* ldr r0, [r8] (PL1-only KDATA_PA via Fastmem!) */
+        0xE2800001u, /* add r0, r0, #1 */
+        0xE5880000u, /* str r0, [r8] */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, VEC_PA + 0x00u, vec_tbl, sizeof(vec_tbl)) == 0, "write t42 vec_tbl");
+    CHECK(fuji_dyn_mem_write(eng, VEC_PA + 0x40u, vec_undef_stub, sizeof(vec_undef_stub)) == 0, "write t42 undef_stub");
+    CHECK(fuji_dyn_mem_write(eng, VEC_PA + 0x60u, vec_pabt_stub, sizeof(vec_pabt_stub)) == 0, "write t42 pabt_stub");
+
+    const uint32_t usr_code[] = {
+        0xE12FFF39u, /* +0x00: blx r9 (jumps to NX USR_NX_PA -> PABT) */
+        0xE320F003u, /* +0x04: unreachable */
+        0xE320F000u, /* +0x08: nop */
+        0xE320F000u, /* +0x0C: nop */
+        0xE7F000F0u, /* +0x10: udf #0 -> UNDEF */
+    };
+    CHECK(fuji_dyn_mem_write(eng, USR_CODE_PA, usr_code, sizeof(usr_code)) == 0, "write t42 usr_code");
+    const uint32_t init_kdata = 0x12340000u;
+    CHECK(fuji_dyn_mem_write(eng, KDATA_PA, &init_kdata, sizeof(init_kdata)) == 0, "write t42 kdata");
+    const uint32_t nop_w = 0xE320F000u;
+    CHECK(fuji_dyn_mem_write(eng, USR_NX_PA, &nop_w, sizeof(nop_w)) == 0, "write t42 nx page");
+
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 1u, 0xFF000004u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 2u, 0u, 2u, 0xB5013500u);
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD);
+    fuji_dyn_set_cp15_64(eng, 0u, 1u, 2u, PGD);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 12u, 0u, 0u, VEC_PA);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    fuji_dyn_set_auto_exceptions(eng, FUJI_DYN_AUTO_EXCP_PABT | FUJI_DYN_AUTO_EXCP_UNDEF);
+
+    /* Case 1: USR NoExecuteFault -> auto PABT handler accesses PL1-only KDATA_PA immediately in same jit->Run() */
+    fuji_dyn_set_cpsr(eng, 0u, 0x00000010u);
+    fuji_dyn_set_reg(eng, 0u, 8u, KDATA_PA);
+    fuji_dyn_set_reg(eng, 0u, 9u, USR_NX_PA);
+    fuji_dyn_set_reg(eng, 0u, 15u, USR_CODE_PA);
+    FujiDynRunResult rr_pabt{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 10000ull, 0u, 0u, &rr_pabt) == 0, "t42 run usr pabt");
+    CHECK(rr_pabt.stop_reason == FUJI_DYN_STOP_WFI, "USR PABT vector must access PL1 KDATA without DABT");
+    CHECK(read_u32(eng, KDATA_PA) == 0x12340001u, "USR PABT vector must increment KDATA_PA to 0x12340001");
+
+    /* Case 2: USR UndefinedInstruction -> auto UNDEF handler accesses PL1-only KDATA_PA immediately */
+    fuji_dyn_set_cpsr(eng, 0u, 0x00000010u);
+    fuji_dyn_set_reg(eng, 0u, 8u, KDATA_PA);
+    fuji_dyn_set_reg(eng, 0u, 15u, USR_CODE_PA + 0x10u);
+    FujiDynRunResult rr_undef{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 10000ull, 0u, 0u, &rr_undef) == 0, "t42 run usr undef");
+    CHECK(rr_undef.stop_reason == FUJI_DYN_STOP_WFI, "USR UNDEF vector must access PL1 KDATA without DABT");
+    CHECK(read_u32(eng, KDATA_PA) == 0x12340011u, "USR UNDEF vector must increment KDATA_PA to 0x12340011");
+
+    fuji_dyn_set_auto_exceptions(eng, 0u);
+
+    /* Part B: fuji_dyn_invalidate_range(phys_base) invalidates aliased VA 0x800C4000 across SMP cores */
+    const uint32_t fn_111[] = { 0xE3A0006Fu, 0xE12FFF1Eu }; /* mov r0, #111; bx lr */
+    const uint32_t fn_555[] = { 0xE300022Bu, 0xE12FFF1Eu }; /* movw r0, #555; bx lr */
+    const uint32_t CALL_VA  = 0x800C4000u; /* non-identity alias -> PA 0x000C4000 */
+    const uint32_t CALLER_PA = 0x00076000u;
+    const uint32_t caller_prog[] = {
+        0xE12FFF37u, /* blx r7 */
+        0xE5860000u, /* str r0, [r6] */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t RES_PA = 0x000C5000u;
+    const uint32_t zres[2]{};
+    CHECK(fuji_dyn_mem_write(eng, RES_PA, zres, sizeof(zres)) == 0, "zero t42 res");
+    CHECK(fuji_dyn_mem_write(eng, ALIAS_PA, fn_111, sizeof(fn_111)) == 0, "write t42 alias 111");
+    CHECK(fuji_dyn_mem_write(eng, CALLER_PA, caller_prog, sizeof(caller_prog)) == 0, "write t42 caller");
+    fuji_dyn_clear_cache(eng);
+
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD);
+        fuji_dyn_set_cp15_64(eng, c, 1u, 2u, PGD + 16u);
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+        fuji_dyn_set_reg(eng, c, 6u, RES_PA + c * 4u);
+        fuji_dyn_set_reg(eng, c, 7u, CALL_VA);
+        fuji_dyn_set_reg(eng, c, 15u, CALLER_PA);
+    }
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 200000ull;
+    creq.runnable_mask = 0x3u;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t42 Part B first run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t42 Part B first ALL_WAITING");
+    CHECK(read_u32(eng, RES_PA + 0u) == 111u && read_u32(eng, RES_PA + 4u) == 111u, "t42 Part B initial 111");
+
+    /* Host overwrites physical PA 0x000C4000 and calls fuji_dyn_invalidate_range(phys_base=0x000C4000) ONLY */
+    CHECK(fuji_dyn_mem_write(eng, ALIAS_PA, fn_555, sizeof(fn_555)) == 0, "write t42 alias 555");
+    fuji_dyn_invalidate_range(eng, ALIAS_PA, 4096u);
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        fuji_dyn_set_reg(eng, c, 6u, RES_PA + c * 4u);
+        fuji_dyn_set_reg(eng, c, 7u, CALL_VA);
+        fuji_dyn_set_reg(eng, c, 15u, CALLER_PA);
+    }
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t42 Part B second run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t42 Part B second ALL_WAITING");
+    CHECK(read_u32(eng, RES_PA + 0u) == 555u && read_u32(eng, RES_PA + 4u) == 555u,
+          "fuji_dyn_invalidate_range(phys) must invalidate aliased VA 0x800C4000 across all cores");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 42. USR PABT/UNDEF Fastmem resync + fuji_dyn_invalidate_range aliased VA coherency\n");
+}
+
+static void test_lpae_pgd_l3_unlink_and_dynamic_watch_zero_jit_clear(FujiDynEngine* eng) {
+    /* Regression test for Linux 6.6.63 LPAE process fork/exec/exit ClearCache storm:
+     *   Part A: Unlinking an LPAE L3 table with >32 (48) non-contiguous executed pages via
+     *           L2[idx] = 0 + TLBIMVAAIS + ICIALLUIS must targeted-invalidate with 0 ClearCache().
+     *   Part B: Clearing an L1 1 GiB PGD slot (using two 32-bit STR writes) + TLBIALLIS + ICIALLUIS
+     *           must scan L2/L3 without clearing unrelated VAs or triggering ClearCache().
+     *   Part C: 2-core SMP-MT 0 -> valid mapping of an already-executed physical code page into
+     *           another process's L3 table (and dynamic PT walk) must trigger 0 ClearCache(). */
+    const uint32_t PT          = 0x000D0000u;
+    const uint32_t PGD_KERN    = PT + 0x0000u;
+    const uint32_t L2_K        = PT + 0x1000u;
+    const uint32_t L3_K        = PT + 0x2000u;
+    const uint32_t PGD_A       = PT + 0x3000u;
+    const uint32_t L2_U0       = PT + 0x4000u;
+    const uint32_t L3_U0       = PT + 0x5000u;
+    const uint32_t L3_SCAT     = PT + 0x6000u;
+    const uint32_t L3_SCAT2    = PT + 0x7000u;
+    const uint32_t L3_U0_EXTRA = PT + 0x8000u;
+    const uint32_t L2_U1       = PT + 0x9000u;
+    const uint32_t L3_U1       = PT + 0xA000u;
+    const uint32_t PGD_B       = PT + 0xB000u;
+    const uint32_t L2_B0       = PT + 0xC000u;
+    const uint32_t L2_B1       = PT + 0xD000u;
+    const uint32_t L3_B0       = PT + 0xE000u;
+    const uint32_t L3_B1       = PT + 0xF000u;
+
+    std::vector<uint8_t> zeros(0x10000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t43 pt");
+
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+    const uint64_t base_attr = DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+
+    write_u64(eng, PGD_KERN + 16u, L2_K | DESC_TABLE);
+    write_u64(eng, L2_K + 0u, L3_K | DESC_TABLE);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        write_u64(eng, L3_K + i * 8u, (static_cast<uint64_t>(i) << 12) | base_attr);
+        write_u64(eng, L3_U0 + i * 8u, (static_cast<uint64_t>(i) << 12) | base_attr);
+        write_u64(eng, L3_B0 + i * 8u, (static_cast<uint64_t>(i) << 12) | base_attr);
+    }
+
+    const uint32_t SCAT_PA_BASE = 0x00180000u; /* 48 PAs (0x00180000..0x001AF000) mapped at alternating L3 slots */
+    const uint32_t NEW_FN_PA    = 0x001F0000u;
+    const uint32_t KHOT_FN_PA   = 0x000C8000u;
+    const uint32_t UHOT_FN_PA   = 0x000C9000u;
+    const uint32_t BHOT_FN_PA   = 0x000CA000u;
+    const uint32_t LIBC_PA      = 0x001F4000u;
+    const uint32_t SYNC_PA      = 0x001F5000u;
+
+    for (uint32_t idx = 0u; idx < 48u; ++idx) {
+        const uint32_t slot = idx * 2u; /* alternating pages -> 48 non-contiguous runs */
+        const uint32_t pa = SCAT_PA_BASE + idx * 4096u;
+        const uint32_t fn[2] = { 0xE3A00064u + idx, 0xE12FFF1Eu }; /* mov r0, #(100+idx); bx lr */
+        CHECK(fuji_dyn_mem_write(eng, pa, fn, sizeof(fn)) == 0, "write t43 scattered fn");
+        write_u64(eng, L3_SCAT + slot * 8u, pa | base_attr);
+    }
+    const uint32_t fn_77[]  = { 0xE3A0004Du, 0xE12FFF1Eu }; /* mov r0, #77; bx lr */
+    const uint32_t fn_55[]  = { 0xE3A00037u, 0xE12FFF1Eu }; /* mov r0, #55; bx lr */
+    const uint32_t fn_88[]  = { 0xE3A00058u, 0xE12FFF1Eu }; /* mov r0, #88; bx lr */
+    const uint32_t fn_99[]  = { 0xE3A00063u, 0xE12FFF1Eu }; /* mov r0, #99; bx lr */
+    const uint32_t fn_123[] = { 0xE3A0007Bu, 0xE12FFF1Eu }; /* mov r0, #123; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, NEW_FN_PA, fn_77, sizeof(fn_77)) == 0, "write t43 fn_77");
+    CHECK(fuji_dyn_mem_write(eng, KHOT_FN_PA, fn_55, sizeof(fn_55)) == 0, "write t43 khot");
+    CHECK(fuji_dyn_mem_write(eng, UHOT_FN_PA, fn_88, sizeof(fn_88)) == 0, "write t43 uhot");
+    CHECK(fuji_dyn_mem_write(eng, BHOT_FN_PA, fn_99, sizeof(fn_99)) == 0, "write t43 bhot");
+    CHECK(fuji_dyn_mem_write(eng, LIBC_PA, fn_123, sizeof(fn_123)) == 0, "write t43 libc");
+
+    write_u64(eng, L3_SCAT2 + 0u, NEW_FN_PA | base_attr);
+    write_u64(eng, L3_U0_EXTRA + 0u, UHOT_FN_PA | base_attr);
+    write_u64(eng, L3_U1 + 0u, NEW_FN_PA | base_attr);
+    write_u64(eng, L3_B1 + 0u, BHOT_FN_PA | base_attr);       /* VA 0x40600000 -> BHOT_FN_PA */
+
+    /* PGD_A layout */
+    write_u64(eng, PGD_A + 0u, L2_U0 | DESC_TABLE);
+    write_u64(eng, PGD_A + 8u, L2_U1 | DESC_TABLE);
+    write_u64(eng, L2_U0 + 0u, L3_U0 | DESC_TABLE);
+    write_u64(eng, L2_U0 + 8u, L3_SCAT | DESC_TABLE);       /* VA 0x00200000 */
+    write_u64(eng, L2_U0 + 16u, L3_U0_EXTRA | DESC_TABLE);  /* VA 0x00400000 */
+    write_u64(eng, L2_U1 + 0u, L3_U1 | DESC_TABLE);         /* VA 0x40000000 */
+
+    /* PGD_B layout (VA 0x40600000 in PGD_B[1] + LIBC_PA mapped dynamically at VA 0x001D0000) */
+    write_u64(eng, PGD_B + 0u, L2_B0 | DESC_TABLE);
+    write_u64(eng, PGD_B + 8u, L2_B1 | DESC_TABLE);
+    write_u64(eng, L2_B0 + 0u, L3_B0 | DESC_TABLE);
+    write_u64(eng, L2_B1 + 0x18u, L3_B1 | DESC_TABLE);      /* j=3 -> VA 0x40600000 */
+
+    /* Driver programs */
+    const uint32_t PROG_WARM_SCAT = 0x00077000u;
+    const uint32_t prog_warm_scat[] = {
+        /* r4 = 0x00200000, r5 = 48, r6 = 0 (sum) */
+        0xE12FFF34u, /* blx r4 */
+        0xE0866000u, /* add r6, r6, r0 */
+        0xE2844A02u, /* add r4, r4, #0x2000 (2 pages) */
+        0xE2555001u, /* subs r5, r5, #1 */
+        0x1AFFFFFAu, /* bne -24 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_CALL_HOT = 0x00077100u;
+    const uint32_t prog_call_hot[] = {
+        0xE12FFF34u, /* blx r4 */
+        0xE1A06000u, /* mov r6, r0 */
+        0xE12FFF35u, /* blx r5 */
+        0xE1A07000u, /* mov r7, r0 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_UNLINK_L3 = 0x00077200u;
+    const uint32_t prog_unlink_l3[] = {
+        /* r2 = &L2_U0[1], r8:r9 = 0, r10:r11 = L3_SCAT2|3, r4 = 0x00200000 */
+        0xE1C280F0u, /* strd r8, r9, [r2] (unlink L3_SCAT!) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE084F73u, /* mcr p15, 0, r4, c8, c3, 3 (TLBIMVAAIS 0x00200000) */
+        0xEE070F11u, /* mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE1C2A0F0u, /* strd r10, r11, [r2] (relink L3_SCAT2!) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE084F73u, /* TLBIMVAAIS */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF34u, /* blx r4 -> MUST return 77 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_CLEAR_PGD1_STR32 = 0x00077300u;
+    const uint32_t prog_clear_pgd1_str32[] = {
+        /* r2 = &PGD_A[1], r3 = 0, clear high then low 32-bit word via STR, TLBIALLIS + ICIALLUIS, then call r4 & r5 */
+        0xE5823004u, /* str r3, [r2, #4] */
+        0xE5823000u, /* str r3, [r2, #0] */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE080F13u, /* mcr p15, 0, r0, c8, c3, 0 (TLBIALLIS) */
+        0xEE070F11u, /* mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF34u, /* blx r4 (0x00400000 -> 88) */
+        0xE1A06000u, /* mov r6, r0 */
+        0xE12FFF35u, /* blx r5 (0x800C8000 -> 55) */
+        0xE1A07000u, /* mov r7, r0 */
+        0xE320F003u, /* wfi */
+    };
+
+    CHECK(fuji_dyn_mem_write(eng, PROG_WARM_SCAT, prog_warm_scat, sizeof(prog_warm_scat)) == 0, "write t43 warm scat");
+    CHECK(fuji_dyn_mem_write(eng, PROG_CALL_HOT, prog_call_hot, sizeof(prog_call_hot)) == 0, "write t43 call hot");
+    CHECK(fuji_dyn_mem_write(eng, PROG_UNLINK_L3, prog_unlink_l3, sizeof(prog_unlink_l3)) == 0, "write t43 unlink l3");
+    CHECK(fuji_dyn_mem_write(eng, PROG_CLEAR_PGD1_STR32, prog_clear_pgd1_str32, sizeof(prog_clear_pgd1_str32)) == 0,
+          "write t43 clear pgd1");
+
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+
+    auto init_lpae_core = [&](uint32_t core, uint64_t ttbr0) {
+        fuji_dyn_reset_core(eng, core);
+        fuji_dyn_set_cp15(eng, core, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, core, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, core, 0u, 2u, 0u, 2u, 0xB5013500u);
+        fuji_dyn_set_cp15_64(eng, core, 0u, 2u, ttbr0);
+        fuji_dyn_set_cp15_64(eng, core, 1u, 2u, PGD_KERN + 16u);
+        fuji_dyn_set_cp15(eng, core, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    };
+
+    FujiDynRunResult rr{};
+    /* Warmup PGD_B first (so VA 0x40600000 sits in exec_vpages + JIT cache) */
+    init_lpae_core(0u, PGD_B | (2ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x40600000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x800C8000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CALL_HOT);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 warm PGD_B");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 99u && fuji_dyn_get_reg(eng, 0u, 7u) == 55u, "t43 PGD_B warmup vals");
+
+    /* Switch Core 0 to PGD_A (preserving SCTLR.M=1 and JIT cache) and execute scattered pages + hot fns */
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD_A | (1ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00200000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 48u);
+    fuji_dyn_set_reg(eng, 0u, 6u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_WARM_SCAT);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 warm scat");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 48u * 100u + (47u * 48u) / 2u, "t43 warm scat sum");
+
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x40000000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x00400000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CALL_HOT);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 warm hot");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 77u && fuji_dyn_get_reg(eng, 0u, 7u) == 88u, "t43 hot vals");
+
+    FujiDynJitStats st0{}, st1{}, st2{}, st3{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &st0) == 0, "t43 st0");
+
+    /* Part A: Unlink L3_SCAT (48 scattered pages) + relink L3_SCAT2 */
+    fuji_dyn_set_reg(eng, 0u, 2u, L2_U0 + 8u);
+    fuji_dyn_set_reg(eng, 0u, 8u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 9u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 10u, static_cast<uint32_t>(L3_SCAT2 | DESC_TABLE));
+    fuji_dyn_set_reg(eng, 0u, 11u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00200000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_UNLINK_L3);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 Part A run");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 0u) == 77u, "t43 Part A relinked L3_SCAT2 must return 77");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st1) == 0, "t43 st1");
+    CHECK(st1.jit_clear_total == st0.jit_clear_total,
+          "t43 Part A unlinking L3 with >32 scattered executed pages must trigger 0 ClearCache");
+    CHECK(st1.pt_write_code_dirty_total == st0.pt_write_code_dirty_total,
+          "t43 Part A unlinking L3 with >32 scattered executed pages must trigger 0 pt_write_code_dirty");
+
+    /* Unrelated hot blocks 0x00400000 and 0x800C8000 must still be in JIT cache (0 translated_fetches) */
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00400000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x800C8000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CALL_HOT);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 hot check A");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 88u && fuji_dyn_get_reg(eng, 0u, 7u) == 55u, "t43 hot vals A");
+    CHECK(rr.translated_fetches == 0u, "t43 Part A unrelated JIT blocks must remain cached (0 translated_fetches)");
+
+    /* Part B: Clear 1 GiB PGD_A[1] via two 32-bit STR writes + TLBIALLIS + ICIALLUIS */
+    fuji_dyn_set_reg(eng, 0u, 2u, PGD_A + 8u);
+    fuji_dyn_set_reg(eng, 0u, 3u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00400000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x800C8000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CLEAR_PGD1_STR32);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 Part B run");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 88u && fuji_dyn_get_reg(eng, 0u, 7u) == 55u, "t43 Part B survivor vals");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st2) == 0, "t43 st2");
+    CHECK(st2.jit_clear_total == st1.jit_clear_total,
+          "t43 Part B clearing L1 1 GiB PGD[1] via 32-bit STR writes must trigger 0 ClearCache");
+    CHECK(st2.pt_write_code_dirty_total == st1.pt_write_code_dirty_total,
+          "t43 Part B clearing L1 1 GiB PGD[1] must trigger 0 pt_write_code_dirty");
+
+    /* Switch back to PGD_B without clearing: VA 0x40600000 (inside PGD[1] slot!) must stay cached in JIT (0 fetches)! */
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD_B | (2ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x40600000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x800C8000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CALL_HOT);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t43 PGD_B after B");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 99u && fuji_dyn_get_reg(eng, 0u, 7u) == 55u, "t43 PGD_B vals after B");
+    CHECK(rr.translated_fetches == 0u, "t43 Part B unrelated VA in PGD_B[1] must remain cached (0 translated_fetches)");
+
+    /* Part C: 2-core SMP-MT 0 -> valid mapping of previously-executed physical code page (LIBC_PA) */
+    const uint32_t PROG_C0_LIBC = 0x00077400u;
+    const uint32_t prog_c0_libc[] = {
+        /* Execute LIBC_PA at VA 0x001F4000, set sync[0]=1, wait sync[1]==1, WFI */
+        0xE12FFF34u, /* blx r4 (0x001F4000 -> 123) */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7000u, /* str r7, [r12, #0] */
+        0xE59C7004u, /* ldr r7, [r12, #4] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_C1_MAP_LIBC = 0x00077500u;
+    const uint32_t prog_c1_map_libc[] = {
+        /* Wait sync[0]==1, map L3_B0[0x1D0] (VA 0x001D0000 -> LIBC_PA via STR high then low!),
+         * ICIALLUIS, call 0x001D0000 -> 123, store to sync[2], set sync[1]=1, WFI */
+        0xE59C7000u, /* ldr r7, [r12, #0] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE5829004u, /* str r9, [r2, #4] */
+        0xE5828000u, /* str r8, [r2, #0] (0 -> valid PA LIBC_PA!) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE070F11u, /* mcr p15, 0, r0, c7, c1, 0 (ICIALLUIS) */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF34u, /* blx r4 (0x001D0000 -> 123) */
+        0xE58C0008u, /* str r0, [r12, #8] */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7004u, /* str r7, [r12, #4] */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t zsync[4]{};
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, zsync, sizeof(zsync)) == 0, "zero t43 sync");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C0_LIBC, prog_c0_libc, sizeof(prog_c0_libc)) == 0, "write t43 c0 libc");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1_MAP_LIBC, prog_c1_map_libc, sizeof(prog_c1_map_libc)) == 0, "write t43 c1 map");
+    /* Leave PGD_B's L3_B0 slot 0x1D0 invalid initially (0) */
+    write_u64(eng, L3_B0 + (0x1D0u * 8u), 0ull);
+    fuji_dyn_clear_cache(eng);
+
+    init_lpae_core(0u, PGD_A | (1ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 12u, SYNC_PA);
+    fuji_dyn_set_reg(eng, 0u, 4u, LIBC_PA);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_C0_LIBC);
+
+    init_lpae_core(1u, PGD_B | (2ull << 48));
+    fuji_dyn_set_reg(eng, 1u, 12u, SYNC_PA);
+    fuji_dyn_set_reg(eng, 1u, 2u, L3_B0 + (0x1D0u * 8u));
+    fuji_dyn_set_reg(eng, 1u, 8u, static_cast<uint32_t>(LIBC_PA | base_attr));
+    fuji_dyn_set_reg(eng, 1u, 9u, 0u);
+    fuji_dyn_set_reg(eng, 1u, 4u, 0x001D0000u);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1_MAP_LIBC);
+
+    CHECK(fuji_dyn_get_jit_stats(eng, &st2) == 0, "t43 st2 pre-C");
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 400000ull;
+    creq.runnable_mask = 0x3u;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t43 Part C cluster run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t43 Part C expected ALL_WAITING");
+    CHECK(read_u32(eng, SYNC_PA + 8u) == 123u, "t43 Part C mapped LIBC_PA must return 123");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st3) == 0, "t43 st3");
+    CHECK(st3.jit_clear_total == st2.jit_clear_total,
+          "t43 Part C 0 -> valid mapping of executed PA across SMP cores must trigger 0 ClearCache");
+    CHECK(st3.pt_write_code_dirty_total == st2.pt_write_code_dirty_total,
+          "t43 Part C 0 -> valid mapping must trigger 0 pt_write_code_dirty");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 43. LPAE L3(>32 runs) & L1 PGD unlink + 0->valid PA mapping (0 ClearCache)\n");
+}
+
+static void test_smp_mt_lpae_pt_page_reuse_and_asid_resync(FujiDynEngine* eng) {
+    /* Regression test for Linux LPAE free_pgtables + exit_mm PT page reuse under SMP-MT:
+     *   Part A: Walk REUSE_PT under PGD_A (ASID 1), switch TTBR0 to PGD_B (ASID 2, simulating
+     *           exit_mm without TLBIALL), repurpose REUSE_PT at a different VA (0x00600000) under
+     *           PGD_C (ASID 3), then write REUSE_PT[0] on Core 1 -> Core 0 Fastmem/TLB must observe update.
+     *   Part B: Unlink REUSE_PT from L2_C[3], relink SAME physical page into L2_C[4] (VA 0x00800000)
+     *           on Core 1 without switching TTBR0 or calling TLBIALL, update code PTE -> Core 0 must
+     *           re-arm Fastmem/page_table watch and execute the updated code cleanly. */
+    const uint32_t PT       = 0x00260000u;
+    const uint32_t PGD_A    = PT + 0x0000u;
+    const uint32_t L2_A     = PT + 0x1000u;
+    const uint32_t L3_A0    = PT + 0x2000u;
+    const uint32_t PGD_B    = PT + 0x3000u;
+    const uint32_t L2_B     = PT + 0x4000u;
+    const uint32_t L3_B0    = PT + 0x5000u;
+    const uint32_t PGD_C    = PT + 0x6000u;
+    const uint32_t L2_C     = PT + 0x7000u;
+    const uint32_t L3_C0    = PT + 0x8000u;
+    const uint32_t L3_C1    = PT + 0x9000u;
+    const uint32_t REUSE_PT = PT + 0xA000u;
+
+    const uint32_t FN1_PA   = 0x002A0000u;
+    const uint32_t FN2_PA   = 0x002A1000u;
+    const uint32_t FN3_PA   = 0x002A2000u;
+    const uint32_t SYNC_PA  = 0x002A3000u;
+
+    std::vector<uint8_t> zeros(0xC000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t44 pt");
+
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+    const uint64_t base_attr = DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        const uint64_t id_e = (static_cast<uint64_t>(i) << 12) | base_attr;
+        write_u64(eng, L3_A0 + i * 8u, id_e);
+        write_u64(eng, L3_B0 + i * 8u, id_e);
+        write_u64(eng, L3_C0 + i * 8u, id_e);
+        write_u64(eng, L3_C1 + i * 8u, (static_cast<uint64_t>(0x200u + i) << 12) | base_attr);
+    }
+    write_u64(eng, PGD_A + 0u, L2_A | DESC_TABLE);
+    write_u64(eng, L2_A + 0u,  L3_A0 | DESC_TABLE);
+    write_u64(eng, L2_A + 8u,  REUSE_PT | DESC_TABLE); /* VA 0x00200000 */
+
+    write_u64(eng, PGD_B + 0u, L2_B | DESC_TABLE);
+    write_u64(eng, L2_B + 0u,  L3_B0 | DESC_TABLE);
+
+    write_u64(eng, PGD_C + 0u, L2_C | DESC_TABLE);
+    write_u64(eng, L2_C + 0u,  L3_C0 | DESC_TABLE);
+    write_u64(eng, L2_C + 8u,  L3_C1 | DESC_TABLE);    /* VA 0x00200000..0x003FFFFF identity */
+    write_u64(eng, L2_C + 24u, REUSE_PT | DESC_TABLE); /* j=3 -> VA 0x00600000 */
+
+    write_u64(eng, REUSE_PT + 0u, FN1_PA | base_attr);
+
+    const uint32_t fn_11[] = { 0xE3A0000Bu, 0xE12FFF1Eu }; /* mov r0, #11; bx lr */
+    const uint32_t fn_22[] = { 0xE3A00016u, 0xE12FFF1Eu }; /* mov r0, #22; bx lr */
+    const uint32_t fn_33[] = { 0xE3A00021u, 0xE12FFF1Eu }; /* mov r0, #33; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, FN1_PA, fn_11, sizeof(fn_11)) == 0, "write t44 fn1");
+    CHECK(fuji_dyn_mem_write(eng, FN2_PA, fn_22, sizeof(fn_22)) == 0, "write t44 fn2");
+    CHECK(fuji_dyn_mem_write(eng, FN3_PA, fn_33, sizeof(fn_33)) == 0, "write t44 fn3");
+
+    const uint32_t PROG_CALL_RET = 0x00078000u;
+    const uint32_t prog_call_ret[] = {
+        0xE5940000u, /* ldr r0, [r4] */
+        0xE12FFF34u, /* blx r4 */
+        0xE1A06000u, /* mov r6, r0 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_C0_MT = 0x00078100u;
+    const uint32_t prog_c0_mt[] = {
+        /* Warmup REUSE_PT[0] -> 0x00600000 (11), signal sync[0]=1, wait sync[1]==1, TLBI+call 0x00600000 (22),
+         * signal sync[2]=1, wait sync[3]==1, call 0x00800000 (33), store sync[4], WFI */
+        0xE12FFF34u, /* blx r4 (0x00600000) */
+        0xE58C0010u, /* str r0, [r12, #16] */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7000u, /* str r7, [r12, #0] */
+        0xE59C7004u, /* ldr r7, [r12, #4] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF34u, /* blx r4 (MUST observe 22!) */
+        0xE58C0014u, /* str r0, [r12, #20] */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7008u, /* str r7, [r12, #8] */
+        0xE59C700Cu, /* ldr r7, [r12, #12] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xF57FF04Fu, /* dsb sy */
+        0xF57FF06Fu, /* isb sy */
+        0xE12FFF35u, /* blx r5 (0x00800000 -> MUST observe 33!) */
+        0xE58C0018u, /* str r0, [r12, #24] */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_C1_MT = 0x00078200u;
+    const uint32_t prog_c1_mt[] = {
+        /* 1. Access REUSE_PT linear VA while idle? Wait sync[0]==1, overwrite REUSE_PT[0]=FN2_PA|attr,
+         *    TLBIMVAAIS 0x00600000, sync[1]=1, wait sync[2]==1,
+         * 2. Unlink L2_C[3]=0 (0x00600000), write REUSE_PT[0]=FN3_PA|attr, link L2_C[4]=REUSE_PT|3,
+         *    TLBIMVAAIS 0x00600000 + TLBIMVAAIS 0x00800000, sync[3]=1, WFI */
+        0xE59C7000u, /* ldr r7, [r12, #0] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE1C280F0u, /* strd r8, r9, [r2] (REUSE_PT[0] = FN2_PA|attr) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE084F73u, /* TLBIMVAAIS 0x00600000 */
+        0xF57FF04Fu, /* dsb sy */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C7004u, /* str r7, [r12, #4] */
+        0xE59C7008u, /* ldr r7, [r12, #8] */
+        0xE3570001u, /* cmp r7, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE3A00000u, /* mov r0, #0 */
+        0xE3A01000u, /* mov r1, #0 */
+        0xE1C300F0u, /* strd r0, r1, [r3] (L2_C[3] = 0 -> unlink REUSE_PT) */
+        0xE1C2A0F0u, /* strd r10, r11, [r2] (REUSE_PT[0] = FN3_PA|attr) */
+        0xE1C360F8u, /* strd r6, [r3, #8] -> note wait: encode L2_C[4] at r3+8 using r6,r7(0) */
+        0xF57FF04Fu, /* dsb sy */
+        0xEE084F73u, /* TLBIMVAAIS 0x00600000 */
+        0xEE085F73u, /* TLBIMVAAIS 0x00800000 */
+        0xF57FF04Fu, /* dsb sy */
+        0xE3A07001u, /* mov r7, #1 */
+        0xE58C700Cu, /* str r7, [r12, #12] */
+        0xE320F003u, /* wfi */
+    };
+    /* Note: ensure paired register for L2_C[4] strd uses r6,r7=0 (clear r7 right before strd)! */
+    std::vector<uint32_t> prog_c1_vec(std::begin(prog_c1_mt), std::end(prog_c1_mt));
+    prog_c1_vec[16] = 0xE3A07000u; /* mov r7, #0 (replace index 16) */
+    prog_c1_vec.insert(prog_c1_vec.begin() + 17, 0xE1C360F8u); /* strd r6, r7, [r3, #8] */
+
+    const uint32_t zsync[8]{};
+    CHECK(fuji_dyn_mem_write(eng, SYNC_PA, zsync, sizeof(zsync)) == 0, "zero t44 sync");
+    CHECK(fuji_dyn_mem_write(eng, PROG_CALL_RET, prog_call_ret, sizeof(prog_call_ret)) == 0, "write t44 call");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C0_MT, prog_c0_mt, sizeof(prog_c0_mt)) == 0, "write t44 c0");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1_MT, prog_c1_vec.data(), static_cast<uint32_t>(prog_c1_vec.size() * 4u)) == 0,
+          "write t44 c1");
+
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+
+    auto init_lpae_01 = [&](uint32_t core, uint64_t ttbr0) {
+        fuji_dyn_reset_core(eng, core);
+        fuji_dyn_set_cp15(eng, core, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, core, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, core, 0u, 2u, 0u, 2u, 0x80003500u);
+        fuji_dyn_set_cp15_64(eng, core, 0u, 2u, ttbr0);
+        fuji_dyn_set_cp15(eng, core, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    };
+
+    /* Step 1: Walk REUSE_PT under PGD_A (ASID 1), then switch TTBR0 to PGD_B (ASID 2) WITHOUT TLBIALL */
+    init_lpae_01(0u, PGD_A | (1ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00200000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CALL_RET);
+    FujiDynRunResult rr{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t44 PGD_A run");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 11u, "t44 PGD_A initial must return 11");
+
+    /* Switch Core 0 TTBR0 -> PGD_B (ASID 2) simulating exit_mm() */
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD_B | (2ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00070000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_CALL_RET);
+    /* Write PGD_B L3 slot for 0x00070000 -> FN1_PA */
+    write_u64(eng, L3_B0 + (0x70u * 8u), FN1_PA | base_attr);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t44 PGD_B run");
+
+    /* Repurpose REUSE_PT for PGD_C (ASID 3) at VA 0x00600000 and run SMP-MT Core 0 + Core 1 */
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD_C | (3ull << 48));
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00600000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x00800000u);
+    fuji_dyn_set_reg(eng, 0u, 12u, SYNC_PA);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_C0_MT);
+
+    init_lpae_01(1u, PGD_C | (3ull << 48));
+    fuji_dyn_set_reg(eng, 1u, 2u, REUSE_PT);
+    fuji_dyn_set_reg(eng, 1u, 3u, L2_C + 24u);
+    fuji_dyn_set_reg(eng, 1u, 4u, 0x00600000u);
+    fuji_dyn_set_reg(eng, 1u, 5u, 0x00800000u);
+    fuji_dyn_set_reg(eng, 1u, 6u, static_cast<uint32_t>(REUSE_PT | DESC_TABLE));
+    fuji_dyn_set_reg(eng, 1u, 8u, static_cast<uint32_t>(FN2_PA | base_attr));
+    fuji_dyn_set_reg(eng, 1u, 9u, 0u);
+    fuji_dyn_set_reg(eng, 1u, 10u, static_cast<uint32_t>(FN3_PA | base_attr));
+    fuji_dyn_set_reg(eng, 1u, 11u, 0u);
+    fuji_dyn_set_reg(eng, 1u, 12u, SYNC_PA);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1_MT);
+
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 400000ull;
+    creq.runnable_mask = 0x3u;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t44 cluster run");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t44 cluster ALL_WAITING");
+    CHECK(read_u32(eng, SYNC_PA + 16u) == 11u, "t44 Part A initial PGD_C 0x00600000 must return 11");
+    CHECK(read_u32(eng, SYNC_PA + 20u) == 22u, "t44 Part A updated reused REUSE_PT must return 22 on Core 0");
+    CHECK(read_u32(eng, SYNC_PA + 24u) == 33u, "t44 Part B relinked REUSE_PT at 0x00800000 must return 33 on Core 0");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 44. SMP-MT LPAE reused PT page (across TTBR0 ASID switch & same-PGD L2 relink)\n");
+}
+
+static void test_compiled_vpages_selective_range_invalidation(FujiDynEngine* eng) {
+    /* Verify per-core compiled_vpages filtering & contiguous ASID coalescing:
+     *   1. Core 0 compiles VA 0x00200000; Core 1 never executes VA 0x00200000.
+     *      TLBIMVAAIS(0x00200000) from Core 0 calls InvalidateCacheRange once (only Core 0, skipping Core 1).
+     *   2. TLBIMVAAIS on an uncompiled VA 0x00210000 triggers 0 InvalidateCacheRange calls.
+     *   3. Core 1 compiles 8 contiguous non-global user pages (0x00300000..0x00307000, ASID 5), then
+     *      TLBIASIDIS(5) coalesces all 8 pages into 1 single InvalidateCacheRange call; repeating TLBIASIDIS(5)
+     *      triggers 0 additional calls. */
+    const uint32_t PT    = 0x00270000u;
+    const uint32_t PGD   = PT + 0x0000u;
+    const uint32_t L2    = PT + 0x1000u;
+    const uint32_t L3_0  = PT + 0x2000u;
+    const uint32_t L3_1  = PT + 0x3000u;
+    const uint32_t FN_VA_PA = 0x00200000u;
+    const uint32_t NG_PA_BASE = 0x00300000u;
+
+    std::vector<uint8_t> zeros(0x4000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "zero t45 pt");
+
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_NG    = 1ull << 11;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+    const uint64_t g_attr  = DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA;
+    const uint64_t ng_attr = g_attr | ATTR_NG;
+
+    write_u64(eng, PGD + 0u, L2 | DESC_TABLE);
+    write_u64(eng, L2 + 0u, L3_0 | DESC_TABLE);
+    write_u64(eng, L2 + 8u, L3_1 | DESC_TABLE);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        write_u64(eng, L3_0 + i * 8u, (static_cast<uint64_t>(i) << 12) | g_attr);
+        const uint64_t attr = (i >= 0x100u && i < 0x108u) ? ng_attr : g_attr;
+        write_u64(eng, L3_1 + i * 8u, ((static_cast<uint64_t>(0x200u + i)) << 12) | attr);
+    }
+
+    const uint32_t fn_ret[] = { 0xE3A0002Au, 0xE12FFF1Eu }; /* mov r0, #42; bx lr */
+    CHECK(fuji_dyn_mem_write(eng, FN_VA_PA, fn_ret, sizeof(fn_ret)) == 0, "write t45 fn_va");
+    for (uint32_t p = 0u; p < 8u; ++p) {
+        const uint32_t fn_ng[] = { 0xE3A00050u + p, 0xE12FFF1Eu };
+        CHECK(fuji_dyn_mem_write(eng, NG_PA_BASE + p * 4096u, fn_ng, sizeof(fn_ng)) == 0, "write t45 ng");
+    }
+
+    const uint32_t PROG_C0 = 0x00079000u;
+    const uint32_t prog_c0[] = {
+        /* blx r4 (0x00200000), TLBIMVAAIS r4, TLBIMVAAIS r5 (uncompiled 0x00210000), WFI */
+        0xE12FFF34u, /* blx r4 */
+        0xEE084F73u, /* TLBIMVAAIS r4 */
+        0xEE085F73u, /* TLBIMVAAIS r5 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_C1_LOOP = 0x00079100u;
+    const uint32_t prog_c1_loop[] = {
+        /* Execute 8 contiguous NG pages starting at r4=0x00300000 (r5=8), then WFI */
+        0xE12FFF34u, /* blx r4 */
+        0xE2844A01u, /* add r4, r4, #0x1000 */
+        0xE2555001u, /* subs r5, r5, #1 */
+        0x1AFFFFFBu, /* bne -20 */
+        0xE320F003u, /* wfi */
+    };
+    const uint32_t PROG_C1_ASID = 0x00079200u;
+    const uint32_t prog_c1_asid[] = {
+        /* TLBIASIDIS r4 (asid 5), TLBIASIDIS r4 (second time -> 0 invalidations!), WFI */
+        0xEE084F53u, /* TLBIASIDIS r4 */
+        0xF57FF04Fu, /* dsb sy */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_C0, prog_c0, sizeof(prog_c0)) == 0, "write t45 c0");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1_LOOP, prog_c1_loop, sizeof(prog_c1_loop)) == 0, "write t45 c1 loop");
+    CHECK(fuji_dyn_mem_write(eng, PROG_C1_ASID, prog_c1_asid, sizeof(prog_c1_asid)) == 0, "write t45 c1 asid");
+
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        fuji_dyn_reset_core(eng, c);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+        fuji_dyn_set_cp15(eng, c, 0u, 10u, 2u, 1u, 0xFF000004u);
+        fuji_dyn_set_cp15(eng, c, 0u, 2u, 0u, 2u, 0x80003500u);
+        fuji_dyn_set_cp15_64(eng, c, 0u, 2u, PGD | (5ull << 48));
+        fuji_dyn_set_cp15(eng, c, 0u, 1u, 0u, 0u, 0x00C5087Du);
+    }
+
+    /* Warmup Core 1 on 8 contiguous NG pages (0x00300000..0x00307000, ASID 5), while NEVER touching 0x00200000 */
+    fuji_dyn_set_reg(eng, 1u, 4u, 0x00300000u);
+    fuji_dyn_set_reg(eng, 1u, 5u, 8u);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1_LOOP);
+    FujiDynRunResult rr{};
+    CHECK(fuji_dyn_run_fast(eng, 1u, 50000ull, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t45 warm c1");
+
+    /* Run Core 0 in SMP-MT alongside parked/idle-ready Core 1 on 0x00200000 + TLBIMVAAIS(0x00200000 & 0x00210000) */
+    FujiDynJitStats st0{}, st1{}, st2{}, st3{};
+    CHECK(fuji_dyn_get_jit_stats(eng, &st0) == 0, "t45 st0");
+    fuji_dyn_set_smp_host_threads(eng, 1u);
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x00200000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x00210000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_C0);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1_ASID);
+    /* First run ONLY Core 0 so Core 1 has NOT run TLBIASIDIS yet */
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 100000ull;
+    creq.runnable_mask = 0x1u;
+    creq.quantum = 2048u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0 && cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t45 c0 cluster");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st1) == 0, "t45 st1");
+    CHECK((st1.jit_invalidate_range_total - st0.jit_invalidate_range_total) == 1u,
+          "TLBIMVAAIS(0x00200000) must invalidate ONLY Core 0 (skip Core 1) and skip uncompiled 0x00210000");
+
+    /* Now Core 1 flushes ASID 5 -> 8 contiguous NG pages must coalesce into 1 InvalidateCacheRange call */
+    fuji_dyn_set_reg(eng, 1u, 4u, 5u);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1_ASID);
+    creq.runnable_mask = 0x2u;
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0 && cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t45 c1 asid 1st");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st2) == 0, "t45 st2");
+    CHECK((st2.jit_invalidate_range_total - st1.jit_invalidate_range_total) == 1u,
+          "8 contiguous NG pages must coalesce into 1 InvalidateCacheRange call on TLBIASIDIS");
+
+    /* Repeating TLBIASIDIS(5) or TLBIMVAAIS(0x00200000) after clearing compiled_vpages must emit 0 invalidations */
+    fuji_dyn_set_reg(eng, 1u, 4u, 5u);
+    fuji_dyn_set_reg(eng, 1u, 15u, PROG_C1_ASID);
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0 && cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t45 c1 asid 2nd");
+    CHECK(fuji_dyn_get_jit_stats(eng, &st3) == 0, "t45 st3");
+    CHECK(st3.jit_invalidate_range_total == st2.jit_invalidate_range_total,
+          "repeated TLBIASIDIS(5) after compiled_vpages cleared must trigger 0 InvalidateCacheRange");
+
+    fuji_dyn_set_smp_host_threads(eng, 0u);
+    for (uint32_t c = 0u; c < 4u; ++c) fuji_dyn_reset_core(eng, c);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 45. Per-core compiled_vpages selective range invalidation + ASID coalescing\n");
+}
+
 int main() {
     CHECK(fuji_dyn_abi_version() == FUJI_DYN_ABI_VERSION, "ABI version mismatch");
     FujiDynEngine* eng = fuji_dyn_create(4, 0xFFFF0000u);
@@ -3353,9 +6070,23 @@ int main() {
     test_tlbiallis_no_dirty_pt_zero_mprotect_and_zero_jit_clear(eng);
     test_mmio_rw_mirror_passive_writes_and_timed_busy_reads(eng, &mmio);
     test_smp_mt_non_gic_mmio_mirror_lock_free(eng, &mmio);
+    test_inline_timer_writes_and_bitmask_rw_flag(eng, &mmio);
+    test_inline_timer_due_at_vtick_wfi_and_mt_race(eng, &mmio);
+    test_mmu_lpae_translation_permissions_and_ats(eng);
+    test_mmu_lpae_asid_smp_and_pt_updates(eng);
+    test_lpae_perf_zero_clear_and_icimvau_coherency(eng);
+    test_lpae_icimvau_lines_aliases_and_inactive_pt_zero_clear(eng);
+    test_smp_mt_concurrent_tlbimvaais_storm(eng);
+    test_smp_mt_global_pt_watch_peer_write(eng);
+    test_smp_mt_ldrex_pt_watch_no_deadlock(eng);
+    test_smp_mt_dynamic_l3_vmalloc_and_peer_identity_fastmem_pt(eng);
+    test_smp_mt_usr_pabt_undef_fastmem_resync_and_alias_inval_range(eng);
+    test_lpae_pgd_l3_unlink_and_dynamic_watch_zero_jit_clear(eng);
+    test_smp_mt_lpae_pt_page_reuse_and_asid_resync(eng);
+    test_compiled_vpages_selective_range_invalidation(eng);
     bench_mips(eng);
 
     fuji_dyn_destroy(eng);
-    std::printf("[DYNARMIC-BRIDGE] ALL 31/31 SELF-TESTS PASSED!\n");
+    std::printf("[DYNARMIC-BRIDGE] ALL 45/45 SELF-TESTS PASSED!\n");
     return 0;
 }

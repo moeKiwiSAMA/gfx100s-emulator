@@ -383,6 +383,7 @@ class FirmwareSession(
     private var fastRunEndTick = 0L
     private var fastMultiQuantumActive = false
     private var fastInlineTimerActive = false
+    private var syncedTimerPullSeq = 0L
     private var fastAutoIrqActive = false
     private var stepInProgress=false
     private var additionalRamReceipt:Map<String,Any?>?=null
@@ -1264,7 +1265,7 @@ class FirmwareSession(
             pc = initialPc
             dyn.setAutoExceptions(
                 if (relaxedMode) {
-                    Dynarmic.AUTO_EXCP_SVC or Dynarmic.AUTO_EXCP_UNDEF or Dynarmic.AUTO_EXCP_PABT
+                    Dynarmic.AUTO_EXCP_SVC or Dynarmic.AUTO_EXCP_UNDEF or Dynarmic.AUTO_EXCP_PABT or Dynarmic.AUTO_EXCP_USR_DABT
                 } else {
                     Dynarmic.AUTO_EXCP_ALL
                 },
@@ -1275,10 +1276,20 @@ class FirmwareSession(
             if (image != null) {
                 host.ports.register("cpu", "firmware.update", com.github.nyabanban.fuji.emulator.api.UpdateDataPort::class.java, image.inputPort())
             }
+            val layoutWindowsByPort = HashMap<String, com.github.nyabanban.fuji.emulator.api.AddressWindow>(meta.devices.size * 2)
+            val duplicatePorts = HashSet<String>()
+            for (dev in meta.devices) {
+                if (layoutWindowsByPort.putIfAbsent(dev.port, com.github.nyabanban.fuji.emulator.api.AddressWindow(dev.port, dev.address, dev.size)) != null) {
+                    duplicatePorts.add(dev.port)
+                }
+            }
             host.ports.register("cpu", "board.layout", com.github.nyabanban.fuji.emulator.api.AddressLayout::class.java, object : com.github.nyabanban.fuji.emulator.api.AddressLayout {
                 override fun window(port: String): com.github.nyabanban.fuji.emulator.api.AddressWindow {
-                    val w = meta.devices.single { it.port == port }
-                    return com.github.nyabanban.fuji.emulator.api.AddressWindow(w.port, w.address, w.size)
+                    if (port in duplicatePorts) {
+                        val w = meta.devices.single { it.port == port }
+                        return com.github.nyabanban.fuji.emulator.api.AddressWindow(w.port, w.address, w.size)
+                    }
+                    return layoutWindowsByPort[port] ?: throw NoSuchElementException("Collection contains no element matching the predicate.")
                 }
             })
             var stage2XipRange: Pair<Long, Long>? = null
@@ -1455,7 +1466,11 @@ class FirmwareSession(
                                     router.refreshNextScheduledTick()
                                 }
                                 if (dueSched != Long.MAX_VALUE && dueSched <= virtualTick) {
-                                    router.beforeInstruction(virtualTick)
+                                    if (fastInlineTimerActive) {
+                                        router.beforeInstructionExcluding(virtualTick, dynShadow.timerDevice)
+                                    } else {
+                                        router.beforeInstruction(virtualTick)
+                                    }
                                     dynShadow.onScheduledDevicesTicked(dyn)
                                     if (dynShadow.timerIrqShadowEnabled) {
                                         val postOther = router.nextScheduledTickExcluding(dynShadow.timerDevice)
@@ -1546,7 +1561,11 @@ class FirmwareSession(
                                     router.refreshNextScheduledTick()
                                 }
                                 if (dueSched != Long.MAX_VALUE && dueSched <= virtualTick) {
-                                    router.beforeInstruction(virtualTick)
+                                    if (fastInlineTimerActive) {
+                                        router.beforeInstructionExcluding(virtualTick, dynShadow.timerDevice)
+                                    } else {
+                                        router.beforeInstruction(virtualTick)
+                                    }
                                     dynShadow.onScheduledDevicesTicked(dyn)
                                     if (dynShadow.timerIrqShadowEnabled) {
                                         val postOther = router.nextScheduledTickExcluding(dynShadow.timerDevice)
@@ -1702,13 +1721,18 @@ class FirmwareSession(
                 relaxedMode,
                 extraMirrorPorts = if (relaxedMode) discoveryBus?.nativeMmioMirrorPorts().orEmpty() else emptyList(),
             )
+            syncedTimerPullSeq = dynShadow.timerPullSeq
             dynCluster?.setFastPendingIrqMaskProvider(
                 if (dynShadow.gicShadowEnabled) dynShadow::allCoresPendingIrqMaskFast else null,
             )
             fastAutoIrqActive = relaxedMode && dynShadow.gicShadowEnabled && tracePoints.isEmpty()
             if (fastAutoIrqActive) {
                 dyn.setAutoExceptions(
-                    Dynarmic.AUTO_EXCP_SVC or Dynarmic.AUTO_EXCP_UNDEF or Dynarmic.AUTO_EXCP_PABT or Dynarmic.AUTO_EXCP_IRQ,
+                    Dynarmic.AUTO_EXCP_SVC or
+                        Dynarmic.AUTO_EXCP_UNDEF or
+                        Dynarmic.AUTO_EXCP_PABT or
+                        Dynarmic.AUTO_EXCP_IRQ or
+                        Dynarmic.AUTO_EXCP_USR_DABT,
                 )
             }
             // Model 4-core Cortex-A7 SMP clock scaling (vtickDiv=7 for 4-core relaxed Dynarmic:
@@ -1916,6 +1940,12 @@ class FirmwareSession(
         val router = checkNotNull(idleRouter)
         val profiling = telemetry.perfProfilingEnabled
         if (profiling) telemetry.currentPhase = FirmwareTelemetry.PHASE_HOST_OTHER
+        // Pull any native inline timer writes/expiries BEFORE refreshing MmioRouter so any
+        // C++-armed/fired deadline (including <= virtualTick) is visible before cluster switch or IdleClock.
+        if (dynShadow.pullInlineTimerExpiriesIfDirty() || syncedTimerPullSeq != dynShadow.timerPullSeq) {
+            syncedTimerPullSeq = dynShadow.timerPullSeq
+            router.markDeviceDirty(dynShadow.timerDevice)
+        }
         // Flush any scheduled device deadline already reached (e.g., if a previous Dynarmic basic block
         // slightly overshot nextSched and entered WFI) BEFORE cluster switch or IdleClock.nextDeadline().
         var nextSched = router.refreshNextScheduledTick()
@@ -2119,6 +2149,11 @@ class FirmwareSession(
         if (resVirtualTick > virtualTick) {
             virtualTick = resVirtualTick
             host.advanceTick(virtualTick)
+            tickedAtCurrentTick = false
+        }
+        if (dynShadow.pullInlineTimerExpiriesIfDirty() || syncedTimerPullSeq != dynShadow.timerPullSeq) {
+            syncedTimerPullSeq = dynShadow.timerPullSeq
+            router.markDeviceDirty(dynShadow.timerDevice)
         }
         if (executed > 0L) {
             attempts += executed
@@ -2145,14 +2180,37 @@ class FirmwareSession(
                 Dynarmic.STOP_MMIO_HALT,
                 Dynarmic.STOP_HALT -> Unit
                 Dynarmic.STOP_ALL_WAITING -> {
-                    lastStepAllCoresWfi = true
+                    val dueAtWait = router.refreshNextScheduledTick()
+                    if (dueAtWait != Long.MAX_VALUE && dueAtWait <= virtualTick) {
+                        try {
+                            router.beforeInstruction(virtualTick)
+                        } catch (error: Throwable) {
+                            fail(error.message ?: "device refusal", mapOf("pcVirtual" to pc))
+                            throw error
+                        }
+                        dynShadow.onScheduledDevicesTicked(dyn)
+                    } else {
+                        lastStepAllCoresWfi = true
+                    }
                 }
                 Dynarmic.STOP_WFI -> {
                     if (!useNativeBatch) {
                         if (dc != null) {
                             dc.onWfi()
                         } else if (cpuInterrupts?.hasPending() != true) {
-                            idleClock?.advance(virtualTick, attempts, router) { next -> host.advanceTick(next); virtualTick = next }
+                            val dueOnWfi = router.refreshNextScheduledTick()
+                            if (dueOnWfi != Long.MAX_VALUE && dueOnWfi <= virtualTick) {
+                                try {
+                                    router.beforeInstruction(virtualTick)
+                                } catch (error: Throwable) {
+                                    fail(error.message ?: "device refusal", mapOf("pcVirtual" to pc))
+                                    throw error
+                                }
+                                dynShadow.onScheduledDevicesTicked(dyn)
+                            }
+                            if (cpuInterrupts?.hasPending() != true) {
+                                idleClock?.advance(virtualTick, attempts, router) { next -> host.advanceTick(next); virtualTick = next }
+                            }
                         }
                     }
                 }
@@ -2414,6 +2472,7 @@ class FirmwareSession(
         fastMultiQuantumActive = false
         fastClusterBatchActive = false
         fastInlineTimerActive = false
+        syncedTimerPullSeq = 0L
         fastAutoIrqActive = false
         additionalRamReceipt = null
         checkpoints.clear()
@@ -2811,6 +2870,7 @@ class FirmwareSession(
         check(!stepInProgress) { "Cannot re-flash NOR while an instruction step is in progress" }
         val wasLive = dynarmic != null
         if (wasLive) {
+            com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitAll()
             dynarmic?.let { activeDyn ->
                 dynarmic = null
                 activeDyn.resetForColdReset()
@@ -2827,6 +2887,7 @@ class FirmwareSession(
     }
 
     private fun closeInternal(preservePooledDynarmic: Boolean) {
+        com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitAll()
         host.owner.requireOwner()
         stopped = true
         relaxedFallback?.logSummaryOnClose()

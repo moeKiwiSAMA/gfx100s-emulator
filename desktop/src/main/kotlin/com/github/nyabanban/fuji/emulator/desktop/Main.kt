@@ -1129,13 +1129,15 @@ class EmulatorRuntime @JvmOverloads constructor(
                         cachedDisplayPortsRef = host.ports
                         cachedHostReloadGen = hostReloadGeneration
                     }
-                    var anyDisplayContentChanged = false
                     for (i in displayPortNames.indices) {
-                        val port = host.ports.find(displayPortNames[i], com.github.nyabanban.fuji.emulator.api.DisplayPort::class.java)
-                        if (cachedDisplayPorts[i] !== port) {
-                            cachedDisplayPorts[i] = port
-                            lastPublishedContentSeq[i] = -1L
-                            lastPublishedDims[i] = -1L
+                        var port = cachedDisplayPorts[i]
+                        if (port == null) {
+                            port = host.ports.find(displayPortNames[i], com.github.nyabanban.fuji.emulator.api.DisplayPort::class.java)
+                            if (port != null) {
+                                cachedDisplayPorts[i] = port
+                                lastPublishedContentSeq[i] = -1L
+                                lastPublishedDims[i] = -1L
+                            }
                         }
                         if (port == null) continue
                         val cseq: Long
@@ -1154,13 +1156,16 @@ class EmulatorRuntime @JvmOverloads constructor(
                             lastPublishedContentSeq[i] = -1L
                             lastPublishedDims[i] = -1L
                         } else if (cseq != lastPublishedContentSeq[i] || dims != lastPublishedDims[i]) {
-                            lastPublishedContentSeq[i] = cseq
-                            lastPublishedDims[i] = dims
-                            anyDisplayContentChanged = true
+                            try {
+                                displayBridge.publishIfChanged(displayPortNames[i], port)
+                                lastPublishedContentSeq[i] = cseq
+                                lastPublishedDims[i] = dims
+                            } catch (_: IllegalStateException) {
+                                cachedDisplayPorts[i] = null
+                                lastPublishedContentSeq[i] = -1L
+                                lastPublishedDims[i] = -1L
+                            }
                         }
-                    }
-                    if (anyDisplayContentChanged) {
-                        displayBridge.publishAll(host.ports)
                     }
                     keepGoing
                 }.join()

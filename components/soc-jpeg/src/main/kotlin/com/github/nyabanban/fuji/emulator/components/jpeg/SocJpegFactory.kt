@@ -693,6 +693,7 @@ class SocJpegFactory : ComponentFactory {
                 ?: JpegUyvyCodec.qualityFromQscale(quant.first())
 
         private fun executeEncode() {
+            AsyncPipelineFences.awaitAll()
             val previous = pendingOverflow
             pendingOverflow = null
             val axiHigh = context.ports.find("soc-isp.axi-high34", MmioDevice::class.java)

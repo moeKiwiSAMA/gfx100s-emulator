@@ -203,6 +203,34 @@ class TimerFactory : ComponentFactory {
             for (i in 0..7) routesOut[i] = routes[i]
             return routed
         }
+        fun applyInlineNativeState(
+            controlInfo: Int,
+            storedIn: LongArray,
+            reloadIn: LongArray,
+            deadlinesIn: LongArray,
+            enabledIn: IntArray,
+            hasDeadlineIn: IntArray,
+        ) {
+            for (i in 0..7) {
+                val c = counters[i]
+                c.stored = storedIn[i]
+                c.reload = reloadIn[i]
+                c.deadlineValue = deadlinesIn[i]
+                c.enabled = enabledIn[i] != 0
+                c.hasDeadline = hasDeadlineIn[i] != 0
+            }
+            if ((controlInfo and 2) != 0) {
+                lastControlWriteMask = (controlInfo ushr 8) and 0xFF
+                lastControlWriteEnableBits = (controlInfo ushr 16) and 0xFF
+                val disMask = (controlInfo ushr 24) and 0xFF
+                if (disMask != 0) {
+                    for (i in 0..7) {
+                        if ((disMask and (1 shl i)) != 0) perChannelDisableCounts[i]++
+                    }
+                }
+            }
+            refreshDeadline()
+        }
         fun applyInlineNativeExpiries(deadlinesIn: LongArray, firedPeriodsIn: LongArray, lastFireTick: Long) {
             var any = false
             for (i in 0..7) {
@@ -264,6 +292,7 @@ class TimerFactory : ComponentFactory {
         private var blindMultiChannelDisableCount = 0L
         private val perChannelDisableCounts = LongArray(8)
         private fun currentChannelAudit(): TimerChannelAuditState {
+            inlinePullHook?.invoke()
             var enabledMask = 0
             for (i in 0..7) if (counters[i].enabled) enabledMask = enabledMask or (1 shl i)
             return TimerChannelAuditState(

@@ -5,22 +5,32 @@ import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
 import com.github.nyabanban.fuji.emulator.api.MmioMirrorSlotSpec
 import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
 import com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort
+import com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice
+import com.github.nyabanban.fuji.emulator.catalog.AddressCatalog
 import com.github.nyabanban.fuji.emulator.cpu.Dynarmic
+import com.github.nyabanban.fuji.emulator.cpu.DynarmicCluster
+import com.github.nyabanban.fuji.emulator.cpu.ResetSchedule
 import com.github.nyabanban.fuji.emulator.desktop.session.NativeMmioShadowCoordinator
 import com.github.nyabanban.fuji.emulator.firmware.DeviceWindow
 import com.github.nyabanban.fuji.emulator.runtime.ComponentHost
+import com.github.nyabanban.fuji.emulator.runtime.Formats
+import com.github.nyabanban.fuji.emulator.runtime.MmioRouter
+import com.github.nyabanban.fuji.emulator.runtime.MmioWindow
 import com.github.nyabanban.fuji.emulator.runtime.OwnerLoop
+import com.github.nyabanban.fuji.emulator.runtime.RelaxedPeripheralFallback
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.lang.foreign.Arena
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NativeMmioMirrorAndWfiIdleTest {
@@ -215,10 +225,10 @@ class NativeMmioMirrorAndWfiIdleTest {
                     assertEquals(0, coord.mmioMirrorWindowCount, "strict/discovery must attach 0 mirrors")
                     assertEquals(0, coord.mmioMirrorSlotCount)
 
-                    // Relaxed mode MUST auto-discover all 5 windows (soc-spi.spi1 + soc-keyed-io + uart0/1/2)
+                    // Relaxed mode MUST auto-discover all 6 mirror windows (1 spi1 + 2 keyed-io + 3 uart0/1/2)
                     owner.submit { coord.initialize(host, dyn, windows, relaxedMode = true) }.join()
-                    assertEquals(5, coord.mmioMirrorWindowCount, "relaxed must auto-discover 5 mirror windows")
-                    assertEquals(6 + 13 + 30, coord.mmioMirrorSlotCount, "expected 49 total mirror slots")
+                    assertEquals(6, coord.mmioMirrorWindowCount, "relaxed must auto-discover 6 mirror windows")
+                    assertEquals(7 + 13 + 30, coord.mmioMirrorSlotCount, "expected 50 total mirror slots")
 
                     // Mutate soc-spi and soc-keyed-io via standard MmioDevice.write and verify Dynarmic reads live values with 0 upcalls
                     val upcallReads = AtomicInteger(0)
@@ -748,6 +758,371 @@ class NativeMmioMirrorAndWfiIdleTest {
                 assertEquals(0L, handle.currentDirtyMask())
                 dyn.clearMmioMirrors()
             }
+        }
+    }
+
+    @Test
+    fun inlineTimerDueAtNowOnWfiAndMarkDeviceDirtyPreventStaleIdleClockCrash(@TempDir tempRoot: Path) {
+        val repo = Path.of(System.getProperty("componentProjectRoot"))
+        val lib = CpuEngineConfig.findDynarmicLibrary(repo, emptyMap())
+        assumeTrue(lib != null, "Dynarmic native library not built locally")
+        val compDir = repo.resolve("build/emulator/compoments").takeIf { Files.isDirectory(it) }
+            ?: repo.resolve("build/release-stage/linux-x86_64/runtime/compoments")
+        assumeTrue(Files.isDirectory(compDir), "Requires components directory")
+
+        val jarDir = tempRoot.resolve("jars").also { Files.createDirectories(it) }
+        val cfgDir = tempRoot.resolve("cfg").also { Files.createDirectories(it) }
+        for (prefix in listOf("soc-timer", "soc-gic")) {
+            val src = Files.list(compDir).use { stream ->
+                stream.filter { p ->
+                    val name = p.fileName.toString()
+                    Files.isRegularFile(p) &&
+                        (name == "$prefix.jar" || (name.startsWith("$prefix-") && name.endsWith(".jar")))
+                }.findFirst().orElse(null)
+            }
+            assumeTrue(src != null, "Missing $prefix jar in $compDir")
+            Files.copy(src!!, jarDir.resolve(src.fileName))
+        }
+        val timerDir = cfgDir.resolve("soc-timer").also { Files.createDirectories(it) }
+        Files.writeString(
+            timerDir.resolve("input.json"),
+            """{"profile":"interval-edge-routing-experimental-v1","clock":"functional-device-ticks-with-idle","routes":[{"channel":7,"irq":48}]}""",
+        )
+        Files.writeString(
+            timerDir.resolve("soc-timer.yaml"),
+            "profile: interval-edge-routing-experimental-v1\ninputFile: input.json\nirqSink: soc-gic.lines\n",
+        )
+        val gicDir = cfgDir.resolve("soc-gic").also { Files.createDirectories(it) }
+        Files.writeString(
+            gicDir.resolve("soc-gic.yaml"),
+            "profile: gicv2-catalog-experimental-v1\ncoreProfile: four-context-functional-experimental-v1\n",
+        )
+
+        OwnerLoop().use { owner ->
+            val host = ComponentHost(owner, jarDir, configRoot = cfgDir, relaxedMode = true)
+            try {
+                owner.submit { host.load() }.join()
+                val windows = listOf(
+                    DeviceWindow("soc-timer", 0xFFF3_C300L, 0x50L, "soc-timer"),
+                    DeviceWindow("soc-gic", 0xFFF0_1000L, 0x1000L, "soc-gic.distributor"),
+                    DeviceWindow("soc-gic", 0xFFF0_2000L, 0x1000L, "soc-gic.interface"),
+                )
+                owner.submit {
+                    val timerPort = host.ports.find("soc-timer", MmioDevice::class.java) as TickAwareMmioDevice
+                    val gicDist = host.ports.find("soc-gic.distributor", MmioDevice::class.java)!!
+                    val gicCpu = host.ports.find("soc-gic.interface", MmioDevice::class.java)!!
+                    // Route SPI 48 -> Core 3, edge triggered, enabled
+                    gicDist.write(0x830L, 4, 0x08L)
+                    gicDist.write(0xC0CL, 4, 0x02L)
+                    gicDist.write(0x104L, 4, 1L shl 16)
+                    gicDist.write(0x000L, 4, 1L)
+                    gicCpu.write(0x004L, 4, 0xFFL)
+                    gicCpu.write(0x000L, 4, 1L)
+
+                    val router = MmioRouter(
+                        listOf(
+                            MmioWindow("soc-timer", 0xFFF3_C300L, 0x50L, timerPort),
+                            MmioWindow("soc-gic", 0xFFF0_1000L, 0x1000L, gicDist),
+                            MmioWindow("soc-gic", 0xFFF0_2000L, 0x1000L, gicCpu),
+                        ),
+                    )
+                    val idleClock = checkNotNull(
+                        IdleClock.parse(
+                            mapOf(
+                                "profile" to IdleClock.PROFILE,
+                                "maxAdvances" to 1000,
+                                "maxIdleTicks" to 100_000L,
+                            ),
+                        ),
+                    ).apply { enableUnlimited() }
+
+                    Dynarmic(lib!!, 4, 0xFFFF_0000L).use { dyn ->
+                        assumeTrue(dyn.supportsTimerIrqShadow() && dyn.supportsClusterFast() && dyn.supportsSmpHostThreads())
+                        dyn.map(0x0001_0000L, 0x0001_0000L, 7)
+                        dyn.mmio(0xFFF3_C300L, 0x1000L)
+                        dyn.mmio(0xFFF0_1000L, 0x2000L)
+                        dyn.setVtickDivider(7)
+                        dyn.setSmpHostThreads(true)
+
+                        val coord = NativeMmioShadowCoordinator()
+                        coord.initialize(host, dyn, windows, relaxedMode = true)
+                        assertTrue(coord.timerIrqShadowEnabled)
+
+                        val wfiCode = 0x0001_1000L
+                        val c3Code = 0x0001_2000L
+                        val wfiBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).apply {
+                            putInt(0xE320F003.toInt()) // wfi
+                            putInt(0xEAFFFFFD.toInt()) // b wfi
+                        }.array()
+                        // Core 3 arms ch7 reload=100, load=1 (dl = now + 2) and hits WFI while next_other_deadline=5861752
+                        // forces C++ try_inline_wfi_fastforward() to hand off via STOP_ALL_WAITING at tick=5861752 (at == now).
+                        val c3Insns = intArrayOf(
+                            0xE59F3038.toInt(), // 0x00: ldr r3, [pc, #56] -> 0x40 TMR_BASE
+                            0xE3A04064.toInt(), // 0x04: mov r4, #100
+                            0xE583404C.toInt(), // 0x08: str r4, [r3, #0x4C] ; ch7 reload = 100
+                            0xE3A04001.toInt(), // 0x0C: mov r4, #1
+                            0xE5834048.toInt(), // 0x10: str r4, [r3, #0x48] ; ch7 load = 1
+                            0xE59F4028.toInt(), // 0x14: ldr r4, [pc, #40] -> 0x44 0x00800080
+                            0xE1A00000.toInt(), // 0x18: nop
+                            0xE1A00000.toInt(), // 0x1C: nop
+                            0xE1A00000.toInt(), // 0x20: nop
+                            0xE1A00000.toInt(), // 0x24: nop
+                            0xE1A00000.toInt(), // 0x28: nop
+                            0xE5834000.toInt(), // 0x2C: str r4, [r3, #0x00] ; insn 12 (vtick=5861751, sub=5, dl=5861752)
+                            0xE3A05001.toInt(), // 0x30: mov r5, #1
+                            0xE3A05002.toInt(), // 0x34: mov r5, #2 ; insn 14 -> sub=7 -> vtick=5861752 == dl == other_dl
+                            0xE320F003.toInt(), // 0x38: wfi
+                            0xEAFFFFFD.toInt(), // 0x3C: b 0x38
+                            0xFFF3C300.toInt(), // 0x40
+                            0x00800080,          // 0x44
+                        )
+                        val c3Bytes = ByteBuffer.allocate(c3Insns.size * 4).order(ByteOrder.LITTLE_ENDIAN).apply {
+                            for (w in c3Insns) putInt(w)
+                        }.array()
+                        dyn.writeMemory(wfiCode, wfiBytes)
+                        dyn.writeMemory(c3Code, c3Bytes)
+                        for (c in 0..3) {
+                            dyn.resetCore(c)
+                            dyn.setCpsr(c, 0x0000_01D3L)
+                            dyn.setReg(c, 15, if (c == 3) c3Code else wfiCode)
+                        }
+
+                        var curTick = 5_861_750L
+                        host.advanceTick(curTick)
+                        // Force vtick=5_861_752 with ch7 deadline == 5_861_752 still unfired (at == now)
+                        coord.prepareInlineTimerBeforeRun(nextOtherDeadline = 5_861_752L, allowWfiFastForward = true)
+                        coord.syncBeforeRun(dyn)
+
+                        val res1 = dyn.runClusterFast(
+                            200L,
+                            curTick,
+                            0x8,
+                            0,
+                            3,
+                            0,
+                            1024,
+                            0x70, // Cores 0..2 in WFI
+                            0,
+                        )
+                        assertEquals(Dynarmic.STOP_QUANTUM, res1.stopReason)
+                        assertEquals(5_861_752L, res1.virtualTick)
+                        // And entering WFI while all cores sleep and next_dl <= now & other_dl <= now -> STOP_ALL_WAITING with dl == now unfired
+                        val res = dyn.runClusterFast(
+                            200L,
+                            res1.virtualTick,
+                            0,
+                            0,
+                            3,
+                            res1.activeUsed,
+                            1024,
+                            0xF0, // All 4 cores in WFI
+                            0,
+                        )
+                        assertEquals(Dynarmic.STOP_ALL_WAITING, res.stopReason)
+                        assertEquals(5_861_752L, res.virtualTick)
+                        curTick = res.virtualTick
+                        host.advanceTick(curTick)
+
+                        // Excluding Timer must NOT invoke inlinePullHook or mask off Timer's due deadline
+                        assertEquals(Long.MAX_VALUE, router.nextScheduledTickExcluding(coord.timerDevice))
+                        assertEquals(0L, coord.timerPullSeq)
+
+                        // Post-batch Timer pull + markDeviceDirty MUST expose ch7's 5_861_752 (at == now) deadline
+                        // so beforeInstruction() flushes it BEFORE IdleClock.advance() calls MmioRouter.nextDeadline().
+                        assertTrue(coord.pullInlineTimerExpiriesIfDirty())
+                        assertEquals(1L, coord.timerPullSeq)
+                        router.markDeviceDirty(coord.timerDevice)
+                        assertEquals(5_861_752L, router.refreshNextScheduledTick())
+
+                        router.beforeInstruction(curTick)
+                        coord.onScheduledDevicesTicked(dyn)
+                        assertEquals(5_861_853L, router.refreshNextScheduledTick())
+
+                        // IdleClock.advance must succeed cleanly with zero "scheduled MMIO deadline is not in the future"!
+                        assertTrue(idleClock.advance(curTick, 100L, router) { next -> host.advanceTick(next); curTick = next })
+                        assertEquals(5_861_853L, curTick)
+                        dyn.setSmpHostThreads(false)
+                        coord.reset()
+                    }
+                }.join()
+            } finally {
+                owner.submit { host.close() }.join()
+            }
+        }
+    }
+
+    @Test
+    fun firmwareSession4CoreSmpNativeTimerDueOnWfiDoesNotHaltIdleClock(@TempDir tempRoot: Path) {
+        val repo = Path.of(System.getProperty("componentProjectRoot"))
+        val lib = CpuEngineConfig.findDynarmicLibrary(repo, emptyMap())
+        assumeTrue(lib != null, "Dynarmic native library not built locally")
+        val compDir = repo.resolve("build/emulator/compoments").takeIf { Files.isDirectory(it) }
+            ?: repo.resolve("build/release-stage/linux-x86_64/runtime/compoments")
+        assumeTrue(Files.isDirectory(compDir), "Requires components directory")
+
+        // Build tiny 4-core ARM32 image loaded at 0x0001C000 (with VBAR = 0x0001C000):
+        //   +0x0018 (IRQ vector): b +0x0040 -> IAR/EOIR + subs pc, lr, #4
+        //   +0x0100 (entry):
+        //     MRC p15, 0, r0, c0, c0, 5 ; AND r0, r0, #3
+        //     CMP r0, #3 -> BNE worker_wfi (+0x0180)
+        //   Core 3: configures GICD SPI 48 -> Core 3 edge-triggered, sets VBAR=0x0001C000 & SP_irq=0x8000,
+        //   unmasks IRQ, arms ch7 reload=50, load=0 (dl = now + 1), burns 12 loop iterations (vtick >= dl
+        //   under vtickDiv=7), then WFI loop.
+        val image = ByteArray(0x1000)
+        fun putWords(off: Int, vararg words: Int) {
+            val bb = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in words.indices) bb.putInt(off + i * 4, words[i])
+        }
+        putWords(0x0000, 0xEA00003E.toInt()) // b +0x0100
+        putWords(0x0018, 0xEA000008.toInt()) // b +0x0040
+        putWords(
+            0x0040,
+            0xE59F8010.toInt(), // ldr r8, [pc, #16] ; +0x0058 = 0xFFFF2000
+            0xE598900C.toInt(), // ldr r9, [r8, #0x0C] ; GICC_IAR
+            0xE5889010.toInt(), // str r9, [r8, #0x10] ; GICC_EOIR
+            0xE25EF004.toInt(), // subs pc, lr, #4
+            0xE1A00000.toInt(),
+            0xE1A00000.toInt(),
+            0xFFFF2000.toInt(), // +0x0058
+        )
+        putWords(
+            0x0100,
+            0xEE100FB0.toInt(), // +0x0100: mrc p15, 0, r0, c0, c0, 5
+            0xE2000003.toInt(), // +0x0104: and r0, r0, #3
+            0xE3500003.toInt(), // +0x0108: cmp r0, #3
+            0x1A00001B, // +0x010C: bne +0x0180
+            0xE321F0D2.toInt(), // +0x0110: msr cpsr_c, #0xD2 (IRQ mode)
+            0xE3A0D902.toInt(), // +0x0114: mov sp, #0x8000
+            0xE321F0D3.toInt(), // +0x0118: msr cpsr_c, #0xD3 (SVC mode, I=1)
+            0xE59F1048.toInt(), // +0x011C: ldr r1, [pc, #72] ; +0x016C GICD_BASE
+            0xE59F2048.toInt(), // +0x0120: ldr r2, [pc, #72] ; +0x0170 GICC_BASE
+            0xE3A03001.toInt(), // +0x0124: mov r3, #1
+            0xE5813000.toInt(), // +0x0128: str r3, [r1, #0x00] ; GICD_CTRL = 1
+            0xE3A030FF.toInt(), // +0x012C: mov r3, #0xFF
+            0xE5823004.toInt(), // +0x0130: str r3, [r2, #0x04] ; GICC_PMR = 0xFF
+            0xE3A03001.toInt(), // +0x0134: mov r3, #1
+            0xE5823000.toInt(), // +0x0138: str r3, [r2, #0x00] ; GICC_CTRL = 1
+            0xE3A03008.toInt(), // +0x013C: mov r3, #8 (target Core 3)
+            0xE5C13830.toInt(), // +0x0140: strb r3, [r1, #0x830] ; SPI 48 target = core 3
+            0xE3A03002.toInt(), // +0x0144: mov r3, #2 (edge triggered)
+            0xE5813C0C.toInt(), // +0x0148: str r3, [r1, #0xC0C] ; ICFGR[3] = 2
+            0xE3A03801.toInt(), // +0x014C: mov r3, #0x10000 (1 << 16)
+            0xE5813104.toInt(), // +0x0150: str r3, [r1, #0x104] ; ISENABLER[1] = 1<<16
+            0xE1A00000.toInt(), // +0x0154: nop
+            0xE59F3014.toInt(), // +0x0158: ldr r3, [pc, #20] ; +0x0174 TMR_BASE
+            0xE59F4014.toInt(), // +0x015C: ldr r4, [pc, #20] ; +0x0178 0x00800080
+            0xE3A05032.toInt(), // +0x0160: mov r5, #50 (reload)
+            0xE583504C.toInt(), // +0x0164: str r5, [r3, #0x4C]
+            0xEA000009.toInt(), // +0x0168: b +0x0194
+            0xFFFF1000.toInt(), // +0x016C
+            0xFFFF2000.toInt(), // +0x0170
+            0xFFF3C300.toInt(), // +0x0174
+            0x00800080,          // +0x0178
+            0xE1A00000.toInt(), // +0x017C: nop
+        )
+        putWords(
+            0x0180,
+            0xE3A06010.toInt(), // +0x0180: mov r6, #16
+            0xE2566001.toInt(), // +0x0184: subs r6, r6, #1
+            0x1AFFFFFD, // +0x0188: bne +0x0184
+            0xE320F003.toInt(), // +0x018C: wfi
+            0xEAFFFFFD.toInt(), // +0x0190: b +0x018C
+        )
+        putWords(
+            0x0194,
+            0xE30C1000.toInt(), // +0x0194: movw r1, #0xc000
+            0xE3401001.toInt(), // +0x0198: movt r1, #0x0001
+            0xEE0C1F10.toInt(), // +0x019C: mcr p15, 0, r1, c12, c0, 0 ; VBAR = 0x0001C000
+            0xF1080080.toInt(), // +0x01A0: cpsie i
+            0xE3A05000.toInt(), // +0x01A4: mov r5, #0 (ch7 load = 0 -> dl = now + 1)
+            0xE5835048.toInt(), // +0x01A8: str r5, [r3, #0x48]
+            0xE5834000.toInt(), // +0x01AC: str r4, [r3, #0x00] ; ch7 enable
+            0xE3A0600C.toInt(), // +0x01B0: mov r6, #12 ; exceed dl before WFI
+            0xE2566001.toInt(), // +0x01B4: subs r6, r6, #1
+            0x1AFFFFFD, // +0x01B8: bne +0x01B4
+            0xE320F003.toInt(), // +0x01BC: wfi ; dl <= vtick here!
+            0xEAFFFFFD.toInt(), // +0x01C0: b +0x01BC
+        )
+
+        val home = Files.createTempDirectory(tempRoot, "fw-smp-timer-wfi-")
+        val dstComp = home.resolve("compoments").also { Files.createDirectories(it) }
+        Files.list(compDir).use { stream ->
+            stream.filter { it.toString().endsWith(".jar") }
+                .forEach { Files.copy(it, dstComp.resolve(it.fileName)) }
+        }
+        val catalog = AddressCatalog.load(repo.resolve("catalog/compiled/catalog.json"))
+        val meta = catalog.firmwareMetadata(emptyMap())
+        Formats.atomicYaml(home.resolve("gfx100s-213.yaml"), meta.mapValues { requireNotNull(it.value) })
+        Files.write(home.resolve("guest-smp-timer.bin"), image)
+
+        Formats.atomicYaml(
+            dstComp.resolve("system-memory/system-memory.yaml"),
+            mapOf("profile" to "linux-contiguous-256m-experimental-v1"),
+        )
+        val timerDir = dstComp.resolve("soc-timer").also { Files.createDirectories(it) }
+        Files.writeString(
+            timerDir.resolve("input.json"),
+            """{"profile":"interval-edge-routing-experimental-v1","clock":"functional-device-ticks-with-idle","routes":[{"channel":7,"irq":48}]}""",
+        )
+        Formats.atomicYaml(
+            timerDir.resolve("soc-timer.yaml"),
+            mapOf("profile" to "interval-edge-routing-experimental-v1", "inputFile" to "input.json", "irqSink" to "soc-gic.lines"),
+        )
+        val gicDir = dstComp.resolve("soc-gic").also { Files.createDirectories(it) }
+        Formats.atomicYaml(
+            gicDir.resolve("soc-gic.yaml"),
+            mapOf("profile" to "gicv2-catalog-experimental-v1", "coreProfile" to "four-context-functional-experimental-v1"),
+        )
+
+        val config = mapOf<String, Any>(
+            "schema" to 1,
+            "executionMode" to RelaxedPeripheralFallback.MODE,
+            "components" to "compoments",
+            "httpPort" to 0,
+            "firmwareMetadata" to "gfx100s-213.yaml",
+            "cpuEngine" to "dynarmic",
+            "smpHostThreads" to true,
+            "nativeLibrary" to lib!!.toAbsolutePath().toString(),
+            "dynarmicLibrary" to lib.toAbsolutePath().toString(),
+            "instructionBudget" to 4096,
+            "enabledDevices" to listOf("soc-gic", "soc-timer"),
+            "cbarInput" to 0xffff_0000L,
+            "clusterProfile" to DynarmicCluster.PROFILE,
+            "clusterReset" to mapOf(
+                "profile" to ResetSchedule.PROFILE,
+                "releaseTicks" to listOf(0L, 0L, 0L, 0L),
+            ),
+            "idleClock" to mapOf(
+                "profile" to IdleClock.PROFILE,
+                "maxAdvances" to 1000,
+                "maxIdleTicks" to 100_000L,
+            ),
+            "customRawImage" to mapOf(
+                "file" to "guest-smp-timer.bin",
+                "loadAddress" to "0x0001c000",
+                "entry" to "0x0001c000",
+            ),
+        )
+        validateLaunchConfiguration(config)
+
+        IntegrationTest().host(home) { owner, host ->
+            owner.submit {
+                FirmwareSession(host, home, config).use { session ->
+                    session.initialize()
+                    assertTrue(session.telemetry.smpHostThreadsEnabled, "Expected smpHostThreads=true")
+                    while (session.step()) {
+                        // Step full budget across MT epochs and IdleClock jumps
+                    }
+                    val st = session.state()
+                    assertNull(st["frontier"], "Must not halt with 'scheduled MMIO deadline is not in the future': $st")
+                    assertTrue((st["attempts"] as Number).toLong() >= 4096L, "Expected full budget completion: $st")
+                    val timerState = checkNotNull(session.componentState("soc-timer"))
+                    assertTrue(
+                        (timerState["elapsedPeriods"] as Number).toLong() >= 1L,
+                        "Expected soc-timer ch7 inline expiry to advance cleanly: $timerState",
+                    )
+                }
+            }.join()
         }
     }
 }

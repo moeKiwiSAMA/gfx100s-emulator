@@ -69,13 +69,14 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         require(it.keys - setOf("execution", "copyInitialWords", "copyExecution", "commandInitialWords", "commandExecution", "commandPairLimit", "commandIrq92Followups", "commandIrq92AutoDelayTicks", GraphicsCommandCompletion.SETTING) == setOf("profile","initialWords","statusReads","accessLimit") && it["profile"] == PROFILE)
     }
     private val skipAuditDigests = continuous || context.relaxedMode
-    private val execution = if ("execution" in input) GraphicsFillExecution(input["execution"], continuous, skipAuditDigests) else null
+    private val asyncDirect = continuous && context.relaxedMode
+    private val execution = if ("execution" in input) GraphicsFillExecution(input["execution"], continuous, skipAuditDigests, asyncDirect) else null
     private val initial = words(input["initialWords"], 4..4)
     private val copyInitial = if ("copyInitialWords" in input) words(input["copyInitialWords"], 9..9) else emptyList()
     private val commandInitial = if ("commandInitialWords" in input) words(input["commandInitialWords"], 8..8) else emptyList()
     private val copyExecution = if ("copyExecution" in input) {
         require(copyInitial.isNotEmpty()) { "Copy execution requires initialized copy registers" }
-        GraphicsCopyExecution(input["copyExecution"], continuous, skipAuditDigests)
+        GraphicsCopyExecution(input["copyExecution"], continuous, skipAuditDigests, asyncDirect)
     } else null
     private val commandExecution = if ("commandExecution" in input) {
         val profile = input["commandExecution"]
@@ -83,7 +84,7 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         val selected = requireNotNull(copyExecution).settings()
         GraphicsCommandExecution(GraphicsMode2Workspace.parse(selected["mode2Workspace"]), selected["sourceBase"] as Long,
             profile != GraphicsCommandExecution.PROFILE, profile == SolidCommandRects.RGBA_PROFILE,
-            continuous = continuous, skipAuditDigests = skipAuditDigests)
+            continuous = continuous, skipAuditDigests = skipAuditDigests, asyncDirect = asyncDirect)
     } else null
     private val statuses = words(input["statusReads"], 0..512)
     private val pairLimit = integer(input.getOrDefault("commandPairLimit",1),1L..4096L).toInt().also {
@@ -260,9 +261,9 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         val gd = gm?.consumeDirtyMask() ?: 0L
         if ((fd or cd or gd) == 0L) return
         val tick = context.clock.ticks()
-        val loc = context.ports.find("cpu.execution-location", ExecutionLocationSource::class.java)?.current()
-        val core = loc?.core ?: 0
-        val pc = loc?.pcVirtual ?: 0L
+        val loc = resolveExecLocation()
+        val core = loc.currentCore()
+        val pc = loc.currentPcVirtual()
         fun appendAccess(offset: Long, value: Long) {
             if (ledger.accesses.size >= limit) ledger.accesses.removeFirst()
             ledger.accesses.addLast(Access(offset, true, value, tick, core, pc))
@@ -471,6 +472,7 @@ internal class GraphicsFillTail(private val context: ComponentContext, val conti
         (if (copyInitial.isEmpty()) emptyMap() else mapOf("copyInitialWords" to copyInitial)) +
         (if (commandInitial.isEmpty()) emptyMap() else mapOf("commandInitialWords" to commandInitial))
     fun snapshot(): Map<String, Any?> {
+        com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitVglib()
         syncDirtyMirrors()
         return settings() + ("accesses" to ledger.accesses.map(Access::fields)) +
         (if ("commandPairLimit" in input) mapOf("commandPairLimit" to pairLimit) else emptyMap()) +

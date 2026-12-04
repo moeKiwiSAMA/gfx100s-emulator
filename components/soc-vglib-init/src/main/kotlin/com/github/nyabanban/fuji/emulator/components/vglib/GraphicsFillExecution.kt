@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.GraphicsSuccessors
@@ -15,6 +16,7 @@ internal class GraphicsFillExecution(
     raw: Any?,
     private val continuous: Boolean = false,
     private val skipAuditDigests: Boolean = continuous,
+    private val asyncDirect: Boolean = false,
 ) {
     companion object {
         const val PROFILE = "q0-register-shared-ram-fill-experimental-v2"
@@ -156,13 +158,26 @@ internal class GraphicsFillExecution(
         if (skipAuditDigests) {
             val directPort = memory as? DirectGuestRamPort
             val directDst = directPort?.sliceDirect(words[0], count.toLong(), write = true)
-            if (directDst != null && NativeRenderBridge.fillU32Direct(directDst, count, words[2].toInt())) {
-                directPort.notifyDirectWrite(words[0], count.toLong())
-                return fastDirectProof(count, words[2])
+            if (directDst != null && NativeRenderBridge.isAvailable) {
+                val fillWord = words[2].toInt()
+                val dstAddr = words[0]
+                if (asyncDirect && directDst.isAccessibleBy(AsyncPipelineFences.vglibThread())) {
+                    directPort.notifyDirectWrite(dstAddr, count.toLong())
+                    AsyncPipelineFences.submitVglib {
+                        check(NativeRenderBridge.fillU32Direct(directDst, count, fillWord)) { "Async fillU32Direct failed" }
+                    }
+                    return fastDirectProof(count, words[2])
+                }
+                AsyncPipelineFences.awaitVglib()
+                if (NativeRenderBridge.fillU32Direct(directDst, count, fillWord)) {
+                    directPort.notifyDirectWrite(dstAddr, count.toLong())
+                    return fastDirectProof(count, words[2])
+                }
             }
         } else {
             memory.check(words[0], count.toLong(), false)
         }
+        AsyncPipelineFences.awaitVglib()
         val expected = ensureScratch(patternScratch, count).also { patternScratch = it }
         fillPattern(expected, count, words[2])
         val source = ByteBuffer.wrap(expected, 0, count)

@@ -68,6 +68,7 @@ public final class Dynarmic implements ArmCpuBackend {
     public static final int AUTO_EXCP_PABT = 1 << 2;
     public static final int AUTO_EXCP_DABT = 1 << 3;
     public static final int AUTO_EXCP_IRQ = 1 << 4;
+    public static final int AUTO_EXCP_USR_DABT = 1 << 5;
     public static final int AUTO_EXCP_ALL = AUTO_EXCP_SVC | AUTO_EXCP_UNDEF | AUTO_EXCP_PABT | AUTO_EXCP_DABT;
 
     /** Fixed 64-byte FujiDynRunResult struct offsets. */
@@ -221,7 +222,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private final Arena arena = Arena.ofConfined();
     private final Arena jitStatsArena = Arena.ofShared();
     private final Object jitStatsLock = new Object();
-    private Arena ramArena = Arena.ofConfined();
+    private Arena ramArena = Arena.ofShared();
     private final Linker linker = Linker.nativeLinker();
     private final SymbolLookup symbols;
     private final MemorySegment engine;
@@ -2435,7 +2436,7 @@ public final class Dynarmic implements ArmCpuBackend {
             mappedHighRegions = new MappedRegion[0];
             lastMappedHigh = null;
             ramArena.close();
-            ramArena = Arena.ofConfined();
+            ramArena = Arena.ofShared();
             for (long[] mmio : mappedMmioRanges) {
                 check((int) unmapMmio.invokeExact(engine, (int) mmio[0], (int) mmio[1]));
             }

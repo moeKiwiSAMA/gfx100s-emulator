@@ -201,6 +201,28 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_pack_movie_tiles_yyuv422_to_y0l2(
 );
 
 /*
+ * RECC_S (ReccMovieTiles) destination strip packer: packed 4:2:2 (YYUV422 or UYVY422) -> 10-bit
+ * 2x2 Y0L2 layout with strip offset (`first_row`, `rows`, `output_rows`) and row clamping.
+ * 100% bit-exact match to ReccMovieTiles.write (0-LSB across all widths/formats/strips).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_pack_recc_movie_strip(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t src_stride,
+    int32_t src_is_yyuv422,
+    int32_t width,
+    int32_t frame_height,
+    int32_t first_row,
+    int32_t rows,
+    int32_t output_rows,
+    int32_t dst_stride,
+    int32_t threads
+);
+
+/*
  * Face/Eye-AF UniResz (0xFFF7F000) 1024x576 -> 640x360 rational-exact bilinear scaler
  * with inline Milbeaut black-margin word normalization (non-mutating on src).
  * 100% bit-exact match to normalizeMilbeautBlackMarginWords + ImageScalerF000.scaleFacePreview1024x576To640x360.
@@ -300,6 +322,15 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_encode_h264_slice_y0l2(
     uint8_t* out_nal
 );
 
+/* Scatter-copy encoded bitstream bytes into pre-resolved contiguous guest physical RAM runs (thread-safe). */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_write_runs(
+    const uint8_t* src,
+    int32_t len,
+    const uint64_t* run_ptrs,
+    const int32_t* run_lens,
+    int32_t run_count
+);
+
 /*
  * RESZ (0xFFF7E000) packed YYUV422 [Y0,Y1,Cb,Cr] bilinear/decimated/nearest scaler with inline
  * non-mutating Milbeaut black-margin word normalization (0x00000000 / 0x00008080 -> 0x80800000).
@@ -359,6 +390,22 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d(
     int32_t row_bytes,
     int32_t stride,
     int32_t height
+);
+
+/*
+ * Generalized strided 2D row copy with independent src/dst strides and optional 4:2:2 format
+ * swizzle (`swizzle_mode`: 0=raw copy, 1=YYUV422->UYVY422, 2=UYVY422->YYUV422).
+ * Preserves dst padding bytes [row_bytes .. dst_stride).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_copy_strided_2d_ex(
+    const uint8_t* src,
+    int32_t src_stride,
+    uint8_t* dst,
+    int32_t dst_stride,
+    int32_t row_bytes,
+    int32_t height,
+    int32_t swizzle_mode
 );
 
 /*

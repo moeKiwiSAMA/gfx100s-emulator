@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.MmioMirrorHandle
@@ -44,6 +45,13 @@ internal class ImageFace7c000 private constructor(
     private var pass2Count: Long = 0L,
     private var lastFaceCount: Int = 0,
 ) : NativeMmioMirrorPort {
+    @Volatile
+    private var asyncFacePrimed: Boolean = false
+    @Volatile
+    private var asyncFaceJobQueued: Boolean = false
+    @Volatile
+    private var asyncDetectedFaces: List<PixelFaceDetector.DetectedFace> = emptyList()
+
     private var lastDetectedFaces: List<PixelFaceDetector.DetectedFace> = emptyList()
     private var inputScratch: ByteArray = ByteArray(0)
     private var pass2Scratch: ByteArray = ByteArray(0)
@@ -387,9 +395,46 @@ internal class ImageFace7c000 private constructor(
                     val metaKey = (width.toLong() shl 48) xor (height.toLong() shl 32) xor
                         (strideBytes.toLong() shl 16) xor scaleMask.toLong()
                     val directSrc = (dmaMemory as? DirectGuestRamPort)?.sliceDirect(inputAddr, totalBytes, write = false)
-                    if (directSrc != null) {
+                    val f000Worker = if (skipUnmappedDma && directSrc != null) AsyncPipelineFences.scalerF000Thread() else null
+                    if (directSrc != null && f000Worker != null && asyncFacePrimed && directSrc.isAccessibleBy(f000Worker)) {
+                        if (!asyncFaceJobQueued) {
+                            asyncFaceJobQueued = true
+                            val capW = width
+                            val capH = height
+                            val capStride = strideBytes
+                            val capScaleMask = scaleMask
+                            val ispTicket = AsyncPipelineFences.currentIspTicket()
+                            AsyncPipelineFences.submitScalerF000(inputAddr, totalBytes) {
+                                try {
+                                    AsyncPipelineFences.awaitIspTicket(ispTicket)
+                                    val frameHash = fastSampledHash64Direct(directSrc, byteLen)
+                                    if (!(lastInputHashValid && lastInputMetaKey == metaKey && lastInputHash == frameHash)) {
+                                        val detected = PixelFaceDetector.detectYyuv422Direct(
+                                            frame = directSrc,
+                                            frameLen = byteLen,
+                                            width = capW,
+                                            height = capH,
+                                            strideBytes = capStride,
+                                            scaleEnableMask = capScaleMask,
+                                        )
+                                        lastInputMetaKey = metaKey
+                                        lastInputHash = frameHash
+                                        lastInputHashValid = true
+                                        asyncDetectedFaces = detected
+                                    }
+                                } finally {
+                                    asyncFaceJobQueued = false
+                                }
+                            }
+                        }
+                        asyncDetectedFaces
+                    } else if (directSrc != null) {
+                        AsyncPipelineFences.awaitScalerF000()
+                        AsyncPipelineFences.awaitIsp()
                         val frameHash = fastSampledHash64Direct(directSrc, byteLen)
                         if (lastInputHashValid && lastInputMetaKey == metaKey && lastInputHash == frameHash) {
+                            asyncDetectedFaces = lastDetectedFaces
+                            asyncFacePrimed = true
                             lastDetectedFaces
                         } else {
                             PixelFaceDetector.detectYyuv422Direct(
@@ -403,9 +448,13 @@ internal class ImageFace7c000 private constructor(
                                 lastInputMetaKey = metaKey
                                 lastInputHash = frameHash
                                 lastInputHashValid = true
+                                asyncDetectedFaces = it
+                                asyncFacePrimed = true
                             }
                         }
                     } else {
+                        AsyncPipelineFences.awaitScalerF000()
+                        AsyncPipelineFences.awaitIsp()
                         if (inputScratch.size < byteLen) {
                             inputScratch = ByteArray(byteLen)
                         }

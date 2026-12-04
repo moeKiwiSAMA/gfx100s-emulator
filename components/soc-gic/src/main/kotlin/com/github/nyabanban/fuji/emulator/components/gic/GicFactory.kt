@@ -422,6 +422,7 @@ class GicFactory : ComponentFactory {
         private val coreCount: Int = 1,
         register: Boolean = true,
         private val clusterPullHook: (() -> Unit)? = null,
+        private val onClearSharedActive: ((Int) -> Unit)? = null,
     ) : ScalarComponent("soc-gic", context, config), CoupledEdgeInterruptSink, CpuInterruptPort, StatefulComponent {
         private var control: Int get()=shared.control; set(value){shared.control=value}
         private var cpuControl = 0
@@ -451,6 +452,28 @@ class GicFactory : ComponentFactory {
             val popped = stackData[--stackSize]
             shared.bumpShadowVersion()
             return popped
+        }
+        fun removeActiveFromStack(irq: Int): Boolean {
+            var changed = active[irq]
+            if (changed) {
+                active[irq] = false
+            }
+            var writeIdx = 0
+            for (readIdx in 0 until stackSize) {
+                val token = stackData[readIdx]
+                if ((token and 1023) == irq) {
+                    changed = true
+                } else {
+                    if (writeIdx != readIdx) stackData[writeIdx] = token
+                    writeIdx++
+                }
+            }
+            if (writeIdx != stackSize) {
+                stackSize = writeIdx
+                shared.invalidateCore(core)
+                shared.bumpShadowVersion()
+            }
+            return changed
         }
         private fun stackToList(): List<Int> {
             val out = ArrayList<Int>(stackSize)
@@ -790,14 +813,28 @@ class GicFactory : ComponentFactory {
                 val first = (o - start) shl 3
                 val array = when (start) { 0x100,0x180 -> enabled; 0x200,0x280 -> pending; else -> active }
                 if (write) {
-                    require(start != 0x300 && start != 0x380)
-                    val setVal = start == 0x100 || start == 0x200
-                    var bits = value.toInt()
-                    if (first == 0) bits = bits and -0x10000
-                    while (bits != 0) {
-                        val bit = Integer.numberOfTrailingZeros(bits)
-                        bits = bits and (bits - 1)
-                        array[first + bit] = setVal
+                    require(start != 0x300)
+                    if (start == 0x380) {
+                        var bits = value.toInt()
+                        while (bits != 0) {
+                            val bit = Integer.numberOfTrailingZeros(bits)
+                            bits = bits and (bits - 1)
+                            val irq = first + bit
+                            if (irq < 32 || onClearSharedActive == null) {
+                                removeActiveFromStack(irq)
+                            } else {
+                                onClearSharedActive.invoke(irq)
+                            }
+                        }
+                    } else {
+                        val setVal = start == 0x100 || start == 0x200
+                        var bits = value.toInt()
+                        if (first == 0) bits = bits and -0x10000
+                        while (bits != 0) {
+                            val bit = Integer.numberOfTrailingZeros(bits)
+                            bits = bits and (bits - 1)
+                            array[first + bit] = setVal
+                        }
                     }
                 }
                 if (first == 0) {
@@ -900,7 +937,11 @@ class GicFactory : ComponentFactory {
         private var current=0
         private val shared=Shared()
         private val pullHook: () -> Unit = { pullFromNativeShadowIfDirty() }
-        private val views=Array(4) { Gic(context,config,shared,it,4,false,pullHook) }
+        private val clearSharedActiveHook: (Int) -> Unit = { irq -> clearSharedActive(irq) }
+        private val views=Array(4) { Gic(context,config,shared,it,4,false,pullHook,clearSharedActiveHook) }
+        private fun clearSharedActive(irq: Int) {
+            for (v in views) v.removeActiveFromStack(irq)
+        }
         private val senders=Array(4) { IntArray(16) }
         fun shadowVersionCell(): LongArray = shared.shadowVersionCell
         fun bindNativeShadow(segment: MemorySegment?) {

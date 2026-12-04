@@ -57,6 +57,25 @@ internal class ReccMovieTiles {
         val xLumaMap = xYyuvLumaOffsets
         val xPairMap = xYyuvPairOffsets
         val direct = (memory as? DirectGuestRamPort)?.sliceDirect(start, span, write = true)
+        if (direct != null && NativeIspSimdBridge.isPackReccMovieStripAvailable &&
+            NativeIspSimdBridge.packReccMovieStrip(
+                src = MemorySegment.ofArray(source),
+                dst = direct,
+                srcW = sourceW,
+                srcH = sourceH,
+                srcStride = sourceStride,
+                srcIsYyuv422 = sourceIsYyuv422,
+                width = width,
+                frameHeight = frameHeight,
+                firstRow = firstRow,
+                rows = rows,
+                outputRows = outputRows,
+                dstStride = stride,
+            )
+        ) {
+            memory.notifyDirectWrite(start, span)
+            return true
+        }
         val tilePairs = (outputRows + 1) ushr 1
         val maxActiveRow = firstRow + rows - 1
         val srcRowBytes = sourceStride
@@ -142,6 +161,111 @@ internal class ReccMovieTiles {
         }
         return true
     }
+
+    /**
+     * Thread-safe off-owner RECC_S Y0L2 packer operating solely on a pre-checked and pre-sliced
+     * destination [directDst] and packed source [source] [MemorySegment], touching no [DmaMemory]
+     * or owner-confined state. Caller must invoke [DmaMemory] validation and `notifyDirectWrite`
+     * on the emulation owner thread.
+     */
+    fun writeDirectPreSliced(
+        directDst: MemorySegment,
+        width: Int,
+        frameHeight: Int,
+        firstRow: Int,
+        rows: Int,
+        stride: Int,
+        source: MemorySegment,
+        sourceW: Int,
+        sourceH: Int,
+        extendBottom: Boolean = false,
+        sourceStride: Int = sourceW * 2,
+        sourceIsYyuv422: Boolean = false,
+    ): Boolean {
+        val requiredSrc = (sourceH - 1L) * sourceStride.toLong() + sourceW * 2L
+        if (width !in 2..16384 || width % 2 != 0 || firstRow < 0 || firstRow % 2 != 0 ||
+            frameHeight !in 2..16384 || rows !in 1..frameHeight || firstRow > frameHeight - rows ||
+            stride !in width * 4..0x3ffff || sourceW < 2 || sourceW % 2 != 0 || sourceH < 1 ||
+            sourceStride < sourceW * 2 || source.byteSize() < requiredSrc ||
+            !NativeIspSimdBridge.isPackReccMovieStripAvailable) {
+            return false
+        }
+        if (extendBottom && firstRow + rows != frameHeight) return false
+        val outputRows = if (extendBottom) ((frameHeight + 15) and -16) - firstRow else rows
+        val requiredDst = ((outputRows - 1L) / 2) * stride + width * 4L
+        if (directDst.byteSize() < requiredDst) return false
+        return NativeIspSimdBridge.packReccMovieStrip(
+            src = source,
+            dst = directDst,
+            srcW = sourceW,
+            srcH = sourceH,
+            srcStride = sourceStride,
+            srcIsYyuv422 = sourceIsYyuv422,
+            width = width,
+            frameHeight = frameHeight,
+            firstRow = firstRow,
+            rows = rows,
+            outputRows = outputRows,
+            dstStride = stride,
+        )
+    }
+
+    /**
+     * Zero-copy direct guest-RAM-to-guest-RAM strip packer reading directly from an off-heap
+     * [source] [MemorySegment] (no 1.18 MiB heap bounce into a ByteArray). Falls back cleanly
+     * to [write] if native SIMD or [DirectGuestRamPort] is unavailable.
+     */
+    fun writeDirect(
+        memory: DmaMemory, base: Long, width: Int, frameHeight: Int, firstRow: Int, rows: Int, stride: Int,
+        source: MemorySegment, sourceW: Int, sourceH: Int, extendBottom: Boolean = false,
+        sourceStride: Int = sourceW * 2, sourceIsYyuv422: Boolean = false,
+    ): Boolean {
+        val requiredSrc = (sourceH - 1L) * sourceStride.toLong() + sourceW * 2L
+        if (width !in 2..16384 || width % 2 != 0 || firstRow < 0 || firstRow % 2 != 0 ||
+            frameHeight !in 2..16384 || rows !in 1..frameHeight || firstRow > frameHeight - rows ||
+            stride !in width * 4..0x3ffff || sourceW < 2 || sourceW % 2 != 0 || sourceH < 1 ||
+            sourceStride < sourceW * 2 || source.byteSize() < requiredSrc) return false
+        if (extendBottom && firstRow + rows != frameHeight) return false
+        val outputRows = if (extendBottom) ((frameHeight + 15) and -16) - firstRow else rows
+        val rowSize = width * 4
+        val start = base + (firstRow / 2L) * stride
+        val span = ((outputRows - 1L) / 2) * stride + rowSize
+        if (base <= 0L || start !in 0L..(1L shl 34) - span) return false
+        try {
+            memory.check(start, span, true)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        val direct = (memory as? DirectGuestRamPort)?.sliceDirect(start, span, write = true)
+        if (direct != null && writeDirectPreSliced(
+                directDst = direct,
+                width = width,
+                frameHeight = frameHeight,
+                firstRow = firstRow,
+                rows = rows,
+                stride = stride,
+                source = source,
+                sourceW = sourceW,
+                sourceH = sourceH,
+                extendBottom = extendBottom,
+                sourceStride = sourceStride,
+                sourceIsYyuv422 = sourceIsYyuv422,
+            )
+        ) {
+            memory.notifyDirectWrite(start, span)
+            return true
+        }
+        if (requiredSrc > Int.MAX_VALUE.toLong()) return false
+        val len = requiredSrc.toInt()
+        if (directFallbackScratch.size < len) directFallbackScratch = ByteArray(len)
+        MemorySegment.copy(source, ValueLayout.JAVA_BYTE, 0L, directFallbackScratch, 0, len)
+        return write(
+            memory, base, width, frameHeight, firstRow, rows, stride,
+            directFallbackScratch, sourceW, sourceH, extendBottom, sourceStride, sourceIsYyuv422,
+        )
+    }
+
+    private var directFallbackScratch = ByteArray(0)
 
     private companion object {
         private const val PARALLEL_PIXEL_THRESHOLD = 65_536L

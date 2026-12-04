@@ -120,41 +120,65 @@ class NativeJpegCodecParityAndBenchmarkTest {
         val uyvy = buildColorRampUyvy(width, height)
         val rawMb = uyvy.size / (1024.0 * 1024.0)
 
-        // Warmup native path on a small frame
+        // Warmup both native and JVM paths on a small frame
         val warm = buildColorRampUyvy(256, 192)
+        val warmJvmEnc = JpegUyvyCodec.encodeFromMemYc(warm, 256, 192, 512, 2, 1_000_000L, useNative = false)
+        assertTrue(warmJvmEnc is JpegUyvyCodec.EncodeResult.Success)
+        JpegUyvyCodec.decodeToMemYc(warmJvmEnc.jpegBytes, 0L, 0, false, 0, 0, 0, 0, useNative = false)
         val warmEnc = JpegUyvyCodec.encodeFromMemYc(warm, 256, 192, 512, 2, 1_000_000L, useNative = true)
         assertTrue(warmEnc is JpegUyvyCodec.EncodeResult.Success)
         JpegUyvyCodec.decodeToMemYc(warmEnc.jpegBytes, 0L, 0, false, 0, 0, 0, 0, useNative = true)
 
+        // Take best of 3 interleaved runs on 12MP so a single OS preemption / GC pause on
+        // contended shared CI runners cannot falsely invert the Native vs JVM comparison.
+        val iters = if (width <= 4096 && height <= 3072) 3 else 1
         lateinit var jvmJpeg: ByteArray
-        val jvmEncNs = measureNanoTime {
-            val r = JpegUyvyCodec.encodeFromMemYc(uyvy, width, height, width * 2, 2, 128L * 1024L * 1024L, useNative = false)
-            assertTrue(r is JpegUyvyCodec.EncodeResult.Success)
-            jvmJpeg = r.jpegBytes
-        }
-
         lateinit var natJpeg: ByteArray
-        val natEncNs = measureNanoTime {
-            val r = JpegUyvyCodec.encodeFromMemYc(uyvy, width, height, width * 2, 2, 128L * 1024L * 1024L, useNative = true)
-            assertTrue(r is JpegUyvyCodec.EncodeResult.Success)
-            natJpeg = r.jpegBytes
-        }
+        var jvmEncNs = Long.MAX_VALUE
+        var natEncNs = Long.MAX_VALUE
+        var jvmDecNs = Long.MAX_VALUE
+        var natDecNs = Long.MAX_VALUE
+        var jvmDec4Ns = Long.MAX_VALUE
+        var natDec4Ns = Long.MAX_VALUE
 
-        val jvmDecNs = measureNanoTime {
-            val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 0, false, 0, 0, 0, 0, useNative = false)
-            assertTrue(r is JpegUyvyCodec.DecodeResult.Success && r.width == width && r.height == height)
-        }
-        val natDecNs = measureNanoTime {
-            val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 0, false, 0, 0, 0, 0, useNative = true)
-            assertTrue(r is JpegUyvyCodec.DecodeResult.Success && r.width == width && r.height == height)
-        }
-        val jvmDec4Ns = measureNanoTime {
-            val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 2, false, 0, 0, 0, 0, useNative = false)
-            assertTrue(r is JpegUyvyCodec.DecodeResult.Success)
-        }
-        val natDec4Ns = measureNanoTime {
-            val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 2, false, 0, 0, 0, 0, useNative = true)
-            assertTrue(r is JpegUyvyCodec.DecodeResult.Success)
+        repeat(iters) {
+            val je = measureNanoTime {
+                val r = JpegUyvyCodec.encodeFromMemYc(uyvy, width, height, width * 2, 2, 128L * 1024L * 1024L, useNative = false)
+                assertTrue(r is JpegUyvyCodec.EncodeResult.Success)
+                jvmJpeg = r.jpegBytes
+            }
+            if (je < jvmEncNs) jvmEncNs = je
+
+            val ne = measureNanoTime {
+                val r = JpegUyvyCodec.encodeFromMemYc(uyvy, width, height, width * 2, 2, 128L * 1024L * 1024L, useNative = true)
+                assertTrue(r is JpegUyvyCodec.EncodeResult.Success)
+                natJpeg = r.jpegBytes
+            }
+            if (ne < natEncNs) natEncNs = ne
+
+            val jd = measureNanoTime {
+                val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 0, false, 0, 0, 0, 0, useNative = false)
+                assertTrue(r is JpegUyvyCodec.DecodeResult.Success && r.width == width && r.height == height)
+            }
+            if (jd < jvmDecNs) jvmDecNs = jd
+
+            val nd = measureNanoTime {
+                val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 0, false, 0, 0, 0, 0, useNative = true)
+                assertTrue(r is JpegUyvyCodec.DecodeResult.Success && r.width == width && r.height == height)
+            }
+            if (nd < natDecNs) natDecNs = nd
+
+            val jd4 = measureNanoTime {
+                val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 2, false, 0, 0, 0, 0, useNative = false)
+                assertTrue(r is JpegUyvyCodec.DecodeResult.Success)
+            }
+            if (jd4 < jvmDec4Ns) jvmDec4Ns = jd4
+
+            val nd4 = measureNanoTime {
+                val r = JpegUyvyCodec.decodeToMemYc(natJpeg, 0L, 2, false, 0, 0, 0, 0, useNative = true)
+                assertTrue(r is JpegUyvyCodec.DecodeResult.Success)
+            }
+            if (nd4 < natDec4Ns) natDec4Ns = nd4
         }
 
         val jvmEncMs = jvmEncNs / 1e6

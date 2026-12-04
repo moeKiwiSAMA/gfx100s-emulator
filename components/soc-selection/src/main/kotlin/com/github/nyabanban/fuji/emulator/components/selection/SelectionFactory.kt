@@ -56,12 +56,35 @@ class SelectionFactory : ComponentFactory {
         private val names = listOf("selection", "special52", "special53")
         private val ports = names.map { "$id.$it" }
         private val mirrorHandles = arrayOfNulls<MmioMirrorHandle>(3)
+        private fun pullDirtySlot(index: Int) {
+            val h = mirrorHandles[index] ?: return
+            if (h.consumeDirtyMask(1L) != 0L) {
+                val raw = h.readSlot(0).toLong() and 0xFFFF_FFFFL
+                if (valid(index, raw)) {
+                    words[index] = raw
+                }
+            }
+        }
+        private fun pullAllDirtySlots() {
+            for (i in mirrorHandles.indices) pullDirtySlot(i)
+        }
         private fun syncMirror(index: Int) {
-            mirrorHandles[index]?.writeSlot(0, words[index].toInt())
+            val h = mirrorHandles[index] ?: return
+            h.consumeDirtyMask()
+            h.writeSlot(0, words[index].toInt())
+            if (h.hasRwControl) h.setWritableMask(1L)
         }
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> =
             if (!active) emptyList()
-            else ports.map { portName -> MmioMirrorWindowSpec(portName, 4L, listOf(MmioMirrorSlotSpec(0L, 4))) }
+            else ports.mapIndexed { idx, portName ->
+                MmioMirrorWindowSpec(
+                    portName = portName,
+                    windowSize = 4L,
+                    slots = listOf(MmioMirrorSlotSpec(0L, 4)),
+                    writableMask = 1L,
+                    writeValueMax = if (idx == 0) 0 else 511,
+                )
+            }
         override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
             val idx = ports.indexOf(portName)
             if (idx >= 0) {
@@ -70,6 +93,7 @@ class SelectionFactory : ComponentFactory {
             }
         }
         override fun detachMmioMirrors() {
+            pullAllDirtySlots()
             for (i in mirrorHandles.indices) {
                 mirrorHandles[i]?.invalidateAll()
                 mirrorHandles[i] = null
@@ -98,11 +122,11 @@ class SelectionFactory : ComponentFactory {
                     override val clockOrder = 75
                     private fun check(offset: Long, size: Int) { require(offset == 0L && size == 4) { "selection/special requires its exact aligned word" } }
                     override fun read(offset: Long, size: Int): Long {
-                        check(offset,size); val tick = context.clock.ticks(); preflight(tick)
+                        check(offset,size); pullDirtySlot(i); val tick = context.clock.ticks(); preflight(tick)
                         val result = words[i]; record(i,false,result,tick); return result
                     }
                     override fun write(offset: Long, size: Int, value: Long) {
-                        check(offset,size); require(valid(i,value)) { "selection/special value outside DAT field domain" }
+                        check(offset,size); pullDirtySlot(i); require(valid(i,value)) { "selection/special value outside DAT field domain" }
                         val tick = context.clock.ticks(); preflight(tick)
                         words[i] = value; syncMirror(i); record(i,true,value,tick)
                     }
@@ -118,7 +142,9 @@ class SelectionFactory : ComponentFactory {
             accessCount++; if(write)writeCount++ else readCount++
         }
         override fun additionalMmioPorts() = if(active) ports else emptyList()
-        override fun state(): Map<String, Any?> = super.state() + mapOf(
+        override fun state(): Map<String, Any?> {
+            pullAllDirtySlots()
+            return super.state() + mapOf(
             "enabled" to active, "inputs" to if(active) mapOf("selectionReset" to input[0],"special52Reset" to input[1],"special53Reset" to input[2]) else null,
             "words" to if(active) names.indices.associate { names[it] to words[it] } else emptyMap<String,Long>(),
             "masks" to masks.toList(), "encodings" to encodings.toList(), "eligible" to choices.map { it.toList() }, "combinedMask" to combinedMask,
@@ -127,8 +153,11 @@ class SelectionFactory : ComponentFactory {
                 "port" to ports[accessPorts[i]], "write" to accessWrites[i], "value" to accessValues[i], "tick" to accessTicks[i],
                 "core" to accessCores[i].takeIf { it >= 0 }, "pcVirtual" to accessPcs[i].takeIf { it >= 0 }) },
             "basis" to "Selected-DAT field domains and explicit unmeasured initial values; passive retention only, no clock/reset/ready/IRQ/DMA effects")
+        }
 
-        override fun saveSnapshot(): Map<String, Any?> = linkedMapOf(
+        override fun saveSnapshot(): Map<String, Any?> {
+            pullAllDirtySlots()
+            return linkedMapOf(
             "schema" to snapshotSchemaVersion,
             "componentId" to id,
             "scalars" to saveScalarValues(),
@@ -154,6 +183,7 @@ class SelectionFactory : ComponentFactory {
                 )
             },
         )
+        }
 
         override fun restoreSnapshot(data: Map<String, Any?>) {
             require(data.keys == SNAPSHOT_KEYS) { "Unexpected snapshot keys for $id" }

@@ -4,22 +4,58 @@ package com.github.nyabanban.fuji.emulator.components.isp
 internal class AvcReferenceFrame(
     val width: Int,
     val height: Int,
-    val y: ByteArray?,
-    val cb: ByteArray?,
-    val cr: ByteArray?,
-    val detail: ByteArray?,
+    var y: ByteArray?,
+    var cb: ByteArray?,
+    var cr: ByteArray?,
+    var detail: ByteArray?,
     keepReference: Boolean = true,
     trackChroma: Boolean = false,
 ) {
     val macroblockColumns = (width + 15) / 16
     private val totalMacroblocks = macroblockColumns * ((height + 15) / 16)
     // Bottom and right 4x4 luma borders, then Cb and Cr for the next coded macroblock.
-    val edges = ByteArray(if (keepReference) totalMacroblocks * 10 else 0)
-    val chromaEdges = if (keepReference && trackChroma) ByteArray(totalMacroblocks * 32) else null
+    var edges = ByteArray(if (keepReference) totalMacroblocks * 10 else 0)
+        private set
+    var chromaEdges = if (keepReference && trackChroma) ByteArray(totalMacroblocks * 32) else null
+        private set
     // Flat slab storing 384-byte 8-bit I_PCM macroblocks without per-MB ByteArray allocations.
-    internal val pcmOffsets = if (keepReference && trackChroma) IntArray(totalMacroblocks) { -1 } else null
+    internal var pcmOffsets = if (keepReference && trackChroma) IntArray(totalMacroblocks) { -1 } else null
+        private set
     internal var pcmSlab = ByteArray(0)
     internal var pcmSlabUsed = 0
+
+    internal fun rebind(
+        y: ByteArray?,
+        cb: ByteArray?,
+        cr: ByteArray?,
+        detail: ByteArray?,
+        keepReference: Boolean = true,
+        trackChroma: Boolean = false,
+    ) {
+        this.y = y
+        this.cb = cb
+        this.cr = cr
+        this.detail = detail
+        this.pcmSlabUsed = 0
+        if (!keepReference) {
+            if (edges.isNotEmpty()) edges = ByteArray(0)
+            chromaEdges = null
+            pcmOffsets = null
+            return
+        }
+        val edgesLen = totalMacroblocks * 10
+        if (edges.size != edgesLen) edges = ByteArray(edgesLen)
+        if (trackChroma) {
+            val chromaLen = totalMacroblocks * 32
+            if (chromaEdges?.size != chromaLen) chromaEdges = ByteArray(chromaLen)
+            val offs = pcmOffsets?.takeIf { it.size == totalMacroblocks }
+                ?: IntArray(totalMacroblocks).also { pcmOffsets = it }
+            java.util.Arrays.fill(offs, -1)
+        } else {
+            chromaEdges = null
+            pcmOffsets = null
+        }
+    }
 
     internal fun ensurePcmSlabCapacity(bytes: Int): ByteArray {
         if (pcmSlab.size < bytes) {

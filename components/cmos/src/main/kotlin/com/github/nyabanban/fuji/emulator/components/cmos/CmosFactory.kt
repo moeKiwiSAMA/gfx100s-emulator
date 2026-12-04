@@ -34,6 +34,7 @@ class CmosFactory(
             private var framesExposed: Long = 0L
             private var exhausted: Boolean = false
             private var asyncOpticsWorker: AsyncOpticsWorker? = null
+            private var asyncFusedIspWorker: AsyncFusedIspWorker? = null
             @Volatile
             private var componentStarted: Boolean = false
             @Volatile
@@ -41,6 +42,7 @@ class CmosFactory(
             private val frameGeneration = java.util.concurrent.atomic.AtomicLong(0L)
             private var lastExposeStateSig: Long = 0L
             private var hasExposedFrame: Boolean = false
+            private var lastAsyncExposedGen: Long = -1L
             private var activeReadoutTick: Long? = null
             private var capturedExposure: Exposure? = null
             private var capturedImage: ReadoutImage? = null
@@ -173,6 +175,8 @@ class CmosFactory(
                 clearReadout()
                 asyncOpticsWorker?.close()
                 asyncOpticsWorker = null
+                asyncFusedIspWorker?.close()
+                asyncFusedIspWorker = null
                 cachedSyncSpatialSrcRed = null
                 cachedSyncSpatialFrame = null
                 lastFocusMotorBusyTick = Long.MIN_VALUE
@@ -381,6 +385,7 @@ class CmosFactory(
                 framesExposed = 0L
                 exhausted = false
                 hasExposedFrame = false
+                lastAsyncExposedGen = -1L
                 frameGeneration.incrementAndGet()
                 if (componentStarted && previous !== nextSource) {
                     triggerAsyncBootWarmupOnOwner()
@@ -389,6 +394,17 @@ class CmosFactory(
 
             override fun expose(exposure: Exposure, destination: java.nio.ByteBuffer): Int =
                 exposeInternal(exposure, destination, allowAsync = (values["loop"] as Boolean))
+
+            override fun exposeIfChanged(
+                exposure: Exposure,
+                cachedGeneration: Long,
+                destination: java.nio.ByteBuffer,
+            ): Int = exposeInternal(
+                exposure = exposure,
+                destination = destination,
+                allowAsync = (values["loop"] as Boolean),
+                cachedGeneration = cachedGeneration,
+            )
 
             override fun exposeStill(exposure: Exposure, destination: java.nio.ByteBuffer): Int =
                 exposeInternal(exposure, destination, allowAsync = false)
@@ -455,6 +471,78 @@ class CmosFactory(
                 ) and Long.MAX_VALUE
             }
 
+            private fun tryExposeFusedIspYuvResolved(
+                source: SceneSource,
+                readout: ReadoutImage?,
+                pose: CameraPose3D?,
+                opticalFilter: OpticalSceneFilter,
+                filterStack: OpticalFilterStackPort?,
+                ibis: IbisShiftPort?,
+                request: LiveViewIspFusionRequest,
+                outYOrPacked: ByteArray,
+                outUvPlane: ByteArray?,
+                frameIndex: Long,
+                recordExposure: Boolean,
+            ): Boolean {
+                if (source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d()) {
+                    val gpuSpec = source.gpuScene3dRenderSpec(pose)
+                    if (gpuSpec != null && opticalFilter.tryFilterGpuScene3dToIspYuv(
+                            spec = gpuSpec,
+                            geometry = SENSOR_GEOMETRY,
+                            request = request,
+                            outYOrPacked = outYOrPacked,
+                            outUvPlane = outUvPlane,
+                            frameIndex = frameIndex,
+                        )
+                    ) {
+                        if (recordExposure) {
+                            val sig = computeSyncStateSig(
+                                source = source,
+                                sourceSeq = gpuSpec.sequence,
+                                poseKey = gpuSpec.pose.quantizedFullKey(),
+                                exposure = request.exposure,
+                                opticalFilter = opticalFilter,
+                                filterStack = filterStack,
+                                ibis = ibis,
+                            )
+                            recordExposeGeneration(sig, alwaysBump = opticalFilter.opticalStateVersion() < 0L)
+                            framesExposed++
+                            if (!(values["loop"] as Boolean)) {
+                                exhausted = true
+                            }
+                        }
+                        return true
+                    }
+                }
+                val frame = readout?.radiance ?: sampleRadianceFrame(source, pose) ?: return false
+                val ok = opticalFilter.tryFilterRadianceToIspYuv(
+                    frame = frame,
+                    geometry = SENSOR_GEOMETRY,
+                    request = request,
+                    outYOrPacked = outYOrPacked,
+                    outUvPlane = outUvPlane,
+                    frameIndex = frameIndex,
+                )
+                if (!ok) return false
+                if (recordExposure) {
+                    val sig = computeSyncStateSig(
+                        source = source,
+                        sourceSeq = frame.sequence,
+                        poseKey = frame.pose.quantizedFullKey(),
+                        exposure = request.exposure,
+                        opticalFilter = opticalFilter,
+                        filterStack = filterStack,
+                        ibis = ibis,
+                    )
+                    recordExposeGeneration(sig, alwaysBump = opticalFilter.opticalStateVersion() < 0L)
+                    framesExposed++
+                    if (!(values["loop"] as Boolean)) {
+                        exhausted = true
+                    }
+                }
+                return true
+            }
+
             override fun tryExposeFusedIspYuv(
                 request: LiveViewIspFusionRequest,
                 outYOrPacked: ByteArray,
@@ -484,65 +572,63 @@ class CmosFactory(
                 } else {
                     null
                 }
-                if (source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d()) {
-                    val gpuSpec = source.gpuScene3dRenderSpec(pose)
-                    if (gpuSpec != null && opticalFilter.tryFilterGpuScene3dToIspYuv(
-                            spec = gpuSpec,
-                            geometry = SENSOR_GEOMETRY,
-                            request = request,
-                            outYOrPacked = outYOrPacked,
-                            outUvPlane = outUvPlane,
-                            frameIndex = framesExposed,
-                        )
-                    ) {
-                        val sig = computeSyncStateSig(
-                            source = source,
-                            sourceSeq = gpuSpec.sequence,
-                            poseKey = gpuSpec.pose.quantizedFullKey(),
-                            exposure = request.exposure,
-                            opticalFilter = opticalFilter,
-                            filterStack = filterStack,
-                            ibis = ibis,
-                        )
-                        recordExposeGeneration(sig, alwaysBump = opticalFilter.opticalStateVersion() < 0L)
-                        framesExposed++
-                        if (!(values["loop"] as Boolean)) {
-                            exhausted = true
-                        }
-                        return true
-                    }
+                val readout = captureReadout(source, request.exposure)
+                if (request.asyncAllowed && (values["loop"] as Boolean) && componentStarted && context.relaxedMode) {
+                    val worker = asyncFusedIspWorker ?: AsyncFusedIspWorker().also { asyncFusedIspWorker = it }
+                    val curFrameIndex = framesExposed
+                    val alwaysBump = opticalFilter.opticalStateVersion() < 0L
+                    return worker.exposeDoubleBuffered(
+                        source = source,
+                        readout = readout,
+                        pose = pose,
+                        opticalFilter = opticalFilter,
+                        filterStack = filterStack,
+                        ibis = ibis,
+                        request = request,
+                        outYOrPacked = outYOrPacked,
+                        outUvPlane = outUvPlane,
+                        frameIndex = curFrameIndex,
+                        renderFn = { jobReq, yDst, uvDst, jobReadout, jobPose, jobIdx ->
+                            tryExposeFusedIspYuvResolved(
+                                source = source,
+                                readout = jobReadout,
+                                pose = jobPose,
+                                opticalFilter = opticalFilter,
+                                filterStack = filterStack,
+                                ibis = ibis,
+                                request = jobReq,
+                                outYOrPacked = yDst,
+                                outUvPlane = uvDst,
+                                frameIndex = jobIdx,
+                                recordExposure = false,
+                            )
+                        },
+                        onServed = { sig ->
+                            recordExposeGeneration(sig, alwaysBump = alwaysBump)
+                            framesExposed++
+                        },
+                    )
                 }
-                val frame = captureReadout(source, request.exposure)?.radiance ?: sampleRadianceFrame(source, pose) ?: return false
-                val ok = opticalFilter.tryFilterRadianceToIspYuv(
-                    frame = frame,
-                    geometry = SENSOR_GEOMETRY,
+                return tryExposeFusedIspYuvResolved(
+                    source = source,
+                    readout = readout,
+                    pose = pose,
+                    opticalFilter = opticalFilter,
+                    filterStack = filterStack,
+                    ibis = ibis,
                     request = request,
                     outYOrPacked = outYOrPacked,
                     outUvPlane = outUvPlane,
                     frameIndex = framesExposed,
+                    recordExposure = true,
                 )
-                if (!ok) return false
-                val sig = computeSyncStateSig(
-                    source = source,
-                    sourceSeq = frame.sequence,
-                    poseKey = frame.pose.quantizedFullKey(),
-                    exposure = request.exposure,
-                    opticalFilter = opticalFilter,
-                    filterStack = filterStack,
-                    ibis = ibis,
-                )
-                recordExposeGeneration(sig, alwaysBump = opticalFilter.opticalStateVersion() < 0L)
-                framesExposed++
-                if (!(values["loop"] as Boolean)) {
-                    exhausted = true
-                }
-                return true
             }
 
             private fun exposeInternal(
                 exposure: Exposure,
                 destination: java.nio.ByteBuffer,
                 allowAsync: Boolean,
+                cachedGeneration: Long = -1L,
             ): Int {
                 StaticImageSceneSource.validateExposure(exposure)
                 val file = values["sourceFile"] as String
@@ -569,6 +655,7 @@ class CmosFactory(
                     null
                 }
                 var asyncPublishedGen: Long = -1L
+                var asyncCopySkipped = false
                 var syncSourceSeq: Long = 0L
                 val syncPoseKey: Long = pose?.quantizedFullKey() ?: 0L
                 val readout = captureReadout(source, exposure)
@@ -600,7 +687,18 @@ class CmosFactory(
                     }
                     if (useAsync) {
                         val worker = asyncOpticsWorker ?: AsyncOpticsWorker(FRAME_BYTES).also { asyncOpticsWorker = it }
-                        asyncPublishedGen = worker.exposeDoubleBuffered(
+                        val skipCopyIfGen = if (
+                            cachedGeneration >= 0L &&
+                            hasExposedFrame &&
+                            lastAsyncExposedGen > 0L &&
+                            cachedGeneration == frameGeneration.get() &&
+                            lastExposeStateSig == mix64(0x4153594E4347454EL, lastAsyncExposedGen)
+                        ) {
+                            lastAsyncExposedGen
+                        } else {
+                            -1L
+                        }
+                        val rawGen = worker.exposeDoubleBuffered(
                             source = source,
                             readout = readout,
                             pose = pose,
@@ -611,7 +709,14 @@ class CmosFactory(
                             frameIndex = framesExposed,
                             destination = destination,
                             periodicRefresh = source is LiveStreamSceneSource && source !is SceneSource3D,
+                            skipCopyIfAsyncGen = skipCopyIfGen,
                         )
+                        if (rawGen < 0L) {
+                            asyncCopySkipped = true
+                            asyncPublishedGen = -rawGen
+                        } else {
+                            asyncPublishedGen = rawGen
+                        }
                     } else {
                         val gpuSpec = if (source is SceneSource3D && pose != null && opticalFilter.supportsGpuScene3d() &&
                             (filterStack == null || !filterStack.hasActiveSpatialEffects() || opticalFilter.handlesSpatialFilterStack(filterStack))
@@ -674,7 +779,9 @@ class CmosFactory(
                 if (asyncPublishedGen >= 0L) {
                     val sig = mix64(0x4153594E4347454EL, asyncPublishedGen)
                     recordExposeGeneration(sig, alwaysBump = false)
+                    lastAsyncExposedGen = asyncPublishedGen
                 } else {
+                    lastAsyncExposedGen = -1L
                     val sig = computeSyncStateSig(
                         source = source,
                         sourceSeq = syncSourceSeq,
@@ -691,7 +798,7 @@ class CmosFactory(
                 if (!(values["loop"] as Boolean)) {
                     exhausted = true
                 }
-                return FRAME_BYTES
+                return if (asyncCopySkipped) SensorPort.EXPOSE_UNCHANGED else FRAME_BYTES
             }
 
             override fun state(): Map<String, Any?> {
@@ -815,6 +922,7 @@ class CmosFactory(
                 framesExposed = nextFramesExposed
                 exhausted = nextExhausted
                 hasExposedFrame = false
+                lastAsyncExposedGen = -1L
                 frameGeneration.incrementAndGet()
             }
 
@@ -1064,6 +1172,7 @@ class CmosFactory(
             frameIndex: Long,
             destination: java.nio.ByteBuffer,
             periodicRefresh: Boolean = false,
+            skipCopyIfAsyncGen: Long = -1L,
         ): Long {
             val poseKey = pose?.quantizedFullKey() ?: 0L
             val liveSeq = readout?.packed?.sequence ?: (source as? LiveStreamSceneSource)?.latestFrameSequence ?: -1L
@@ -1244,10 +1353,20 @@ class CmosFactory(
                 }
             }
 
-            if (exposureChanged) {
-                exposureScaler.copy(readyRef, destination, evRatio, pubBlackLevel, pubBitDepth, sourceGeneration = readyGen)
+            val outToken = if (!exposureChanged) {
+                readyGen
             } else {
-                destination.put(readyRef, 0, frameBytes)
+                val scaledMix = ((readyGen * 0x9E3779B97F4A7C15UL.toLong()) xor
+                    (reqScale.toRawBits() * 0xBF58476D1CE4E5B9UL.toLong())) and Long.MAX_VALUE
+                if (scaledMix == readyGen) (scaledMix xor 1L) else scaledMix
+            }
+            val skippedCopy = skipCopyIfAsyncGen > 0L && outToken == skipCopyIfAsyncGen
+            if (!skippedCopy) {
+                if (exposureChanged) {
+                    exposureScaler.copy(readyRef, destination, evRatio, pubBlackLevel, pubBitDepth, sourceGeneration = readyGen)
+                } else {
+                    destination.put(readyRef, 0, frameBytes)
+                }
             }
 
             lock.lock()
@@ -1291,12 +1410,7 @@ class CmosFactory(
             } finally {
                 lock.unlock()
             }
-            if (!exposureChanged) return readyGen
-            // Mix requested exposure scale into returned generation token so LiveViewDmaEngine
-            // immediately invalidates cached YUV & refreshes AE stats on frame 0!
-            val scaledMix = ((readyGen * 0x9E3779B97F4A7C15UL.toLong()) xor
-                (reqScale.toRawBits() * 0xBF58476D1CE4E5B9UL.toLong())) and Long.MAX_VALUE
-            return if (scaledMix == readyGen) (scaledMix xor 1L) else scaledMix
+            return if (skippedCopy) -outToken else outToken
         }
 
         private fun workerLoop() {
@@ -1403,6 +1517,572 @@ class CmosFactory(
                 hasReadyFrame = false
                 jobAvailable.signalAll()
                 jobCompleted.signalAll()
+            } finally {
+                lock.unlock()
+            }
+            thread.interrupt()
+            runCatching { thread.join(1_000L) }
+        }
+    }
+
+    /**
+     * Multi-slot asynchronous fused Optics->CMOS->ISP worker for continuous relaxed LiveView.
+     *
+     * Maintains up to 4 independent pipeline geometry slots (e.g., 1024x768 LV1 + 640x480/320x240 LV0,
+     * with/without stats) with safe owner-pinning triple buffers so cold-start frame 0 executes
+     * synchronously while all subsequent frames return the latest completed GPU output immediately
+     * and coalesce background GPU refreshes with zero emulation owner-thread stalls.
+     */
+    private class AsyncFusedIspWorker : AutoCloseable {
+        private data class SlotKey(
+            val dstWidth: Int,
+            val dstHeight: Int,
+            val dstStrideBytes: Int,
+            val outputFormat: Int,
+            val wantStats: Boolean,
+        )
+
+        private class PendingFusedJob(
+            val request: LiveViewIspFusionRequest,
+            val readout: ReadoutImage?,
+            val pose: CameraPose3D?,
+            val frameIndex: Long,
+            val contentSig: Long,
+            val renderFn: (LiveViewIspFusionRequest, ByteArray, ByteArray?, ReadoutImage?, CameraPose3D?, Long) -> Boolean,
+        )
+
+        private class Slot(val key: SlotKey, val yBytesNeeded: Int, val uvBytesNeeded: Int) {
+            var frontY: ByteArray = ByteArray(yBytesNeeded)
+            var backY: ByteArray = ByteArray(yBytesNeeded)
+            var spareY: ByteArray? = null
+            var ownerPinnedY: ByteArray? = null
+            var frontUv: ByteArray = ByteArray(uvBytesNeeded)
+            var backUv: ByteArray = ByteArray(uvBytesNeeded)
+            var spareUv: ByteArray? = null
+            var ownerPinnedUv: ByteArray? = null
+            val frontStats: IntArray = IntArray(if (key.wantStats) LiveViewIspFusionRequest.STATS_OUTPUT_WORDS else 0)
+            val backStats: IntArray = IntArray(if (key.wantStats) LiveViewIspFusionRequest.STATS_OUTPUT_WORDS else 0)
+            var frontStatsProduced: Boolean = false
+            var frontStatsGpuMs: Double = 0.0
+            var hasReady: Boolean = false
+            var jobInFlight: Boolean = false
+            var generation: Long = 0L
+            var frontContentSig: Long = 0L
+            var lastSubmittedSource: Any? = null
+            var lastSubmittedFilter: OpticalSceneFilter? = null
+            var lastSubmittedContentSig: Long = Long.MIN_VALUE
+            var lastSubmittedSeq: Long = Long.MIN_VALUE
+            var lastSubmittedTick: Long = Long.MIN_VALUE
+            var lastUsedSeq: Long = 0L
+            var pendingJob: PendingFusedJob? = null
+        }
+
+        private val lock = java.util.concurrent.locks.ReentrantLock()
+        private val jobAvailable = lock.newCondition()
+        @Volatile
+        private var closed = false
+        private val slots = ArrayList<Slot>(4)
+        private var slotCursor: Long = 0L
+        private var lutCacheRRef: IntArray? = null
+        private var lutCacheRCopy: IntArray? = null
+        private var lutCacheRSig: Long = 0L
+        private var lutCacheGRef: IntArray? = null
+        private var lutCacheGCopy: IntArray? = null
+        private var lutCacheGSig: Long = 0L
+        private var lutCacheBRef: IntArray? = null
+        private var lutCacheBCopy: IntArray? = null
+        private var lutCacheBSig: Long = 0L
+        private val thread: Thread = Thread(::workerLoop, "fuji-cmos-fused-isp-worker").apply {
+            isDaemon = true
+            start()
+        }
+
+        private fun hashIntArray(arr: IntArray?): Long {
+            if (arr == null || arr.isEmpty()) return 0L
+            var h = -3750763034362895579L
+            for (v in arr) {
+                h = (h xor v.toLong()) * 1099511628211L
+            }
+            return h xor (h ushr 32)
+        }
+
+        private fun snapshotLut(src: IntArray?, sig: Long, channel: Int): IntArray? {
+            if (src == null) return null
+            return when (channel) {
+                0 -> {
+                    val cur = lutCacheRCopy
+                    if (cur != null && lutCacheRSig == sig && (lutCacheRRef === src || java.util.Arrays.equals(cur, src))) cur
+                    else src.copyOf().also { lutCacheRRef = src; lutCacheRCopy = it; lutCacheRSig = sig }
+                }
+                1 -> {
+                    val cur = lutCacheGCopy
+                    if (cur != null && lutCacheGSig == sig && (lutCacheGRef === src || java.util.Arrays.equals(cur, src))) cur
+                    else src.copyOf().also { lutCacheGRef = src; lutCacheGCopy = it; lutCacheGSig = sig }
+                }
+                else -> {
+                    val cur = lutCacheBCopy
+                    if (cur != null && lutCacheBSig == sig && (lutCacheBRef === src || java.util.Arrays.equals(cur, src))) cur
+                    else src.copyOf().also { lutCacheBRef = src; lutCacheBCopy = it; lutCacheBSig = sig }
+                }
+            }
+        }
+
+        private fun computeContentSig(
+            source: SceneSource,
+            sourceSeq: Long,
+            poseKey: Long,
+            opticalFilter: OpticalSceneFilter,
+            filterStack: OpticalFilterStackPort?,
+            ibis: IbisShiftPort?,
+            opticsVer: Long,
+            req: LiveViewIspFusionRequest,
+            ccmSig: Long,
+            yuvSig: Long,
+            lutRSig: Long,
+            lutGSig: Long,
+            lutBSig: Long,
+        ): Long {
+            var h = 1469598103934665603L
+            fun mix(v: Long) { h = (h xor v) * 1099511628211L }
+            mix(System.identityHashCode(source).toLong())
+            mix(sourceSeq)
+            mix(poseKey)
+            mix(req.exposure.durationNanos)
+            mix(req.exposure.iso.toLong())
+            mix(req.exposure.lens.hashCode().toLong())
+            mix(System.identityHashCode(opticalFilter).toLong())
+            mix(opticsVer)
+            mix(filterStack?.revision ?: 0L)
+            mix((filterStack?.totalTransmittance() ?: 1.0).toRawBits())
+            if (ibis != null) {
+                mix(ibis.ibisMode.toLong())
+                mix(ibis.shiftXUm.toRawBits())
+                mix(ibis.shiftYUm.toRawBits())
+                mix(ibis.rollDeg.toRawBits())
+            }
+            mix(req.flags.toLong())
+            mix(req.offX.toLong())
+            mix(req.offY.toLong())
+            mix(req.fitW.toLong())
+            mix(req.fitH.toLong())
+            mix(req.gainR1024.toLong())
+            mix(req.gainG1024.toLong())
+            mix(req.gainB1024.toLong())
+            mix(req.yuvShift.toLong())
+            mix(req.peakingThreshold.toLong())
+            mix(req.peakingHiY.toLong())
+            mix(req.peakingHiCb.toLong())
+            mix(req.peakingHiCr.toLong())
+            mix(ccmSig)
+            mix(yuvSig)
+            mix(lutRSig)
+            mix(lutGSig)
+            mix(lutBSig)
+            req.statsRequest?.let { sr -> mix(sr.hashCode().toLong()) }
+            return h xor (h ushr 31)
+        }
+
+        private fun getOrCreateSlotLocked(key: SlotKey, yNeeded: Int, uvNeeded: Int): Slot {
+            for (s in slots) {
+                if (s.key == key && s.yBytesNeeded == yNeeded && s.uvBytesNeeded == uvNeeded) {
+                    s.lastUsedSeq = ++slotCursor
+                    return s
+                }
+            }
+            if (slots.size >= 4) {
+                var evictIdx = -1
+                var minSeq = Long.MAX_VALUE
+                for (i in slots.indices) {
+                    val s = slots[i]
+                    if (!s.jobInFlight && s.pendingJob == null && s.ownerPinnedY == null && s.lastUsedSeq < minSeq) {
+                        minSeq = s.lastUsedSeq
+                        evictIdx = i
+                    }
+                }
+                if (evictIdx >= 0) slots.removeAt(evictIdx)
+            }
+            return Slot(key, yNeeded, uvNeeded).also {
+                it.lastUsedSeq = ++slotCursor
+                slots.add(it)
+            }
+        }
+
+        fun exposeDoubleBuffered(
+            source: SceneSource,
+            readout: ReadoutImage?,
+            pose: CameraPose3D?,
+            opticalFilter: OpticalSceneFilter,
+            filterStack: OpticalFilterStackPort?,
+            ibis: IbisShiftPort?,
+            request: LiveViewIspFusionRequest,
+            outYOrPacked: ByteArray,
+            outUvPlane: ByteArray?,
+            frameIndex: Long,
+            renderFn: (LiveViewIspFusionRequest, ByteArray, ByteArray?, ReadoutImage?, CameraPose3D?, Long) -> Boolean,
+            onServed: (sig: Long) -> Unit,
+        ): Boolean {
+            val statsWords = request.outStatsWords
+            val wantStats = request.statsRequest != null && statsWords != null &&
+                statsWords.size >= LiveViewIspFusionRequest.STATS_OUTPUT_WORDS
+            val semiPlanar = request.outputFormat == LiveViewIspFusionRequest.FMT_NV16 ||
+                request.outputFormat == LiveViewIspFusionRequest.FMT_NV12
+            val rowBytes = if (semiPlanar) request.dstWidth else request.dstWidth * 2
+            val effStride = maxOf(request.dstStrideBytes, rowBytes)
+            val yNeeded = if (request.dstHeight <= 0 || effStride <= 0 || rowBytes <= 0) 0 else ((request.dstHeight - 1) * effStride + rowBytes)
+            val uvHeight = if (!semiPlanar) 0 else if (request.outputFormat == LiveViewIspFusionRequest.FMT_NV12) request.dstHeight / 2 else request.dstHeight
+            val uvNeeded = if (uvHeight <= 0 || outUvPlane == null) 0 else ((uvHeight - 1) * effStride + request.dstWidth)
+            if (yNeeded <= 0 || outYOrPacked.size < yNeeded || (uvNeeded > 0 && (outUvPlane == null || outUvPlane.size < uvNeeded))) {
+                return false
+            }
+
+            val poseKey = pose?.quantizedFullKey() ?: 0L
+            val liveSeq = readout?.packed?.sequence ?: (source as? LiveStreamSceneSource)?.latestFrameSequence ?: -1L
+            val opticsVer = opticalFilter.opticalStateVersion()
+            val ccmSig = hashIntArray(request.ccm)
+            val yuvSig = hashIntArray(request.yuvMat)
+            val lutRSig = hashIntArray(request.lutR)
+            val lutGSig = hashIntArray(request.lutG)
+            val lutBSig = hashIntArray(request.lutB)
+            val contentSig = computeContentSig(
+                source = source,
+                sourceSeq = liveSeq,
+                poseKey = poseKey,
+                opticalFilter = opticalFilter,
+                filterStack = filterStack,
+                ibis = ibis,
+                opticsVer = opticsVer,
+                req = request,
+                ccmSig = ccmSig,
+                yuvSig = yuvSig,
+                lutRSig = lutRSig,
+                lutGSig = lutGSig,
+                lutBSig = lutBSig,
+            )
+            val slotKey = SlotKey(request.dstWidth, request.dstHeight, request.dstStrideBytes, request.outputFormat, wantStats)
+
+            var slot: Slot? = null
+            var frontYCopy: ByteArray? = null
+            var frontUvCopy: ByteArray? = null
+            var servedGen = 0L
+            var servedSig = 0L
+            var servedStatsGpuMs = 0.0
+            var statsWordsSnap: IntArray? = null
+
+            lock.lock()
+            try {
+                if (closed) return false
+                val s = getOrCreateSlotLocked(slotKey, yNeeded, uvNeeded)
+                slot = s
+                if (s.hasReady && s.lastSubmittedSource === source && s.lastSubmittedFilter === opticalFilter) {
+                    s.ownerPinnedY = s.frontY
+                    frontYCopy = s.frontY
+                    if (uvNeeded > 0) {
+                        s.ownerPinnedUv = s.frontUv
+                        frontUvCopy = s.frontUv
+                    }
+                    servedGen = s.generation
+                    servedSig = s.frontContentSig
+                    servedStatsGpuMs = s.frontStatsGpuMs
+                    if (wantStats && s.frontStatsProduced) {
+                        statsWordsSnap = s.frontStats
+                    }
+                }
+            } finally {
+                lock.unlock()
+            }
+
+            if (frontYCopy == null) {
+                // Frame 0 synchronous render so the first displayed/AE frame is immediately populated.
+                val s = slot
+                val syncStats = if (wantStats) s.backStats else null
+                val syncReq = LiveViewIspFusionRequest(
+                    exposure = request.exposure,
+                    dstWidth = request.dstWidth,
+                    dstHeight = request.dstHeight,
+                    dstStrideBytes = request.dstStrideBytes,
+                    outputFormat = request.outputFormat,
+                    flags = request.flags,
+                    offX = request.offX,
+                    offY = request.offY,
+                    fitW = request.fitW,
+                    fitH = request.fitH,
+                    gainR1024 = request.gainR1024,
+                    gainG1024 = request.gainG1024,
+                    gainB1024 = request.gainB1024,
+                    yuvShift = request.yuvShift,
+                    ccm = request.ccm,
+                    yuvMat = request.yuvMat,
+                    lutR = request.lutR,
+                    lutG = request.lutG,
+                    lutB = request.lutB,
+                    peakingThreshold = request.peakingThreshold,
+                    peakingHiY = request.peakingHiY,
+                    peakingHiCb = request.peakingHiCb,
+                    peakingHiCr = request.peakingHiCr,
+                    statsRequest = if (wantStats) request.statsRequest else null,
+                    outStatsWords = syncStats,
+                    asyncAllowed = false,
+                )
+                val ok = renderFn(syncReq, s.backY, if (uvNeeded > 0) s.backUv else null, readout, pose, frameIndex)
+                if (!ok) return false
+                lock.lock()
+                val gen: Long
+                try {
+                    val tmpY = s.frontY; s.frontY = s.backY; s.backY = tmpY
+                    if (uvNeeded > 0) {
+                        val tmpUv = s.frontUv; s.frontUv = s.backUv; s.backUv = tmpUv
+                    }
+                    if (wantStats && syncReq.statsProduced && syncStats != null) {
+                        System.arraycopy(syncStats, 0, s.frontStats, 0, LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
+                        s.frontStatsProduced = true
+                        s.frontStatsGpuMs = syncReq.statsGpuMs
+                    } else {
+                        s.frontStatsProduced = false
+                    }
+                    s.hasReady = true
+                    gen = ++s.generation
+                    s.frontContentSig = contentSig
+                    s.lastSubmittedSource = source
+                    s.lastSubmittedFilter = opticalFilter
+                    s.lastSubmittedContentSig = contentSig
+                    s.lastSubmittedSeq = liveSeq
+                    s.lastSubmittedTick = request.exposure.startTick
+                    s.ownerPinnedY = s.frontY
+                    frontYCopy = s.frontY
+                    if (uvNeeded > 0) {
+                        s.ownerPinnedUv = s.frontUv
+                        frontUvCopy = s.frontUv
+                    }
+                    if (wantStats && s.frontStatsProduced) {
+                        statsWordsSnap = s.frontStats
+                        servedStatsGpuMs = s.frontStatsGpuMs
+                    }
+                } finally {
+                    lock.unlock()
+                }
+                try {
+                    val fY = frontYCopy
+                    val fUv = frontUvCopy
+                    val stSnap = statsWordsSnap
+                    if (fY != null) {
+                        System.arraycopy(fY, 0, outYOrPacked, 0, yNeeded)
+                    }
+                    if (uvNeeded > 0 && outUvPlane != null && fUv != null) {
+                        System.arraycopy(fUv, 0, outUvPlane, 0, uvNeeded)
+                    }
+                    if (wantStats && stSnap != null && statsWords != null) {
+                        System.arraycopy(stSnap, 0, statsWords, 0, LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
+                        request.statsProduced = true
+                        request.statsGpuMs = servedStatsGpuMs
+                    }
+                } finally {
+                    lock.lock()
+                    try {
+                        s.ownerPinnedY = null
+                        s.ownerPinnedUv = null
+                    } finally {
+                        lock.unlock()
+                    }
+                }
+                onServed((contentSig xor (gen * 0x9E3779B97F4A7C15UL.toLong())) and Long.MAX_VALUE)
+                return true
+            }
+
+            val s = slot
+            try {
+                val fY = frontYCopy
+                val fUv = frontUvCopy
+                val stSnap = statsWordsSnap
+                System.arraycopy(fY, 0, outYOrPacked, 0, yNeeded)
+                if (uvNeeded > 0 && outUvPlane != null && fUv != null) {
+                    System.arraycopy(fUv, 0, outUvPlane, 0, uvNeeded)
+                }
+                if (wantStats && stSnap != null && statsWords != null) {
+                    System.arraycopy(stSnap, 0, statsWords, 0, LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
+                    request.statsProduced = true
+                    request.statsGpuMs = servedStatsGpuMs
+                }
+            } finally {
+                lock.lock()
+                try {
+                    s.ownerPinnedY = null
+                    s.ownerPinnedUv = null
+                } finally {
+                    lock.unlock()
+                }
+            }
+
+            val isAnimated3d = (source is ProceduralOpticsSceneSource && source.hasRotation)
+            val tickAdvanced = request.exposure.startTick != s.lastSubmittedTick
+            val seqChanged = liveSeq >= 0L && liveSeq != s.lastSubmittedSeq
+            val sigChanged = contentSig != s.lastSubmittedContentSig
+            val needsDynamicRefresh = (opticsVer < 0L || isAnimated3d) && tickAdvanced && !s.jobInFlight && s.pendingJob == null
+            if (seqChanged || sigChanged || needsDynamicRefresh) {
+                val detachedReq = LiveViewIspFusionRequest(
+                    exposure = request.exposure,
+                    dstWidth = request.dstWidth,
+                    dstHeight = request.dstHeight,
+                    dstStrideBytes = request.dstStrideBytes,
+                    outputFormat = request.outputFormat,
+                    flags = request.flags,
+                    offX = request.offX,
+                    offY = request.offY,
+                    fitW = request.fitW,
+                    fitH = request.fitH,
+                    gainR1024 = request.gainR1024,
+                    gainG1024 = request.gainG1024,
+                    gainB1024 = request.gainB1024,
+                    yuvShift = request.yuvShift,
+                    ccm = request.ccm?.copyOf(),
+                    yuvMat = request.yuvMat?.copyOf(),
+                    lutR = snapshotLut(request.lutR, lutRSig, 0),
+                    lutG = snapshotLut(request.lutG, lutGSig, 1),
+                    lutB = snapshotLut(request.lutB, lutBSig, 2),
+                    peakingThreshold = request.peakingThreshold,
+                    peakingHiY = request.peakingHiY,
+                    peakingHiCb = request.peakingHiCb,
+                    peakingHiCr = request.peakingHiCr,
+                    statsRequest = if (wantStats) request.statsRequest else null,
+                    outStatsWords = if (wantStats) IntArray(LiveViewIspFusionRequest.STATS_OUTPUT_WORDS) else null,
+                    asyncAllowed = false,
+                )
+                lock.lock()
+                try {
+                    if (!closed && s.lastSubmittedSource === source && s.lastSubmittedFilter === opticalFilter) {
+                        s.lastSubmittedContentSig = contentSig
+                        if (liveSeq >= 0L) s.lastSubmittedSeq = liveSeq
+                        s.lastSubmittedTick = request.exposure.startTick
+                        s.pendingJob = PendingFusedJob(detachedReq, readout, pose, frameIndex, contentSig, renderFn)
+                        jobAvailable.signalAll()
+                    }
+                } finally {
+                    lock.unlock()
+                }
+            }
+            onServed((servedSig xor (servedGen * 0x9E3779B97F4A7C15UL.toLong())) and Long.MAX_VALUE)
+            return true
+        }
+
+        private fun workerLoop() {
+            while (true) {
+                var chosenSlot: Slot? = null
+                var job: PendingFusedJob? = null
+                lock.lock()
+                try {
+                    while (!closed) {
+                        for (s in slots) {
+                            if (s.pendingJob != null) {
+                                chosenSlot = s
+                                job = s.pendingJob
+                                s.pendingJob = null
+                                s.jobInFlight = true
+                                break
+                            }
+                        }
+                        if (job != null) break
+                        try {
+                            jobAvailable.await()
+                        } catch (_: InterruptedException) {
+                            if (closed) return
+                        }
+                    }
+                    if (closed) return
+                } finally {
+                    lock.unlock()
+                }
+                val s = chosenSlot ?: continue
+                val curJob = job ?: continue
+                try {
+                    runCatching {
+                        val yTarget: ByteArray
+                        val uvTarget: ByteArray?
+                        lock.lock()
+                        try {
+                            if (s.backY === s.ownerPinnedY || s.backY.size < s.yBytesNeeded) {
+                                val sp = s.spareY
+                                s.backY = if (sp != null && sp !== s.ownerPinnedY && sp.size >= s.yBytesNeeded) {
+                                    s.spareY = null
+                                    sp
+                                } else {
+                                    ByteArray(s.yBytesNeeded)
+                                }
+                            }
+                            yTarget = s.backY
+                            uvTarget = if (s.uvBytesNeeded > 0) {
+                                if (s.backUv === s.ownerPinnedUv || s.backUv.size < s.uvBytesNeeded) {
+                                    val sp = s.spareUv
+                                    s.backUv = if (sp != null && sp !== s.ownerPinnedUv && sp.size >= s.uvBytesNeeded) {
+                                        s.spareUv = null
+                                        sp
+                                    } else {
+                                        ByteArray(s.uvBytesNeeded)
+                                    }
+                                }
+                                s.backUv
+                            } else {
+                                null
+                            }
+                        } finally {
+                            lock.unlock()
+                        }
+                        val ok = curJob.renderFn(curJob.request, yTarget, uvTarget, curJob.readout, curJob.pose, curJob.frameIndex)
+                        if (!ok) return@runCatching
+                        lock.lock()
+                        try {
+                            if (!closed) {
+                                val oldFrontY = s.frontY
+                                s.frontY = yTarget
+                                if (oldFrontY === s.ownerPinnedY) {
+                                    if (s.spareY == null) s.spareY = oldFrontY
+                                } else {
+                                    s.backY = oldFrontY
+                                }
+                                if (uvTarget != null) {
+                                    val oldFrontUv = s.frontUv
+                                    s.frontUv = uvTarget
+                                    if (oldFrontUv === s.ownerPinnedUv) {
+                                        if (s.spareUv == null) s.spareUv = oldFrontUv
+                                    } else {
+                                        s.backUv = oldFrontUv
+                                    }
+                                }
+                                val jStats = curJob.request.outStatsWords
+                                if (s.key.wantStats && curJob.request.statsProduced && jStats != null) {
+                                    System.arraycopy(jStats, 0, s.frontStats, 0, LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
+                                    s.frontStatsProduced = true
+                                    s.frontStatsGpuMs = curJob.request.statsGpuMs
+                                }
+                                s.hasReady = true
+                                s.generation++
+                                s.frontContentSig = curJob.contentSig
+                            }
+                        } finally {
+                            lock.unlock()
+                        }
+                    }
+                } finally {
+                    lock.lock()
+                    try {
+                        s.jobInFlight = false
+                    } finally {
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+
+        override fun close() {
+            lock.lock()
+            try {
+                if (closed) return
+                closed = true
+                for (s in slots) {
+                    s.pendingJob = null
+                    s.jobInFlight = false
+                    s.hasReady = false
+                }
+                slots.clear()
+                jobAvailable.signalAll()
             } finally {
                 lock.unlock()
             }

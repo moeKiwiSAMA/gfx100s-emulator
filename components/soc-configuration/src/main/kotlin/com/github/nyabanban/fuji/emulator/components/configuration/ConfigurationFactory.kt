@@ -209,8 +209,11 @@ class ConfigurationFactory : ComponentFactory {
                 val statusBit = 1L shl slot
                 if (busy) {
                     if (h.hasRwControl) {
-                        h.setWritableMask(0L)
+                        // Publish timed-busy gate BEFORE enabling auto-writable staged slots so concurrent
+                        // SMP cores strictly trap while now < deadline, then write staged words natively once
+                        // pure command-2 completes (zero 500k-tick stall for advanceGroup!).
                         h.setTimedBusy(statusBit, deadline, expiredValue = 0, upcallOnExpire = !pureCmd2Busy)
+                        h.setWritableMask(if (pureCmd2Busy) stagedWritableMask(group) else 0L)
                         h.setValidMask(h.allSlotsMask)
                     } else {
                         // Legacy read-only mirror fallback: mask 0x80 while busy so polling traps to advanceGroup().
@@ -284,6 +287,7 @@ class ConfigurationFactory : ComponentFactory {
                 portName.startsWith(groupPrefix) -> {
                     val g = portName.substring(groupPrefix.length).toIntOrNull() ?: return
                     if (g in groupMirrors.indices) {
+                        handle.setRwFlags(MmioMirrorHandle.RW_FLAG_BLOCK_WRITE_WHILE_TIMED_BUSY)
                         groupMirrors[g] = handle
                         syncGroupMirror(g)
                     }
@@ -299,6 +303,7 @@ class ConfigurationFactory : ComponentFactory {
         }
 
         override fun detachMmioMirrors() {
+            pullAllDirtyMirrors()
             for (g in groupMirrors.indices) {
                 groupMirrors[g]?.invalidateAll()
                 groupMirrors[g] = null

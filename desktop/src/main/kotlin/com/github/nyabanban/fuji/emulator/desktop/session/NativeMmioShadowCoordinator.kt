@@ -31,11 +31,14 @@ internal class NativeMmioShadowCoordinator {
         private set
     var timerDevice: TickAwareMmioDevice? = null
         private set
+    var timerPullSeq: Long = 0L
+        private set
     private var timerBase: Long = 0L
     private var timerEnd: Long = 0L
     private var timerVersionCell: LongArray? = null
     private var timerCopyHandle: MethodHandle? = null
     private var timerApplyInlineHandle: MethodHandle? = null
+    private var timerApplyStateHandle: MethodHandle? = null
     private var timerBindPullHookHandle: MethodHandle? = null
     private var timerShadowSeg: MemorySegment? = null
     private var timerIrqShadowSeg: MemorySegment? = null
@@ -47,7 +50,11 @@ internal class NativeMmioShadowCoordinator {
     private val timerEnabledArr = IntArray(8)
     private val timerHasDeadlineArr = IntArray(8)
     private val timerRoutesArr = IntArray(8) { -1 }
+    private val timerPullStored = LongArray(8)
+    private val timerPullReload = LongArray(8)
     private val timerPullDeadlines = LongArray(8)
+    private val timerPullEnabled = IntArray(8)
+    private val timerPullHasDeadline = IntArray(8)
     private val timerPullFired = LongArray(8)
 
     var gpioRoEnabled: Boolean = false
@@ -134,9 +141,11 @@ internal class NativeMmioShadowCoordinator {
         timerVersionCell = null
         timerCopyHandle = null
         timerApplyInlineHandle = null
+        timerApplyStateHandle = null
         timerBindPullHookHandle = null
         timerShadowSeg = null
         timerIrqShadowSeg = null
+        timerPullSeq = 0L
         timerLastVersion = Long.MIN_VALUE
         lastNextOtherDeadline = Long.MAX_VALUE
         gpioRoEnabled = false
@@ -492,6 +501,21 @@ internal class NativeMmioShadowCoordinator {
                             "applyInlineNativeExpiries",
                             MethodType.methodType(Void.TYPE, LongArray::class.java, LongArray::class.java, Long::class.javaPrimitiveType),
                         ).bindTo(timerComp)
+                        val applyStateMh = runCatching {
+                            lookup.findVirtual(
+                                timerComp.javaClass,
+                                "applyInlineNativeState",
+                                MethodType.methodType(
+                                    Void.TYPE,
+                                    Int::class.javaPrimitiveType,
+                                    LongArray::class.java,
+                                    LongArray::class.java,
+                                    LongArray::class.java,
+                                    IntArray::class.java,
+                                    IntArray::class.java,
+                                ),
+                            ).bindTo(timerComp)
+                        }.getOrNull()
                         val bindHookMh = lookup.findVirtual(
                             timerComp.javaClass,
                             "bindInlinePullHook",
@@ -507,6 +531,7 @@ internal class NativeMmioShadowCoordinator {
                         dyn.bindTimerIrqShadow()
                         timerDevice = timerPortFound
                         timerApplyInlineHandle = applyMh
+                        timerApplyStateHandle = applyStateMh
                         timerBindPullHookHandle = bindHookMh
                         timerShadowSeg = tSeg
                         timerIrqShadowSeg = irqSeg
@@ -518,6 +543,7 @@ internal class NativeMmioShadowCoordinator {
                     timerIrqShadowEnabled = false
                     timerDevice = null
                     timerApplyInlineHandle = null
+                    timerApplyStateHandle = null
                     timerBindPullHookHandle = null
                     timerShadowSeg = null
                     timerIrqShadowSeg = null
@@ -680,18 +706,52 @@ internal class NativeMmioShadowCoordinator {
     fun pullInlineTimerExpiriesIfDirty(): Boolean {
         if (!timerIrqShadowEnabled) return false
         val irqSeg = timerIrqShadowSeg ?: return false
-        if (irqSeg.get(LITTLE_INT, TIMER_IRQ_OFF_DIRTY) == 0) return false
         val tSeg = timerShadowSeg ?: return false
-        irqSeg.set(LITTLE_INT, TIMER_IRQ_OFF_DIRTY, 0)
-        val lastTick = irqSeg.get(LITTLE_LONG, TIMER_IRQ_OFF_LAST_FIRE)
-        for (i in 0..7) {
-            timerPullDeadlines[i] = tSeg.get(LITTLE_LONG, 8L + i * 32L + 16L)
-            val off = TIMER_IRQ_OFF_FIRED + (i shl 3).toLong()
-            timerPullFired[i] = irqSeg.get(LITTLE_LONG, off)
-            if (timerPullFired[i] != 0L) irqSeg.set(LITTLE_LONG, off, 0L)
+        val writeRes = tSeg.get(LITTLE_INT, 4L)
+        val irqDirty = irqSeg.get(LITTLE_INT, TIMER_IRQ_OFF_DIRTY)
+        if (irqDirty == 0 && writeRes == 0) return false
+        if (irqDirty != 0) irqSeg.set(LITTLE_INT, TIMER_IRQ_OFF_DIRTY, 0)
+        if (writeRes != 0) {
+            tSeg.set(LITTLE_INT, 4L, 0)
+            for (i in 0..7) {
+                val chBase = 8L + i * 32L
+                timerPullStored[i] = tSeg.get(LITTLE_LONG, chBase)
+                timerPullReload[i] = tSeg.get(LITTLE_LONG, chBase + 8L)
+                timerPullDeadlines[i] = tSeg.get(LITTLE_LONG, chBase + 16L)
+                timerPullEnabled[i] = tSeg.get(LITTLE_INT, chBase + 24L)
+                timerPullHasDeadline[i] = tSeg.get(LITTLE_INT, chBase + 28L)
+            }
+            timerApplyStateHandle?.invokeExact(
+                writeRes,
+                timerPullStored,
+                timerPullReload,
+                timerPullDeadlines,
+                timerPullEnabled,
+                timerPullHasDeadline,
+            )
         }
-        timerApplyInlineHandle?.invokeExact(timerPullDeadlines, timerPullFired, lastTick)
-        return true
+        var anyFired = false
+        if (irqDirty != 0) {
+            val lastTick = irqSeg.get(LITTLE_LONG, TIMER_IRQ_OFF_LAST_FIRE)
+            for (i in 0..7) {
+                if (writeRes == 0) {
+                    timerPullDeadlines[i] = tSeg.get(LITTLE_LONG, 8L + i * 32L + 16L)
+                }
+                val off = TIMER_IRQ_OFF_FIRED + (i shl 3).toLong()
+                val fired = irqSeg.get(LITTLE_LONG, off)
+                timerPullFired[i] = fired
+                if (fired != 0L) {
+                    irqSeg.set(LITTLE_LONG, off, 0L)
+                    anyFired = true
+                }
+            }
+            if (anyFired) {
+                timerApplyInlineHandle?.invokeExact(timerPullDeadlines, timerPullFired, lastTick)
+            }
+        }
+        val applied = writeRes != 0 || anyFired
+        if (applied) timerPullSeq++
+        return applied
     }
 
     fun onHostEvent(dyn: Dynarmic, source: String, kind: String) {
@@ -747,7 +807,9 @@ internal class NativeMmioShadowCoordinator {
     }
 
     fun onScheduledDevicesTicked(dyn: Dynarmic) {
-        if (timerShadowEnabled) syncTimerShadowIfNeeded(dyn, force = false)
+        if (timerShadowEnabled && (!dyn.isRunning || !timerIrqShadowEnabled)) {
+            syncTimerShadowIfNeeded(dyn, force = false)
+        }
         if (gpioRoEnabled) syncGpioInputsIfNeeded(dyn)
         if (gicShadowEnabled) syncGicShadowIfNeeded(force = false)
         if (adcRoEnabled && adcCachedCount > 0) clearAdcRoCache(dyn)
@@ -760,6 +822,7 @@ internal class NativeMmioShadowCoordinator {
     }
 
     fun syncBeforeRun(dyn: Dynarmic) {
+        if (timerShadowEnabled) syncTimerShadowIfNeeded(dyn, force = false)
         if (gpioRoEnabled) syncGpioInputsIfNeeded(dyn)
         if (gicShadowEnabled) syncGicShadowIfNeeded(force = false)
     }
@@ -783,6 +846,17 @@ internal class NativeMmioShadowCoordinator {
 
     private fun syncTimerShadowIfNeeded(dyn: Dynarmic, force: Boolean) {
         if (!timerShadowEnabled) return
+        if (force && timerIrqShadowEnabled) {
+            val irqSeg = timerIrqShadowSeg
+            if (irqSeg != null) {
+                irqSeg.set(LITTLE_INT, TIMER_IRQ_OFF_DIRTY, 0)
+                for (i in 0..7) {
+                    irqSeg.set(LITTLE_LONG, TIMER_IRQ_OFF_FIRED + (i shl 3).toLong(), 0L)
+                }
+            }
+        } else if (!force && timerIrqShadowEnabled && !dyn.isRunning) {
+            pullInlineTimerExpiriesIfDirty()
+        }
         val ver = timerVersionCell!![0]
         if (!force && ver == timerLastVersion) return
         timerLastVersion = timerCopyHandle!!.invokeExact(

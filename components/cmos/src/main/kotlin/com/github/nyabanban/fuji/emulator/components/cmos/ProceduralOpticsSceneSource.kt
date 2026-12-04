@@ -90,6 +90,7 @@ open class ProceduralOpticsSceneSource internal constructor(
     private val rotation: QrBallRotation? = null,
     override val activeSourceRef: String = preset.uri,
 ) : SceneSource3D, LinearRgbFrameSource, SceneSourceTelemetry {
+    internal val hasRotation: Boolean get() = rotation != null
     @Volatile
     var exhausted: Boolean = false
         private set

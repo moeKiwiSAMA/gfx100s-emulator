@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -9,6 +10,7 @@ import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.nio.ByteBuffer
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class ImageScalerE000NativeParityTest {
@@ -16,12 +18,15 @@ class ImageScalerE000NativeParityTest {
     private class SegmentDirectDmaMemory(
         private val baseAddr: Long,
         private val seg: MemorySegment,
+        private val ownerThread: Thread = Thread.currentThread(),
     ) : DmaMemory, DirectGuestRamPort {
         override fun check(address: Long, size: Long, write: Boolean) {
+            check(Thread.currentThread() === ownerThread) { "DmaMemory.check called off owner thread: ${Thread.currentThread().name}" }
             require(address >= baseAddr && address + size <= baseAddr + seg.byteSize())
         }
 
         override fun read(address: Long, destination: ByteBuffer) {
+            check(Thread.currentThread() === ownerThread) { "DmaMemory.read called off owner thread: ${Thread.currentThread().name}" }
             val len = destination.remaining()
             val off = address - baseAddr
             val bytes = ByteArray(len)
@@ -30,6 +35,7 @@ class ImageScalerE000NativeParityTest {
         }
 
         override fun write(address: Long, source: ByteBuffer) {
+            check(Thread.currentThread() === ownerThread) { "DmaMemory.write called off owner thread: ${Thread.currentThread().name}" }
             val len = source.remaining()
             val off = address - baseAddr
             val bytes = ByteArray(len)
@@ -38,11 +44,14 @@ class ImageScalerE000NativeParityTest {
         }
 
         override fun sliceDirect(address: Long, size: Long, write: Boolean): MemorySegment? {
+            check(Thread.currentThread() === ownerThread) { "DirectGuestRamPort.sliceDirect called off owner thread: ${Thread.currentThread().name}" }
             if (address < baseAddr || address + size > baseAddr + seg.byteSize()) return null
             return seg.asSlice(address - baseAddr, size)
         }
 
-        override fun notifyDirectWrite(address: Long, size: Long) = Unit
+        override fun notifyDirectWrite(address: Long, size: Long) {
+            check(Thread.currentThread() === ownerThread) { "DirectGuestRamPort.notifyDirectWrite called off owner thread: ${Thread.currentThread().name}" }
+        }
     }
 
     private fun runReszJob(
@@ -297,6 +306,78 @@ class ImageScalerE000NativeParityTest {
                 )
                 assertTrue(simdMs < jvmMs, "Expected native SIMD Y0L2->Y0L2 to beat JVM on 4K->${dw}x$dh (jvm=$jvmMs, simd=$simdMs)")
             }
+        }
+    }
+
+    @Test
+    fun asyncMovieTileScaleMatchesSyncAndTracksDestinationRange() {
+        assumeTrue(
+            NativeRuntimeSimdBridge.isScaleMovieTilesAvailable,
+            "Native libfuji_isp_simd with Y0L2->Y0L2 scale symbol not loaded",
+        )
+        Arena.ofShared().use { arena ->
+            val base = 0x1_A000_0000L
+            val seg = arena.allocate(4L * 1024L * 1024L, 64L)
+            val mem = SegmentDirectDmaMemory(base, seg)
+            val sw = 384
+            val sh = 216
+            val dw = 204
+            val dh = 108
+            val sStride = (sw / 2) * 8 + 64
+            val dStride = ((dw + 1) / 2) * 8 + 48
+            var rng = 0x51A7_1234L
+            for (ty in 0 until sh / 2) {
+                for (tx in 0 until sw / 2) {
+                    rng = (rng * 1664525L + 1013904223L) and 0xffffffffL
+                    val w0 = rng.toInt()
+                    rng = (rng * 1664525L + 1013904223L) and 0xffffffffL
+                    val w1 = rng.toInt()
+                    val off = ty.toLong() * sStride + tx * 8L
+                    seg.set(ValueLayout.JAVA_INT_UNALIGNED, off, w0)
+                    seg.set(ValueLayout.JAVA_INT_UNALIGNED, off + 4L, w1)
+                }
+            }
+            val dstSyncOff = 1024L * 1024L
+            val dstAsyncOff = 2L * 1024L * 1024L
+            val outBytes = ((dh + 1) / 2) * dStride
+            seg.asSlice(dstSyncOff, outBytes.toLong()).fill(0x5A)
+            seg.asSlice(dstAsyncOff, outBytes.toLong()).fill(0x5A)
+
+            runReszJob(mem, 0x133L, base, sStride, sw, sh, 0, 0, sw, sh, base + dstSyncOff, dStride, dw, dh)
+
+            val scaler = ImageScalerE000(ImageScalerE000.IRQ132_PROFILE)
+            fun w(addr: Long, v: Long) = scaler.access(addr, write = true, value = v, tick = 10L)
+            w(0xfff7e008L, 0x133L)
+            w(0xfff7e00cL, ((sh - 1).toLong() shl 16) or (sw - 1).toLong())
+            w(0xfff7e010L, 0L)
+            w(0xfff7e014L, ((sh - 1).toLong() shl 16) or (sw - 1).toLong())
+            w(0xfff7e018L, ((dh - 1).toLong() shl 16) or (dw - 1).toLong())
+            w(0xfff7e01cL, 0L)
+            w(0xfff7e020L, 0L)
+            w(0xfff7e0c0L, (base ushr 32) and 3L)
+            w(0xfff7e0c4L, base and 0xffffffffL)
+            w(0xfff7e0d0L, sStride.toLong())
+            w(0xfff7e0d4L, ((base + dstAsyncOff) ushr 32) and 3L)
+            w(0xfff7e0d8L, (base + dstAsyncOff) and 0xffffffffL)
+            w(0xfff7e0e4L, dStride.toLong())
+            w(0xfff7e004L, 1L)
+            var irqRaised = false
+            val gateIsp = java.util.concurrent.CountDownLatch(1)
+            AsyncPipelineFences.submitIsp { gateIsp.await() }
+            try {
+                scaler.beforeInstruction(100L, dmaMemory = mem, asyncAllowed = true) { irqRaised = true }
+                assertTrue(irqRaised)
+                val dstTicket = AsyncPipelineFences.overlappingScalerE000Ticket(base + dstAsyncOff, outBytes.toLong())
+                val disjointTicket = AsyncPipelineFences.overlappingScalerE000Ticket(base + dstSyncOff, outBytes.toLong())
+                assertTrue(dstTicket > 0L, "Destination range of queued 0x133 must be tracked for overlap fences")
+                assertEquals(0L, disjointTicket, "Disjoint destination range must not falsely block on 0x133")
+            } finally {
+                gateIsp.countDown()
+            }
+            AsyncPipelineFences.awaitScalerE000()
+            val syncBytes = seg.asSlice(dstSyncOff, outBytes.toLong()).toArray(ValueLayout.JAVA_BYTE)
+            val asyncBytes = seg.asSlice(dstAsyncOff, outBytes.toLong()).toArray(ValueLayout.JAVA_BYTE)
+            assertContentEquals(syncBytes, asyncBytes, "Async 0x133 scaleMovieTiles must match sync bit-exact")
         }
     }
 }

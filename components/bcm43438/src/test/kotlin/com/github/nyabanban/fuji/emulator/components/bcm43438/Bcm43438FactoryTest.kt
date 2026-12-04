@@ -198,18 +198,35 @@ class Bcm43438FactoryTest {
         assertTrue(card.executeCommand(0, 0).accepted)
         val r4 = card.executeCommand(5, 0x00300000L)
         assertTrue(r4.accepted)
-        assertEquals(0xB0FF8000L.toInt(), r4.response[0])
+        assertEquals(0xA0FF8000L.toInt(), r4.response[0])
         val r6 = card.executeCommand(3, 0)
         assertEquals(0x0001, (r6.response[0] ushr 16) and 0xffff)
         assertTrue(card.executeCommand(7, 0x00010000L).accepted)
 
-        // 2. Read F0 CIS MANFID (0x02D0:0x43E2) via CMD52
+        // 2. Read F0 CIS MANFID (0x02D0:0xA9A6) and F1/F2 CISTPL_FUNCE (42B) via CMD52
         val manfLo = card.executeCommand(52, cmd52Arg(false, 0, 0x1002)).response[0] and 0xff
         val manfHi = card.executeCommand(52, cmd52Arg(false, 0, 0x1003)).response[0] and 0xff
         val prodLo = card.executeCommand(52, cmd52Arg(false, 0, 0x1004)).response[0] and 0xff
         val prodHi = card.executeCommand(52, cmd52Arg(false, 0, 0x1005)).response[0] and 0xff
         assertEquals(0x02D0, (manfHi shl 8) or manfLo)
-        assertEquals(0x43E2, (prodHi shl 8) or prodLo)
+        assertEquals(0xA9A6, (prodHi shl 8) or prodLo)
+        for (fbrBase in listOf(0x100, 0x200)) {
+            val cisPtr =
+                (card.executeCommand(52, cmd52Arg(false, 0, fbrBase + 0x09)).response[0] and 0xff) or
+                    ((card.executeCommand(52, cmd52Arg(false, 0, fbrBase + 0x0A)).response[0] and 0xff) shl 8) or
+                    ((card.executeCommand(52, cmd52Arg(false, 0, fbrBase + 0x0B)).response[0] and 0xff) shl 16)
+            assertEquals(0x22, card.executeCommand(52, cmd52Arg(false, 0, cisPtr)).response[0] and 0xff)
+            val funceLen = card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 1)).response[0] and 0xff
+            assertEquals(42, funceLen, "SDIO 3.0 CISTPL_FUNCE type 0x01 must be >= 42 bytes for Linux sdio_cis.c")
+            assertEquals(0x01, card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 2)).response[0] and 0xff)
+            val blkLo = card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 2 + 12)).response[0] and 0xff
+            val blkHi = card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 2 + 13)).response[0] and 0xff
+            assertEquals(512, (blkHi shl 8) or blkLo)
+            val enTmoLo = card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 2 + 28)).response[0] and 0xff
+            val enTmoHi = card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 2 + 29)).response[0] and 0xff
+            assertTrue(((enTmoHi shl 8) or enTmoLo) > 0, "Expected non-zero TPLFE_ENABLE_TIMEOUT_VAL")
+            assertEquals(0xFF, card.executeCommand(52, cmd52Arg(false, 0, cisPtr + 2 + funceLen)).response[0] and 0xff)
+        }
 
         // Enable F1 & F2 + IntEn
         card.executeCommand(52, cmd52Arg(true, 0, 0x02, 0x06))
@@ -235,6 +252,15 @@ class Bcm43438FactoryTest {
         card.executeCommand(52, cmd52Arg(true, 1, 0x1000A, 0x38))
         card.writeTransferData(53, cmd53Arg(true, 1, false, true, 0x0000, 4), byteArrayOf(0, 0, 0, 0))
         assertEquals(true, comp.state()["firmwareLoaded"])
+        // Verify valid sdpcm_shared pointer at SOCRAM_SIZE - 4 (0x7FFFC) and SDPCM_SHARED_VERSION = 3
+        card.executeCommand(52, cmd52Arg(true, 1, 0x1000C, 0x00))
+        card.executeCommand(52, cmd52Arg(true, 1, 0x1000B, 0x07))
+        card.executeCommand(52, cmd52Arg(true, 1, 0x1000A, 0x80))
+        val shAddrBytes = card.executeCommand(53, cmd53Arg(false, 1, false, true, 0x7FFC, 4)).dataOut!!
+        val shAddr = ByteBuffer.wrap(shAddrBytes).order(ByteOrder.LITTLE_ENDIAN).int
+        assertEquals(Bcm43430WifiController.SDPCM_SHARED_ADDR, shAddr)
+        val shFlagsBytes = card.executeCommand(53, cmd53Arg(false, 1, false, true, shAddr - 0x78000, 4)).dataOut!!
+        assertEquals(Bcm43430WifiController.SDPCM_SHARED_VERSION, ByteBuffer.wrap(shFlagsBytes).order(ByteOrder.LITTLE_ENDIAN).int)
 
         // 5. F2 SDPCM CDC: WLC_SET_AP(1) -> WLC_SET_SSID("FujiEmu Host") -> WLC_UP -> WLC_GET_VAR("ver")
         val apSet = buildSdpcmCdc(Bcm43430WifiController.WLC_SET_AP, 1, true, byteArrayOf(1, 0, 0, 0), seq = 0)
@@ -663,6 +689,215 @@ class Bcm43438FactoryTest {
         assertEquals(0x2F, inqRx[8]) // Extended Inquiry Result
         val eirBytes = ByteArray(40) { i -> inqRx[7 + 18 + i].toByte() }
         assertEquals("FujiEmu Host", Bcm43438BtController.parseAdLocalName(eirBytes))
+
+        comp.close()
+    }
+
+    @Test
+    fun bcm43430HandlesTxGlomHwExtCdcAndChainedSuperframes() {
+        val ctx = TestContext()
+        val uart = FakeUartSerialPort()
+        val sdio = FakeSdioBusPort()
+        ctx.claims[Bcm43438Factory.DEFAULT_UART_PORT] = uart
+        ctx.claims[Bcm43438Factory.DEFAULT_SDIO_PORT] = sdio
+        val comp = Bcm43438Factory().create(
+            ctx,
+            mapOf("enabled" to true, "wifiMacAddr" to "00:90:4C:C5:12:38"),
+        ) as StatefulComponent
+        comp.start()
+        val card = sdio.card!!
+        card.executeCommand(52, cmd52Arg(true, 0, 0x02, 0x06))
+        card.executeCommand(52, cmd52Arg(true, 0, 0x04, 0x07))
+
+        // 1. Single SDPCM_HWEXT_LEN TX control frame (exact format emitted by Linux brcmfmac after bus:rxglom=1)
+        val iovarPayload = "cur_etheraddr\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(6)
+        val singleLen = 20 + 16 + iovarPayload.size // 56 bytes
+        val hwExtFrame = ByteBuffer.allocate(singleLen).order(ByteOrder.LITTLE_ENDIAN)
+        hwExtFrame.putShort(singleLen.toShort())
+        hwExtFrame.putShort((singleLen.inv() and 0xffff).toShort())
+        hwExtFrame.putInt((singleLen - 4) or (1 shl 24)) // lastfrm = 1
+        hwExtFrame.putInt(0) // tail_pad = 0
+        hwExtFrame.put(1) // seq
+        hwExtFrame.put(0) // SDPCM_CONTROL_CHANNEL
+        hwExtFrame.put(0) // nextlen
+        hwExtFrame.put(20) // doffset = HWHDR(4) + HWEXT(8) + SWHDR(8)
+        hwExtFrame.putInt(0)
+        hwExtFrame.putInt(Bcm43430WifiController.WLC_GET_VAR)
+        hwExtFrame.putInt(iovarPayload.size)
+        hwExtFrame.putInt(1 shl Bcm43430WifiController.CDC_F_ID_SHIFT)
+        hwExtFrame.putInt(0)
+        hwExtFrame.put(iovarPayload)
+
+        val wr = card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, hwExtFrame.array().size), hwExtFrame.array())
+        assertTrue(wr.accepted)
+        val rx = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 64)).dataOut!!
+        val rxLen = u16LeTest(rx, 0)
+        assertEquals(34, rxLen)
+        assertEquals("00:90:4C:C5:12:38", rx.copyOfRange(28, 34).joinToString(":") { "%02X".format(it) })
+
+        // 2. Chained two-frame TX glom superframe (lastfrm=0 + tail_pad=4 on frame 0, lastfrm=1 on frame 1)
+        val verArg = "ver\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(8)
+        val capArg = "cap\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(8)
+        val f0Len = 20 + 16 + verArg.size
+        val f0Pad = 4
+        val f1Len = 20 + 16 + capArg.size
+        val totalChainLen = f0Len + f0Pad + f1Len
+        val chain = ByteBuffer.allocate(totalChainLen).order(ByteOrder.LITTLE_ENDIAN)
+        // Frame 0 with total_len in HWHDR, lastfrm=0, tail_pad=4
+        chain.putShort(totalChainLen.toShort())
+        chain.putShort((totalChainLen.inv() and 0xffff).toShort())
+        chain.putInt((f0Len - 4) or (0 shl 24))
+        chain.putInt(f0Pad shl 16)
+        chain.put(2); chain.put(0); chain.put(0); chain.put(20); chain.putInt(0)
+        chain.putInt(Bcm43430WifiController.WLC_GET_VAR)
+        chain.putInt(verArg.size)
+        chain.putInt(2 shl Bcm43430WifiController.CDC_F_ID_SHIFT)
+        chain.putInt(0)
+        chain.put(verArg)
+        chain.put(ByteArray(f0Pad))
+        // Frame 1 with HWHDR(f1Len), lastfrm=1, tail_pad=0
+        chain.putShort(f1Len.toShort())
+        chain.putShort((f1Len.inv() and 0xffff).toShort())
+        chain.putInt((f1Len - 4) or (1 shl 24))
+        chain.putInt(0)
+        chain.put(3); chain.put(0); chain.put(0); chain.put(20); chain.putInt(0)
+        chain.putInt(Bcm43430WifiController.WLC_GET_VAR)
+        chain.putInt(capArg.size)
+        chain.putInt(3 shl Bcm43430WifiController.CDC_F_ID_SHIFT)
+        chain.putInt(0)
+        chain.put(capArg)
+
+        val wrChain = card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, totalChainLen), chain.array())
+        assertTrue(wrChain.accepted)
+        val verRx = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 128)).dataOut!!
+        val verStr = String(verRx, 28, u16LeTest(verRx, 0) - 28, Charsets.US_ASCII)
+        assertTrue(verStr.contains("BCM43430A1"), "Expected version reply, got: $verStr")
+        val capRx = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 128)).dataOut!!
+        val capStr = String(capRx, 28, u16LeTest(capRx, 0) - 28, Charsets.US_ASCII)
+        assertTrue(capStr.contains("bss_max="), "Expected cap reply, got: $capStr")
+
+        // 3. bw_cap / rxchain / chanspecs BW_40 query filtering (no spurious non-BW40 entries for HT20 BCM43430A1)
+        val bw2g = buildSdpcmCdc(
+            Bcm43430WifiController.WLC_GET_VAR, 4, false,
+            "bw_cap\u0000".toByteArray(Charsets.US_ASCII) + byteArrayOf(2, 0, 0, 0), seq = 4,
+        )
+        card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, bw2g.size), bw2g)
+        val bw2gResp = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 64)).dataOut!!
+        assertEquals(1, ByteBuffer.wrap(bw2gResp, 28, 4).order(ByteOrder.LITTLE_ENDIAN).int)
+
+        val bw5g = buildSdpcmCdc(
+            Bcm43430WifiController.WLC_GET_VAR, 5, false,
+            "bw_cap\u0000".toByteArray(Charsets.US_ASCII) + byteArrayOf(1, 0, 0, 0), seq = 5,
+        )
+        card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, bw5g.size), bw5g)
+        val bw5gResp = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 64)).dataOut!!
+        assertEquals(0, ByteBuffer.wrap(bw5gResp, 28, 4).order(ByteOrder.LITTLE_ENDIAN).int)
+
+        val rxChainReq = buildSdpcmCdc(
+            Bcm43430WifiController.WLC_GET_VAR, 6, false,
+            "rxchain\u0000".toByteArray(Charsets.US_ASCII) + ByteArray(4), seq = 6,
+        )
+        card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, rxChainReq.size), rxChainReq)
+        val rxChainResp = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 64)).dataOut!!
+        assertEquals(1, ByteBuffer.wrap(rxChainResp, 28, 4).order(ByteOrder.LITTLE_ENDIAN).int)
+
+        val bw40ChanspecArg = "chanspecs\u0000".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x00, 0x18) + ByteArray(62)
+        val bw40Req = buildSdpcmCdc(Bcm43430WifiController.WLC_GET_VAR, 7, false, bw40ChanspecArg, seq = 7)
+        card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, bw40Req.size), bw40Req)
+        val bw40Resp = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 128)).dataOut!!
+        assertEquals(0, ByteBuffer.wrap(bw40Resp, 28, 4).order(ByteOrder.LITTLE_ENDIAN).int)
+
+        comp.close()
+    }
+
+    @Test
+    fun bcm43430ReassemblesLargeSdpcmTxSplitAcrossBlockAndByteCmd53Writes() {
+        val ctx = TestContext()
+        val uart = FakeUartSerialPort()
+        val sdio = FakeSdioBusPort()
+        ctx.claims[Bcm43438Factory.DEFAULT_UART_PORT] = uart
+        ctx.claims[Bcm43438Factory.DEFAULT_SDIO_PORT] = sdio
+        val comp = Bcm43438Factory().create(
+            ctx,
+            mapOf(
+                "enabled" to true,
+                "wifiNetworkEnabled" to false,
+                "wifiPeerConnected" to true,
+                "wifiMacAddr" to "02:46:4A:10:00:00",
+            ),
+        ) as StatefulComponent
+        comp.start()
+        val card = sdio.card!!
+        card.executeCommand(52, cmd52Arg(true, 0, 0x02, 0x06))
+        card.executeCommand(52, cmd52Arg(true, 0, 0x04, 0x07))
+        // Default block size = 512 on Function 2 (`sdio_io_rw_ext_helper` splits >512B into 512B blocks + byte remainder)
+
+        // 1. Build a 1500-byte Ethernet II frame (14B ETH + 20B IPv4 + 8B ICMP + 1458B payload, SSH2_MSG_KEXINIT-sized)
+        val ipTotalLen = 20 + 8 + 1458
+        val eth = ByteArray(14 + ipTotalLen)
+        val staMac = byteArrayOf(0x02, 0x46, 0x4A, 0x10, 0x00, 0x00)
+        System.arraycopy(VirtualWifiPeer.PEER_MAC, 0, eth, 0, 6)
+        System.arraycopy(staMac, 0, eth, 6, 6)
+        eth[12] = 0x08; eth[13] = 0x00
+        eth[14] = 0x45; eth[16] = ((ipTotalLen ushr 8) and 0xff).toByte(); eth[17] = (ipTotalLen and 0xff).toByte()
+        eth[22] = 64; eth[23] = 1
+        byteArrayOf(192.toByte(), 168.toByte(), 0, 100).copyInto(eth, 26)
+        VirtualWifiPeer.PEER_IP.copyInto(eth, 30)
+        eth[34] = 8 // ICMP Echo Request
+        for (i in 42 until eth.size) eth[i] = ((i * 13) and 0xff).toByte()
+
+        val sdpcmFrame = buildSdpcmBdcData(eth, seq = 1)
+        assertEquals(1516, sdpcmFrame.size)
+        // Linux sdio_io_rw_ext_helper splits 1516 bytes -> CMD53(block=1, blocks=2 -> 1024B) + CMD53(block=0, bytes=492B + 4B zero pad)
+        val part1 = sdpcmFrame.copyOfRange(0, 1024)
+        val part2 = sdpcmFrame.copyOfRange(1024, 1516) + ByteArray(4)
+        assertTrue(card.writeTransferData(53, cmd53Arg(true, 2, true, false, 0, 2), part1).accepted)
+        assertFalse(card.isCardInterruptAsserted(), "Incomplete first CMD53 chunk must not emit spurious RX yet")
+        assertTrue(card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, part2.size), part2).accepted)
+
+        val peerAfter = (comp.state()["wifi"] as Map<*, *>)["virtualPeer"] as Map<*, *>
+        assertEquals(1L, (peerAfter["txFrameCount"] as Number).toLong())
+        assertEquals(1L, (peerAfter["icmpReplyCount"] as Number).toLong())
+        val rxEcho = card.executeCommand(53, cmd53Arg(false, 2, true, false, 0, 3)).dataOut!!
+        val rxLen = u16LeTest(rxEcho, 0)
+        assertEquals(12 + 4 + 1500, rxLen)
+        assertEquals(0, rxEcho[16 + 34].toInt() and 0xff, "Expected ICMP Echo Reply after split >512B TX reassembly")
+
+        // 2. Subsequent un-split CDC IOCTL still works with clean reassembly buffer, plus split 2-frame TX glom superframe
+        val verReq = buildSdpcmCdc(Bcm43430WifiController.WLC_GET_VAR, 10, false, "ver\u0000".toByteArray(Charsets.US_ASCII), seq = 2)
+        assertTrue(card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, verReq.size), verReq).accepted)
+        val verRx = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 128)).dataOut!!
+        assertTrue(String(verRx, 28, u16LeTest(verRx, 0) - 28, Charsets.US_ASCII).contains("BCM43430A1"))
+
+        val f0 = ByteArray(20 + 16 + 500)
+        val verArg = "ver\u0000".toByteArray(Charsets.US_ASCII)
+        val capArg = "cap\u0000".toByteArray(Charsets.US_ASCII)
+        val f0Len = f0.size // 536
+        val f1Len = 20 + 16 + 16 // 52
+        val superLen = f0Len + f1Len // 588
+        val superBuf = ByteBuffer.allocate(superLen).order(ByteOrder.LITTLE_ENDIAN)
+        superBuf.putShort(superLen.toShort())
+        superBuf.putShort((superLen.inv() and 0xffff).toShort())
+        superBuf.putInt((f0Len - 4) or (0 shl 24))
+        superBuf.putInt(0)
+        superBuf.put(3); superBuf.put(0); superBuf.put(0); superBuf.put(20); superBuf.putInt(0)
+        superBuf.putInt(Bcm43430WifiController.WLC_GET_VAR); superBuf.putInt(500); superBuf.putInt(11 shl 16); superBuf.putInt(0)
+        val f0Arg = ByteArray(500).also { verArg.copyInto(it) }
+        superBuf.put(f0Arg)
+        superBuf.putShort(f1Len.toShort())
+        superBuf.putShort((f1Len.inv() and 0xffff).toShort())
+        superBuf.putInt((f1Len - 4) or (1 shl 24))
+        superBuf.putInt(0)
+        superBuf.put(4); superBuf.put(0); superBuf.put(0); superBuf.put(20); superBuf.putInt(0)
+        superBuf.putInt(Bcm43430WifiController.WLC_GET_VAR); superBuf.putInt(16); superBuf.putInt(12 shl 16); superBuf.putInt(0)
+        superBuf.put(ByteArray(16).also { capArg.copyInto(it) })
+        val superArr = superBuf.array()
+        assertTrue(card.writeTransferData(53, cmd53Arg(true, 2, true, false, 0, 1), superArr.copyOfRange(0, 512)).accepted)
+        assertTrue(card.writeTransferData(53, cmd53Arg(true, 2, false, false, 0, superArr.size - 512), superArr.copyOfRange(512, superArr.size)).accepted)
+        val g0 = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 128)).dataOut!!
+        val g1 = card.executeCommand(53, cmd53Arg(false, 2, false, false, 0, 128)).dataOut!!
+        assertTrue(String(g0, 28, u16LeTest(g0, 0) - 28, Charsets.US_ASCII).contains("BCM43430A1"))
+        assertTrue(String(g1, 28, u16LeTest(g1, 0) - 28, Charsets.US_ASCII).contains("bss_max="))
 
         comp.close()
     }

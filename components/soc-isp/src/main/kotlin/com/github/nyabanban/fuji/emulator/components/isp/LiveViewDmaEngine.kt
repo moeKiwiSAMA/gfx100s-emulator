@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.components.isp
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.Exposure
@@ -37,6 +38,10 @@ internal class LiveViewDmaEngine {
 
     private val movieTiles = ReccMovieTiles()
     private var movieRaster = ByteArray(0)
+    private val movieRasterPool = Array(2) { ByteArray(0) }
+    private var movieRasterPoolCursor = 0
+    private var movieRasterActivePoolIdx = -1
+    private val movieRasterInFlightTicket = LongArray(2)
     private var movieRasterSource = ByteArray(0)
     private var movieRasterStride = DEFAULT_SENSOR_WIDTH * 2
     private var movieRasterIsYyuv422 = false
@@ -46,6 +51,186 @@ internal class LiveViewDmaEngine {
     private var movieFrameHeight = 0
     private var movieActiveWidth = 0
     private var movieTopRows = 0
+    private var directMovieRamAddr = -1L
+    private var directMovieRamSpan = 0L
+    private var directMovieRamStride = 0
+    private var directMovieRamYyuv422 = false
+    private var directMovieRamRawGen = -1L
+    private var directMovieRamGainSig = 0L
+    private var directMovieRamFusedKey = -1L
+    private var directMovieRamSensor: SensorPort? = null
+    private var movieRasterDirectMemory: DirectGuestRamPort? = null
+    private var movieRasterDirectAddr = -1L
+    private var movieRasterDirectSpan = 0L
+    private var movieDirectSrcInFlightMemory: DirectGuestRamPort? = null
+    private var movieDirectSrcInFlightAddr = -1L
+    private var movieDirectSrcInFlightSpan = 0L
+    private var movieDirectSrcInFlightTicket = 0L
+
+    internal var asyncDirectEnabled: Boolean = false
+    private val asyncHistYrgbScratch = IntArray(1024)
+    private var asyncCroppedRawA: ByteArray? = null
+    private var asyncCroppedRawB: ByteArray? = null
+    private var asyncCroppedRawToggle: Boolean = false
+    @Volatile
+    private var asyncCroppedBusyA: Boolean = false
+    @Volatile
+    private var asyncCroppedBusyB: Boolean = false
+
+    private class DirectRamCacheRecord {
+        var memory: DirectGuestRamPort? = null
+        var addr: Long = -1L
+        var uvAddr: Long = -1L
+        var stride: Int = 0
+        var span: Long = 0L
+        var uvSpan: Long = 0L
+        var rawGeneration: Long = -1L
+        var gainSignature: Long = 0L
+        var srcW: Int = 0
+        var srcH: Int = 0
+        var is16Bit: Boolean = false
+        var dstW: Int = 0
+        var dstH: Int = 0
+        var isSemiPlanar: Boolean = false
+        var isNv12: Boolean = false
+        var isYyuv422: Boolean = false
+        var peakingCacheKey: Long = 0L
+        var cropCacheKey: Long = 0L
+        var lastUsedSeq: Long = 0L
+        var spot0: Long = 0L
+        var spot1: Long = 0L
+        var spot2: Long = 0L
+        var spot3: Long = 0L
+        var uvSpot0: Long = 0L
+        var uvSpot1: Long = 0L
+        @Volatile
+        var spotsCaptured: Boolean = false
+
+        fun clear() {
+            memory = null
+            addr = -1L
+            uvAddr = -1L
+            rawGeneration = -1L
+            lastUsedSeq = 0L
+            spotsCaptured = false
+        }
+    }
+
+    private val directRamCacheSlots = Array(DIRECT_RAM_CACHE_SLOTS) { DirectRamCacheRecord() }
+    private var directRamAccessSeq: Long = 0L
+
+    private fun clearAllDirectRamCache() {
+        for (c in directRamCacheSlots) c.clear()
+    }
+
+    private fun captureDirectRamSpots(c: DirectRamCacheRecord, seg: MemorySegment, rowBytes: Int, stride: Int, height: Int) {
+        if (rowBytes < 8 || height <= 0) {
+            c.spot0 = 0L; c.spot1 = 0L; c.spot2 = 0L; c.spot3 = 0L
+            return
+        }
+        val layout = ValueLayout.JAVA_LONG_UNALIGNED
+        val r1 = height ushr 2
+        val r2 = height ushr 1
+        val r3 = height - 1
+        val cMid = ((rowBytes - 8) ushr 1).coerceAtLeast(0)
+        val cEnd = rowBytes - 8
+        c.spot0 = seg.get(layout, 0L)
+        c.spot1 = seg.get(layout, r1.toLong() * stride.toLong() + cMid.toLong())
+        c.spot2 = seg.get(layout, r2.toLong() * stride.toLong() + cMid.toLong())
+        c.spot3 = seg.get(layout, r3.toLong() * stride.toLong() + cEnd.toLong())
+    }
+
+    private fun verifyDirectRamSpots(c: DirectRamCacheRecord, seg: MemorySegment, rowBytes: Int, stride: Int, height: Int): Boolean {
+        if (rowBytes < 8 || height <= 0) return false
+        val layout = ValueLayout.JAVA_LONG_UNALIGNED
+        val r1 = height ushr 2
+        val r2 = height ushr 1
+        val r3 = height - 1
+        val cMid = ((rowBytes - 8) ushr 1).coerceAtLeast(0)
+        val cEnd = rowBytes - 8
+        return seg.get(layout, 0L) == c.spot0 &&
+            seg.get(layout, r1.toLong() * stride.toLong() + cMid.toLong()) == c.spot1 &&
+            seg.get(layout, r2.toLong() * stride.toLong() + cMid.toLong()) == c.spot2 &&
+            seg.get(layout, r3.toLong() * stride.toLong() + cEnd.toLong()) == c.spot3
+    }
+
+    private fun captureDirectRamUvSpots(c: DirectRamCacheRecord, uvSeg: MemorySegment, rowBytes: Int, stride: Int, uvHeight: Int) {
+        if (rowBytes < 8 || uvHeight <= 0) {
+            c.uvSpot0 = 0L; c.uvSpot1 = 0L
+            return
+        }
+        val layout = ValueLayout.JAVA_LONG_UNALIGNED
+        c.uvSpot0 = uvSeg.get(layout, 0L)
+        c.uvSpot1 = uvSeg.get(layout, (uvHeight - 1).toLong() * stride.toLong() + (rowBytes - 8).toLong())
+    }
+
+    private fun verifyDirectRamUvSpots(c: DirectRamCacheRecord, uvSeg: MemorySegment, rowBytes: Int, stride: Int, uvHeight: Int): Boolean {
+        if (rowBytes < 8 || uvHeight <= 0) return false
+        val layout = ValueLayout.JAVA_LONG_UNALIGNED
+        return uvSeg.get(layout, 0L) == c.uvSpot0 &&
+            uvSeg.get(layout, (uvHeight - 1).toLong() * stride.toLong() + (rowBytes - 8).toLong()) == c.uvSpot1
+    }
+
+    private fun selectDirectRamSlotByAddr(memory: DirectGuestRamPort, addr: Long, uvAddr: Long = -1L): DirectRamCacheRecord {
+        var best = directRamCacheSlots[0]
+        for (c in directRamCacheSlots) {
+            if (c.addr < 0L) return c
+            if (c.memory === memory && c.addr == addr && c.uvAddr == uvAddr) return c
+            if (c.lastUsedSeq < best.lastUsedSeq) best = c
+        }
+        return best
+    }
+
+    private fun invalidateDirectRamCacheIfOverlapping(memory: DirectGuestRamPort, writeAddr: Long, writeSpan: Long) {
+        val writeEnd = writeAddr + writeSpan
+        for (c in directRamCacheSlots) {
+            if (c.memory !== memory || c.addr < 0L) continue
+            val overlapsMain = writeAddr < c.addr + c.span && writeEnd > c.addr
+            val overlapsUv = c.isSemiPlanar && c.uvAddr >= 0L && writeAddr < c.uvAddr + c.uvSpan && writeEnd > c.uvAddr
+            if (overlapsMain || overlapsUv) {
+                c.clear()
+            }
+        }
+    }
+
+    private fun acquireMovieRasterPoolSlot(requiredBytes: Int): Pair<Int, ByteArray> {
+        val idx = movieRasterPoolCursor
+        movieRasterPoolCursor = idx xor 1
+        AsyncPipelineFences.awaitIspTicket(movieRasterInFlightTicket[idx])
+        val buf = movieRasterPool[idx].takeIf { it.size >= requiredBytes }
+            ?: ByteArray(requiredBytes).also { movieRasterPool[idx] = it }
+        movieRasterActivePoolIdx = idx
+        return idx to buf
+    }
+
+    private fun preserveActiveDirectMovieSourceIfOverlapping(memory: DirectGuestRamPort, writeAddr: Long, writeSpan: Long) {
+        val writeEnd = writeAddr + writeSpan
+        val inFlightAddr = movieDirectSrcInFlightAddr
+        if (inFlightAddr >= 0L && movieDirectSrcInFlightMemory === memory &&
+            writeAddr < inFlightAddr + movieDirectSrcInFlightSpan && writeEnd > inFlightAddr
+        ) {
+            AsyncPipelineFences.awaitIspTicket(movieDirectSrcInFlightTicket)
+            movieDirectSrcInFlightAddr = -1L
+            movieDirectSrcInFlightMemory = null
+        }
+        val mAddr = movieRasterDirectAddr
+        if (mAddr < 0L || movieRasterDirectMemory !== memory) return
+        val mSpan = movieRasterDirectSpan
+        if (writeAddr < mAddr + mSpan && writeEnd > mAddr) {
+            AsyncPipelineFences.awaitIspTicket(movieDirectSrcInFlightTicket)
+            val seg = memory.sliceDirect(mAddr, mSpan, write = false)
+            if (seg != null && mSpan <= Int.MAX_VALUE.toLong()) {
+                val len = mSpan.toInt()
+                val (_, copyTarget) = if (asyncDirectEnabled) acquireMovieRasterPoolSlot(len) else (-1 to (
+                    if (movieRaster.size < len) ByteArray(len).also { movieRaster = it } else movieRaster
+                ))
+                MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, 0L, copyTarget, 0, len)
+                movieRasterSource = copyTarget
+            }
+            movieRasterDirectAddr = -1L
+            movieRasterDirectMemory = null
+        }
+    }
 
     private fun findReusableMovieSlot(
         tick: Long,
@@ -138,15 +323,29 @@ internal class LiveViewDmaEngine {
         } else frameHeight
         if (!continuing) {
             movieRasterPinnedSlot = null
+            movieRasterDirectAddr = -1L
+            movieRasterDirectMemory = null
+            movieRasterActivePoolIdx = -1
             // Reuse the 1024x576 packed 4:2:2 (YYUV422 or UYVY422) frame already rendered by LiveView
             // for this exact sensor/GPU frame so Movie Recording never double-dispatches Vulkan GPU
             // Optics+ISP or CPU demosaic + 1.18 MB buffer copies at 60fps.
             val shared = findReusableMovieSlot(tick, sensor, lens, exposure, colorPipeline)
             if (shared != null) {
-                movieRasterSource = checkNotNull(shared.yuvBytes)
+                val sharedBytes = checkNotNull(shared.yuvBytes)
+                val sharedBytesNeeded = (DEFAULT_SENSOR_HEIGHT - 1) * shared.stride + DEFAULT_SENSOR_WIDTH * 2
+                if (asyncDirectEnabled) {
+                    val (_, poolBuf) = acquireMovieRasterPoolSlot(sharedBytesNeeded)
+                    System.arraycopy(sharedBytes, 0, poolBuf, 0, sharedBytesNeeded)
+                    movieRasterSource = poolBuf
+                    movieRasterPinnedSlot = null
+                } else {
+                    movieRasterSource = sharedBytes
+                    movieRasterPinnedSlot = shared
+                }
                 movieRasterStride = shared.stride
                 movieRasterIsYyuv422 = shared.isYyuv422
-                movieRasterPinnedSlot = shared
+            } else if (tryResolveDirectMovieRamFrame(tick, sensor, memory, lens, exposure, colorPipeline)) {
+                movieRasterPinnedSlot = null
             } else {
                 val sourceBytes = DEFAULT_SENSOR_WIDTH * DEFAULT_SENSOR_HEIGHT * 2
                 var pinnedSlot: CachedYuvSlot? = null
@@ -156,14 +355,20 @@ internal class LiveViewDmaEngine {
                 val produced = pumpPackedUyvy(tick, base, DEFAULT_SENSOR_WIDTH * 2L,
                     DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, sensor, memory, lens,
                     MfAssistPeakingFilter.DISABLED, exposure, null, colorPipeline) { packed ->
-                    val owner = yuvSlots.firstOrNull { it.yuvBytes === packed }
-                    if (owner != null) {
-                        pinnedSlot = owner
-                        directBuf = packed
+                    if (asyncDirectEnabled) {
+                        val (_, poolBuf) = acquireMovieRasterPoolSlot(sourceBytes)
+                        packed.copyInto(poolBuf, endIndex = sourceBytes)
+                        directBuf = poolBuf
                     } else {
-                        if (movieRaster.size != sourceBytes) movieRaster = ByteArray(sourceBytes)
-                        packed.copyInto(movieRaster, endIndex = sourceBytes)
-                        directBuf = movieRaster
+                        val owner = yuvSlots.firstOrNull { it.yuvBytes === packed }
+                        if (owner != null) {
+                            pinnedSlot = owner
+                            directBuf = packed
+                        } else {
+                            if (movieRaster.size != sourceBytes) movieRaster = ByteArray(sourceBytes)
+                            packed.copyInto(movieRaster, endIndex = sourceBytes)
+                            directBuf = movieRaster
+                        }
                     }
                 }
                 if (!produced || directBuf == null) {
@@ -177,28 +382,160 @@ internal class LiveViewDmaEngine {
                 movieRasterPinnedSlot = pinnedSlot
             }
         }
+        val directSrcSeg = if (movieRasterDirectAddr >= 0L) {
+            movieRasterDirectMemory?.sliceDirect(movieRasterDirectAddr, movieRasterDirectSpan, write = false)
+        } else {
+            null
+        }
+        fun writeStrip(stripFirstRow: Int, stripRows: Int, extendBottom: Boolean): Boolean {
+            if (width !in 2..16384 || width % 2 != 0 || stripFirstRow < 0 || stripFirstRow % 2 != 0 ||
+                projectionHeight !in 2..16384 || stripRows !in 1..projectionHeight ||
+                stripFirstRow > projectionHeight - stripRows || stride !in width * 4..0x3ffff ||
+                (extendBottom && stripFirstRow + stripRows != projectionHeight)
+            ) {
+                return false
+            }
+            val outputRows = if (extendBottom) ((projectionHeight + 15) and -16) - stripFirstRow else stripRows
+            val rowSize = width * 4
+            val start = base + (stripFirstRow / 2L) * stride
+            val span = ((outputRows - 1L) / 2) * stride + rowSize
+            if (base <= 0L || start !in 0L..(1L shl 34) - span) return false
+            val direct = memory as? DirectGuestRamPort
+            val directDst = if (asyncDirectEnabled && direct != null && NativeIspSimdBridge.isPackReccMovieStripAvailable) {
+                try {
+                    memory.check(start, span, true)
+                } catch (_: IllegalArgumentException) {
+                    return false
+                }
+                direct.sliceDirect(start, span, write = true)
+            } else null
+            val ispWorker = if (directDst != null) AsyncPipelineFences.ispThread() else null
+            val requiredSrc = (DEFAULT_SENSOR_HEIGHT - 1L) * movieRasterStride.toLong() + DEFAULT_SENSOR_WIDTH * 2L
+            val srcReadyForAsync = if (directSrcSeg != null) {
+                directSrcSeg.isAccessibleBy(ispWorker) && directSrcSeg.byteSize() >= requiredSrc
+            } else {
+                movieRasterSource.size.toLong() >= requiredSrc
+            }
+            if (direct != null && directDst != null && ispWorker != null &&
+                directDst.isAccessibleBy(ispWorker) && srcReadyForAsync
+            ) {
+                val overlapScalerTicket = AsyncPipelineFences.overlappingScalerE000Ticket(start, span)
+                val capDirectSrc = directSrcSeg
+                val capSourceBytes = movieRasterSource
+                val capSrcStride = movieRasterStride
+                val capYyuv = movieRasterIsYyuv422
+                direct.notifyDirectWrite(start, span)
+                val ticket = AsyncPipelineFences.submitIspWithTicket {
+                    if (overlapScalerTicket > 0L) AsyncPipelineFences.awaitScalerE000Ticket(overlapScalerTicket)
+                    val srcSeg = capDirectSrc ?: MemorySegment.ofArray(capSourceBytes)
+                    val ok = movieTiles.writeDirectPreSliced(
+                        directDst = directDst,
+                        width = width,
+                        frameHeight = projectionHeight,
+                        firstRow = stripFirstRow,
+                        rows = stripRows,
+                        stride = stride,
+                        source = srcSeg,
+                        sourceW = DEFAULT_SENSOR_WIDTH,
+                        sourceH = DEFAULT_SENSOR_HEIGHT,
+                        extendBottom = extendBottom,
+                        sourceStride = capSrcStride,
+                        sourceIsYyuv422 = capYyuv,
+                    )
+                    check(ok) { "Async RECC movie tile strip write failed" }
+                }
+                if (capDirectSrc != null) {
+                    movieDirectSrcInFlightMemory = movieRasterDirectMemory
+                    movieDirectSrcInFlightAddr = movieRasterDirectAddr
+                    movieDirectSrcInFlightSpan = movieRasterDirectSpan
+                    movieDirectSrcInFlightTicket = ticket
+                } else if (movieRasterActivePoolIdx >= 0) {
+                    movieRasterInFlightTicket[movieRasterActivePoolIdx] = ticket
+                }
+                return true
+            }
+            AsyncPipelineFences.awaitIsp()
+            AsyncPipelineFences.awaitScalerE000IfOverlapping(start, span)
+            return if (directSrcSeg != null) {
+                movieTiles.writeDirect(
+                    memory, base, width, projectionHeight, stripFirstRow, stripRows, stride,
+                    directSrcSeg, DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, extendBottom = extendBottom,
+                    sourceStride = movieRasterStride, sourceIsYyuv422 = movieRasterIsYyuv422,
+                )
+            } else {
+                movieTiles.write(
+                    memory, base, width, projectionHeight, stripFirstRow, stripRows, stride,
+                    movieRasterSource, DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, extendBottom = extendBottom,
+                    sourceStride = movieRasterStride, sourceIsYyuv422 = movieRasterIsYyuv422,
+                )
+            }
+        }
         // The lower strip establishes the active height. Correct the initial upper strip
         // when a new mode has a different split, before raising the lower strip's IRQ.
-        if (continuing && movieFrameHeight != projectionHeight && !movieTiles.write(
-                memory, base, width, projectionHeight, 0, firstRow, stride, movieRasterSource,
-                DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT,
-                sourceStride = movieRasterStride, sourceIsYyuv422 = movieRasterIsYyuv422)) return false
+        if (continuing && movieFrameHeight != projectionHeight && !writeStrip(0, firstRow, false)) return false
         if (firstRow == 0) movieTopRows = rows
         movieRasterBase = base
         movieNextRow = firstRow + rows
         movieActiveWidth = width
         movieFrameHeight = projectionHeight
-        val ok = movieTiles.write(memory, base, width, projectionHeight, firstRow, rows, stride,
-            movieRasterSource, DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, extendBottom = firstRow > 0,
-            sourceStride = movieRasterStride, sourceIsYyuv422 = movieRasterIsYyuv422)
-        if (firstRow > 0) movieRasterPinnedSlot = null
+        val ok = writeStrip(firstRow, rows, extendBottom = firstRow > 0)
+        if (firstRow > 0) {
+            movieRasterPinnedSlot = null
+            movieRasterDirectAddr = -1L
+            movieRasterDirectMemory = null
+            movieRasterActivePoolIdx = -1
+        }
         return ok
+    }
+
+    private fun tryResolveDirectMovieRamFrame(
+        tick: Long,
+        sensor: SensorPort,
+        memory: DmaMemory,
+        lens: LensParameters?,
+        exposure: ExposureParams,
+        colorPipeline: IspColorPipeline,
+    ): Boolean {
+        val ramAddr = directMovieRamAddr
+        if (ramAddr < 0L || directMovieRamSensor !== sensor) return false
+        val direct = memory as? DirectGuestRamPort ?: return false
+        val gainSig = exposure.gainSignature xor colorPipeline.signature
+        if (gainSig != directMovieRamGainSig) return false
+        val effDuration = exposure.durationNanos.coerceAtLeast(1L)
+        val effIso = exposure.iso.coerceAtLeast(1)
+        val effLens = lens ?: DEFAULT_LENS
+        val fusedKey = sensor.fusedFrameStateKey(Exposure(tick, effDuration, effIso, effLens))
+        val matchesFused = fusedKey >= 0L && fusedKey == directMovieRamFusedKey
+        val matchesRaw = !matchesFused &&
+            cachedRawSensor === sensor &&
+            cachedRawSrcW == DEFAULT_SENSOR_WIDTH &&
+            cachedRawSrcH == DEFAULT_SENSOR_HEIGHT &&
+            effDuration == lastExposedDurationNanos &&
+            effIso == lastExposedIso &&
+            effLens == lastExposedLens &&
+            directMovieRamRawGen == rawGeneration &&
+            (tick == lastExposedTick || (sensor.currentFrameGeneration().let { it >= 0L && it == cachedSensorGen }))
+        if (!matchesFused && !matchesRaw) return false
+        val span = directMovieRamSpan
+        if (span <= 0L || span > Int.MAX_VALUE.toLong()) return false
+        if (direct.sliceDirect(ramAddr, span, write = false) == null) return false
+        movieRasterDirectMemory = direct
+        movieRasterDirectAddr = ramAddr
+        movieRasterDirectSpan = span
+        movieRasterStride = directMovieRamStride
+        movieRasterIsYyuv422 = directMovieRamYyuv422
+        cacheHits++
+        return true
     }
 
     fun invalidateStillBayerExposure() {
         movieRasterBase = -1L
         movieRasterPinnedSlot = null
         movieActiveWidth = 0
+        directMovieRamAddr = -1L
+        movieRasterDirectAddr = -1L
+        movieRasterDirectMemory = null
+        clearAllDirectRamCache()
         stillBayerBase = -1L
     }
 
@@ -221,6 +558,7 @@ internal class LiveViewDmaEngine {
             width !in 2..16384 || width % 2 != 0 || frameHeight !in 2..16384 ||
             firstRow < 0 || rows !in 1..frameHeight || firstRow > frameHeight - rows ||
             stride !in width * 2..0x3ffff) return false
+        AsyncPipelineFences.awaitIsp()
         val start = base + firstRow.toLong() * stride
         val span = (rows - 1L) * stride + width * 2L
         if (start !in 0..(1L shl 34) - span) return false
@@ -430,6 +768,9 @@ internal class LiveViewDmaEngine {
     }
 
     private var rawSensorScratch: ByteArray? = null
+    private var spareRawScratch: ByteArray? = null
+    @Volatile
+    private var asyncIspActiveRaw: ByteArray? = null
     private var croppedRawScratch: ByteArray? = null
     private var cachedRawBytes: ByteArray? = null
     private var cachedRawLength: Int = -1
@@ -440,6 +781,7 @@ internal class LiveViewDmaEngine {
     private var cachedSensorGen: Long = -1L
     private var rawGeneration: Long = 0L
     private var consecutiveRawChanges: Int = 0
+    private var sameSensorGenStreak: Int = 0
     internal var directRamFramesWritten: Long = 0L
         private set
 
@@ -521,6 +863,7 @@ internal class LiveViewDmaEngine {
     private var lastExposedReqW: Int = -1
     private var lastExposedReqH: Int = -1
     private var lastExposeReusedCachedRaw: Boolean = false
+    private var lastExposeSkippedCopyUnchanged: Boolean = false
 
     internal var cacheHits: Long = 0L
         private set
@@ -605,18 +948,40 @@ internal class LiveViewDmaEngine {
             lastExposedSrcH = cachedRawSrcH
             lastExposedIs16Bit = cachedRawIs16Bit
             lastExposeReusedCachedRaw = true
+            lastExposeSkippedCopyUnchanged = false
             sameTickExposeReuses++
             return true
         }
         lastExposeReusedCachedRaw = false
+        lastExposeSkippedCopyUnchanged = false
         val rawCapacity = maxOf(DEFAULT_SENSOR_WIDTH * DEFAULT_SENSOR_HEIGHT * 2, width * height * 2)
         val rawBytes = rawSensorScratch?.takeIf { it.size >= rawCapacity }
             ?: ByteArray(rawCapacity).also { rawSensorScratch = it }
         val rawBuf = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val cachedGenForExpose = if (prevRaw != null && cachedRawSensor === sensor && cachedSensorGen >= 0L) {
+            cachedSensorGen
+        } else {
+            -1L
+        }
         val exposedBytes = try {
-            sensor.expose(Exposure(tick, effDuration, effIso, effLens), rawBuf)
+            sensor.exposeIfChanged(Exposure(tick, effDuration, effIso, effLens), cachedGenForExpose, rawBuf)
         } catch (_: IllegalStateException) {
             return false
+        }
+        if (exposedBytes == SensorPort.EXPOSE_UNCHANGED && prevRaw != null && cachedRawSensor === sensor) {
+            lastExposedBytes = cachedRawLength
+            lastExposedSrcW = cachedRawSrcW
+            lastExposedSrcH = cachedRawSrcH
+            lastExposedIs16Bit = cachedRawIs16Bit
+            lastExposedTick = tick
+            lastExposedSensor = sensor
+            lastExposedDurationNanos = effDuration
+            lastExposedIso = effIso
+            lastExposedLens = effLens
+            lastExposedReqW = width
+            lastExposedReqH = height
+            lastExposeSkippedCopyUnchanged = true
+            return true
         }
         if (exposedBytes <= 0) return false
         lastExposedBytes = exposedBytes
@@ -675,6 +1040,14 @@ internal class LiveViewDmaEngine {
             // tick's exposed Bayer buffer without resetting the streaming-motion streak.
             return prevRaw
         }
+        if (lastExposeSkippedCopyUnchanged && prevRaw != null) {
+            sensorGenFastPathHits++
+            sameSensorGenStreak++
+            if (sameSensorGenStreak > 2) {
+                consecutiveRawChanges = 0
+            }
+            return prevRaw
+        }
         val sensorGen = sensor.currentFrameGeneration()
         if (
             sensorGen >= 0L &&
@@ -687,7 +1060,10 @@ internal class LiveViewDmaEngine {
             cachedRawIs16Bit == is16Bit
         ) {
             sensorGenFastPathHits++
-            consecutiveRawChanges = 0
+            sameSensorGenStreak++
+            if (sameSensorGenStreak > 2) {
+                consecutiveRawChanges = 0
+            }
             return prevRaw
         }
         val incoming = checkNotNull(rawBytes)
@@ -701,11 +1077,20 @@ internal class LiveViewDmaEngine {
                 cachedRawIs16Bit == is16Bit &&
                 Arrays.equals(incoming, 0, exposedBytes, prevRaw, 0, exposedBytes)
             ) {
+                sameSensorGenStreak = 0
                 consecutiveRawChanges = 0
                 return prevRaw
             }
         }
-        val nextScratch = if (prevRaw != null && prevRaw.size >= incoming.size) prevRaw else ByteArray(incoming.size)
+        val nextScratch = if (AsyncPipelineFences.isIspBusy()) {
+            val cand = spareRawScratch
+            if (cand != null && cand === asyncIspActiveRaw) AsyncPipelineFences.awaitIsp()
+            val spare = cand?.takeIf { it.size >= incoming.size } ?: ByteArray(incoming.size)
+            spareRawScratch = prevRaw
+            spare
+        } else {
+            if (prevRaw != null && prevRaw.size >= incoming.size) prevRaw else ByteArray(incoming.size)
+        }
         cachedRawBytes = incoming
         rawSensorScratch = nextScratch
         cachedRawLength = exposedBytes
@@ -715,7 +1100,9 @@ internal class LiveViewDmaEngine {
         cachedRawSensor = sensor
         cachedSensorGen = sensorGen
         rawGeneration++
+        sameSensorGenStreak = 0
         consecutiveRawChanges++
+        clearAllDirectRamCache()
         return incoming
     }
 
@@ -1015,6 +1402,9 @@ internal class LiveViewDmaEngine {
 
     private fun invalidateWrittenRings(memory: DmaMemory, baseAddr: Long, totalSpan: Long) {
         val endAddr = baseAddr + totalSpan
+        if (directMovieRamAddr >= 0L && directMovieRamAddr < endAddr && (directMovieRamAddr + directMovieRamSpan) > baseAddr) {
+            directMovieRamAddr = -1L
+        }
         for (e in writtenRingEntries) {
             if (e.memory === memory && e.baseAddr < endAddr && (e.baseAddr + e.totalSpan) > baseAddr) {
                 e.contentVersion = 0L
@@ -1075,6 +1465,8 @@ internal class LiveViewDmaEngine {
         if (memory is DirectGuestRamPort) {
             val directDst = memory.sliceDirect(baseAddr, totalSpan, write = true)
             if (directDst != null) {
+                preserveActiveDirectMovieSourceIfOverlapping(memory, baseAddr, totalSpan)
+                invalidateDirectRamCacheIfOverlapping(memory, baseAddr, totalSpan)
                 if (contentVersion > 0L && totalSpan >= 65536L) {
                     for (e in writtenRingEntries) {
                         if (
@@ -1099,15 +1491,28 @@ internal class LiveViewDmaEngine {
                 if (srcStride == rowBytes && stride == rowBytes && totalSpan <= 4_194_304L) {
                     MemorySegment.copy(bytes, 0, directDst, ValueLayout.JAVA_BYTE, 0L, height * rowBytes)
                 } else if (srcStride != stride) {
-                    for (row in 0 until height) {
-                        MemorySegment.copy(
-                            bytes,
-                            row * srcStride,
-                            directDst,
-                            ValueLayout.JAVA_BYTE,
-                            row.toLong() * stride.toLong(),
-                            rowBytes,
-                        )
+                    val srcSpan = (height - 1).toLong() * srcStride.toLong() + rowBytes.toLong()
+                    if (!(srcStride >= rowBytes && stride >= rowBytes && bytes.size.toLong() >= srcSpan &&
+                            NativeIspSimdBridge.copyStrided2dExDirect(
+                                MemorySegment.ofArray(bytes),
+                                srcStride,
+                                directDst,
+                                stride,
+                                rowBytes,
+                                height,
+                                0,
+                            ))
+                    ) {
+                        for (row in 0 until height) {
+                            MemorySegment.copy(
+                                bytes,
+                                row * srcStride,
+                                directDst,
+                                ValueLayout.JAVA_BYTE,
+                                row.toLong() * stride.toLong(),
+                                rowBytes,
+                            )
+                        }
                     }
                 } else if (!NativeIspSimdBridge.copyStrided2dDirect(bytes, directDst, rowBytes, stride, height)) {
                     if (stride == rowBytes) {
@@ -1304,6 +1709,7 @@ internal class LiveViewDmaEngine {
         cropRect: ResolvedCropRect? = null,
         statsRequest: LiveViewIspStatsRequest? = null,
         outStatsWords: IntArray? = null,
+        asyncAllowed: Boolean = false,
     ): LiveViewIspFusionRequest {
         val hasCcm = colorPipeline?.hasCcm == true
         val hasYuvMat = colorPipeline?.hasYuvMatrix == true
@@ -1347,6 +1753,7 @@ internal class LiveViewDmaEngine {
             peakingHiCr = peaking.cr,
             statsRequest = statsRequest,
             outStatsWords = outStatsWords,
+            asyncAllowed = asyncAllowed,
         )
     }
 
@@ -1461,6 +1868,7 @@ internal class LiveViewDmaEngine {
                 cropRect = cropRect,
                 statsRequest = statsReq,
                 outStatsWords = if (statsReq != null) fusedStatsScratch else null,
+                asyncAllowed = asyncDirectEnabled,
             )
             if (sensor.tryExposeFusedIspYuv(fusedReq, frameBytes, null) && (statsReq == null || fusedReq.statsProduced)) {
                 activeStageProbe.setIspBackend(PipelineStage.BACKEND_VULKAN_GPU)
@@ -1513,19 +1921,316 @@ internal class LiveViewDmaEngine {
             return true
         }
 
-        cacheMisses++
-        // True zero-copy direct demosaic into guest RAM on streaming dynamic scenes where consecutive
-        // sensor frames change (avoids double-demosaicing when CMOS updates slower than LV DMA).
-        // When movie recording is active at 1024x576 full-frame without peaking, keep the demosaiced
-        // 1024x576 YYUV422 frame in yuvSlots so renderMovieTileStrip() reuses it directly with zero
-        // second demosaic!
-        val shareForMovie = movieRasterBase != -1L &&
-            width == DEFAULT_SENSOR_WIDTH &&
+        // Direct guest-RAM-to-guest-RAM reuse across LV0/LV1 and multi-buffer rings on the same
+        // sensor frame (zero double-demosaic, zero heap ByteArray bounce, and zero copy on ring wrap).
+        val canShareForMovie = width == DEFAULT_SENSOR_WIDTH &&
             height == DEFAULT_SENSOR_HEIGHT &&
             !peaking.enabled &&
             !cropRect.zoomed
-        if (consumePacked == null && !shareForMovie && consecutiveRawChanges >= 2 && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
+        if (consumePacked == null && memory is DirectGuestRamPort && (statsConfig == null || statsConfig.engine.histFramesUpdated > 0L)) {
+            var matchedExact: DirectRamCacheRecord? = null
+            var matchedSwizzle: DirectRamCacheRecord? = null
+            for (c in directRamCacheSlots) {
+                if (
+                    c.memory === memory &&
+                    c.addr >= 0L &&
+                    !c.isSemiPlanar &&
+                    c.rawGeneration == rawGeneration &&
+                    c.gainSignature == gainSig &&
+                    c.srcW == srcW &&
+                    c.srcH == srcH &&
+                    c.is16Bit == is16Bit &&
+                    c.dstW == width &&
+                    c.dstH == height &&
+                    c.peakingCacheKey == peaking.cacheKey &&
+                    c.cropCacheKey == cropKey
+                ) {
+                    if (addr == c.addr && stride == c.stride && yyuv422 == c.isYyuv422) {
+                        val existingSeg = memory.sliceDirect(addr, byteCountLong, write = false)
+                        if (existingSeg != null && (!c.spotsCaptured || verifyDirectRamSpots(c, existingSeg, rowBytes, stride, height))) {
+                            c.lastUsedSeq = ++directRamAccessSeq
+                            if (canShareForMovie) {
+                                directMovieRamAddr = addr
+                                directMovieRamSpan = byteCountLong
+                                directMovieRamStride = stride
+                                directMovieRamYyuv422 = yyuv422
+                                directMovieRamRawGen = rawGeneration
+                                directMovieRamGainSig = gainSig
+                                directMovieRamFusedKey = sensor.fusedFrameStateKey(
+                                    Exposure(tick, exposure.durationNanos.coerceAtLeast(1L), exposure.iso.coerceAtLeast(1), lens ?: DEFAULT_LENS),
+                                )
+                                directMovieRamSensor = sensor
+                            }
+                            cacheHits++
+                            directRamFramesWritten++
+                            redundantRingCopiesSkipped++
+                            return true
+                        } else {
+                            c.clear()
+                            continue
+                        }
+                    }
+                    if (yyuv422 == c.isYyuv422) {
+                        if (matchedExact == null || c.stride == stride) matchedExact = c
+                    } else if (matchedSwizzle == null) {
+                        matchedSwizzle = c
+                    }
+                }
+            }
+            val c = matchedExact ?: matchedSwizzle
+            if (c != null) {
+                val disjoint = (addr + byteCountLong <= c.addr) || (c.addr + c.span <= addr)
+                if (disjoint) {
+                    val srcSeg = memory.sliceDirect(c.addr, c.span, write = false)
+                    val dstSeg = memory.sliceDirect(addr, byteCountLong, write = true)
+                    if (srcSeg != null && dstSeg != null && (!c.spotsCaptured || verifyDirectRamSpots(c, srcSeg, rowBytes, c.stride, height))) {
+                        AsyncPipelineFences.awaitScalerIfOverlapping(addr, byteCountLong)
+                        preserveActiveDirectMovieSourceIfOverlapping(memory, addr, byteCountLong)
+                        val swizzleMode = when {
+                            yyuv422 == c.isYyuv422 -> 0
+                            c.isYyuv422 && !yyuv422 -> 1
+                            else -> 2
+                        }
+                        val srcStrideCopy = c.stride
+                        val useContigCopy = swizzleMode == 0 && srcStrideCopy == rowBytes && stride == rowBytes && byteCountLong <= 4_194_304L
+                        val ispWorker = if (asyncDirectEnabled) AsyncPipelineFences.ispThread() else null
+                        if (ispWorker != null && srcSeg.isAccessibleBy(ispWorker) && dstSeg.isAccessibleBy(ispWorker)) {
+                            c.lastUsedSeq = ++directRamAccessSeq
+                            invalidateDirectRamCacheIfOverlapping(memory, addr, byteCountLong)
+                            invalidateWrittenRings(memory, addr, byteCountLong)
+                            val dstRec = selectDirectRamSlotByAddr(memory, addr).also { r ->
+                                r.memory = memory
+                                r.addr = addr
+                                r.uvAddr = -1L
+                                r.stride = stride
+                                r.span = byteCountLong
+                                r.uvSpan = 0L
+                                r.rawGeneration = rawGeneration
+                                r.gainSignature = gainSig
+                                r.srcW = srcW
+                                r.srcH = srcH
+                                r.is16Bit = is16Bit
+                                r.dstW = width
+                                r.dstH = height
+                                r.isSemiPlanar = false
+                                r.isNv12 = false
+                                r.isYyuv422 = yyuv422
+                                r.peakingCacheKey = peaking.cacheKey
+                                r.cropCacheKey = cropKey
+                                r.lastUsedSeq = ++directRamAccessSeq
+                                r.spotsCaptured = false
+                            }
+                            if (canShareForMovie) {
+                                directMovieRamAddr = addr
+                                directMovieRamSpan = byteCountLong
+                                directMovieRamStride = stride
+                                directMovieRamYyuv422 = yyuv422
+                                directMovieRamRawGen = rawGeneration
+                                directMovieRamGainSig = gainSig
+                                directMovieRamFusedKey = sensor.fusedFrameStateKey(
+                                    Exposure(tick, exposure.durationNanos.coerceAtLeast(1L), exposure.iso.coerceAtLeast(1), lens ?: DEFAULT_LENS),
+                                )
+                                directMovieRamSensor = sensor
+                            }
+                            memory.notifyDirectWrite(addr, byteCountLong)
+                            AsyncPipelineFences.submitIsp {
+                                if (useContigCopy) {
+                                    MemorySegment.copy(srcSeg, 0L, dstSeg, 0L, byteCountLong)
+                                } else {
+                                    check(
+                                        NativeIspSimdBridge.copyStrided2dExDirect(
+                                            srcSeg, srcStrideCopy, dstSeg, stride, rowBytes, height, swizzleMode,
+                                        ),
+                                    ) { "Async copyStrided2dExDirect failed" }
+                                }
+                                captureDirectRamSpots(dstRec, dstSeg, rowBytes, stride, height)
+                                dstRec.spotsCaptured = true
+                            }
+                            cacheHits++
+                            directRamFramesWritten++
+                            return true
+                        }
+                        AsyncPipelineFences.awaitIsp()
+                        val copied = if (useContigCopy) {
+                            MemorySegment.copy(srcSeg, 0L, dstSeg, 0L, byteCountLong)
+                            true
+                        } else {
+                            NativeIspSimdBridge.copyStrided2dExDirect(srcSeg, srcStrideCopy, dstSeg, stride, rowBytes, height, swizzleMode)
+                        }
+                        if (copied) {
+                            c.lastUsedSeq = ++directRamAccessSeq
+                            invalidateDirectRamCacheIfOverlapping(memory, addr, byteCountLong)
+                            memory.notifyDirectWrite(addr, byteCountLong)
+                            invalidateWrittenRings(memory, addr, byteCountLong)
+                            selectDirectRamSlotByAddr(memory, addr).also { dstRec ->
+                                dstRec.memory = memory
+                                dstRec.addr = addr
+                                dstRec.uvAddr = -1L
+                                dstRec.stride = stride
+                                dstRec.span = byteCountLong
+                                dstRec.uvSpan = 0L
+                                dstRec.rawGeneration = rawGeneration
+                                dstRec.gainSignature = gainSig
+                                dstRec.srcW = srcW
+                                dstRec.srcH = srcH
+                                dstRec.is16Bit = is16Bit
+                                dstRec.dstW = width
+                                dstRec.dstH = height
+                                dstRec.isSemiPlanar = false
+                                dstRec.isNv12 = false
+                                dstRec.isYyuv422 = yyuv422
+                                dstRec.peakingCacheKey = peaking.cacheKey
+                                dstRec.cropCacheKey = cropKey
+                                dstRec.lastUsedSeq = ++directRamAccessSeq
+                                captureDirectRamSpots(dstRec, dstSeg, rowBytes, stride, height)
+                                dstRec.spotsCaptured = true
+                            }
+                            if (canShareForMovie) {
+                                directMovieRamAddr = addr
+                                directMovieRamSpan = byteCountLong
+                                directMovieRamStride = stride
+                                directMovieRamYyuv422 = yyuv422
+                                directMovieRamRawGen = rawGeneration
+                                directMovieRamGainSig = gainSig
+                                directMovieRamFusedKey = sensor.fusedFrameStateKey(
+                                    Exposure(tick, exposure.durationNanos.coerceAtLeast(1L), exposure.iso.coerceAtLeast(1), lens ?: DEFAULT_LENS),
+                                )
+                                directMovieRamSensor = sensor
+                            }
+                            cacheHits++
+                            directRamFramesWritten++
+                            return true
+                        }
+                    } else if (srcSeg != null) {
+                        c.clear()
+                    }
+                }
+            }
+        }
+
+        cacheMisses++
+        // True zero-copy direct demosaic into guest RAM whenever DirectGuestRamPort & native SIMD
+        // are available; directRamCache serves any same-frame LV1/ring repeats via direct RAM-to-RAM
+        // copy (zero heap ByteArray bounce and zero double-demosaic!).
+        if (consumePacked == null && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
             val directDst = memory.sliceDirect(addr, byteCountLong, write = true)
+            if (directDst != null) {
+                AsyncPipelineFences.awaitScalerIfOverlapping(addr, byteCountLong)
+                preserveActiveDirectMovieSourceIfOverlapping(memory, addr, byteCountLong)
+                invalidateDirectRamCacheIfOverlapping(memory, addr, byteCountLong)
+            }
+            val ispWorker = if (asyncDirectEnabled && directDst != null &&
+                (statsConfig == null || statsConfig.engine.histFramesUpdated > 0L)
+            ) AsyncPipelineFences.ispThread() else null
+            if (directDst != null && ispWorker != null && directDst.isAccessibleBy(ispWorker)) {
+                val sameDims = !cropRect.zoomed && cropRect.offX == 0 && cropRect.offY == 0 && srcW == width && srcH == height
+                val srcXMapCopy = ensureSrcXMap(width, srcW, cropRect.cropX, cropRect.cropW, cropRect.fitW, cropRect.offX, cropRect.offX + cropRect.fitW, sameDims).copyOf()
+                val needsCropSlice = cropRect.zoomed && (cropRect.cropY > 0 || cropRect.cropH < srcH)
+                val cropSliceOffsetBytes = if (needsCropSlice) cropRect.cropY * srcW * (if (is16Bit) 2 else 1) else 0
+                val cropSliceBytes = if (needsCropSlice) cropRect.cropH * srcW * (if (is16Bit) 2 else 1) else 0
+                val capturedRaw = activeRaw
+                val effectiveSrcH = if (needsCropSlice) cropRect.cropH else srcH
+                val hasCcm = colorPipeline?.hasCcm == true
+                val hasYuvMat = colorPipeline?.hasYuvMatrix == true
+                val monoMode = colorPipeline?.monochromeMode == true
+                val ccmCopy = if (hasCcm) colorPipeline.ccm.copyOf() else null
+                val yuvCopy = if (hasYuvMat) colorPipeline.yuv.copyOf() else null
+                val lutRCopy = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutR.copyOf() else LINEAR_TO_SRGB
+                val lutGCopy = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutG.copyOf() else LINEAR_TO_SRGB
+                val lutBCopy = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutB.copyOf() else LINEAR_TO_SRGB
+                var flags = 0
+                if (hasCcm) flags = flags or NativeIspSimdBridge.FLAG_HAS_CCM
+                if (hasYuvMat) flags = flags or NativeIspSimdBridge.FLAG_HAS_YUV_MAT
+                if (monoMode) flags = flags or NativeIspSimdBridge.FLAG_MONO_MODE
+                if (peaking.enabled) flags = flags or NativeIspSimdBridge.FLAG_PEAKING
+                if (yyuv422) flags = flags or NativeIspSimdBridge.FLAG_YYUV422
+                val cfgCopy = intArrayOf(
+                    srcW, effectiveSrcH, if (is16Bit) 1 else 0, width, height, stride,
+                    0, 0, cropRect.offX, cropRect.offY, cropRect.fitW, cropRect.fitH,
+                    exposure.gainR1024, exposure.gainG1024, exposure.gainB1024, flags,
+                    colorPipeline?.yuvShift ?: 10, peaking.effectiveThreshold,
+                    (peaking.highlightY and 0xFF) or ((peaking.cb and 0xFF) shl 8) or ((peaking.cr and 0xFF) shl 16),
+                    2,
+                )
+                val statsEng = statsConfig?.engine
+                invalidateWrittenRings(memory, addr, byteCountLong)
+                val dstRec = selectDirectRamSlotByAddr(memory, addr).also { c ->
+                    c.memory = memory
+                    c.addr = addr
+                    c.uvAddr = -1L
+                    c.stride = stride
+                    c.span = byteCountLong
+                    c.uvSpan = 0L
+                    c.rawGeneration = rawGeneration
+                    c.gainSignature = gainSig
+                    c.srcW = srcW
+                    c.srcH = srcH
+                    c.is16Bit = is16Bit
+                    c.dstW = width
+                    c.dstH = height
+                    c.isSemiPlanar = false
+                    c.isNv12 = false
+                    c.isYyuv422 = yyuv422
+                    c.peakingCacheKey = peaking.cacheKey
+                    c.cropCacheKey = cropKey
+                    c.lastUsedSeq = ++directRamAccessSeq
+                    c.spotsCaptured = false
+                }
+                if (canShareForMovie) {
+                    directMovieRamAddr = addr
+                    directMovieRamSpan = byteCountLong
+                    directMovieRamStride = stride
+                    directMovieRamYyuv422 = yyuv422
+                    directMovieRamRawGen = rawGeneration
+                    directMovieRamGainSig = gainSig
+                    directMovieRamFusedKey = sensor.fusedFrameStateKey(
+                        Exposure(tick, exposure.durationNanos.coerceAtLeast(1L), exposure.iso.coerceAtLeast(1), lens ?: DEFAULT_LENS),
+                    )
+                    directMovieRamSensor = sensor
+                }
+                memory.notifyDirectWrite(addr, byteCountLong)
+                asyncIspActiveRaw = capturedRaw
+                AsyncPipelineFences.submitIsp {
+                    try {
+                        val demosaicRaw = if (needsCropSlice) {
+                            val slice = asyncCroppedRawA?.takeIf { it.size >= cropSliceBytes }
+                                ?: ByteArray(cropSliceBytes).also { asyncCroppedRawA = it }
+                            System.arraycopy(capturedRaw, cropSliceOffsetBytes, slice, 0, cropSliceBytes)
+                            slice
+                        } else {
+                            capturedRaw
+                        }
+                        val histBuf = if (statsEng != null) asyncHistYrgbScratch else null
+                        val stamped = NativeIspSimdBridge.demosaicYuvMtDirect(
+                            raw = demosaicRaw,
+                            yOrUyvyDst = directDst,
+                            uvDst = MemorySegment.NULL,
+                            srcXMap = srcXMapCopy,
+                            ccm = ccmCopy,
+                            lutR = lutRCopy,
+                            lutG = lutGCopy,
+                            lutB = lutBCopy,
+                            lut3d16 = null,
+                            yuvMat = yuvCopy,
+                            histYrgb = histBuf,
+                            outAfContrast = null,
+                            cfg = cfgCopy,
+                        )
+                        check(stamped >= 0) { "Async demosaicYuvMtDirect failed: $stamped" }
+                        if (statsEng != null && histBuf != null) {
+                            statsEng.commitHistogramFromInterleaved(histBuf)
+                        }
+                        captureDirectRamSpots(dstRec, directDst, rowBytes, stride, height)
+                        dstRec.spotsCaptured = true
+                    } finally {
+                        if (asyncIspActiveRaw === capturedRaw) asyncIspActiveRaw = null
+                    }
+                }
+                activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
+                directRamFramesWritten++
+                return true
+            }
+            if (directDst != null) AsyncPipelineFences.awaitIsp()
             if (directDst != null && tryNativeIspPipelineDirect(
                     raw = activeRaw,
                     srcW = srcW,
@@ -1548,6 +2253,41 @@ internal class LiveViewDmaEngine {
             ) {
                 memory.notifyDirectWrite(addr, byteCountLong)
                 invalidateWrittenRings(memory, addr, byteCountLong)
+                selectDirectRamSlotByAddr(memory, addr).also { c ->
+                    c.memory = memory
+                    c.addr = addr
+                    c.uvAddr = -1L
+                    c.stride = stride
+                    c.span = byteCountLong
+                    c.uvSpan = 0L
+                    c.rawGeneration = rawGeneration
+                    c.gainSignature = gainSig
+                    c.srcW = srcW
+                    c.srcH = srcH
+                    c.is16Bit = is16Bit
+                    c.dstW = width
+                    c.dstH = height
+                    c.isSemiPlanar = false
+                    c.isNv12 = false
+                    c.isYyuv422 = yyuv422
+                    c.peakingCacheKey = peaking.cacheKey
+                    c.cropCacheKey = cropKey
+                    c.lastUsedSeq = ++directRamAccessSeq
+                    captureDirectRamSpots(c, directDst, rowBytes, stride, height)
+                    c.spotsCaptured = true
+                }
+                if (canShareForMovie) {
+                    directMovieRamAddr = addr
+                    directMovieRamSpan = byteCountLong
+                    directMovieRamStride = stride
+                    directMovieRamYyuv422 = yyuv422
+                    directMovieRamRawGen = rawGeneration
+                    directMovieRamGainSig = gainSig
+                    directMovieRamFusedKey = sensor.fusedFrameStateKey(
+                        Exposure(tick, exposure.durationNanos.coerceAtLeast(1L), exposure.iso.coerceAtLeast(1), lens ?: DEFAULT_LENS),
+                    )
+                    directMovieRamSensor = sensor
+                }
                 activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
                 directRamFramesWritten++
                 return true
@@ -1654,6 +2394,7 @@ internal class LiveViewDmaEngine {
         if ((sensor == null && stillReadout == null) || memory == null) return false
         if (addr == 0L || width < 2 || (width and 1) != 0 || height < 1 || stride < width * 2) return false
         if (firstRow < 0 || frameHeight < height || firstRow > frameHeight - height) return false
+        AsyncPipelineFences.awaitIsp()
         val stripAddr = addr + firstRow.toLong() * stride
         val byteCountLong = (height - 1).toLong() * stride.toLong() + width.toLong() * 2L
         if (byteCountLong !in 1L..MAX_STILL_FRAME_BYTES || stripAddr !in 0L..((1L shl 34) - byteCountLong)) return false
@@ -2151,6 +2892,7 @@ internal class LiveViewDmaEngine {
                 cropRect = cropRect,
                 statsRequest = statsReq,
                 outStatsWords = if (statsReq != null) fusedStatsScratch else null,
+                asyncAllowed = asyncDirectEnabled,
             )
             if (sensor.tryExposeFusedIspYuv(fusedReq, yBytes, uvBytes) && (statsReq == null || fusedReq.statsProduced)) {
                 activeStageProbe.setIspBackend(PipelineStage.BACKEND_VULKAN_GPU)
@@ -2205,10 +2947,117 @@ internal class LiveViewDmaEngine {
             return true
         }
 
+        if (memory is DirectGuestRamPort && (statsConfig == null || statsConfig.engine.histFramesUpdated > 0L)) {
+            var matched: DirectRamCacheRecord? = null
+            for (c in directRamCacheSlots) {
+                if (
+                    c.memory === memory &&
+                    c.addr >= 0L &&
+                    c.uvAddr >= 0L &&
+                    c.isSemiPlanar &&
+                    c.isNv12 == isNv12 &&
+                    c.rawGeneration == rawGeneration &&
+                    c.gainSignature == gainSig &&
+                    c.srcW == srcW &&
+                    c.srcH == srcH &&
+                    c.is16Bit == is16Bit &&
+                    c.dstW == width &&
+                    c.dstH == height &&
+                    c.peakingCacheKey == peaking.cacheKey &&
+                    c.cropCacheKey == cropKey
+                ) {
+                    if (yAddr == c.addr && uvAddr == c.uvAddr && stride == c.stride) {
+                        val existingY = memory.sliceDirect(yAddr, yByteCountLong, write = false)
+                        val existingUv = memory.sliceDirect(uvAddr, uvByteCountLong, write = false)
+                        if (existingY != null && existingUv != null &&
+                            verifyDirectRamSpots(c, existingY, width, stride, height) &&
+                            verifyDirectRamUvSpots(c, existingUv, width, stride, uvHeight)
+                        ) {
+                            c.lastUsedSeq = ++directRamAccessSeq
+                            cacheHits++
+                            directRamFramesWritten++
+                            redundantRingCopiesSkipped++
+                            return true
+                        } else {
+                            c.clear()
+                            continue
+                        }
+                    }
+                    if (matched == null || c.stride == stride) matched = c
+                }
+            }
+            val c = matched
+            if (c != null) {
+                val disjointY = (yAddr + yByteCountLong <= c.addr) || (c.addr + c.span <= yAddr)
+                val disjointUv = (uvAddr + uvByteCountLong <= c.uvAddr) || (c.uvAddr + c.uvSpan <= uvAddr)
+                if (disjointY && disjointUv) {
+                    val srcY = memory.sliceDirect(c.addr, c.span, write = false)
+                    val dstY = memory.sliceDirect(yAddr, yByteCountLong, write = true)
+                    val srcUv = memory.sliceDirect(c.uvAddr, c.uvSpan, write = false)
+                    val dstUv = memory.sliceDirect(uvAddr, uvByteCountLong, write = true)
+                    if (srcY != null && dstY != null && srcUv != null && dstUv != null &&
+                        verifyDirectRamSpots(c, srcY, width, c.stride, height) &&
+                        verifyDirectRamUvSpots(c, srcUv, width, c.stride, uvHeight)
+                    ) {
+                        val copied = if (c.stride == width && stride == width && yByteCountLong <= 4_194_304L) {
+                            MemorySegment.copy(srcY, 0L, dstY, 0L, yByteCountLong)
+                            MemorySegment.copy(srcUv, 0L, dstUv, 0L, uvByteCountLong)
+                            true
+                        } else {
+                            NativeIspSimdBridge.copyStrided2dExDirect(srcY, c.stride, dstY, stride, width, height, 0) &&
+                                NativeIspSimdBridge.copyStrided2dExDirect(srcUv, c.stride, dstUv, stride, width, uvHeight, 0)
+                        }
+                        if (copied) {
+                            c.lastUsedSeq = ++directRamAccessSeq
+                            invalidateDirectRamCacheIfOverlapping(memory, yAddr, yByteCountLong)
+                            invalidateDirectRamCacheIfOverlapping(memory, uvAddr, uvByteCountLong)
+                            memory.notifyDirectWrite(yAddr, yByteCountLong)
+                            memory.notifyDirectWrite(uvAddr, uvByteCountLong)
+                            invalidateWrittenRings(memory, yAddr, yByteCountLong)
+                            invalidateWrittenRings(memory, uvAddr, uvByteCountLong)
+                            selectDirectRamSlotByAddr(memory, yAddr, uvAddr).also { dstRec ->
+                                dstRec.memory = memory
+                                dstRec.addr = yAddr
+                                dstRec.uvAddr = uvAddr
+                                dstRec.stride = stride
+                                dstRec.span = yByteCountLong
+                                dstRec.uvSpan = uvByteCountLong
+                                dstRec.rawGeneration = rawGeneration
+                                dstRec.gainSignature = gainSig
+                                dstRec.srcW = srcW
+                                dstRec.srcH = srcH
+                                dstRec.is16Bit = is16Bit
+                                dstRec.dstW = width
+                                dstRec.dstH = height
+                                dstRec.isSemiPlanar = true
+                                dstRec.isNv12 = isNv12
+                                dstRec.isYyuv422 = false
+                                dstRec.peakingCacheKey = peaking.cacheKey
+                                dstRec.cropCacheKey = cropKey
+                                dstRec.lastUsedSeq = ++directRamAccessSeq
+                                captureDirectRamSpots(dstRec, dstY, width, stride, height)
+                                captureDirectRamUvSpots(dstRec, dstUv, width, stride, uvHeight)
+                                dstRec.spotsCaptured = true
+                            }
+                            cacheHits++
+                            directRamFramesWritten++
+                            return true
+                        }
+                    } else if (srcY != null && srcUv != null) {
+                        c.clear()
+                    }
+                }
+            }
+        }
+
         cacheMisses++
-        if (consecutiveRawChanges >= 2 && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
+        if (memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isAvailable) {
             val directY = memory.sliceDirect(yAddr, yByteCountLong, write = true)
             val directUv = memory.sliceDirect(uvAddr, uvByteCountLong, write = true)
+            if (directY != null && directUv != null) {
+                invalidateDirectRamCacheIfOverlapping(memory, yAddr, yByteCountLong)
+                invalidateDirectRamCacheIfOverlapping(memory, uvAddr, uvByteCountLong)
+            }
             if (directY != null && directUv != null && tryNativeIspPipelineDirect(
                     raw = activeRaw,
                     srcW = srcW,
@@ -2232,6 +3081,30 @@ internal class LiveViewDmaEngine {
                 memory.notifyDirectWrite(uvAddr, uvByteCountLong)
                 invalidateWrittenRings(memory, yAddr, yByteCountLong)
                 invalidateWrittenRings(memory, uvAddr, uvByteCountLong)
+                selectDirectRamSlotByAddr(memory, yAddr, uvAddr).also { c ->
+                    c.memory = memory
+                    c.addr = yAddr
+                    c.uvAddr = uvAddr
+                    c.stride = stride
+                    c.span = yByteCountLong
+                    c.uvSpan = uvByteCountLong
+                    c.rawGeneration = rawGeneration
+                    c.gainSignature = gainSig
+                    c.srcW = srcW
+                    c.srcH = srcH
+                    c.is16Bit = is16Bit
+                    c.dstW = width
+                    c.dstH = height
+                    c.isSemiPlanar = true
+                    c.isNv12 = isNv12
+                    c.isYyuv422 = false
+                    c.peakingCacheKey = peaking.cacheKey
+                    c.cropCacheKey = cropKey
+                    c.lastUsedSeq = ++directRamAccessSeq
+                    captureDirectRamSpots(c, directY, width, stride, height)
+                    captureDirectRamUvSpots(c, directUv, width, stride, uvHeight)
+                    c.spotsCaptured = true
+                }
                 activeStageProbe.setIspBackend(PipelineStage.BACKEND_CPU_SIMD)
                 directRamFramesWritten++
                 return true
@@ -2796,6 +3669,7 @@ internal class LiveViewDmaEngine {
         const val IDLE_BIT_8 = 0x100L
         const val UNITY_GAIN_1024 = 1024
         private const val YUV_CACHE_SLOTS = 6
+        private const val DIRECT_RAM_CACHE_SLOTS = 16
         private const val DEFAULT_SENSOR_WIDTH = 1024
         private const val DEFAULT_SENSOR_HEIGHT = 576
         private const val MAX_STRIDE_BYTES = 65536L

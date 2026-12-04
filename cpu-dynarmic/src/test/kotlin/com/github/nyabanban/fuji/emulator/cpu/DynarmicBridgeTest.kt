@@ -1355,7 +1355,11 @@ class DynarmicBridgeTest {
             val s2 = checkNotNull(d.readJitStats())
             d.invalidateRange(CODE_BASE, 8L)
             val s3 = checkNotNull(d.readJitStats())
-            assertEquals(4L, s3.jitInvalidateRangeTotal - s2.jitInvalidateRangeTotal)
+            assertEquals(
+                1L,
+                s3.jitInvalidateRangeTotal - s2.jitInvalidateRangeTotal,
+                "invalidateRange must record 1 local range invalidation (Core 0 only, skipping uncompiled peers)",
+            )
 
             // Verify cross-thread readJitStats() (e.g. profiler daemon / HTTP thread) succeeds without WrongThreadException!
             var offThreadStats: Dynarmic.JitStats? = null

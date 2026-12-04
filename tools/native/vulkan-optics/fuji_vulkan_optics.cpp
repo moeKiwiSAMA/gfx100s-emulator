@@ -293,6 +293,13 @@ struct FujiVkContext {
     FujiVkIspDemosaicParams cachedIspOutParams{};
     VkBuffer     cachedIspOutBuffer = nullptr;
     bool         cachedIspOutValid = false;
+    struct Stage2CacheSlot {
+        FujiVkIspDemosaicParams params{};
+        std::vector<uint8_t> uyvyPairs;
+        bool valid = false;
+    };
+    Stage2CacheSlot cachedStage2Slots[2]{};
+    uint32_t     cachedStage2Cursor = 0u;
     FujiVkIspStatsParams cachedIspStatsParams{};
     FujiVkIspStatsOutput cachedIspStatsOutput{};
     bool         cachedIspStatsValid = false;
@@ -327,9 +334,15 @@ struct FujiVkContext {
         }
     }
 
-    void invalidateStage2IspCache() {
+    void invalidateStage2IspOutOnly() {
         cachedIspOutValid = false;
         cachedIspOutBuffer = nullptr;
+        cachedStage2Slots[0].valid = false;
+        cachedStage2Slots[1].valid = false;
+    }
+
+    void invalidateStage2IspCache() {
+        invalidateStage2IspOutOnly();
         cachedIspStatsValid = false;
     }
 
@@ -2476,7 +2489,7 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         ctx->cachedIspBayerValid = false;
         ctx->invalidateStage2IspCache();
     } else if (needLutCopyToDevice) {
-        ctx->cachedIspOutValid = false;
+        ctx->invalidateStage2IspOutOnly();
     }
 
     /* Full Stage-2 ISP + Stats cache hit: when scene, optics, CMOS, tone LUT, ISP demosaic params
@@ -2488,15 +2501,29 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         ispCacheKey.outputFormat = FUJI_VK_ISP_FMT_UYVY422;
     }
     ispCacheKey.dstStrideBytes = 0u;
-    const bool stage2OutHit = reuseBayer && !needLutCopyToDevice &&
-        ctx->cachedIspOutValid &&
-        ctx->cachedIspOutBuffer == ctx->bufIspOut.buffer &&
-        std::memcmp(&ctx->cachedIspOutParams, &ispCacheKey, sizeof(ispCacheKey)) == 0;
+    const uint32_t* cachedOutPairsPtr = nullptr;
+    if (reuseBayer && !needLutCopyToDevice) {
+        if (ctx->cachedIspOutValid &&
+            ctx->cachedIspOutBuffer == ctx->bufIspOut.buffer &&
+            std::memcmp(&ctx->cachedIspOutParams, &ispCacheKey, sizeof(ispCacheKey)) == 0) {
+            cachedOutPairsPtr = reinterpret_cast<const uint32_t*>(ctx->bufIspOut.mapped);
+        } else {
+            for (uint32_t si = 0u; si < 2u; ++si) {
+                const auto& sc = ctx->cachedStage2Slots[si];
+                if (sc.valid && sc.uyvyPairs.size() >= outPairsBytes &&
+                    std::memcmp(&sc.params, &ispCacheKey, sizeof(ispCacheKey)) == 0) {
+                    cachedOutPairsPtr = reinterpret_cast<const uint32_t*>(sc.uyvyPairs.data());
+                    break;
+                }
+            }
+        }
+    }
+    const bool stage2OutHit = (cachedOutPairsPtr != nullptr);
     const bool stage2StatsHit = !runStats || (reuseBayer &&
         ctx->cachedIspStatsValid &&
         std::memcmp(&ctx->cachedIspStatsParams, &sp, sizeof(sp)) == 0);
     if (stage2OutHit && stage2StatsHit) {
-        const uint32_t* pairs = reinterpret_cast<const uint32_t*>(ctx->bufIspOut.mapped);
+        const uint32_t* pairs = cachedOutPairsPtr;
         if (mapped_uyvy) *mapped_uyvy = reinterpret_cast<const uint8_t*>(pairs);
         else pack_isp_pairs_to_yuv(pairs, p, out_y_or_packed, out_uv_plane, stride, rowBytes, pairsW);
         if (runStats) {
@@ -2746,8 +2773,29 @@ static int32_t dispatch_optics_to_isp_yuv_internal(
         ctx->cachedIspOutParams = ispCacheKey;
         ctx->cachedIspOutBuffer = ctx->bufIspOut.buffer;
         ctx->cachedIspOutValid = (opticsStage1Key != 0ULL);
+        if (opticsStage1Key != 0ULL && outPairsBytes <= (4ULL * 1024ULL * 1024ULL)) {
+            int32_t targetSlot = -1;
+            for (uint32_t si = 0u; si < 2u; ++si) {
+                if (ctx->cachedStage2Slots[si].valid &&
+                    std::memcmp(&ctx->cachedStage2Slots[si].params, &ispCacheKey, sizeof(ispCacheKey)) == 0) {
+                    targetSlot = static_cast<int32_t>(si);
+                    break;
+                }
+            }
+            if (targetSlot < 0) {
+                targetSlot = static_cast<int32_t>(ctx->cachedStage2Cursor & 1u);
+                ctx->cachedStage2Cursor ^= 1u;
+            }
+            auto& sc = ctx->cachedStage2Slots[targetSlot];
+            sc.params = ispCacheKey;
+            sc.uyvyPairs.resize(static_cast<size_t>(outPairsBytes));
+            std::memcpy(sc.uyvyPairs.data(), ctx->bufIspOut.mapped, static_cast<size_t>(outPairsBytes));
+            sc.valid = true;
+        }
     }
-    const uint32_t* pairs = reinterpret_cast<const uint32_t*>(ctx->bufIspOut.mapped);
+    const uint32_t* pairs = needRunIsp
+        ? reinterpret_cast<const uint32_t*>(ctx->bufIspOut.mapped)
+        : cachedOutPairsPtr;
     if (mapped_uyvy) *mapped_uyvy = reinterpret_cast<const uint8_t*>(pairs);
     else pack_isp_pairs_to_yuv(pairs, p, out_y_or_packed, out_uv_plane, stride, rowBytes, pairsW);
     if (runStats) {
@@ -3582,4 +3630,27 @@ bool fuji_vk_internal_has_resident_scene(FujiVkContext* ctx, uint64_t scene_key,
 
 void fuji_vk_internal_set_error(FujiVkContext* ctx, const char* msg) {
     if (ctx && msg) ctx->setError(msg);
+}
+
+FUJI_VK_EXPORT int32_t fuji_vk_copy_strided_2d(
+    const uint8_t* src,
+    int32_t src_stride,
+    uint8_t* dst,
+    int32_t dst_stride,
+    int32_t row_bytes,
+    int32_t height) {
+    if (!src || !dst || row_bytes <= 0 || height <= 0 || src_stride < row_bytes || dst_stride < row_bytes) {
+        return FUJI_VK_ERR_INVALID_ARG;
+    }
+    if (src_stride == row_bytes && dst_stride == row_bytes) {
+        std::memcpy(dst, src, static_cast<size_t>(row_bytes) * static_cast<size_t>(height));
+        return FUJI_VK_OK;
+    }
+    for (int32_t y = 0; y < height; ++y) {
+        std::memcpy(
+            dst + static_cast<size_t>(y) * static_cast<size_t>(dst_stride),
+            src + static_cast<size_t>(y) * static_cast<size_t>(src_stride),
+            static_cast<size_t>(row_bytes));
+    }
+    return FUJI_VK_OK;
 }

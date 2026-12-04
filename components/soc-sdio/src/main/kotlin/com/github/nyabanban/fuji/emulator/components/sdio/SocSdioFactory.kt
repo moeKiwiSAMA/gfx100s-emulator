@@ -87,6 +87,7 @@ class SocSdioFactory : ComponentFactory {
         private var wakeupControl: Int = 0
         private var clockControl: Int = 0
         private var timeoutControl: Int = 0
+        private var pendingSwReset: Int = 0
         private var normalIntStatus: Int = 0
         private var errorIntStatus: Int = 0
         private var normalIntStatusEnable: Int = 0
@@ -106,6 +107,7 @@ class SocSdioFactory : ComponentFactory {
         private var pioReadPos: Int = 0
         private var pioWriteBuf: ByteArray? = null
         private var pioWritePos: Int = 0
+        private var pioBlockSize: Int = 512
         private var pioWriteCmdIndex: Int = 0
         private var pioWriteArg: Long = 0L
 
@@ -154,7 +156,10 @@ class SocSdioFactory : ComponentFactory {
             closed = true
         }
 
-        override fun nextDeadline(): Long? = if (enabled && asyncIrqDirty) 0L else null
+        override fun nextDeadline(): Long? = null
+
+        override fun nextDeadline(now: Long): Long? =
+            if (enabled && asyncIrqDirty) Math.addExact(now, 1L) else null
 
         override fun nextInterestedTick(): Long = if (enabled && asyncIrqDirty) 0L else Long.MAX_VALUE
 
@@ -213,11 +218,13 @@ class SocSdioFactory : ComponentFactory {
             val gic = cachedGic ?: context.ports.find("soc-gic.lines", InterruptSink::class.java)?.also { cachedGic = it }
                 ?: return
             val effNormal = effectiveNormalIntStatus()
-            val hostAsserted = ((effNormal and 0x00FF and normalIntSignalEnable) != 0) ||
-                ((errorIntStatus and errorIntSignalEnable) != 0)
             val cardAsserted = ((effNormal and INT_CARD_INT) != 0) && ((normalIntSignalEnable and INT_CARD_INT) != 0)
+            val asyncCardAsserted = cardInterruptLine && ((hostControl2 and 0x4000) != 0)
+            val hostAsserted = ((effNormal and 0x00FF and normalIntSignalEnable) != 0) ||
+                ((errorIntStatus and errorIntSignalEnable) != 0) ||
+                cardAsserted
             gic.setLine(HOST_GIC_IRQ, hostAsserted)
-            gic.setLine(CARD_GIC_IRQ, cardAsserted)
+            gic.setLine(CARD_GIC_IRQ, cardAsserted || asyncCardAsserted)
         }
 
         // ================= MMIO Read / Write (1, 2, 4 bytes) =================
@@ -296,7 +303,9 @@ class SocSdioFactory : ComponentFactory {
                     ((wakeupControl.toLong() and 0xffL) shl 24)
                 0x2C -> {
                     val clk = if ((clockControl and 0x01) != 0) (clockControl or 0x02) else (clockControl and 0x02.inv())
-                    (clk.toLong() and 0xffffL) or ((timeoutControl.toLong() and 0xffL) shl 16) // +0x2F SW Reset reads 0
+                    (clk.toLong() and 0xffffL) or
+                        ((timeoutControl.toLong() and 0xffL) shl 16) or
+                        ((pendingSwReset.toLong() and 0xffL) shl 24)
                 }
                 0x30 -> (effectiveNormalIntStatus().toLong() and 0xffffL) or ((errorIntStatus.toLong() and 0xffffL) shl 16)
                 0x34 -> (normalIntStatusEnable.toLong() and 0xffffL) or ((errorIntStatusEnable.toLong() and 0xffffL) shl 16)
@@ -339,15 +348,28 @@ class SocSdioFactory : ComponentFactory {
                 0x2B -> wakeupControl = v
                 0x2C -> {
                     clockControl = (clockControl and 0xff00) or (v and 0xFD)
-                    if ((clockControl and 0x01) != 0) clockControl = clockControl or 0x02
+                    if ((clockControl and 0x01) != 0) {
+                        clockControl = clockControl or 0x02
+                        if (pendingSwReset != 0) {
+                            val pending = pendingSwReset
+                            pendingSwReset = 0
+                            handleSoftwareReset(pending)
+                        }
+                    }
                 }
                 0x2D -> clockControl = (clockControl and 0x00ff) or (v shl 8)
                 0x2E -> timeoutControl = v and 0x0f
-                0x2F -> handleSoftwareReset(v)
-                0x30 -> normalIntStatus = normalIntStatus and (v.inv() and 0xff) // W1C
+                0x2F -> {
+                    if ((v and 0x01) != 0 && (clockControl and 0x01) == 0) {
+                        pendingSwReset = pendingSwReset or (v and 0x07)
+                    } else {
+                        handleSoftwareReset(v)
+                    }
+                }
+                0x30 -> normalIntStatus = normalIntStatus and (v.inv() or 0xff00) // W1C low byte
                 0x31 -> normalIntStatus = normalIntStatus and ((v shl 8).inv() or 0x0100) // W1C (bit 8 CardInt is level-sensitive)
-                0x32 -> errorIntStatus = errorIntStatus and (v.inv() and 0xff)
-                0x33 -> errorIntStatus = errorIntStatus and (v shl 8).inv()
+                0x32 -> errorIntStatus = errorIntStatus and (v.inv() or 0xff00)
+                0x33 -> errorIntStatus = errorIntStatus and ((v shl 8).inv() or 0x00ff)
                 0x34 -> normalIntStatusEnable = (normalIntStatusEnable and 0xff00) or v
                 0x35 -> normalIntStatusEnable = (normalIntStatusEnable and 0x00ff) or (v shl 8)
                 0x36 -> errorIntStatusEnable = (errorIntStatusEnable and 0xff00) or v
@@ -390,6 +412,7 @@ class SocSdioFactory : ComponentFactory {
                 wakeupControl = 0
                 clockControl = 0
                 timeoutControl = 0
+                pendingSwReset = 0
                 normalIntStatus = 0
                 errorIntStatus = 0
                 hostControl2 = 0
@@ -410,6 +433,12 @@ class SocSdioFactory : ComponentFactory {
                 pioReadPos = 0
                 pioWritePos = 0
                 normalIntStatus = normalIntStatus and (INT_XFER_COMPLETE or INT_BUF_READ_READY or INT_BUF_WRITE_READY or INT_DMA).inv()
+            }
+        }
+
+        private fun applyCardCommandInterrupt(asserted: Boolean) {
+            if (!asyncIrqDirty) {
+                cardInterruptLine = asserted
             }
         }
 
@@ -440,12 +469,19 @@ class SocSdioFactory : ComponentFactory {
                 return
             }
             for (i in 0 until 4) responseRegs[i] = result.response[i]
-            cardInterruptLine = result.cardInterrupt
+            applyCardCommandInterrupt(result.cardInterrupt)
             if ((normalIntStatusEnable and INT_CMD_COMPLETE) != 0) {
                 normalIntStatus = normalIntStatus or INT_CMD_COMPLETE
             }
 
-            if (!dataPresent) return
+            if (!dataPresent) {
+                // SDHCI v3.00 Table 2-20: R1b/R5b (respType == 0b11, check busy after response)
+                // asserts Transfer Complete once DAT0 busy finishes even with DATA_PRESENT == 0.
+                if ((commandReg and 0x03) == 0x03 && (normalIntStatusEnable and INT_XFER_COMPLETE) != 0) {
+                    normalIntStatus = normalIntStatus or INT_XFER_COMPLETE
+                }
+                return
+            }
 
             val dmaSelect = (hostControl1 ushr 3) and 0x03
             if (isRead) {
@@ -462,6 +498,7 @@ class SocSdioFactory : ComponentFactory {
                 } else if (payload.isNotEmpty()) {
                     pioReadBuf = payload
                     pioReadPos = 0
+                    pioBlockSize = if (blkSize > 0) blkSize else payload.size
                     if ((normalIntStatusEnable and INT_BUF_READ_READY) != 0) {
                         normalIntStatus = normalIntStatus or INT_BUF_READ_READY
                     }
@@ -477,13 +514,14 @@ class SocSdioFactory : ComponentFactory {
                         sdmaReadFromGuestMemory(totalWriteBytes)
                     }
                     val writeRes = card.writeTransferData(cmdIndex, argumentReg, payload)
-                    cardInterruptLine = writeRes.cardInterrupt
+                    applyCardCommandInterrupt(writeRes.cardInterrupt)
                     if ((normalIntStatusEnable and INT_XFER_COMPLETE) != 0) {
                         normalIntStatus = normalIntStatus or INT_XFER_COMPLETE
                     }
                 } else if (totalWriteBytes > 0) {
                     pioWriteBuf = ByteArray(totalWriteBytes)
                     pioWritePos = 0
+                    pioBlockSize = if (blkSize > 0) blkSize else totalWriteBytes
                     pioWriteCmdIndex = cmdIndex
                     pioWriteArg = argumentReg
                     if ((normalIntStatusEnable and INT_BUF_WRITE_READY) != 0) {
@@ -589,6 +627,8 @@ class SocSdioFactory : ComponentFactory {
 
         private fun readPioData(size: Int): Long {
             val buf = pioReadBuf ?: return 0L
+            val blkSz = maxOf(1, pioBlockSize)
+            val prevBlock = pioReadPos / blkSz
             var out = 0L
             for (i in 0 until size) {
                 val b = if (pioReadPos < buf.size) buf[pioReadPos++].toLong() and 0xffL else 0L
@@ -602,12 +642,19 @@ class SocSdioFactory : ComponentFactory {
                     normalIntStatus = normalIntStatus or INT_XFER_COMPLETE
                 }
                 syncIrqs()
+            } else if (pioReadPos / blkSz > prevBlock) {
+                if ((normalIntStatusEnable and INT_BUF_READ_READY) != 0) {
+                    normalIntStatus = normalIntStatus or INT_BUF_READ_READY
+                }
+                syncIrqs()
             }
             return out
         }
 
         private fun writePioData(size: Int, value: Long) {
             val buf = pioWriteBuf ?: return
+            val blkSz = maxOf(1, pioBlockSize)
+            val prevBlock = pioWritePos / blkSz
             for (i in 0 until size) {
                 if (pioWritePos < buf.size) {
                     buf[pioWritePos++] = ((value ushr (i * 8)) and 0xffL).toByte()
@@ -620,10 +667,15 @@ class SocSdioFactory : ComponentFactory {
                 normalIntStatus = normalIntStatus and INT_BUF_WRITE_READY.inv()
                 attachedCard?.let { card ->
                     val res = card.writeTransferData(pioWriteCmdIndex, pioWriteArg, completed)
-                    cardInterruptLine = res.cardInterrupt
+                    applyCardCommandInterrupt(res.cardInterrupt)
                 }
                 if ((normalIntStatusEnable and INT_XFER_COMPLETE) != 0) {
                     normalIntStatus = normalIntStatus or INT_XFER_COMPLETE
+                }
+                syncIrqs()
+            } else if (pioWritePos / blkSz > prevBlock) {
+                if ((normalIntStatusEnable and INT_BUF_WRITE_READY) != 0) {
+                    normalIntStatus = normalIntStatus or INT_BUF_WRITE_READY
                 }
                 syncIrqs()
             }
@@ -642,6 +694,7 @@ class SocSdioFactory : ComponentFactory {
             "normalIntStatus" to effectiveNormalIntStatus(),
             "errorIntStatus" to errorIntStatus,
             "clockControl" to clockControl,
+            "pendingSwReset" to pendingSwReset,
             "hostControl1" to hostControl1,
             "vendorIoCtrl100" to ((vendorRegs[0].toInt() and 0xff) or ((vendorRegs[1].toInt() and 0xff) shl 8)),
             "basis" to "DAT section4 0x011F43A4..0x011F43B0 & 0x011F5CF0..0x011F5D44 SDHC ch=2 base 0xFFFCC000 (0x200 B), lid 0x60->GIC 224 host IRQ, lid 0x7F->GIC 225 card IRQ; generic SDHCI v3.00 + F_SDH30 UHS/pad host controller with zero vendor Wi-Fi chip coupling",
@@ -667,6 +720,7 @@ class SocSdioFactory : ComponentFactory {
                 "wakeupControl" to wakeupControl,
                 "clockControl" to clockControl,
                 "timeoutControl" to timeoutControl,
+                "pendingSwReset" to pendingSwReset,
                 "normalIntStatus" to normalIntStatus,
                 "errorIntStatus" to errorIntStatus,
                 "normalIntStatusEnable" to normalIntStatusEnable,
@@ -709,6 +763,7 @@ class SocSdioFactory : ComponentFactory {
             wakeupControl = (data["wakeupControl"] as? Number)?.toInt() ?: 0
             clockControl = (data["clockControl"] as? Number)?.toInt() ?: 0
             timeoutControl = (data["timeoutControl"] as? Number)?.toInt() ?: 0
+            pendingSwReset = (data["pendingSwReset"] as? Number)?.toInt() ?: 0
             normalIntStatus = (data["normalIntStatus"] as? Number)?.toInt() ?: 0
             errorIntStatus = (data["errorIntStatus"] as? Number)?.toInt() ?: 0
             normalIntStatusEnable = (data["normalIntStatusEnable"] as? Number)?.toInt() ?: 0

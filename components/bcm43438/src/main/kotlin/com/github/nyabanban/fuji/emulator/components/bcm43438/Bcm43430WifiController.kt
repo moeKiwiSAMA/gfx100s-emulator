@@ -27,7 +27,7 @@ data class VirtualWifiApNeighbor(
  * integrated with full-featured `NAT` / `BRIDGE` / `HOST_ONLY` real networking ([WifiNetworkEngine]).
  *
  * Implements:
- * - SDIO CMD0, CMD5 (OCR `0xB0FF8000` / 2 I/O functions), CMD3 (RCA `0x0001`), CMD7, CMD52, CMD53;
+ * - SDIO CMD0, CMD5 (R4 `0xA0FF8000` / 2 I/O functions), CMD3 (RCA `0x0001`), CMD7, CMD52, CMD53;
  * - Function 0 CCCR (`0x00..0x1F`), FBR1 (`0x100..0x1FF`), FBR2 (`0x200..0x2FF`), and Broadcom CIS
  *   (`CISTPL_MANFID 0x02D0:0x43E2` or configured `sdioProdId`);
  * - Function 1 Silicon Backplane sliding window (`SBSDIO_FUNC1_SBADDRLOW/MID/HIGH`, `CHIPCLKCSR`),
@@ -66,9 +66,12 @@ class Bcm43430WifiController(
 
     companion object {
         const val BROADCOM_MANFID = 0x02D0
-        const val DEFAULT_SDIO_PROD_ID = 0x43E2
+        const val DEFAULT_SDIO_PROD_ID = 0xA9A6
+        const val DEFAULT_REVINFO_DEVICE_ID = 0x43E2
         const val CHIP_ID_43430_A1 = 0x1001A9A6L // AXI chipType=1, rev=1 (A1), id=0xA9A6 (43430)
         const val SOCRAM_SIZE = 512 * 1024
+        const val SDPCM_SHARED_ADDR = SOCRAM_SIZE - 0x800 // 0x0007F800 (above FW text, keeps trailing NVRAM body readable)
+        const val SDPCM_SHARED_VERSION = 0x0003
 
         // Backplane bases
         const val CHIPCOMMON_BASE = 0x18000000L
@@ -334,13 +337,15 @@ class Bcm43430WifiController(
         val gtk: ByteArray = ByteArray(16) { i -> (0x42 + i * 7).toByte() }
     }
 
-    // Thread-safe Function 2 SDPCM RX queue (supports async RX from NAT/Bridge sockets & sync owner-thread IOCTLs)
+    // Thread-safe Function 2 SDPCM RX/TX state (supports async RX & multi-CMD53 TX reassembly)
     private val f2Lock = Any()
     private var txSeqExpected: Int = 0
     private var rxSeq: Int = 0
     private val f2RxQueue = ArrayDeque<ByteArray>()
     private var f2PendingReadFrame: ByteArray? = null
     private var f2PendingReadOffset: Int = 0
+    private val f2TxBuffer = ByteArrayOutputStream()
+    private var f2TxInGlomChain: Boolean = false
 
     // Deterministic loopback + opt-in PTP-IP peer (retained for stock camera SoftAP compatibility)
     internal val virtualPeer = VirtualWifiPeer(
@@ -465,6 +470,8 @@ class Bcm43430WifiController(
             f2RxQueue.clear()
             f2PendingReadFrame = null
             f2PendingReadOffset = 0
+            f2TxBuffer.reset()
+            f2TxInGlomChain = false
             sdioIntStatus = 0L
         }
         syncCardIrq()
@@ -482,6 +489,8 @@ class Bcm43430WifiController(
             f2RxQueue.clear()
             f2PendingReadFrame = null
             f2PendingReadOffset = 0
+            f2TxBuffer.reset()
+            f2TxInGlomChain = false
         }
         syncCardIrq()
     }
@@ -513,8 +522,8 @@ class Bcm43430WifiController(
                 reset()
                 SdioCommandResult(IntArray(4), accepted = true)
             }
-            5 -> { // CMD5 IO_SEND_OP_COND -> R4 (ready=1, nFuncs=2, mem=0, OCR=0x00FF8000)
-                val r4 = 0xB0FF8000L.toInt()
+            5 -> { // CMD5 IO_SEND_OP_COND -> R4 (ready=1, nFuncs=2 in bits[30:28], mem=0, OCR=0x00FF8000)
+                val r4 = 0xA0FF8000L.toInt()
                 SdioCommandResult(intArrayOf(r4, 0, 0, 0), accepted = true)
             }
             3 -> { // CMD3 SEND_RELATIVE_ADDR -> R6 (RCA = 0x0001)
@@ -678,7 +687,7 @@ class Bcm43430WifiController(
         0x111 -> (funcBlockSize[1] ushr 8) and 0xff
         // FBR2 (0x200..0x2FF)
         0x200 -> 0x00
-        0x209 -> 0x60 // F2 CIS ptr = 0x001060
+        0x209 -> 0x80 // F2 CIS ptr = 0x001080 (kept clear of 45-byte F1 FUNCE CIS at 0x001040..0x00106C)
         0x20A -> 0x10
         0x20B -> 0x00
         0x210 -> funcBlockSize[2] and 0xff
@@ -737,7 +746,19 @@ class Bcm43430WifiController(
             SBSDIO_FUNC1_SBADDRLOW -> sbAddrLow = v
             SBSDIO_FUNC1_SBADDRMID -> sbAddrMid = v
             SBSDIO_FUNC1_SBADDRHIGH -> sbAddrHigh = v
-            SBSDIO_FUNC1_FRAMECTRL -> frameCtrl = v
+            SBSDIO_FUNC1_FRAMECTRL -> {
+                frameCtrl = v
+                if ((v and 0x01) != 0) { // SFC_RF_TERM: abort partially-read F2 RX frame on rxfail
+                    synchronized(f2Lock) {
+                        f2PendingReadFrame = null
+                        f2PendingReadOffset = 0
+                        if (f2RxQueue.isEmpty()) {
+                            sdioIntStatus = sdioIntStatus and I_HMB_FRAME_IND.inv()
+                        }
+                    }
+                    syncCardIrq()
+                }
+            }
             SBSDIO_FUNC1_CHIPCLKCSR -> {
                 var next = v and 0x3F
                 if ((v and 0x09) != 0) next = next or 0x40 // ALP_AVAIL
@@ -840,8 +861,14 @@ class Bcm43430WifiController(
         if (data.size < 4) return
         val word = u32Le(data, 0).toLong() and 0xffff_ffffL
         when (bpAddr) {
-            SDIO_CORE_BASE + 0x020L -> synchronized(f2Lock) { sdioIntStatus = sdioIntStatus and word.inv() }
-            SDIO_CORE_BASE + 0x024L -> sdioHostIntMask = word
+            SDIO_CORE_BASE + 0x020L -> {
+                synchronized(f2Lock) { sdioIntStatus = sdioIntStatus and word.inv() }
+                syncCardIrq()
+            }
+            SDIO_CORE_BASE + 0x024L -> {
+                sdioHostIntMask = word
+                syncCardIrq()
+            }
             SDIO_CORE_BASE + 0x048L -> toSbMailboxData = word
             SOCRAM_CORE_BASE + 0x010L -> socramBankIdx = word.toInt()
             CHIPCOMMON_WRAP_BASE + 0x408L -> ccIoCtrl = word.toInt()
@@ -878,6 +905,18 @@ class Bcm43430WifiController(
             firmwareSha256 = Bcm43438BtController.bytesToHex(md.digest())
         }
         parseNvramFromSocram()
+        publishSdpcmSharedStruct()
+    }
+
+    /**
+     * Populates a minimal valid `struct sdpcm_shared_le` at [SDPCM_SHARED_ADDR] and stores its
+     * pointer in the last word of SOCRAM (`ramsize - 4`) so Linux `brcmf_sdio_readshared()`
+     * validates firmware bring-up cleanly after ARM CM3 reset release.
+     */
+    private fun publishSdpcmSharedStruct() {
+        socram.fill(0, SDPCM_SHARED_ADDR, SDPCM_SHARED_ADDR + 64)
+        putU32Le(socram, SDPCM_SHARED_ADDR, SDPCM_SHARED_VERSION)
+        putU32Le(socram, SOCRAM_SIZE - 4, SDPCM_SHARED_ADDR)
     }
 
     private fun parseNvramFromSocram() {
@@ -897,31 +936,128 @@ class Bcm43430WifiController(
     // ================= Function 2 SDPCM / CDC / IOVAR / BDC =================
 
     private fun handleF2Write(raw: ByteArray) {
-        var off = 0
-        while (off + 12 <= raw.size) {
-            val frameLen = u16Le(raw, off)
-            val frameLenInv = u16Le(raw, off + 2)
-            if (frameLen == 0 && frameLenInv == 0) break // Block-mode zero padding
-            if (frameLen < 12 || off + frameLen > raw.size) break
-            if (((frameLen xor frameLenInv) and 0xffff) != 0xffff) break
-            val channel = raw[off + 5].toInt() and 0x0f
-            val hdrLen = raw[off + 7].toInt() and 0xff
-            if (hdrLen < 12 || hdrLen > frameLen) break
-            synchronized(f2Lock) {
-                txSeqExpected = (raw[off + 4].toInt() + 1) and 0xff
+        if (raw.isEmpty()) return
+        val dispatched = mutableListOf<Pair<Int, ByteArray>>()
+        synchronized(f2Lock) {
+            f2TxBuffer.write(raw)
+            if (f2TxBuffer.size() > 262144) {
+                f2TxBuffer.reset()
+                f2TxInGlomChain = false
+                return
             }
+            val buf = f2TxBuffer.toByteArray()
+            var off = 0
+            var inGlomChain = f2TxInGlomChain
+            while (off < buf.size) {
+                if (!inGlomChain) {
+                    while (off + 4 <= buf.size && u32Le(buf, off) == 0) {
+                        off += 4
+                    }
+                }
+                if (off + 12 > buf.size) {
+                    if (off + 4 <= buf.size && !inGlomChain) {
+                        val fLen = u16Le(buf, off)
+                        val fInv = u16Le(buf, off + 2)
+                        if (fLen < 12 || ((fLen xor fInv) and 0xffff) != 0xffff) {
+                            off = buf.size
+                        }
+                    }
+                    break
+                }
+                val frameLen = u16Le(buf, off)
+                val frameLenInv = u16Le(buf, off + 2)
+                val validHwTagPattern = frameLen >= 12 &&
+                    ((frameLen xor frameLenInv) and 0xffff) == 0xffff
 
-            val payload = raw.copyOfRange(off + hdrLen, off + frameLen)
+                val subLen: Int
+                val swOff: Int
+                val minHdrLen: Int
+                val tailPad: Int
+                var lastFrm = 1
+
+                if (validHwTagPattern) {
+                    // Wait for all bytes of a frame/superframe split across block-mode + byte-mode CMD53s.
+                    if (off + frameLen > buf.size) break
+                    // Standard SDPCM frame puts 8B swheader at off+4 (`buf[off+7]` = doffset >= 12).
+                    // When Linux brcmfmac enables TX glomming (`bus:rxglom` = 1), `brcmf_sdio_hdpack()`
+                    // inserts an 8B `SDPCM_HWEXT_LEN` header at off+4..off+11:
+                    //   off+4..off+7  = (subLen - 4) | (lastfrm << 24)  (lastfrm is 0 or 1)
+                    //   off+8..off+11 = (tail_pad << 16)
+                    // followed by the 8B swheader at off+12..off+19 (`doffset` at off+15 >= 20).
+                    val rawOff7 = buf[off + 7].toInt() and 0xff
+                    val isHwExt = (rawOff7 and 0xfe) == 0
+                    if (isHwExt) {
+                        if (off + 20 > buf.size) break
+                        val hwext0 = u32Le(buf, off + 4)
+                        lastFrm = (hwext0 ushr 24) and 0xff
+                        subLen = (hwext0 and 0x00ffffff) + 4
+                        if (subLen < 20) {
+                            off = buf.size
+                            inGlomChain = false
+                            break
+                        }
+                        if (off + subLen > buf.size) break
+                        tailPad = (u32Le(buf, off + 8) ushr 16) and 0xffff
+                        if (off + subLen + tailPad > buf.size) break
+                        swOff = off + 12
+                        minHdrLen = 20
+                    } else {
+                        subLen = frameLen
+                        tailPad = 0
+                        swOff = off + 4
+                        minHdrLen = 12
+                    }
+                } else if (inGlomChain && (buf[off + 3].toInt() and 0xfe) == 0) {
+                    if (off + 16 > buf.size) break
+                    val hwext0 = u32Le(buf, off)
+                    lastFrm = (hwext0 ushr 24) and 0xff
+                    subLen = hwext0 and 0x00ffffff
+                    if (subLen < 16) {
+                        off = buf.size
+                        inGlomChain = false
+                        break
+                    }
+                    tailPad = (u32Le(buf, off + 4) ushr 16) and 0xffff
+                    if (off + subLen + tailPad > buf.size) break
+                    swOff = off + 8
+                    minHdrLen = 16
+                } else {
+                    off = buf.size
+                    inGlomChain = false
+                    break
+                }
+
+                val channel = buf[swOff + 1].toInt() and 0x0f
+                val hdrLen = buf[swOff + 3].toInt() and 0xff
+                if (hdrLen < minHdrLen || hdrLen > subLen) {
+                    off = buf.size
+                    inGlomChain = false
+                    break
+                }
+                txSeqExpected = (buf[swOff].toInt() + 1) and 0xff
+
+                val payload = buf.copyOfRange(off + hdrLen, off + subLen)
+                dispatched.add(channel to payload)
+                inGlomChain = (lastFrm == 0)
+                off += subLen + tailPad
+                if (tailPad == 0 && !inGlomChain) {
+                    // Consume trailing 4-byte alignment zero-padding (e.g., odd-length block transfers)
+                    val aligned = (off + 3) and 3.inv()
+                    if (aligned > off && aligned <= buf.size && (off until aligned).all { buf[it].toInt() == 0 }) {
+                        off = aligned
+                    }
+                }
+            }
+            f2TxBuffer.reset()
+            if (off < buf.size) {
+                f2TxBuffer.write(buf, off, buf.size - off)
+            }
+            f2TxInGlomChain = inGlomChain
+        }
+        for ((channel, payload) in dispatched) {
             when (channel) {
                 SDPCM_CONTROL_CHANNEL -> handleCdcControlFrame(payload)
                 SDPCM_DATA_CHANNEL -> handleBdcDataFrame(payload)
-            }
-            off += frameLen
-            // Align next glommed sub-frame if 4-byte zero-padded
-            val aligned = (off + 3) and 3.inv()
-            if (aligned > off && aligned + 12 <= raw.size) {
-                val padZero = (off until aligned).all { raw[it].toInt() == 0 }
-                if (padZero) off = aligned
             }
         }
     }
@@ -1053,7 +1189,7 @@ class Bcm43430WifiController(
             WLC_GET_REVINFO -> {
                 val out = ByteArray(maxOf(68, dataLen.coerceAtMost(256)))
                 putU32Le(out, 0, 0x14E4) // vendorid = Broadcom
-                putU32Le(out, 4, sdioProdId) // deviceid = 0x43E2
+                putU32Le(out, 4, DEFAULT_REVINFO_DEVICE_ID) // deviceid = 0x43E2 (D11 / NVRAM devid)
                 putU32Le(out, 8, 0x22050000) // radiorev
                 putU32Le(out, 12, 1) // chiprev = A1
                 putU32Le(out, 16, 43) // corerev = D11 rev 43
@@ -1169,19 +1305,34 @@ class Bcm43430WifiController(
         "clmload_status" -> u32Bytes(0)
         "country" -> countryCode.toByteArray(Charsets.US_ASCII).copyOf(maxOf(4, argData.size.coerceAtMost(16)))
         "nmode" -> u32Bytes(1)
-        "mimo_bw_cap" -> u32Bytes(0)
+        "mimo_bw_cap" -> u32Bytes(0) // WLC_N_BW_20ALL (2.4 GHz HT20-only on BCM43430A1)
+        "rxchain" -> u32Bytes(1) // 1x1 SISO RX chain -> nchain = 1 for HT MCS0..7
+        "bw_cap" -> {
+            val band = if (argData.size >= 4) u32Le(argData, 0) else 2
+            u32Bytes(if (band == 2) 1 else 0) // WLC_BW_CAP_20MHZ on WLC_BAND_2G (2), none on 5G (1)
+        }
         "chanspec" -> u32Bytes(0x1000 or (channel and 0xff))
         "chanspecs" -> {
             // D11AC 2.4 GHz 20 MHz chanspec list: wl_uint32_list_t { uint32 count; uint32 element[count]; }
-            // Band 2G (0x0000) | BW 20MHz (0x1000) | channel (1..maxCh) -> 0x1001..0x100d
-            val maxCh = if (countryCode.equals("US", ignoreCase = true)) 11 else 13
-            val outLen = maxOf(4 + maxCh * 4, argData.size, requestedLen.coerceAtMost(1024))
-            val out = ByteArray(outLen)
-            putU32Le(out, 0, maxCh)
-            for (i in 0 until maxCh) {
-                putU32Le(out, 4 + i * 4, 0x1000 or (i + 1))
+            // Band 2G (0x0000) | BW 20MHz (0x1000) | channel (1..maxCh) -> 0x1001..0x100d.
+            // Return count=0 when caller queries 40/80/160 MHz or 5 GHz (matches single-band HT20 BCM43430A1
+            // and prevents cfg80211 brcmf_enable_bw40_2g() WARN_ON on non-BW_40 elements).
+            val queryChspec = if (argData.size >= 2) u16Le(argData, 0) else 0
+            val queryBand = queryChspec and 0xc000
+            val queryBw = queryChspec and 0x3800
+            val outLen = maxOf(4, argData.size, requestedLen.coerceAtMost(1024))
+            if (queryBand != 0 || (queryBw != 0 && queryBw != 0x1000)) {
+                ByteArray(outLen)
+            } else {
+                val maxCh = if (countryCode.equals("US", ignoreCase = true)) 11 else 13
+                val listLen = maxOf(4 + maxCh * 4, outLen)
+                val out = ByteArray(listLen)
+                putU32Le(out, 0, maxCh)
+                for (i in 0 until maxCh) {
+                    putU32Le(out, 4 + i * 4, 0x1000 or (i + 1))
+                }
+                out
             }
-            out
         }
         "per_chan_info" -> u32Bytes(0) // Active 2.4 GHz channel (neither WL_CHAN_PASSIVE=0x08 nor WL_CHAN_RADAR=0x20)
         "rssi" -> u32Bytes(if (associatedBssid.isNotEmpty() || apEnabled) rssiDbm else -90)
@@ -1818,8 +1969,6 @@ class Bcm43430WifiController(
                 if (it.size >= 10) {
                     it[9] = ((txSeqExpected + 32) and 0xff).toByte()
                 }
-                f2PendingReadFrame = it
-                f2PendingReadOffset = 0
             }
             if (active != null) {
                 val avail = active.size - f2PendingReadOffset
@@ -1829,6 +1978,8 @@ class Bcm43430WifiController(
                 if (f2PendingReadOffset >= active.size) {
                     f2PendingReadFrame = null
                     f2PendingReadOffset = 0
+                } else {
+                    f2PendingReadFrame = active
                 }
             }
             if (f2PendingReadFrame == null && f2RxQueue.isEmpty()) {
@@ -1854,10 +2005,25 @@ class Bcm43430WifiController(
         val commonBytes = common.toByteArray()
         System.arraycopy(commonBytes, 0, rom, 0x00, commonBytes.size)
 
-        val f1Cis = byteArrayOf(0x22, 0x04, 0x01, 0x00, 0x02, 0x00, 0xFF.toByte())
-        System.arraycopy(f1Cis, 0, rom, 0x40, f1Cis.size)
-        val f2Cis = byteArrayOf(0x22, 0x04, 0x01, 0x00, 0x02, 0x00, 0xFF.toByte())
-        System.arraycopy(f2Cis, 0, rom, 0x60, f2Cis.size)
+        // Linux sdio_cis.c (cistpl_funce_func) enforces payload size >= 42 (0x2A) for SDIO >= 1.10,
+        // reading TPLFE_MAX_BLK_SIZE at payload[12..13] and TPLFE_ENABLE_TIMEOUT_VAL (x10 ms) at [28..29].
+        val funcFunceCis = ByteArray(2 + 42 + 1)
+        funcFunceCis[0] = 0x22 // CISTPL_FUNCE
+        funcFunceCis[1] = 42 // body size = 0x2A
+        funcFunceCis[2 + 0] = 0x01 // sub-type 0x01: per-function extension
+        funcFunceCis[2 + 1] = 0x01 // wakeup support
+        funcFunceCis[2 + 2] = 0x30 // SDIO spec 3.00
+        funcFunceCis[2 + 12] = 0x00 // max_blksize = 512 (LE low)
+        funcFunceCis[2 + 13] = 0x02 // max_blksize = 512 (LE high)
+        funcFunceCis[2 + 14] = 0xFF.toByte()
+        funcFunceCis[2 + 15] = 0xFF.toByte()
+        funcFunceCis[2 + 16] = 0xFF.toByte()
+        funcFunceCis[2 + 17] = 0xFF.toByte() // 3.3V OCR window
+        funcFunceCis[2 + 28] = 0x32 // enable_timeout = 50 * 10 ms = 500 ms (LE low)
+        funcFunceCis[2 + 29] = 0x00
+        funcFunceCis[2 + 42] = 0xFF.toByte() // CISTPL_END
+        System.arraycopy(funcFunceCis, 0, rom, 0x40, funcFunceCis.size)
+        System.arraycopy(funcFunceCis, 0, rom, 0x80, funcFunceCis.size)
         return rom
     }
 
@@ -2002,6 +2168,8 @@ class Bcm43430WifiController(
             f2RxQueue.clear()
             f2PendingReadFrame = null
             f2PendingReadOffset = 0
+            f2TxBuffer.reset()
+            f2TxInGlomChain = false
         }
         mode = data["mode"] as? String ?: "OFF"
         interfaceUp = data["interfaceUp"] as? Boolean ?: false

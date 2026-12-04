@@ -33,81 +33,157 @@ class KeyedIoFactory : ComponentFactory {
         override val clockOrder = 60
         private var command=0L; private var status=0L; private var active=0L; private var enable=0L; private var disable=0L
         private val routes=LongArray(8)
-        private var mirror: MmioMirrorHandle? = null
+        private var mirrorMain: MmioMirrorHandle? = null
+        private var mirrorRoutes: MmioMirrorHandle? = null
         init { context.ports.register(id,id,MmioDevice::class.java,this) }
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = listOf(
             MmioMirrorWindowSpec(
                 portName = id,
-                windowSize = 0xA0L,
+                windowSize = 0x44L,
                 slots = listOf(
                     MmioMirrorSlotSpec(0x00L, 4),
                     MmioMirrorSlotSpec(0x0CL, 4),
                     MmioMirrorSlotSpec(0x18L, 4),
                     MmioMirrorSlotSpec(0x20L, 4),
                     MmioMirrorSlotSpec(0x40L, 4),
-                    MmioMirrorSlotSpec(0x80L, 4),
-                    MmioMirrorSlotSpec(0x84L, 4),
-                    MmioMirrorSlotSpec(0x88L, 4),
-                    MmioMirrorSlotSpec(0x8CL, 4),
-                    MmioMirrorSlotSpec(0x90L, 4),
-                    MmioMirrorSlotSpec(0x94L, 4),
-                    MmioMirrorSlotSpec(0x98L, 4),
-                    MmioMirrorSlotSpec(0x9CL, 4),
                 ),
+                addressOffset = 0L,
+                writableMask = (1L shl 3) or (1L shl 4),
+            ),
+            MmioMirrorWindowSpec(
+                portName = id,
+                windowSize = 0x20L,
+                slots = List(8) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+                addressOffset = 0x80L,
+                writableMask = 0xFFL,
+                writeValueMax = 0x1F1F1F1F,
             ),
         )
         override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
             if (portName != id) return
-            mirror = handle
-            syncMirror()
+            when (handle.spec.addressOffset) {
+                0L -> {
+                    mirrorMain = handle
+                    syncMainMirror()
+                }
+                0x80L -> {
+                    handle.setRwFlags(MmioMirrorHandle.RW_FLAG_WRITE_ALLOWED_BITMASK)
+                    mirrorRoutes = handle
+                    syncRoutesMirror()
+                }
+            }
         }
         override fun detachMmioMirrors() {
-            mirror?.invalidateAll()
-            mirror = null
+            pullDirtyMirrors()
+            mirrorMain?.invalidateAll()
+            mirrorMain = null
+            mirrorRoutes?.invalidateAll()
+            mirrorRoutes = null
         }
-        private fun syncMirror() {
-            val h = mirror ?: return
+        private fun pullDirtyMirrors() {
+            mirrorMain?.let { h ->
+                var d = h.consumeDirtyMask()
+                while (d != 0L) {
+                    val slot = java.lang.Long.numberOfTrailingZeros(d)
+                    d = d and (d - 1L)
+                    val v = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+                    when (slot) {
+                        3 -> enable = v
+                        4 -> disable = v
+                    }
+                }
+            }
+            mirrorRoutes?.let { h ->
+                var d = h.consumeDirtyMask()
+                while (d != 0L) {
+                    val slot = java.lang.Long.numberOfTrailingZeros(d)
+                    d = d and (d - 1L)
+                    if (slot in 0..7) {
+                        routes[slot] = h.readSlot(slot).toLong() and 0xFFFF_FFFFL
+                    }
+                }
+            }
+        }
+        private fun syncMainMirror() {
+            val h = mirrorMain ?: return
+            h.consumeDirtyMask()
             h.writeSlotRaw(0, command.toInt())
             h.writeSlotRaw(1, status.toInt())
             h.writeSlotRaw(2, active.toInt())
             h.writeSlotRaw(3, enable.toInt())
             h.writeSlotRaw(4, disable.toInt())
-            for (i in 0..7) h.writeSlotRaw(5 + i, routes[i].toInt())
             h.setValidMask(h.allSlotsMask)
+        }
+        private fun syncRoutesMirror() {
+            val h = mirrorRoutes ?: return
+            h.consumeDirtyMask()
+            for (i in 0..7) h.writeSlotRaw(i, routes[i].toInt())
+            h.setValidMask(h.allSlotsMask)
+        }
+        private fun syncMirror() {
+            syncMainMirror()
+            syncRoutesMirror()
         }
         private fun check(offset: Long,size: Int) { require(size==4 && offset in 0..0x9c && offset%4==0L) { "keyed IO requires aligned words" } }
         override fun read(offset: Long,size: Int): Long {
             check(offset,size)
+            pullDirtyMirrors()
             return when(offset) { 0L->command; 0xcL->status; 0x18L->active; 0x20L->enable; 0x40L->disable
                 in 0x80L..0x9cL -> routes[((offset-0x80)/4).toInt()]; else -> error("unmodeled keyed IO read") }
         }
         override fun write(offset: Long,size: Int,value: Long) {
             check(offset,size); require(value in 0..0xffffffffL)
+            pullDirtyMirrors()
             when(offset) {
                 0L -> { require(value and 0x7fffffff in listOf(0xaa01L,0xaa02L)) { "unsupported keyed IO command" }
-                    command=value; active=(active or enable) and disable.inv(); status=status or if(value and 255==1L) 0x10 else 0x20 }
-                0x10L -> status=status and value.inv()
-                0x20L -> enable=value
-                0x40L -> disable=value
-                in 0x80L..0x9cL -> { require(value and 0xe0e0e0e0L==0L) { "keyed IO routes exceed five bits" }; routes[((offset-0x80)/4).toInt()]=value }
+                    command=value; active=(active or enable) and disable.inv(); status=status or if(value and 255==1L) 0x10 else 0x20
+                    mirrorMain?.let { h ->
+                        h.writeSlotRaw(0, command.toInt())
+                        h.writeSlotRaw(1, status.toInt())
+                        h.writeSlotRaw(2, active.toInt())
+                    }
+                }
+                0x10L -> {
+                    status=status and value.inv()
+                    mirrorMain?.writeSlotRaw(1, status.toInt())
+                }
+                0x20L -> {
+                    enable=value
+                    mirrorMain?.writeSlotRaw(3, enable.toInt())
+                }
+                0x40L -> {
+                    disable=value
+                    mirrorMain?.writeSlotRaw(4, disable.toInt())
+                }
+                in 0x80L..0x9cL -> {
+                    require(value and 0xe0e0e0e0L==0L) { "keyed IO routes exceed five bits" }
+                    val idx = ((offset-0x80)/4).toInt()
+                    routes[idx]=value
+                    mirrorRoutes?.writeSlotRaw(idx, value.toInt())
+                }
                 else -> error("unmodeled keyed IO write")
             }
-            syncMirror()
         }
-        override fun state() = super.state()+mapOf("command" to command,"status" to status,"active" to active,"enable" to enable,"disable" to disable,"routes" to routes.toList(),
-            "basis" to "Pinned keyed_io.rs law; zero reset and immediate completion HYPOTHESIS, no physical clock effects")
+        override fun state(): Map<String,Any?> {
+            pullDirtyMirrors()
+            return super.state()+mapOf("command" to command,"status" to status,"active" to active,"enable" to enable,"disable" to disable,"routes" to routes.toList(),
+                "basis" to "Pinned keyed_io.rs law; zero reset and immediate completion HYPOTHESIS, no physical clock effects")
+        }
 
-        override fun saveSnapshot(): Map<String, Any?> = linkedMapOf(
-            "schema" to snapshotSchemaVersion,
-            "componentId" to id,
-            "scalars" to saveScalarValues(),
-            "command" to command,
-            "status" to status,
-            "active" to active,
-            "enable" to enable,
-            "disable" to disable,
-            "routes" to routes.toList(),
-        )
+        override fun saveSnapshot(): Map<String, Any?> {
+            pullDirtyMirrors()
+            return linkedMapOf(
+                "schema" to snapshotSchemaVersion,
+                "componentId" to id,
+                "scalars" to saveScalarValues(),
+                "command" to command,
+                "status" to status,
+                "active" to active,
+                "enable" to enable,
+                "disable" to disable,
+                "routes" to routes.toList(),
+            )
+        }
 
         override fun restoreSnapshot(data: Map<String, Any?>) {
             require(data.keys == SNAPSHOT_KEYS) { "Unexpected snapshot keys for $id" }

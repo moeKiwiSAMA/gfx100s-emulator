@@ -648,6 +648,14 @@ FUJI_VK_EXPORT void fuji_vk_release_external_frame(
     FujiVkContext* ctx,
     FujiVkExternalFrame* frame);
 
+FUJI_VK_EXPORT int32_t fuji_vk_copy_strided_2d(
+    const uint8_t* src,
+    int32_t src_stride,
+    uint8_t* dst,
+    int32_t dst_stride,
+    int32_t row_bytes,
+    int32_t height);
+
 #ifdef __cplusplus
 }
 #endif

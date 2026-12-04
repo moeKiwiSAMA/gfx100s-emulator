@@ -207,4 +207,119 @@ class ReccMovieTilesTest {
         assertEquals(96 * 4, (words.getInt(0) ushr 10) and 1023)
         assertEquals(160 * 4, (words.getInt(4) ushr 10) and 1023)
     }
+
+    @Test
+    fun asyncDirectMovieStripMatchesSyncAndTracksPoolFences() {
+        val width = 128
+        val frameHeight = 64
+        val stride = width * 4 + 32
+        val totalBytes = (frameHeight / 2L) * stride
+        val base = 0x1_B000_0000L
+        val sensor = object : SensorPort {
+            override fun expose(exposure: Exposure, destination: ByteBuffer): Int = error("unused")
+            override fun tryExposeFusedIspYuv(
+                request: LiveViewIspFusionRequest, outYOrPacked: ByteArray, outUvPlane: ByteArray?,
+            ): Boolean {
+                for (y in 0 until request.dstHeight) {
+                    for (x in 0 until request.dstWidth step 2) {
+                        val pos = y * request.dstStrideBytes + x * 2
+                        outYOrPacked[pos] = 90
+                        outYOrPacked[pos + 1] = ((x + y) and 255).toByte()
+                        outYOrPacked[pos + 2] = 150.toByte()
+                        outYOrPacked[pos + 3] = ((x + y + 1) and 255).toByte()
+                    }
+                }
+                return true
+            }
+        }
+        val exposure = LiveViewDmaEngine.DEFAULT_EXPOSURE_PARAMS
+        val color = IspColorPipeline()
+        val syncOut = ByteArray(totalBytes.toInt())
+        val syncEngine = LiveViewDmaEngine()
+        assertTrue(syncEngine.renderMovieTileStrip(100L, base, width, frameHeight, 0, 32, stride, sensor, guestRam(base, syncOut), null, exposure, color))
+        assertTrue(syncEngine.renderMovieTileStrip(110L, base, width, frameHeight, 32, 32, stride, sensor, guestRam(base, syncOut), null, exposure, color))
+
+        java.lang.foreign.Arena.ofShared().use { arena ->
+            val seg = arena.allocate(totalBytes, 64L)
+            val ownerThread = Thread.currentThread()
+            var directWrites = 0
+            fun requireOwnerThread(op: String) {
+                check(Thread.currentThread() === ownerThread) { "hardware access ($op) outside emulation owner: ${Thread.currentThread().name}" }
+            }
+            val directDma = object : com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    requireOwnerThread("check")
+                    require(write && address >= base && address + size <= base + totalBytes)
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("unused")
+                override fun write(address: Long, source: ByteBuffer) {
+                    requireOwnerThread("write")
+                    val off = address - base
+                    val tmp = ByteArray(source.remaining())
+                    source.get(tmp)
+                    java.lang.foreign.MemorySegment.copy(tmp, 0, seg, java.lang.foreign.ValueLayout.JAVA_BYTE, off, tmp.size)
+                }
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): java.lang.foreign.MemorySegment? {
+                    requireOwnerThread("sliceDirect")
+                    return seg.asSlice(address - base, size)
+                }
+                override fun notifyDirectWrite(address: Long, size: Long) {
+                    requireOwnerThread("notifyDirectWrite")
+                    directWrites++
+                }
+            }
+            val asyncEngine = LiveViewDmaEngine().apply { asyncDirectEnabled = true }
+            assertTrue(asyncEngine.renderMovieTileStrip(100L, base, width, frameHeight, 0, 32, stride, sensor, directDma, null, exposure, color))
+            assertTrue(asyncEngine.renderMovieTileStrip(110L, base, width, frameHeight, 32, 32, stride, sensor, directDma, null, exposure, color))
+            assertTrue(asyncEngine.renderMovieTileStrip(200L, base, width, frameHeight, 0, 32, stride, sensor, directDma, null, exposure, color))
+            assertTrue(asyncEngine.renderMovieTileStrip(210L, base, width, frameHeight, 32, 32, stride, sensor, directDma, null, exposure, color))
+            com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitIsp()
+            val asyncOut = seg.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE)
+            assertContentEquals(syncOut, asyncOut)
+            assertTrue(directWrites >= 4)
+
+            // Also verify DirectGuestRamPort LV source -> async RECC_S direct strip never calls DmaMemory off-owner.
+            val lvStride = 1024 * 2
+            val lvSpan = 576L * lvStride.toLong()
+            val lvBase = 0x8000_0000L
+            val combinedSeg = arena.allocate(maxOf(lvSpan, totalBytes), 64L)
+            val lvSeg = arena.allocate(lvSpan, 64L)
+            val twoRegionDma = object : com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    requireOwnerThread("check2")
+                    val inLv = address >= lvBase && address + size <= lvBase + lvSpan
+                    val inMovie = write && address >= base && address + size <= base + totalBytes
+                    require(inLv || inMovie)
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("unused")
+                override fun write(address: Long, source: ByteBuffer) = error("unused")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): java.lang.foreign.MemorySegment? {
+                    requireOwnerThread("sliceDirect2")
+                    return when {
+                        address >= lvBase && address + size <= lvBase + lvSpan -> lvSeg.asSlice(address - lvBase, size)
+                        address >= base && address + size <= base + totalBytes -> combinedSeg.asSlice(address - base, size)
+                        else -> null
+                    }
+                }
+                override fun notifyDirectWrite(address: Long, size: Long) {
+                    requireOwnerThread("notifyDirectWrite2")
+                    directWrites++
+                }
+            }
+            val directSourceEngine = LiveViewDmaEngine().apply { asyncDirectEnabled = true }
+            assertTrue(
+                directSourceEngine.pumpLiveViewDma(
+                    tick = 500L, addr = lvBase, strideLong = lvStride.toLong(),
+                    sizeWord = ((575L shl 16) or 1023L), ctrl = LiveViewDmaEngine.ENABLE_BIT_28,
+                    sensor = sensor, memory = twoRegionDma, lens = null,
+                    exposure = exposure, colorPipeline = color, yyuv422 = true,
+                ),
+            )
+            assertTrue(directSourceEngine.renderMovieTileStrip(500L, base, width, frameHeight, 0, 32, stride, sensor, twoRegionDma, null, exposure, color))
+            assertTrue(directSourceEngine.renderMovieTileStrip(510L, base, width, frameHeight, 32, 32, stride, sensor, twoRegionDma, null, exposure, color))
+            com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitIsp()
+            val directSrcOut = combinedSeg.asSlice(0L, totalBytes).toArray(java.lang.foreign.ValueLayout.JAVA_BYTE)
+            assertContentEquals(syncOut, directSrcOut)
+        }
+    }
 }

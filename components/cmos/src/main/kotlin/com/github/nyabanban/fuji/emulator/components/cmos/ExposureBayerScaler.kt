@@ -30,7 +30,7 @@ internal class ExposureBayerScaler {
         val depth = bitDepth.coerceIn(8, 16)
         val maxAdu = (1 shl depth) - 1
         val black = blackLevel.coerceIn(0, maxAdu)
-        if (ratio == 1.0 && depth == 16 && black == 0) {
+        if (ratio == 1.0 && (depth == 16 || depth == 8)) {
             dst.put(src)
             return
         }

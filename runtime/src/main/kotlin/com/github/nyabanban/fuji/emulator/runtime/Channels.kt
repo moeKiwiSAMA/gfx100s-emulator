@@ -130,8 +130,16 @@ class MmioRouter(
     }.toTypedArray()
     private val tickAwareDevices: Array<TickAwareMmioDevice> = clocked.filterIsInstance<TickAwareMmioDevice>()
         .filter { !it.requiresEveryTick() }.toTypedArray()
+    private val awareIndexByDevice: java.util.IdentityHashMap<TickAwareMmioDevice, Int> =
+        java.util.IdentityHashMap<TickAwareMmioDevice, Int>(tickAwareDevices.size * 2).apply {
+            for (i in tickAwareDevices.indices) put(tickAwareDevices[i], i)
+        }
+    private fun deviceDebugLabel(dev: Any): String {
+        val simple = dev.javaClass.simpleName
+        return if (simple.isNotEmpty()) simple else dev.javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+    }
     private val tickAwareLabels: Array<String> = Array(tickAwareDevices.size) { i ->
-        tickAwareDevices[i].javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
+        deviceDebugLabel(tickAwareDevices[i])
     }
     private val awareCount = tickAwareDevices.size
     private val awareImpactMaskLo: LongArray
@@ -194,6 +202,16 @@ class MmioRouter(
         allDirty = true
         discoveryDirty = true
     }
+    fun markDeviceDirty(device: TickAwareMmioDevice?) {
+        if (device == null) return
+        val devIdx = awareIndexByDevice[device] ?: return
+        if (awareCount <= 128) {
+            if (devIdx < 64) dirtyMaskLo = dirtyMaskLo or (1L shl devIdx)
+            else dirtyMaskHi = dirtyMaskHi or (1L shl (devIdx - 64))
+        } else {
+            allDirty = true
+        }
+    }
     fun hasAlwaysTickDevices(): Boolean = alwaysTickDevices.isNotEmpty()
     fun isScheduleDirty(): Boolean = allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty
     fun nextScheduledTickIfClean(): Long = if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) 0L else nextScheduledTick
@@ -253,20 +271,37 @@ class MmioRouter(
         if (newTick < oldTick) siftUp(pos, dev, newTick) else siftDown(pos, dev, newTick)
     }
 
-    private fun flushDirtySchedule() {
+    private fun flushDirtySchedule(excluded: TickAwareMmioDevice? = null) {
         val aware = tickAwareDevices
+        val excludedIdx = if (excluded != null) (awareIndexByDevice[excluded] ?: -1) else -1
         if (allDirty) {
-            for (i in 0 until awareCount) {
-                updateDeviceTick(i, aware[i].nextInterestedTick())
+            if (excludedIdx >= 0 && awareCount <= 128) {
+                for (i in 0 until awareCount) {
+                    if (i != excludedIdx) updateDeviceTick(i, aware[i].nextInterestedTick())
+                }
+                allDirty = false
+                if (excludedIdx < 64) {
+                    dirtyMaskLo = 1L shl excludedIdx
+                    dirtyMaskHi = 0L
+                } else {
+                    dirtyMaskLo = 0L
+                    dirtyMaskHi = 1L shl (excludedIdx - 64)
+                }
+            } else {
+                for (i in 0 until awareCount) {
+                    updateDeviceTick(i, aware[i].nextInterestedTick())
+                }
+                allDirty = false
+                dirtyMaskLo = 0L
+                dirtyMaskHi = 0L
             }
-            allDirty = false
-            dirtyMaskLo = 0L
-            dirtyMaskHi = 0L
         } else {
-            var maskLo = dirtyMaskLo
-            var maskHi = dirtyMaskHi
-            dirtyMaskLo = 0L
-            dirtyMaskHi = 0L
+            val keepLo = if (excludedIdx in 0..63) (dirtyMaskLo and (1L shl excludedIdx)) else 0L
+            val keepHi = if (excludedIdx in 64..127) (dirtyMaskHi and (1L shl (excludedIdx - 64))) else 0L
+            var maskLo = dirtyMaskLo and keepLo.inv()
+            var maskHi = dirtyMaskHi and keepHi.inv()
+            dirtyMaskLo = keepLo
+            dirtyMaskHi = keepHi
             while (maskLo != 0L) {
                 val dev = java.lang.Long.numberOfTrailingZeros(maskLo)
                 maskLo = maskLo and (maskLo - 1L)
@@ -343,7 +378,8 @@ class MmioRouter(
      */
     fun nextScheduledTickExcluding(excluded: TickAwareMmioDevice?): Long {
         if (excluded == null) return refreshNextScheduledTick()
-        if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) flushDirtySchedule()
+        if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) flushDirtySchedule(excluded)
+        pollAsyncDevices()
         var best = discoveryNextTick
         val n = awareCount
         if (n > 0) {
@@ -366,7 +402,7 @@ class MmioRouter(
     }
 
     fun nextScheduledDeviceLabelExcluding(excluded: TickAwareMmioDevice?): String {
-        if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) flushDirtySchedule()
+        if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) flushDirtySchedule(excluded)
         pollAsyncDevices()
         var best = discoveryNextTick
         var label = if (best != Long.MAX_VALUE) "discovery" else "none"
@@ -474,7 +510,7 @@ class MmioRouter(
             val w = this.windows[i]
             if (w.id in PURE_READ_NON_SCHEDULING_DEVICES) windowReadMutatesSchedule[i] = false
             when {
-                w.port is RetainedMmioBank || w.id in PURE_NON_SCHEDULING_DEVICES ->
+                (w.port is RetainedMmioBank && w.port !is ScheduledMmioDevice) || w.id in PURE_NON_SCHEDULING_DEVICES ->
                     windowScheduleMode[i] = SCHEDULE_NONE
                 awareCount <= 128 && w.id in SELF_CONTAINED_PER_PORT_DEVICES -> {
                     val selfIdx = awareIndexByPort[w.port]
@@ -740,10 +776,10 @@ class MmioRouter(
         private val SELF_CONTAINED_SCHEDULING_DEVICES = setOf(
             "soc-timer", "soc-adc", "soc-temperature", "soc-dram", "soc-method4",
             "soc-isp", "soc-vglib-init", "soc-i2c", "soc-jpeg", "soc-panel", "soc-configuration",
-            "soc-sdio",
+            "soc-sdio", "soc-sd-host",
         )
         private val DMA_FAMILY_DEVICES = setOf(
-            "soc-dma", "soc-spi", "soc-flash", "soc-sd-host", "soc-serial-engine", "soc-isp-setup",
+            "soc-dma", "soc-spi", "soc-flash", "soc-serial-engine", "soc-isp-setup",
         )
         private val SHUTTER_FAMILY_DEVICES = setOf(
             "soc-gpio", "soc-isp-cmd",
@@ -758,8 +794,8 @@ class MmioRouter(
         var found = false
         val scheduled = scheduledDevices
         for (i in scheduled.indices) {
-            val at = scheduled[i].nextDeadline() ?: continue
-            require(at > now) { "scheduled MMIO deadline is not in the future (dev=${scheduled[i].javaClass.simpleName} at=$at now=$now)" }
+            val at = scheduled[i].nextDeadline(now) ?: continue
+            require(at > now) { "scheduled MMIO deadline is not in the future (dev=${deviceDebugLabel(scheduled[i])} at=$at now=$now)" }
             if (!found || at < earliest) {
                 earliest = at
                 found = true
@@ -778,11 +814,19 @@ class MmioRouter(
         return if (found) earliest else null
     }
     fun beforeInstruction(tick: Long) {
+        beforeInstructionImpl(tick, excluded = null)
+    }
+
+    fun beforeInstructionExcluding(tick: Long, excluded: TickAwareMmioDevice?) {
+        beforeInstructionImpl(tick, excluded)
+    }
+
+    private fun beforeInstructionImpl(tick: Long, excluded: TickAwareMmioDevice?) {
         if (alwaysTickDevices.isNotEmpty()) {
             try {
                 for (i in clocked.indices) {
                     val dev = clocked[i]
-                    if (dev !is TickAwareMmioDevice || dev.requiresEveryTick() || dev.nextInterestedTick() <= tick) {
+                    if (dev !== excluded && (dev !is TickAwareMmioDevice || dev.requiresEveryTick() || dev.nextInterestedTick() <= tick)) {
                         dev.beforeInstruction(tick)
                     }
                 }
@@ -796,14 +840,15 @@ class MmioRouter(
             return
         }
         if (allDirty || dirtyMaskLo != 0L || dirtyMaskHi != 0L || discoveryDirty) {
-            flushDirtySchedule()
+            flushDirtySchedule(excluded)
         }
         pollAsyncDevices()
-        if (tick < nextScheduledTick) return
+        if (excluded == null && tick < nextScheduledTick) return
 
         val n = awareCount
         val aware = tickAwareDevices
         val ticks = deviceNextTicks
+        val excludedIdx = if (excluded != null) (awareIndexByDevice[excluded] ?: -1) else -1
         if (n <= 128) {
             var dueMaskLo = 0L
             var dueMaskHi = 0L
@@ -814,8 +859,10 @@ class MmioRouter(
                     val pos = heapScanStack[--sp]
                     val dev = heapDevice[pos]
                     if (ticks[dev] <= tick) {
-                        if (dev < 64) dueMaskLo = dueMaskLo or (1L shl dev)
-                        else dueMaskHi = dueMaskHi or (1L shl (dev - 64))
+                        if (dev != excludedIdx) {
+                            if (dev < 64) dueMaskLo = dueMaskLo or (1L shl dev)
+                            else dueMaskHi = dueMaskHi or (1L shl (dev - 64))
+                        }
                         val left = (pos shl 1) + 1
                         if (left < n) {
                             heapScanStack[sp++] = left
@@ -825,6 +872,8 @@ class MmioRouter(
                     }
                 }
             }
+            val exclMaskLo = if (excludedIdx in 0..63) (1L shl excludedIdx) else 0L
+            val exclMaskHi = if (excludedIdx in 64..127) (1L shl (excludedIdx - 64)) else 0L
             var remainingDueLo = dueMaskLo
             var remainingDueHi = dueMaskHi
             var refreshMaskLo = dueMaskLo
@@ -845,14 +894,14 @@ class MmioRouter(
                     if (awareImpactFull[dev]) {
                         ranFullCrossDevice = true
                         for (j in (dev + 1) until n) {
-                            if (aware[j].nextInterestedTick() <= tick) {
+                            if (j != excludedIdx && aware[j].nextInterestedTick() <= tick) {
                                 aware[j].beforeInstruction(tick)
                             }
                         }
                         break
                     }
-                    val impactLo = awareImpactMaskLo[dev]
-                    val impactHi = awareImpactMaskHi[dev]
+                    val impactLo = awareImpactMaskLo[dev] and exclMaskLo.inv()
+                    val impactHi = awareImpactMaskHi[dev] and exclMaskHi.inv()
                     refreshMaskLo = refreshMaskLo or impactLo
                     refreshMaskHi = refreshMaskHi or impactHi
                     if (dev < 64) {
@@ -918,7 +967,7 @@ class MmioRouter(
             }
             if (ranFullCrossDevice) {
                 allDirty = true
-                flushDirtySchedule()
+                flushDirtySchedule(excluded)
             } else {
                 while (refreshMaskLo != 0L) {
                     val dev = java.lang.Long.numberOfTrailingZeros(refreshMaskLo)
@@ -936,7 +985,7 @@ class MmioRouter(
             return
         }
 
-        // Fallback for >64 tick-aware devices
+        // Fallback for >128 tick-aware devices (also skip excluded during active inline timer batch)
         var dueCount = 0
         if (n > 0 && ticks[heapDevice[0]] <= tick) {
             var sp = 0
@@ -945,7 +994,7 @@ class MmioRouter(
                 val pos = heapScanStack[--sp]
                 val dev = heapDevice[pos]
                 if (ticks[dev] <= tick) {
-                    dueIndices[dueCount++] = dev
+                    if (dev != excludedIdx) dueIndices[dueCount++] = dev
                     val left = (pos shl 1) + 1
                     if (left < n) {
                         heapScanStack[sp++] = left
@@ -969,7 +1018,7 @@ class MmioRouter(
         try {
             if (dueCount > 0) {
                 for (j in dueIndices[0] until n) {
-                    if (aware[j].nextInterestedTick() <= tick) aware[j].beforeInstruction(tick)
+                    if (j != excludedIdx && aware[j].nextInterestedTick() <= tick) aware[j].beforeInstruction(tick)
                 }
             }
             if (discovery != null) {
@@ -985,6 +1034,6 @@ class MmioRouter(
             throw t
         }
         allDirty = true
-        flushDirtySchedule()
+        flushDirtySchedule(excluded)
     }
 }

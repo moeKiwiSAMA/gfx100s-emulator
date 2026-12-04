@@ -1,6 +1,10 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
+import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
+import java.lang.foreign.MemorySegment
+import java.lang.foreign.ValueLayout
 import com.github.nyabanban.fuji.emulator.api.GraphicsSuccessors
 import com.github.nyabanban.fuji.emulator.api.GraphicsMode2Tile
 import com.github.nyabanban.fuji.emulator.api.GraphicsMode2Workspace
@@ -16,6 +20,7 @@ internal class GraphicsCopyExecution(
     raw: Any?,
     private val continuous: Boolean = false,
     private val skipAuditDigests: Boolean = continuous,
+    private val asyncDirect: Boolean = false,
 ) {
     companion object {
         const val PROFILE = "same-geometry-shared-ram-copy-experimental-v1"
@@ -28,6 +33,7 @@ internal class GraphicsCopyExecution(
         private val digestPattern = Regex("[0-9a-f]{64}")
         private val samplePattern = Regex("[0-9a-f]{32}")
         private val FAST_CONTINUOUS_SHA256 = "0".repeat(64)
+        private val FAST_CONTINUOUS_EDGE_HEX = "0".repeat(32)
         private val INT_LE_HANDLE: VarHandle = MethodHandles.byteArrayViewVarHandle(IntArray::class.java, ByteOrder.LITTLE_ENDIAN)
         private val MORTON_COL = IntArray(64) { m -> (m and 1) + ((m ushr 1) and 2) + ((m ushr 2) and 4) }
         private val MORTON_ROW = IntArray(64) { m -> ((m ushr 1) and 1) + ((m ushr 2) and 2) + ((m ushr 3) and 4) }
@@ -172,11 +178,63 @@ internal class GraphicsCopyExecution(
         if (!skipAuditDigests) {
             memory.check(destination, bytes.toLong(), false)
         }
+        val mode2 = words[4] == 2L
+        if (skipAuditDigests && memory is DirectGuestRamPort) {
+            val directSrc = memory.sliceDirect(source, bytes.toLong(), write = false)
+            val directDst = memory.sliceDirect(destination, bytes.toLong(), write = true)
+            if (directSrc != null && directDst != null) {
+                val disjoint = (source + bytes.toLong() <= destination) || (destination + bytes.toLong() <= source)
+                if (!mode2 && disjoint) {
+                    val vglibWorker = if (asyncDirect) AsyncPipelineFences.vglibThread() else null
+                    if (vglibWorker != null && directSrc.isAccessibleBy(vglibWorker) && directDst.isAccessibleBy(vglibWorker)) {
+                        memory.notifyDirectWrite(destination, bytes.toLong())
+                        AsyncPipelineFences.submitVglib {
+                            MemorySegment.copy(directSrc, 0L, directDst, 0L, bytes.toLong())
+                        }
+                        return mapOf(
+                            "source" to source, "destination" to destination, "bytes" to bytes.toLong(),
+                            "completionEvents" to "NONE",
+                            "sourceSha256" to FAST_CONTINUOUS_SHA256,
+                            "sha256" to FAST_CONTINUOUS_SHA256,
+                            "firstBytes" to FAST_CONTINUOUS_EDGE_HEX,
+                            "lastBytes" to FAST_CONTINUOUS_EDGE_HEX,
+                        )
+                    }
+                    AsyncPipelineFences.awaitVglib()
+                    MemorySegment.copy(directSrc, 0L, directDst, 0L, bytes.toLong())
+                    memory.notifyDirectWrite(destination, bytes.toLong())
+                    return mapOf(
+                        "source" to source, "destination" to destination, "bytes" to bytes.toLong(),
+                        "completionEvents" to "NONE",
+                        "sourceSha256" to FAST_CONTINUOUS_SHA256,
+                        "sha256" to FAST_CONTINUOUS_SHA256,
+                        "firstBytes" to FAST_CONTINUOUS_EDGE_HEX,
+                        "lastBytes" to FAST_CONTINUOUS_EDGE_HEX,
+                    )
+                } else if (mode2) {
+                    AsyncPipelineFences.awaitVglib()
+                    val sourceArr = ensureScratch(sourceScratch, bytes).also { sourceScratch = it }
+                    MemorySegment.copy(directSrc, ValueLayout.JAVA_BYTE, 0L, sourceArr, 0, bytes)
+                    val expected = tiled(sourceArr, bytes, geometry)
+                    MemorySegment.copy(expected, 0, directDst, ValueLayout.JAVA_BYTE, 0L, bytes)
+                    memory.notifyDirectWrite(destination, bytes.toLong())
+                    val hex = HexFormat.of()
+                    return mapOf(
+                        "source" to source, "destination" to destination, "bytes" to bytes.toLong(),
+                        "completionEvents" to "NONE",
+                        "sourceSha256" to FAST_CONTINUOUS_SHA256,
+                        "sha256" to FAST_CONTINUOUS_SHA256,
+                        "firstBytes" to hex.formatHex(expected, 0, 16),
+                        "lastBytes" to hex.formatHex(expected, bytes - 16, bytes),
+                    ) + tileProof(geometry, FAST_CONTINUOUS_SHA256)
+                }
+            }
+        }
+        AsyncPipelineFences.awaitVglib()
         val sourceArr = ensureScratch(sourceScratch, bytes).also { sourceScratch = it }
         val sourceBytes = ByteBuffer.wrap(sourceArr, 0, bytes)
         memory.read(source, sourceBytes)
         check(!sourceBytes.hasRemaining()) { "Short graphics copy source read" }
-        val mode2 = words[4] == 2L
         val expected = if (mode2) tiled(sourceArr, bytes, geometry) else sourceArr
         val transfer = ByteBuffer.wrap(expected, 0, bytes).asReadOnlyBuffer()
         memory.write(destination, transfer)

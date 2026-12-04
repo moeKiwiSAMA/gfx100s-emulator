@@ -232,8 +232,23 @@ class SocIspFactory : ComponentFactory {
                     off != 0x020 && off != 0x024 && off != 0x040 && off != 0x06c
             },
         )
+        private val LIVE_VIEW_CH_MIRROR_CHUNKS: List<MirrorChunk> = buildMirrorChunks(
+            offsets = IspCoreOffsets.LIVE_VIEW_CH_OFFSETS,
+            wordLut = IspCoreOffsets.LIVE_VIEW_CH_WORD_LUT,
+            isReadable = { off -> IspCoreOffsets.hasWord(IspCoreOffsets.LIVE_VIEW_CH_READ_BITS, off) },
+            isWritable = { off -> off != 0x000 && off != 0x0d4 && off != 0x0dc },
+        )
+        private val LIVE_VIEW_2_MIRROR_CHUNKS: List<MirrorChunk> = buildMirrorChunks(
+            offsets = IspCoreOffsets.LIVE_VIEW_2_OFFSETS,
+            wordLut = IspCoreOffsets.LIVE_VIEW_2_WORD_LUT,
+            isReadable = { true },
+            isWritable = { off -> off != 0x000 && off != 0x024 && off != 0x028 },
+        )
 
-        private fun buildContiguousMirrorChunks(sizeBytes: Int): List<MirrorChunk> {
+        private fun buildContiguousMirrorChunks(
+            sizeBytes: Int,
+            nonWritableSlots: Long = 0L,
+        ): List<MirrorChunk> {
             require(sizeBytes > 0 && (sizeBytes and 3) == 0)
             val wordCount = sizeBytes ushr 2
             val chunkCount = (wordCount + MmioMirrorWindowSpec.MAX_SLOTS - 1) / MmioMirrorWindowSpec.MAX_SLOTS
@@ -243,17 +258,29 @@ class SocIspFactory : ComponentFactory {
                 val baseOff = startWord shl 2
                 val offsets = IntArray(count) { i -> baseOff + (i shl 2) }
                 val wordIndices = IntArray(count) { i -> startWord + i }
-                val mask = if (count == 64) -1L else (1L shl count) - 1L
-                MirrorChunk(baseOff, count shl 2, offsets, wordIndices, mask, mask)
+                val validMask = if (count == 64) -1L else (1L shl count) - 1L
+                val writableMask = if (c == 0) validMask and nonWritableSlots.inv() else validMask
+                MirrorChunk(baseOff, count shl 2, offsets, wordIndices, validMask, writableMask)
             }
         }
 
-        private val ISP_90000_MIRROR_CHUNKS: List<MirrorChunk> =
-            buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_90000_SIZE.toInt())
-        private val ISP_89000_MIRROR_CHUNKS: List<MirrorChunk> =
-            buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_89000_SIZE.toInt())
-        private val ISP_8A000_MIRROR_CHUNKS: List<MirrorChunk> =
-            buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_8A000_SIZE.toInt())
+        private val COMPANION_MIRROR_CHUNKS_BY_PORT: Map<String, List<MirrorChunk>> = linkedMapOf(
+            // 0xFFF82000: +0x000 (slot 0, OR 1), +0x004 (slot 1, START trigger), +0x094 (slot 37, OR 0x111) trap writes.
+            ImagingCompanionEngines.PORT_ISP_82000 to buildContiguousMirrorChunks(
+                sizeBytes = ImagingCompanionEngines.ISP_82000_SIZE.toInt(),
+                nonWritableSlots = (1L shl 0) or (1L shl 1) or (1L shl 37),
+            ),
+            ImagingCompanionEngines.PORT_ISP_83000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_83000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_84000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_84000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_85000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_85000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_86000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_86000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_87000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_87000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_88000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_88000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_89000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_89000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_8A000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_8A000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_90000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_90000_SIZE.toInt()),
+            ImagingCompanionEngines.PORT_ISP_98000 to buildContiguousMirrorChunks(ImagingCompanionEngines.ISP_98000_SIZE.toInt()),
+        )
 
         private fun buildChunkLookup(chunks: List<MirrorChunk>): Pair<IntArray, IntArray> {
             val maxWord = chunks.maxOfOrNull { it.offsets.last() ushr 2 } ?: 0
@@ -273,6 +300,8 @@ class SocIspFactory : ComponentFactory {
         private val CORE_CHUNK_LUT = buildChunkLookup(CORE_MIRROR_CHUNKS)
         private val BANK_50000_CHUNK_LUT = buildChunkLookup(BANK_50000_MIRROR_CHUNKS)
         private val BANK_6E000_CHUNK_LUT = buildChunkLookup(BANK_6E000_MIRROR_CHUNKS)
+        private val LIVE_VIEW_CH_CHUNK_LUT = buildChunkLookup(LIVE_VIEW_CH_MIRROR_CHUNKS)
+        private val LIVE_VIEW_2_CHUNK_LUT = buildChunkLookup(LIVE_VIEW_2_MIRROR_CHUNKS)
 
         val ALL_MMIO_PORTS: List<String> = listOf(
             PORT_CORE,
@@ -459,12 +488,16 @@ class SocIspFactory : ComponentFactory {
         private val bank50000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_50000_MIRROR_CHUNKS.size)
         private val bank68000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_68000_MIRROR_CHUNKS.size)
         private val bank6e000Mirrors = arrayOfNulls<MmioMirrorHandle>(BANK_6E000_MIRROR_CHUNKS.size)
-        private val isp90000Mirrors = arrayOfNulls<MmioMirrorHandle>(ISP_90000_MIRROR_CHUNKS.size)
-        private val isp89000Mirrors = arrayOfNulls<MmioMirrorHandle>(ISP_89000_MIRROR_CHUNKS.size)
-        private val isp8a000Mirrors = arrayOfNulls<MmioMirrorHandle>(ISP_8A000_MIRROR_CHUNKS.size)
-        private var isp90000Backing: MmioDevice? = null
-        private var isp89000Backing: MmioDevice? = null
-        private var isp8a000Backing: MmioDevice? = null
+        private val liveView0Mirrors = arrayOfNulls<MmioMirrorHandle>(LIVE_VIEW_CH_MIRROR_CHUNKS.size)
+        private val liveView1Mirrors = arrayOfNulls<MmioMirrorHandle>(LIVE_VIEW_CH_MIRROR_CHUNKS.size)
+        private val liveView2Mirrors = arrayOfNulls<MmioMirrorHandle>(LIVE_VIEW_2_MIRROR_CHUNKS.size)
+        private class MirroredCompanionBank(val chunks: List<MirrorChunk>) {
+            val handles = arrayOfNulls<MmioMirrorHandle>(chunks.size)
+            var backing: MmioDevice? = null
+        }
+
+        private val companionMirrorBanks: Map<String, MirroredCompanionBank> =
+            COMPANION_MIRROR_CHUNKS_BY_PORT.mapValues { (_, chunks) -> MirroredCompanionBank(chunks) }
 
         private fun pullDirtyContiguousToDevice(handles: Array<MmioMirrorHandle?>, backing: MmioDevice?) {
             if (backing == null || closed) return
@@ -491,6 +524,64 @@ class SocIspFactory : ComponentFactory {
             for (c in handles.indices) {
                 val h = handles[c] ?: continue
                 syncChunkMirror(h, chunks[c]) { off -> backing.read(off.toLong(), 4) }
+            }
+        }
+
+        private fun wrapIsp82000MirroredDevice(
+            backing: com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice,
+            handles: Array<MmioMirrorHandle?>,
+        ): com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice = object :
+            com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice {
+            override val clockOrder: Int get() = backing.clockOrder
+            override val clockIndex: Int get() = backing.clockIndex
+            override fun nextDeadline(): Long? = backing.nextDeadline()
+            override fun nextInterestedTick(): Long = backing.nextInterestedTick()
+
+            override fun beforeInstruction(tick: Long) {
+                val due = backing.nextDeadline()
+                val firing = due != null && tick >= due
+                if (firing) {
+                    pullDirtyContiguousToDevice(handles, backing)
+                }
+                backing.beforeInstruction(tick)
+                if (firing) {
+                    val h = handles.firstOrNull()
+                    if (h != null) {
+                        h.consumeDirtyMask(1L shl 1)
+                        h.writeSlotRaw(1, backing.read(4L, 4).toInt())
+                    }
+                }
+            }
+
+            override fun read(offset: Long, size: Int): Long {
+                if (size == 4 && (offset and 3L) == 0L && offset >= 0L) {
+                    val c = (offset ushr 8).toInt()
+                    if (c in handles.indices) {
+                        val h = handles[c]
+                        if (h != null) {
+                            val slot = ((offset ushr 2) and 63L).toInt()
+                            if (h.consumeDirtyMask(1L shl slot) != 0L) {
+                                backing.write(offset, 4, h.readSlot(slot).toLong() and 0xFFFF_FFFFL)
+                            }
+                        }
+                    }
+                }
+                return backing.read(offset, size)
+            }
+
+            override fun write(offset: Long, size: Int, value: Long) {
+                backing.write(offset, size, value)
+                if (size == 4 && (offset and 3L) == 0L && offset >= 0L) {
+                    val c = (offset ushr 8).toInt()
+                    if (c in handles.indices) {
+                        val h = handles[c]
+                        if (h != null) {
+                            val slot = ((offset ushr 2) and 63L).toInt()
+                            h.consumeDirtyMask(1L shl slot)
+                            h.writeSlot(slot, backing.read(offset, 4).toInt())
+                        }
+                    }
+                }
             }
         }
 
@@ -569,14 +660,97 @@ class SocIspFactory : ComponentFactory {
             if (active) pullDirtyChunkArray(bank6e000Mirrors, BANK_6E000_MIRROR_CHUNKS, bank6e000Words)
         }
 
+        private fun pullDirtyLiveView0FromMirrors() {
+            if (active) pullDirtyChunkArray(liveView0Mirrors, LIVE_VIEW_CH_MIRROR_CHUNKS, liveView0Words)
+        }
+
+        private fun pullDirtyLiveView1FromMirrors() {
+            if (active) pullDirtyChunkArray(liveView1Mirrors, LIVE_VIEW_CH_MIRROR_CHUNKS, liveView1Words)
+        }
+
+        private fun pullDirtyLiveView2FromMirrors() {
+            if (active) pullDirtyChunkArray(liveView2Mirrors, LIVE_VIEW_2_MIRROR_CHUNKS, liveView2Words)
+        }
+
+        private fun pullDirtyLiveViewForWords(words: LongArray) {
+            if (words === liveView0Words) pullDirtyLiveView0FromMirrors()
+            else if (words === liveView1Words) pullDirtyLiveView1FromMirrors()
+        }
+
+        private fun liveViewChReadableWord(words: LongArray, off: Int): Long {
+            val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.LIVE_VIEW_CH_WORD_LUT, off)
+            if (idx < 0) return 0L
+            val stored = words[idx]
+            return when (off) {
+                0x000 -> stored or 1L
+                0x0dc -> {
+                    val ctrl = words[IDX_LV_0D4]
+                    val cleared = stored and LiveViewDmaEngine.IDLE_BIT_8.inv()
+                    if ((ctrl and LiveViewDmaEngine.ENABLE_BIT_28) != 0L) cleared
+                    else cleared or LiveViewDmaEngine.IDLE_BIT_8
+                }
+                else -> stored
+            }
+        }
+
+        private fun liveView2ReadableWord(off: Int): Long {
+            val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.LIVE_VIEW_2_WORD_LUT, off)
+            if (idx < 0) return 0L
+            val stored = liveView2Words[idx]
+            return when (off) {
+                0x000 -> stored or 1L
+                0x028 -> {
+                    val ctrl = liveView2Words[IspCoreOffsets.LIVE_VIEW_2_INDEX.getValue(0x024)]
+                    val cleared = stored and LiveViewDmaEngine.IDLE_BIT_8.inv()
+                    if ((ctrl and LiveViewDmaEngine.ENABLE_BIT_28) != 0L) cleared
+                    else cleared or LiveViewDmaEngine.IDLE_BIT_8
+                }
+                else -> stored
+            }
+        }
+
+        private fun syncLiveViewChMirrorSlot(handles: Array<MmioMirrorHandle?>, words: LongArray, off: Int) {
+            val w = off ushr 2
+            val chunkLut = LIVE_VIEW_CH_CHUNK_LUT.first
+            if (w in chunkLut.indices) {
+                val c = chunkLut[w]
+                if (c >= 0) {
+                    val h = handles[c] ?: return
+                    val slot = LIVE_VIEW_CH_CHUNK_LUT.second[w]
+                    if (slot >= 0) h.writeSlotRaw(slot, liveViewChReadableWord(words, off).toInt())
+                }
+            }
+        }
+
+        private fun syncLiveView2MirrorSlot(off: Int) {
+            val w = off ushr 2
+            val chunkLut = LIVE_VIEW_2_CHUNK_LUT.first
+            if (w in chunkLut.indices) {
+                val c = chunkLut[w]
+                if (c >= 0) {
+                    val h = liveView2Mirrors[c] ?: return
+                    val slot = LIVE_VIEW_2_CHUNK_LUT.second[w]
+                    if (slot >= 0) h.writeSlotRaw(slot, liveView2ReadableWord(off).toInt())
+                }
+            }
+        }
+
+        private fun pullDirtyCompanionMirrors() {
+            if (!active) return
+            for (bank in companionMirrorBanks.values) {
+                pullDirtyContiguousToDevice(bank.handles, bank.backing)
+            }
+        }
+
         private fun pullAllDirtyMirrors() {
             pullDirtyCoreFromMirrors()
             pullDirtyBank50000FromMirrors()
             pullDirtyBank68000FromMirrors()
             pullDirtyBank6e000FromMirrors()
-            pullDirtyContiguousToDevice(isp90000Mirrors, isp90000Backing)
-            pullDirtyContiguousToDevice(isp89000Mirrors, isp89000Backing)
-            pullDirtyContiguousToDevice(isp8a000Mirrors, isp8a000Backing)
+            pullDirtyLiveView0FromMirrors()
+            pullDirtyLiveView1FromMirrors()
+            pullDirtyLiveView2FromMirrors()
+            pullDirtyCompanionMirrors()
         }
 
         private fun coreReadableWord(off: Int): Long {
@@ -677,9 +851,21 @@ class SocIspFactory : ComponentFactory {
                     if (off == 0x000) bank6e000Words[idx] or 1L else bank6e000Words[idx]
                 }
             }
-            syncContiguousFromDevice(isp90000Mirrors, ISP_90000_MIRROR_CHUNKS, isp90000Backing)
-            syncContiguousFromDevice(isp89000Mirrors, ISP_89000_MIRROR_CHUNKS, isp89000Backing)
-            syncContiguousFromDevice(isp8a000Mirrors, ISP_8A000_MIRROR_CHUNKS, isp8a000Backing)
+            for (c in liveView0Mirrors.indices) {
+                val h = liveView0Mirrors[c] ?: continue
+                syncChunkMirror(h, LIVE_VIEW_CH_MIRROR_CHUNKS[c]) { off -> liveViewChReadableWord(liveView0Words, off) }
+            }
+            for (c in liveView1Mirrors.indices) {
+                val h = liveView1Mirrors[c] ?: continue
+                syncChunkMirror(h, LIVE_VIEW_CH_MIRROR_CHUNKS[c]) { off -> liveViewChReadableWord(liveView1Words, off) }
+            }
+            for (c in liveView2Mirrors.indices) {
+                val h = liveView2Mirrors[c] ?: continue
+                syncChunkMirror(h, LIVE_VIEW_2_MIRROR_CHUNKS[c], ::liveView2ReadableWord)
+            }
+            for (bank in companionMirrorBanks.values) {
+                syncContiguousFromDevice(bank.handles, bank.chunks, bank.backing)
+            }
         }
 
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> {
@@ -703,50 +889,34 @@ class SocIspFactory : ComponentFactory {
                 addChunks(PORT_BANK_50000, BANK_50000_MIRROR_CHUNKS, this)
                 addChunks(PORT_BANK_68000, BANK_68000_MIRROR_CHUNKS, this)
                 addChunks(PORT_BANK_6E000, BANK_6E000_MIRROR_CHUNKS, this)
+                addChunks(PORT_LIVE_VIEW_0, LIVE_VIEW_CH_MIRROR_CHUNKS, this)
+                addChunks(PORT_LIVE_VIEW_1, LIVE_VIEW_CH_MIRROR_CHUNKS, this)
+                addChunks(PORT_LIVE_VIEW_2, LIVE_VIEW_2_MIRROR_CHUNKS, this)
                 pdafEngine?.let { addAll(it.describeMmioMirrorWindows()) }
                 if (movieCaptureV3 && companionEngines != null) {
-                    addChunks(ImagingCompanionEngines.PORT_ISP_90000, ISP_90000_MIRROR_CHUNKS, this)
-                    addChunks(ImagingCompanionEngines.PORT_ISP_89000, ISP_89000_MIRROR_CHUNKS, this)
-                    addChunks(ImagingCompanionEngines.PORT_ISP_8A000, ISP_8A000_MIRROR_CHUNKS, this)
+                    for ((portName, chunks) in COMPANION_MIRROR_CHUNKS_BY_PORT) {
+                        addChunks(portName, chunks, this)
+                    }
                 }
             }
         }
 
         override fun attachMmioMirror(portName: String, handle: MmioMirrorHandle) {
             val addrOff = handle.spec.addressOffset.toInt()
+            companionMirrorBanks[portName]?.let { bank ->
+                val idx = addrOff ushr 8
+                if (idx in bank.handles.indices && bank.chunks[idx].addressOffset == addrOff) {
+                    bank.handles[idx] = handle
+                    val backing = bank.backing
+                    if (backing != null && !closed) {
+                        syncChunkMirror(handle, bank.chunks[idx]) { off -> backing.read(off.toLong(), 4) }
+                    }
+                }
+                return
+            }
             when (portName) {
                 PdafHardwareEngine.PORT_ID -> {
                     pdafEngine?.attachMmioMirror(handle)
-                }
-                ImagingCompanionEngines.PORT_ISP_90000 -> {
-                    val idx = addrOff ushr 8
-                    if (idx in isp90000Mirrors.indices && ISP_90000_MIRROR_CHUNKS[idx].addressOffset == addrOff) {
-                        isp90000Mirrors[idx] = handle
-                        val backing = isp90000Backing
-                        if (backing != null && !closed) {
-                            syncChunkMirror(handle, ISP_90000_MIRROR_CHUNKS[idx]) { off -> backing.read(off.toLong(), 4) }
-                        }
-                    }
-                }
-                ImagingCompanionEngines.PORT_ISP_89000 -> {
-                    val idx = addrOff ushr 8
-                    if (idx in isp89000Mirrors.indices && ISP_89000_MIRROR_CHUNKS[idx].addressOffset == addrOff) {
-                        isp89000Mirrors[idx] = handle
-                        val backing = isp89000Backing
-                        if (backing != null && !closed) {
-                            syncChunkMirror(handle, ISP_89000_MIRROR_CHUNKS[idx]) { off -> backing.read(off.toLong(), 4) }
-                        }
-                    }
-                }
-                ImagingCompanionEngines.PORT_ISP_8A000 -> {
-                    val idx = addrOff ushr 8
-                    if (idx in isp8a000Mirrors.indices && ISP_8A000_MIRROR_CHUNKS[idx].addressOffset == addrOff) {
-                        isp8a000Mirrors[idx] = handle
-                        val backing = isp8a000Backing
-                        if (backing != null && !closed) {
-                            syncChunkMirror(handle, ISP_8A000_MIRROR_CHUNKS[idx]) { off -> backing.read(off.toLong(), 4) }
-                        }
-                    }
                 }
                 PORT_CORE -> {
                     val idx = CORE_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
@@ -785,6 +955,31 @@ class SocIspFactory : ComponentFactory {
                         }
                     }
                 }
+                PORT_LIVE_VIEW_0 -> {
+                    val idx = LIVE_VIEW_CH_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        liveView0Mirrors[idx] = handle
+                        syncChunkMirror(handle, LIVE_VIEW_CH_MIRROR_CHUNKS[idx]) { off ->
+                            liveViewChReadableWord(liveView0Words, off)
+                        }
+                    }
+                }
+                PORT_LIVE_VIEW_1 -> {
+                    val idx = LIVE_VIEW_CH_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        liveView1Mirrors[idx] = handle
+                        syncChunkMirror(handle, LIVE_VIEW_CH_MIRROR_CHUNKS[idx]) { off ->
+                            liveViewChReadableWord(liveView1Words, off)
+                        }
+                    }
+                }
+                PORT_LIVE_VIEW_2 -> {
+                    val idx = LIVE_VIEW_2_MIRROR_CHUNKS.indexOfFirst { it.addressOffset == addrOff }
+                    if (idx >= 0) {
+                        liveView2Mirrors[idx] = handle
+                        syncChunkMirror(handle, LIVE_VIEW_2_MIRROR_CHUNKS[idx], ::liveView2ReadableWord)
+                    }
+                }
             }
         }
 
@@ -795,9 +990,15 @@ class SocIspFactory : ComponentFactory {
             for (i in bank50000Mirrors.indices) { bank50000Mirrors[i]?.invalidateAll(); bank50000Mirrors[i] = null }
             for (i in bank68000Mirrors.indices) { bank68000Mirrors[i]?.invalidateAll(); bank68000Mirrors[i] = null }
             for (i in bank6e000Mirrors.indices) { bank6e000Mirrors[i]?.invalidateAll(); bank6e000Mirrors[i] = null }
-            for (i in isp90000Mirrors.indices) { isp90000Mirrors[i]?.invalidateAll(); isp90000Mirrors[i] = null }
-            for (i in isp89000Mirrors.indices) { isp89000Mirrors[i]?.invalidateAll(); isp89000Mirrors[i] = null }
-            for (i in isp8a000Mirrors.indices) { isp8a000Mirrors[i]?.invalidateAll(); isp8a000Mirrors[i] = null }
+            for (i in liveView0Mirrors.indices) { liveView0Mirrors[i]?.invalidateAll(); liveView0Mirrors[i] = null }
+            for (i in liveView1Mirrors.indices) { liveView1Mirrors[i]?.invalidateAll(); liveView1Mirrors[i] = null }
+            for (i in liveView2Mirrors.indices) { liveView2Mirrors[i]?.invalidateAll(); liveView2Mirrors[i] = null }
+            for (bank in companionMirrorBanks.values) {
+                for (i in bank.handles.indices) {
+                    bank.handles[i]?.invalidateAll()
+                    bank.handles[i] = null
+                }
+            }
         }
         private var started = false
         private var closed = false
@@ -883,12 +1084,12 @@ class SocIspFactory : ComponentFactory {
         private var lastLv0Plane0Addr = -1L
         private var lastLv0SizeWord = -1L
         private var lastLv0PumpTick = Long.MIN_VALUE
-        private val recentLv0Plane0Addrs = LongArray(4) { -1L }
+        private val recentLv0Plane0Addrs = LongArray(16) { -1L }
         private var recentLv0AddrCount = 0
         private var lastLv1Plane0Addr = -1L
         private var lastLv1SizeWord = -1L
         private var lastLv1PumpTick = Long.MIN_VALUE
-        private val recentLv1Plane0Addrs = LongArray(4) { -1L }
+        private val recentLv1Plane0Addrs = LongArray(16) { -1L }
         private var recentLv1AddrCount = 0
         private var widescreenLv1OutW = 0
         private var widescreenLv1OutH = 0
@@ -903,7 +1104,9 @@ class SocIspFactory : ComponentFactory {
         private val liveStatsEngine: IspStatsSramEngine? = if (active && resultSurfaceFile.isEmpty()) IspStatsSramEngine() else null
         private val colorPipeline = IspColorPipeline()
         private val stillColorPipeline = IspColorPipeline()
-        private val dmaEngine = LiveViewDmaEngine()
+        private val dmaEngine = LiveViewDmaEngine().apply {
+            asyncDirectEnabled = context.relaxedMode
+        }
         private var lastExposureParams: LiveViewDmaEngine.ExposureParams = LiveViewDmaEngine.DEFAULT_EXPOSURE_PARAMS
         private var imx461ExposurePort: Imx461ExposurePort? = null
 
@@ -1601,42 +1804,42 @@ class SocIspFactory : ComponentFactory {
             }
 
             // 15 & 16. Live-View Channel 0 & 1 (0xfff72000..0xfff72130, 0xfff73000..0xfff73130)
-            fun liveViewChannelDevice(portId: String, words: LongArray, triggerDma: Boolean): MmioDevice = object : MmioDevice {
+            fun liveViewChannelDevice(
+                portId: String,
+                words: LongArray,
+                mirrors: Array<MmioMirrorHandle?>,
+                triggerDma: Boolean,
+            ): MmioDevice = object : MmioDevice {
                 override val clockOrder = 80
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(portId, offset, size, LIVE_VIEW_CH_SIZE)
                     val off = offset.toInt()
-                    require(off in IspCoreOffsets.LIVE_VIEW_CH_READ_OFFSETS) {
+                    require(IspCoreOffsets.hasWord(IspCoreOffsets.LIVE_VIEW_CH_READ_BITS, off)) {
                         "$portId read refused at offset 0x${off.toString(16)}"
                     }
-                    val idx = IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(off)
-                    val stored = words[idx]
-                    return when (off) {
-                        0x000 -> stored or 1L
-                        0x0dc -> {
-                            val ctrl = words[IspCoreOffsets.LIVE_VIEW_CH_INDEX.getValue(0x0d4)]
-                            val cleared = stored and LiveViewDmaEngine.IDLE_BIT_8.inv()
-                            if ((ctrl and LiveViewDmaEngine.ENABLE_BIT_28) != 0L) cleared
-                            else cleared or LiveViewDmaEngine.IDLE_BIT_8
-                        }
-                        else -> stored
-                    }
+                    pullDirtyChunkArray(mirrors, LIVE_VIEW_CH_MIRROR_CHUNKS, words)
+                    return liveViewChReadableWord(words, off)
                 }
 
                 override fun write(offset: Long, size: Int, value: Long) {
                     requireWordAccess(portId, offset, size, LIVE_VIEW_CH_SIZE)
                     requireU32(portId, value)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.LIVE_VIEW_CH_INDEX[off]
-                        ?: error("$portId unmodeled offset 0x${off.toString(16)}")
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.LIVE_VIEW_CH_WORD_LUT, off)
+                    if (idx < 0) error("$portId unmodeled offset 0x${off.toString(16)}")
+                    pullDirtyChunkArray(mirrors, LIVE_VIEW_CH_MIRROR_CHUNKS, words)
                     words[idx] = value
-                    if (triggerDma && off == 0x0d4 && (value and LiveViewDmaEngine.ENABLE_BIT_28) != 0L) {
-                        pumpLiveViewChannel(context.clock.ticks(), words)
+                    syncLiveViewChMirrorSlot(mirrors, words, off)
+                    if (off == 0x0d4) {
+                        syncLiveViewChMirrorSlot(mirrors, words, 0x0dc)
+                        if (triggerDma && (value and LiveViewDmaEngine.ENABLE_BIT_28) != 0L) {
+                            pumpLiveViewChannel(context.clock.ticks(), words)
+                        }
                     }
                 }
             }
-            context.ports.register(id, PORT_LIVE_VIEW_0, MmioDevice::class.java, liveViewChannelDevice(PORT_LIVE_VIEW_0, liveView0Words, true))
-            context.ports.register(id, PORT_LIVE_VIEW_1, MmioDevice::class.java, liveViewChannelDevice(PORT_LIVE_VIEW_1, liveView1Words, true))
+            context.ports.register(id, PORT_LIVE_VIEW_0, MmioDevice::class.java, liveViewChannelDevice(PORT_LIVE_VIEW_0, liveView0Words, liveView0Mirrors, true))
+            context.ports.register(id, PORT_LIVE_VIEW_1, MmioDevice::class.java, liveViewChannelDevice(PORT_LIVE_VIEW_1, liveView1Words, liveView1Mirrors, true))
 
             // 17. Live-View Bank 2 / Merger (0xfff74000..0xfff74030)
             context.ports.register(id, PORT_LIVE_VIEW_2, MmioDevice::class.java, object : MmioDevice {
@@ -1644,26 +1847,20 @@ class SocIspFactory : ComponentFactory {
                 override fun read(offset: Long, size: Int): Long {
                     requireWordAccess(PORT_LIVE_VIEW_2, offset, size, LIVE_VIEW_2_SIZE)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.LIVE_VIEW_2_INDEX.getValue(off)
-                    val stored = liveView2Words[idx]
-                    return when (off) {
-                        0x000 -> stored or 1L
-                        0x028 -> {
-                            val ctrl = liveView2Words[IspCoreOffsets.LIVE_VIEW_2_INDEX.getValue(0x024)]
-                            val cleared = stored and LiveViewDmaEngine.IDLE_BIT_8.inv()
-                            if ((ctrl and LiveViewDmaEngine.ENABLE_BIT_28) != 0L) cleared
-                            else cleared or LiveViewDmaEngine.IDLE_BIT_8
-                        }
-                        else -> stored
-                    }
+                    pullDirtyLiveView2FromMirrors()
+                    return liveView2ReadableWord(off)
                 }
 
                 override fun write(offset: Long, size: Int, value: Long) {
                     requireWordAccess(PORT_LIVE_VIEW_2, offset, size, LIVE_VIEW_2_SIZE)
                     requireU32(PORT_LIVE_VIEW_2, value)
                     val off = offset.toInt()
-                    val idx = IspCoreOffsets.LIVE_VIEW_2_INDEX.getValue(off)
+                    val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.LIVE_VIEW_2_WORD_LUT, off)
+                    if (idx < 0) error("$PORT_LIVE_VIEW_2 unmodeled offset 0x${off.toString(16)}")
+                    pullDirtyLiveView2FromMirrors()
                     liveView2Words[idx] = value
+                    syncLiveView2MirrorSlot(off)
+                    if (off == 0x024) syncLiveView2MirrorSlot(0x028)
                 }
             })
 
@@ -1677,6 +1874,8 @@ class SocIspFactory : ComponentFactory {
                         950_000L
                     }
                 override fun lastPumpTick(): Long {
+                    this@IspController.pullDirtyLiveView0FromMirrors()
+                    this@IspController.pullDirtyLiveView1FromMirrors()
                     val ch0 = this@IspController.channelLastPumpTick(
                         this@IspController.liveView0Words,
                         this@IspController.lastLv0Plane0Addr,
@@ -1750,25 +1949,30 @@ class SocIspFactory : ComponentFactory {
                 })
                 context.ports.register(id, ImagingCompanionEngines.PORT_AXI_HIGH34, MmioDevice::class.java, comp.createAxiHigh34Device(closedCheck))
                 context.ports.register(id, ImagingCompanionEngines.PORT_VCODEC_IDLE, MmioDevice::class.java, comp.createVcodecIdleDevice(closedCheck))
-                context.ports.register(
-                    id,
+                fun registerMirroredCompanion(portName: String, dev: MmioDevice) {
+                    val bank = companionMirrorBanks.getValue(portName)
+                    bank.backing = dev
+                    val wrapped: MmioDevice = if (dev is com.github.nyabanban.fuji.emulator.api.TickAwareMmioDevice) {
+                        wrapIsp82000MirroredDevice(dev, bank.handles)
+                    } else {
+                        wrapContiguousMirroredDevice(dev, bank.handles)
+                    }
+                    context.ports.register(id, portName, MmioDevice::class.java, wrapped)
+                }
+                registerMirroredCompanion(
                     ImagingCompanionEngines.PORT_ISP_82000,
-                    MmioDevice::class.java,
                     comp.createIsp82000Device(closedCheck) { words -> handleStillCaptureDma(context.clock.ticks(), words) },
                 )
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_83000, MmioDevice::class.java, comp.createIsp83000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_84000, MmioDevice::class.java, comp.createIsp84000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_85000, MmioDevice::class.java, comp.createIsp85000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_86000, MmioDevice::class.java, comp.createIsp86000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_87000, MmioDevice::class.java, comp.createIsp87000Device(closedCheck))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_88000, MmioDevice::class.java, comp.createIsp88000Device(closedCheck))
-                val dev89000 = comp.createIsp89000Device(closedCheck).also { isp89000Backing = it }
-                val dev8a000 = comp.createIsp8a000Device(closedCheck).also { isp8a000Backing = it }
-                val dev90000 = comp.createIsp90000Device(closedCheck).also { isp90000Backing = it }
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_89000, MmioDevice::class.java, wrapContiguousMirroredDevice(dev89000, isp89000Mirrors))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_8A000, MmioDevice::class.java, wrapContiguousMirroredDevice(dev8a000, isp8a000Mirrors))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_90000, MmioDevice::class.java, wrapContiguousMirroredDevice(dev90000, isp90000Mirrors))
-                context.ports.register(id, ImagingCompanionEngines.PORT_ISP_98000, MmioDevice::class.java, comp.createIsp98000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_83000, comp.createIsp83000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_84000, comp.createIsp84000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_85000, comp.createIsp85000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_86000, comp.createIsp86000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_87000, comp.createIsp87000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_88000, comp.createIsp88000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_89000, comp.createIsp89000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_8A000, comp.createIsp8a000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_90000, comp.createIsp90000Device(closedCheck))
+                registerMirroredCompanion(ImagingCompanionEngines.PORT_ISP_98000, comp.createIsp98000Device(closedCheck))
             }
         }
 
@@ -1777,6 +1981,7 @@ class SocIspFactory : ComponentFactory {
 
         private fun handleStillCaptureDma(tick: Long, words: LongArray) {
             if (!active || closed) return
+            pullDirtyCompanionMirrors()
             val dstAddrLo = words[0x070 / 4]
             val dstAddrHi = words[0x074 / 4]
             val w50 = words[0x050 / 4]
@@ -1938,6 +2143,7 @@ class SocIspFactory : ComponentFactory {
 
         private fun currentColorReadout(): IspStillReadout? {
             val captured = stillReadouts.processing ?: return null
+            pullDirtyCompanionMirrors()
             return companionEngines?.colorReadout(captured) ?: captured
         }
 
@@ -2097,6 +2303,7 @@ class SocIspFactory : ComponentFactory {
 
         private fun pumpLiveViewChannel(tick: Long, words: LongArray): Boolean {
             if (!active || closed || words.isEmpty()) return false
+            pullDirtyLiveViewForWords(words)
             val yAddr = words[IDX_LV_0C4]
             val yHigh = words[IDX_LV_0C0]
             val sizeWord = words[IDX_LV_018]
@@ -2442,9 +2649,11 @@ class SocIspFactory : ComponentFactory {
                 irq106ArmedAt = null
             } else if (irq106Mask == 0L) {
                 val st106 = enabledSink.edgeState(IRQ_106)
-                val distActive = (context.ports.find("soc-gic.distributor", MmioDevice::class.java)
-                    ?.read(0x30c, 4)?.and(0x400L) ?: 0L) != 0L
-                if (st106.edge && !st106.high && !st106.pending && !distActive) {
+                val dist = context.ports.find("soc-gic.distributor", MmioDevice::class.java)
+                val distEnabled = (dist?.read(0x000L, 4) ?: 1L) == 1L
+                val distActive = (dist?.read(0x30c, 4)?.and(0x400L) ?: 0L) != 0L
+                val targetMask = dist?.read(0x800L + IRQ_106, 1)?.toInt() ?: 2
+                if (distEnabled && targetMask > 0 && st106.edge && !st106.high && !st106.pending && !distActive) {
                     val armed = irq106ArmedAt
                     if (armed == null) {
                         irq106ArmedAt = tick
@@ -2456,7 +2665,7 @@ class SocIspFactory : ComponentFactory {
                             val enabledBits = en004 or en008
                             val baseMask = if (enabledSink.lineEnabled(IRQ_108)) 0x41L else 0x01L
                             val mask = if (enabledBits != 0L) enabledBits else baseMask
-                            coupled.pulseWithDevice(IRQ_106, 2) {
+                            coupled.pulseWithDevice(IRQ_106, targetMask) {
                                 irq106Mask = mask
                                 syncCoreMirrorSlot(0x00c)
                             }
@@ -2577,6 +2786,7 @@ class SocIspFactory : ComponentFactory {
         }
 
         override fun close() {
+            com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitAll()
             if (started && active) {
                 val rx = slvsEc
                 if (rx != null) {
@@ -2698,6 +2908,7 @@ class SocIspFactory : ComponentFactory {
         }
 
         override fun saveSnapshot(): Map<String, Any?> {
+            com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitAll()
             check(!closed) { "soc-isp closed" }
             pullAllDirtyMirrors()
             val result = linkedMapOf<String, Any?>(
@@ -2781,6 +2992,7 @@ class SocIspFactory : ComponentFactory {
         )
 
         override fun restoreSnapshot(data: Map<String, Any?>) {
+            com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitAll()
             check(!closed) { "soc-isp closed" }
             val v3ExtraKeys = setOf("maliV61", "companionEngines")
             val hasV3Blocks = "maliV61" in data || "companionEngines" in data || "lut60000Base64" in data || "pdaf" in data

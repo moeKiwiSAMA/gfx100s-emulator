@@ -1063,4 +1063,124 @@ class LcdcFirstScanoutTest {
         vglib.close()
         restored.close()
     }
+
+    @Test fun asyncVglibFillAndCopyNeverInvokeDmaOrNotifyOffOwnerThread() {
+        val ownerThread = Thread.currentThread()
+        val evfTarget = 0x8800_0000L
+        val copyDest = 0x8900_0000L
+        val evfBytes = 1280 * 960 * 4
+        var notifyCalls = 0
+        fun requireOwner(op: String) {
+            check(Thread.currentThread() === ownerThread) { "DmaMemory.$op called off owner thread: ${Thread.currentThread().name}" }
+        }
+        java.lang.foreign.Arena.ofShared().use { arena ->
+            val srcSeg = arena.allocate(evfBytes.toLong(), 64L)
+            val dstSeg = arena.allocate(evfBytes.toLong(), 64L)
+            val mem = object : DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    requireOwner("check")
+                    require((address == evfTarget || address == copyDest) && size == evfBytes.toLong())
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("unused")
+                override fun write(address: Long, source: ByteBuffer) = error("unused")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): java.lang.foreign.MemorySegment? {
+                    requireOwner("sliceDirect")
+                    return when (address) {
+                        evfTarget -> srcSeg
+                        copyDest -> dstSeg
+                        else -> null
+                    }
+                }
+                override fun notifyDirectWrite(address: Long, size: Long) {
+                    requireOwner("notifyDirectWrite")
+                    notifyCalls++
+                }
+            }
+            val fillExec = GraphicsFillExecution(
+                mapOf(
+                    "profile" to GraphicsFillExecution.PROFILE,
+                    "submissionLimit" to 1,
+                    "surfaceBase" to evfTarget,
+                    "surfaceBytes" to 0x30_0000L,
+                ),
+                continuous = true,
+                skipAuditDigests = true,
+                asyncDirect = true,
+            )
+            val copyExec = GraphicsCopyExecution(
+                mapOf(
+                    "profile" to GraphicsCopyExecution.PROFILE,
+                    "submissionLimit" to 1,
+                    "sourceBase" to evfTarget,
+                    "destinationBase" to copyDest,
+                    "surfaceBytes" to (1024 * 768 * 4),
+                ),
+                continuous = true,
+                skipAuditDigests = true,
+                asyncDirect = true,
+            )
+            fillExec.execute(mem, longArrayOf(evfTarget, evfTarget + evfBytes, 0x1122_3344L, 0L), GraphicsFillExecution.CONTROL)
+            copyExec.execute(mem, longArrayOf(evfTarget, copyDest, (960L shl 16) or 1280L, (960L shl 16) or 1280L, 1L, 1L, 0L, 0L, 0L))
+            AsyncPipelineFences.awaitVglib()
+            assertEquals(0x1122_3344, dstSeg.get(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L))
+            assertEquals(2, notifyCalls)
+        }
+    }
+
+    @Test fun asyncCompositeWorkerSurfacesTicketFailureInsteadOfDeadlocking() {
+        val osdAddr = 0x0614_0000L
+        val osdBytes = 1024L * 768L * 4L
+        java.lang.foreign.Arena.ofShared().use { arena ->
+            val osdSeg = arena.allocate(osdBytes, 64L)
+            val relaxedCtx = object : ComponentContext {
+                override val directory: java.nio.file.Path = java.nio.file.Path.of(".")
+                override val ports: Ports = context.ports
+                override val clock: EmulationClock = context.clock
+                override val events: EventChannel = context.events
+                override val relaxedMode: Boolean = true
+                override fun dataPath(relative: String) = context.dataPath(relative)
+                override fun readData(relative: String) = context.readData(relative)
+            }
+            relaxedCtx.ports.removeOwner("test")
+            context.entries.clear()
+            context.entries["display.main"] = main
+            context.entries["cpu.memory"] = object : DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    require(!write && address == osdAddr && size == osdBytes)
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("unused")
+                override fun write(address: Long, source: ByteBuffer) = error("unused")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean) = if (address == osdAddr) osdSeg else null
+                override fun notifyDirectWrite(address: Long, size: Long) = Unit
+            }
+            val comp = VglibInitFactory().create(
+                relaxedCtx,
+                config + mapOf(
+                    LcdcFirstScanout.SETTING to LcdcFirstScanout.PIC_YUV_OSD0,
+                    LcdcFirstScanout.LIMIT_SETTING to 4L,
+                    "continuousScanout" to true,
+                ),
+            ) as StatefulComponent
+            comp.start()
+            try {
+                val b = bank()
+                b.write(0x008, 4, 0x11000L)
+                b.write(0x030, 4, 0x20080001L)
+                pair(b, osdAddr)
+                setGeometry(b)
+                b.write(0x060, 4, 0x10001000L)
+                AsyncPipelineFences.submitIsp { throw IllegalStateException("simulated isp failure") }
+                b.write(0x600, 4, 0x10000005L)
+                // If AsyncCompositeWorker caught the failure safely instead of dying silently,
+                // awaiting or submitting the next frame surfaces IllegalStateException rather than hanging.
+                assertFailsWith<IllegalStateException> {
+                    b.write(0x600, 4, 0x10000005L)
+                    main.copyArgb(IntArray(640 * 480))
+                }
+            } finally {
+                AsyncPipelineFences.awaitAll()
+                runCatching { comp.close() }
+            }
+        }
+    }
 }

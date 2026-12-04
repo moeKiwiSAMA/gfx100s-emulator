@@ -1,6 +1,7 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
 import com.github.nyabanban.fuji.emulator.api.ArgbFrameBuffer
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.ComponentContext
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DisplayPort
@@ -271,8 +272,242 @@ internal class LcdcFirstScanout(
     private var directArgbPreSink: ((width: Int, height: Int, writer: (MemorySegment) -> Unit) -> Boolean)? = null
     private var mirrorDirectSinkToDisplayPort: Boolean = true
     private var partialCommitMaskCount: Long = 0L
+    private var asyncCompositeWorker: AsyncCompositeWorker? = null
+    private var hookedFrameBuffer: ArgbFrameBuffer? = null
+    private var asyncWordsCopy = LongArray(0)
+
+    private class AsyncCompositeWorker(name: String) : AutoCloseable {
+        private val lock = java.util.concurrent.locks.ReentrantLock()
+        private val hasWork = lock.newCondition()
+        private val workDone = lock.newCondition()
+        @Volatile var inFlight: Boolean = false
+            private set
+        private var closed: Boolean = false
+        @Volatile private var workerFailure: Throwable? = null
+        private var jobMain: ArgbFrameBuffer? = null
+        private var jobTargetW = 0
+        private var jobTargetH = 0
+        private var jobOsdSeg: MemorySegment = MemorySegment.NULL
+        private var jobPic0Seg: MemorySegment = MemorySegment.NULL
+        private var jobPic1Seg: MemorySegment = MemorySegment.NULL
+        private var jobSourceRows: IntArray = IntArray(0)
+        private var jobSourceCols: IntArray = IntArray(0)
+        private var jobColorMatrix: IntArray? = null
+        private var jobCfg: IntArray = IntArray(0)
+        private var jobHasWindows = false
+        private var jobWords: LongArray = LongArray(0)
+        private var jobCanvasW = 0
+        private var jobCanvasH = 0
+        private var jobMatrixScratch: IntArray = IntArray(0)
+        private var jobMatrixMode = 0
+        private var jobIspTicket = 0L
+        private var jobE000Ticket = 0L
+        private var jobF000Ticket = 0L
+        private var jobVglibTicket = 0L
+
+        val thread: Thread = Thread(::loop, name).apply {
+            isDaemon = true
+            start()
+        }
+
+        fun submit(
+            main: ArgbFrameBuffer,
+            targetW: Int,
+            targetH: Int,
+            osdSeg: MemorySegment,
+            pic0Seg: MemorySegment,
+            pic1Seg: MemorySegment,
+            sourceRows: IntArray,
+            sourceCols: IntArray,
+            colorMatrix: IntArray?,
+            cfg: IntArray,
+            hasWindows: Boolean,
+            wordsCopy: LongArray,
+            canvasW: Int,
+            canvasH: Int,
+            matrixScratch: IntArray,
+            matrixMode: Int,
+        ) {
+            lock.lock()
+            try {
+                while (inFlight && !closed && thread.isAlive) {
+                    workDone.awaitUninterruptibly()
+                }
+                val err = workerFailure
+                if (err != null) {
+                    workerFailure = null
+                    throw err
+                }
+                if (closed) return
+                jobMain = main
+                jobTargetW = targetW
+                jobTargetH = targetH
+                jobOsdSeg = osdSeg
+                jobPic0Seg = pic0Seg
+                jobPic1Seg = pic1Seg
+                jobSourceRows = sourceRows
+                jobSourceCols = sourceCols
+                jobColorMatrix = colorMatrix
+                jobCfg = cfg
+                jobHasWindows = hasWindows
+                jobWords = wordsCopy
+                jobCanvasW = canvasW
+                jobCanvasH = canvasH
+                jobMatrixScratch = matrixScratch
+                jobMatrixMode = matrixMode
+                jobIspTicket = AsyncPipelineFences.currentIspTicket()
+                jobE000Ticket = AsyncPipelineFences.currentScalerE000Ticket()
+                jobF000Ticket = AsyncPipelineFences.currentScalerF000Ticket()
+                jobVglibTicket = AsyncPipelineFences.currentVglibTicket()
+                inFlight = true
+                hasWork.signal()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun await() {
+            if (!inFlight) {
+                val err = workerFailure
+                if (err != null) {
+                    workerFailure = null
+                    throw err
+                }
+                return
+            }
+            lock.lock()
+            try {
+                while (inFlight && !closed && thread.isAlive) {
+                    workDone.awaitUninterruptibly()
+                }
+            } finally {
+                lock.unlock()
+            }
+            val err = workerFailure
+            if (err != null) {
+                workerFailure = null
+                throw err
+            }
+        }
+
+        private fun loop() {
+            while (true) {
+                val main: ArgbFrameBuffer
+                val tw: Int
+                val th: Int
+                val osdSeg: MemorySegment
+                val pic0Seg: MemorySegment
+                val pic1Seg: MemorySegment
+                val rows: IntArray
+                val cols: IntArray
+                val mat: IntArray?
+                val cfg: IntArray
+                val hasWin: Boolean
+                val words: LongArray
+                val cw: Int
+                val ch: Int
+                val matScratch: IntArray
+                val matMode: Int
+                val ispTicket: Long
+                val e000Ticket: Long
+                val f000Ticket: Long
+                val vglibTicket: Long
+                lock.lock()
+                try {
+                    while (!inFlight && !closed) {
+                        hasWork.awaitUninterruptibly()
+                    }
+                    if (closed && !inFlight) return
+                    main = jobMain ?: run {
+                        inFlight = false
+                        workDone.signalAll()
+                        continue
+                    }
+                    tw = jobTargetW
+                    th = jobTargetH
+                    osdSeg = jobOsdSeg
+                    pic0Seg = jobPic0Seg
+                    pic1Seg = jobPic1Seg
+                    rows = jobSourceRows
+                    cols = jobSourceCols
+                    mat = jobColorMatrix
+                    cfg = jobCfg
+                    hasWin = jobHasWindows
+                    words = jobWords
+                    cw = jobCanvasW
+                    ch = jobCanvasH
+                    matScratch = jobMatrixScratch
+                    matMode = jobMatrixMode
+                    ispTicket = jobIspTicket
+                    e000Ticket = jobE000Ticket
+                    f000Ticket = jobF000Ticket
+                    vglibTicket = jobVglibTicket
+                } finally {
+                    lock.unlock()
+                }
+                try {
+                    AsyncPipelineFences.awaitIspTicket(ispTicket)
+                    AsyncPipelineFences.awaitScalerE000Ticket(e000Ticket)
+                    AsyncPipelineFences.awaitScalerF000Ticket(f000Ticket)
+                    AsyncPipelineFences.awaitVglibTicket(vglibTicket)
+                    main.presentInPlace(tw, th, detectIdentical = false) { outPixels ->
+                        NativeRenderBridge.compositePlanesWithMatrixDirect(
+                            osdSegment = osdSeg,
+                            pic0Segment = pic0Seg,
+                            pic1Segment = pic1Seg,
+                            sourceRows = rows,
+                            sourceCols = cols,
+                            colorMatrixQ10 = mat,
+                            cfg = cfg,
+                            output = outPixels,
+                        )
+                        if (hasWin) {
+                            LcdcFrameOverlay.paint(
+                                words, cw, ch, tw, th, matScratch, matMode, java.nio.IntBuffer.wrap(outPixels),
+                            )
+                        }
+                    }
+                } catch (t: Throwable) {
+                    workerFailure = t
+                } finally {
+                    lock.lock()
+                    try {
+                        jobMain = null
+                        inFlight = false
+                        workDone.signalAll()
+                    } finally {
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+
+        override fun close() {
+            lock.lock()
+            try {
+                while (inFlight && !closed) {
+                    workDone.awaitUninterruptibly()
+                }
+                closed = true
+                hasWork.signalAll()
+                workDone.signalAll()
+            } finally {
+                lock.unlock()
+            }
+            runCatching { thread.join(2000L) }
+        }
+    }
+
+    private fun awaitPendingComposite() {
+        asyncCompositeWorker?.await()
+    }
 
     internal fun close() {
+        awaitPendingComposite()
+        hookedFrameBuffer?.beforeCopyHook = null
+        hookedFrameBuffer = null
+        asyncCompositeWorker?.close()
+        asyncCompositeWorker = null
     }
 
     internal fun attachEvfPeer(peer: LcdcFirstScanout?) {
@@ -293,6 +528,7 @@ internal class LcdcFirstScanout(
     }
 
     internal fun blankToBlack(reason: String) {
+        awaitPendingComposite()
         if (!outputActive && blankReason == reason) return
         val port = display()
         pixels.fill(BLANK_BLACK_ARGB)
@@ -539,6 +775,7 @@ internal class LcdcFirstScanout(
         opaqueOsdBackdrop: Boolean = false,
         backdropArgb: Int = BLANK_BLACK_ARGB,
     ) {
+        awaitPendingComposite()
         var osdWidth = SOURCE_WIDTH
         var osdHeight = SOURCE_HEIGHT
         var osdStrideBytes = STRIDE
@@ -935,12 +1172,20 @@ internal class LcdcFirstScanout(
             }
         }
         if (!presentedViaDirectSink || mirrorDirectSinkToDisplayPort) {
-            fun renderInto(outPixels: IntArray) {
-                var compositedDirect = false
-                if (anyDirectPlane) {
-                    val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                    val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
-                    val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+            var dispatchedAsync = false
+            if (continuous && context.relaxedMode && anyDirectPlane && main is ArgbFrameBuffer && NativeRenderBridge.isAvailable) {
+                val worker = asyncCompositeWorker ?: AsyncCompositeWorker("fuji-lcdc-composite-$displayPort").also {
+                    asyncCompositeWorker = it
+                }
+                val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                val t = worker.thread
+                val segmentsAccessible =
+                    (osdSeg == MemorySegment.NULL || !osdSeg.isNative || osdSeg.isAccessibleBy(t)) &&
+                    (pic0Seg == MemorySegment.NULL || !pic0Seg.isNative || pic0Seg.isAccessibleBy(t)) &&
+                    (pic1Seg == MemorySegment.NULL || !pic1Seg.isNative || pic1Seg.isAccessibleBy(t))
+                if (segmentsAccessible) {
                     val osdBaseOff = if (osdDirectSeg != null) 0 else (osdPayload?.arrayOffset() ?: 0)
                     val cfg = populateCompositeCfg(
                         osdBaseOff, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
@@ -948,52 +1193,100 @@ internal class LcdcFirstScanout(
                         pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
                         pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
                     )
-                    compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
-                        osdSegment = osdSeg,
-                        pic0Segment = pic0Seg,
-                        pic1Segment = pic1Seg,
+                    if (hasWindows) {
+                        if (asyncWordsCopy.size < words.size) asyncWordsCopy = LongArray(words.size)
+                        System.arraycopy(words, 0, asyncWordsCopy, 0, words.size)
+                    }
+                    if (hookedFrameBuffer !== main) {
+                        hookedFrameBuffer?.beforeCopyHook = null
+                        main.beforeCopyHook = ::awaitPendingComposite
+                        hookedFrameBuffer = main
+                    }
+                    worker.submit(
+                        main = main,
+                        targetW = targetWidth,
+                        targetH = targetHeight,
+                        osdSeg = osdSeg,
+                        pic0Seg = pic0Seg,
+                        pic1Seg = pic1Seg,
                         sourceRows = sourceRows,
                         sourceCols = sourceCols,
-                        colorMatrixQ10 = activeMatrix,
+                        colorMatrix = activeMatrix,
                         cfg = cfg,
-                        output = outPixels,
-                    )
-                }
-                if (!compositedDirect) {
-                    materializeDirectPlanesForScalarFallback()
-                    compositePlanesAndMatrix(
-                        osdPayload = osdPayload,
-                        osdStrideBytes = effectiveOsdStrideBytes,
-                        canvasWidth = canvasWidth,
-                        canvasHeight = canvasHeight,
-                        pic0Bytes = pic0Bytes,
-                        pic0X = pic0X,
-                        pic0Y = pic0Y,
-                        pic0Width = pic0Width,
-                        pic0Height = pic0Height,
-                        pic0StrideBytes = pic0StrideBytes,
-                        pic1Bytes = pic1Bytes,
-                        pic1X = pic1X,
-                        pic1Y = pic1Y,
-                        pic1Width = pic1Width,
-                        pic1Height = pic1Height,
-                        pic1StrideBytes = pic1StrideBytes,
-                        pic1Alpha = pic1Alpha,
-                        opaqueOsdBackdrop = opaqueOsdBackdrop,
-                        backdropArgb = backdropArgb,
-                        colorMatrixQ10 = activeMatrix,
+                        hasWindows = hasWindows,
+                        wordsCopy = asyncWordsCopy,
+                        canvasW = canvasWidth,
+                        canvasH = canvasHeight,
+                        matrixScratch = colorMatrixScratch,
                         matrixMode = matrixMode,
-                        output = outPixels,
-                        allowNative = true,
                     )
+                    dispatchedAsync = true
                 }
-                if (hasWindows) paintWindows(java.nio.IntBuffer.wrap(outPixels))
             }
-            if (main is ArgbFrameBuffer) {
-                main.presentInPlace(targetWidth, targetHeight, detectIdentical = false, writer = ::renderInto)
-            } else {
-                renderInto(pixels)
-                main.presentArgb(pixels, targetWidth, targetHeight)
+            if (!dispatchedAsync) {
+                AsyncPipelineFences.awaitIsp()
+                AsyncPipelineFences.awaitScaler()
+                AsyncPipelineFences.awaitVglib()
+                fun renderInto(outPixels: IntArray) {
+                    var compositedDirect = false
+                    if (anyDirectPlane) {
+                        val osdSeg = osdDirectSeg ?: osdPayload?.array()?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                        val pic0Seg = pic0DirectSeg ?: pic0Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                        val pic1Seg = pic1DirectSeg ?: pic1Bytes?.let(MemorySegment::ofArray) ?: MemorySegment.NULL
+                        val osdBaseOff = if (osdDirectSeg != null) 0 else (osdPayload?.arrayOffset() ?: 0)
+                        val cfg = populateCompositeCfg(
+                            osdBaseOff, effectiveOsdStrideBytes, canvasWidth, canvasHeight,
+                            pic0X, pic0Y, pic0Width, pic0Height, pic0StrideBytes,
+                            pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
+                            pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
+                        )
+                        compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
+                            osdSegment = osdSeg,
+                            pic0Segment = pic0Seg,
+                            pic1Segment = pic1Seg,
+                            sourceRows = sourceRows,
+                            sourceCols = sourceCols,
+                            colorMatrixQ10 = activeMatrix,
+                            cfg = cfg,
+                            output = outPixels,
+                        )
+                    }
+                    if (!compositedDirect) {
+                        materializeDirectPlanesForScalarFallback()
+                        compositePlanesAndMatrix(
+                            osdPayload = osdPayload,
+                            osdStrideBytes = effectiveOsdStrideBytes,
+                            canvasWidth = canvasWidth,
+                            canvasHeight = canvasHeight,
+                            pic0Bytes = pic0Bytes,
+                            pic0X = pic0X,
+                            pic0Y = pic0Y,
+                            pic0Width = pic0Width,
+                            pic0Height = pic0Height,
+                            pic0StrideBytes = pic0StrideBytes,
+                            pic1Bytes = pic1Bytes,
+                            pic1X = pic1X,
+                            pic1Y = pic1Y,
+                            pic1Width = pic1Width,
+                            pic1Height = pic1Height,
+                            pic1StrideBytes = pic1StrideBytes,
+                            pic1Alpha = pic1Alpha,
+                            opaqueOsdBackdrop = opaqueOsdBackdrop,
+                            backdropArgb = backdropArgb,
+                            colorMatrixQ10 = activeMatrix,
+                            matrixMode = matrixMode,
+                            output = outPixels,
+                            allowNative = true,
+                        )
+                    }
+                    if (hasWindows) paintWindows(java.nio.IntBuffer.wrap(outPixels))
+                }
+                if (main is ArgbFrameBuffer) {
+                    main.presentInPlace(targetWidth, targetHeight, detectIdentical = false, writer = ::renderInto)
+                } else {
+                    renderInto(pixels)
+                    main.presentArgb(pixels, targetWidth, targetHeight)
+                }
             }
         }
         outputActive = true
@@ -1697,6 +1990,7 @@ internal class LcdcFirstScanout(
     }
 
     private fun publish(address: Long) {
+        awaitPendingComposite()
         require(validAddress(address)) { "LCD payload outside aligned physical RAM address space" }
         val main = display()
         val memory = requireNotNull(context.ports.find("cpu.memory", DmaMemory::class.java)) { "LCD scanout requires cpu.memory" }
@@ -1760,6 +2054,7 @@ internal class LcdcFirstScanout(
     }
 
     fun snapshot(): Map<String, Any?> {
+        awaitPendingComposite()
         return buildMap<String, Any?> {
             put("upper", cursor.upper)
             put("publishedAddress", cursor.publishedAddress)
@@ -1792,6 +2087,7 @@ internal class LcdcFirstScanout(
     }
 
     fun restore(saved: Cursor) {
+        awaitPendingComposite()
         cursor = saved
         outputActive = saved.publishedFrames > 0
         blankReason = null

@@ -432,6 +432,138 @@ static int test_movie_pipeline_kernels(void) {
         return 1;
     }
 
+    /* 1b. Scaled 1024x576 -> 1920x1080 YYUV422 -> Y0L2 0-LSB scalar parity + timing benchmark */
+    {
+        const int32_t sw = 1024, sh = 576, s_str = 2560;
+        uint8_t* s_in = (uint8_t*)malloc((size_t)sh * (size_t)s_str);
+        uint8_t* s_out = (uint8_t*)malloc((size_t)(h / 2) * (size_t)dst_stride);
+        uint8_t* s_ref = (uint8_t*)malloc((size_t)(h / 2) * (size_t)dst_stride);
+        if (!s_in || !s_out || !s_ref) return 1;
+        for (size_t i = 0; i < (size_t)sh * (size_t)s_str; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            s_in[i] = (uint8_t)(rng >> 24);
+        }
+        for (int32_t ry = 0; ry < h / 2; ++ry) {
+            int32_t dy = ry * 2, dy1 = dy + 1;
+            int32_t top_y = (int32_t)(((int64_t)dy * sh) / h);
+            int32_t bot_y = (int32_t)(((int64_t)dy1 * sh) / h);
+            const uint8_t* st = s_in + (size_t)top_y * (size_t)s_str;
+            const uint8_t* sb = s_in + (size_t)bot_y * (size_t)s_str;
+            uint8_t* dr = s_ref + (size_t)ry * (size_t)dst_stride;
+            for (int32_t p = 0; p < w / 2; ++p) {
+                int32_t x0 = (int32_t)(((int64_t)(p * 2) * sw) / w);
+                int32_t x1 = (int32_t)(((int64_t)(p * 2 + 1) * sw) / w);
+                int32_t y0i = ((x0 & ~1) << 1) + (x0 & 1);
+                int32_t y1i = ((x1 & ~1) << 1) + (x1 & 1);
+                int32_t ch  = ((x0 & ~1) << 1) + 2;
+                uint32_t cb = ((uint32_t)st[ch] + (uint32_t)sb[ch] + 1u) >> 1;
+                uint32_t cr = ((uint32_t)st[ch + 1] + (uint32_t)sb[ch + 1] + 1u) >> 1;
+                uint32_t w0 = ((uint32_t)st[y0i] << 2) | (cb << 12) | ((uint32_t)st[y1i] << 22);
+                uint32_t w1 = ((uint32_t)sb[y0i] << 2) | (cr << 12) | ((uint32_t)sb[y1i] << 22);
+                memcpy(dr + p * 8, &w0, 4);
+                memcpy(dr + p * 8 + 4, &w1, 4);
+            }
+        }
+        int32_t rc_s = fuji_isp_pack_movie_tiles_yyuv422_to_y0l2(s_in, s_out, s_str, dst_stride, 0, sw, sh, w, h, 0);
+        if (rc_s != 0 || memcmp(s_out, s_ref, (size_t)(h / 2) * (size_t)dst_stride) != 0) {
+            fprintf(stderr, "FAIL: scaled 1024x576->1920x1080 Y0L2 parity mismatch (rc=%d)\n", rc_s);
+            free(s_in); free(s_out); free(s_ref); free(src); free(dst); free(ref);
+            return 1;
+        }
+        double t0 = now_ms();
+        for (int it = 0; it < 200; ++it) {
+            fuji_isp_pack_movie_tiles_yyuv422_to_y0l2(s_in, s_out, s_str, dst_stride, 0, sw, sh, w, h, 0);
+        }
+        double dt = (now_ms() - t0) / 200.0;
+        printf("[BENCH YYUV422->Y0L2 scaled | 1024x576->1920x1080 | %s] %.3f ms/frame\n",
+               fuji_isp_simd_backend_name(), dt);
+        /* Also test fuji_isp_pack_recc_movie_strip across YYUV422 & UYVY422 + upper/lower extended strips */
+        for (int is_yyuv = 0; is_yyuv <= 1; ++is_yyuv) {
+            const int32_t fh = 1080;
+            const int32_t split = 540;
+            const int32_t out_rows_lo = ((fh + 15) & ~15) - split; /* 1088 - 540 = 548 */
+            const int32_t total_pairs = ((fh + 15) & ~15) / 2;
+            uint8_t* r_out = (uint8_t*)malloc((size_t)total_pairs * (size_t)dst_stride);
+            uint8_t* r_ref = (uint8_t*)malloc((size_t)total_pairs * (size_t)dst_stride);
+            if (!r_out || !r_ref) return 1;
+            memset(r_out, 0xA5, (size_t)total_pairs * (size_t)dst_stride);
+            memset(r_ref, 0xA5, (size_t)total_pairs * (size_t)dst_stride);
+            for (int strip = 0; strip < 2; ++strip) {
+                int32_t frow = strip == 0 ? 0 : split;
+                int32_t srows = strip == 0 ? split : (fh - split);
+                int32_t orows = strip == 0 ? split : out_rows_lo;
+                int32_t max_act = frow + srows - 1;
+                int32_t pairs = (orows + 1) >> 1;
+                uint8_t* d_base = r_ref + (size_t)(frow / 2) * (size_t)dst_stride;
+                for (int32_t ry = 0; ry < pairs; ++ry) {
+                    int32_t y0 = frow + ry * 2;
+                    int32_t y1 = y0 + 1;
+                    if (y0 > max_act) y0 = max_act;
+                    if (y1 > max_act) y1 = max_act;
+                    int32_t ty = (int32_t)(((int64_t)y0 * sh) / fh);
+                    int32_t by = (int32_t)(((int64_t)y1 * sh) / fh);
+                    const uint8_t* st = s_in + (size_t)ty * (size_t)s_str;
+                    const uint8_t* sb = s_in + (size_t)by * (size_t)s_str;
+                    uint8_t* dr = d_base + (size_t)ry * (size_t)dst_stride;
+                    for (int32_t p = 0; p < w / 2; ++p) {
+                        int32_t x0 = (int32_t)(((int64_t)(p * 2) * sw) / w);
+                        int32_t x1 = (int32_t)(((int64_t)(p * 2 + 1) * sw) / w);
+                        int32_t y0i = is_yyuv ? (((x0 & ~1) << 1) + (x0 & 1)) : ((x0 << 1) + 1);
+                        int32_t y1i = is_yyuv ? (((x1 & ~1) << 1) + (x1 & 1)) : ((x1 << 1) + 1);
+                        int32_t ch  = is_yyuv ? (((x0 & ~1) << 1) + 2) : ((x0 & ~1) << 1);
+                        int32_t step = is_yyuv ? 1 : 2;
+                        uint32_t cb = (ty == by) ? (uint32_t)st[ch] : (((uint32_t)st[ch] + (uint32_t)sb[ch] + 1u) >> 1);
+                        uint32_t cr = (ty == by) ? (uint32_t)st[ch + step] : (((uint32_t)st[ch + step] + (uint32_t)sb[ch + step] + 1u) >> 1);
+                        uint32_t w0 = ((uint32_t)st[y0i] << 2) | (cb << 12) | ((uint32_t)st[y1i] << 22);
+                        uint32_t w1 = ((uint32_t)sb[y0i] << 2) | (cr << 12) | ((uint32_t)sb[y1i] << 22);
+                        memcpy(dr + p * 8, &w0, 4);
+                        memcpy(dr + p * 8 + 4, &w1, 4);
+                    }
+                }
+                int32_t rc_r = fuji_isp_pack_recc_movie_strip(
+                    s_in, r_out + (size_t)(frow / 2) * (size_t)dst_stride,
+                    sw, sh, s_str, is_yyuv, w, fh, frow, srows, orows, dst_stride, 0);
+                if (rc_r != 0) {
+                    fprintf(stderr, "FAIL: fuji_isp_pack_recc_movie_strip rc=%d is_yyuv=%d strip=%d\n", rc_r, is_yyuv, strip);
+                    return 1;
+                }
+            }
+            if (memcmp(r_out, r_ref, (size_t)total_pairs * (size_t)dst_stride) != 0) {
+                fprintf(stderr, "FAIL: fuji_isp_pack_recc_movie_strip parity mismatch is_yyuv=%d\n", is_yyuv);
+                return 1;
+            }
+            free(r_out); free(r_ref);
+        }
+        /* Test fuji_isp_copy_strided_2d_ex different strides + YYUV<->UYVY roundtrip */
+        {
+            const int32_t cw = 1024, ch_h = 576, rb = cw * 2, st1 = 2560, st2 = 2048;
+            uint8_t* tmp_uyvy = (uint8_t*)malloc((size_t)ch_h * (size_t)st2);
+            uint8_t* tmp_back = (uint8_t*)malloc((size_t)ch_h * (size_t)st1);
+            if (!tmp_uyvy || !tmp_back) return 1;
+            memset(tmp_back, 0x3C, (size_t)ch_h * (size_t)st1);
+            if (fuji_isp_copy_strided_2d_ex(s_in, st1, tmp_uyvy, st2, rb, ch_h, 1) != 0 ||
+                fuji_isp_copy_strided_2d_ex(tmp_uyvy, st2, tmp_back, st1, rb, ch_h, 2) != 0) {
+                fprintf(stderr, "FAIL: fuji_isp_copy_strided_2d_ex swizzle rc\n");
+                return 1;
+            }
+            for (int32_t r = 0; r < ch_h; ++r) {
+                if (memcmp(s_in + (size_t)r * (size_t)st1, tmp_back + (size_t)r * (size_t)st1, (size_t)rb) != 0) {
+                    fprintf(stderr, "FAIL: fuji_isp_copy_strided_2d_ex roundtrip row %d\n", r);
+                    return 1;
+                }
+                for (int32_t k = rb; k < st1; ++k) {
+                    if (tmp_back[(size_t)r * (size_t)st1 + (size_t)k] != 0x3C) {
+                        fprintf(stderr, "FAIL: fuji_isp_copy_strided_2d_ex clobbered padding row %d\n", r);
+                        return 1;
+                    }
+                }
+            }
+            free(tmp_uyvy); free(tmp_back);
+        }
+        printf("PASS: fuji_isp_pack_recc_movie_strip (YYUV422+UYVY422 scaled+extended) & copy_strided_2d_ex swizzle\n");
+        free(s_in); free(s_out); free(s_ref);
+    }
+
     /* 2. Test face preview scaler 1024x576 -> 640x360 with black margin words + bit-exact scalar parity */
     uint8_t* fsrc = (uint8_t*)malloc(576u * 2560u);
     uint8_t* fdst = (uint8_t*)malloc(360u * 1280u);
@@ -1012,6 +1144,167 @@ static int test_p0_y0l2_scale_and_bayer_ae_cdaf(void) {
     return 0;
 }
 
+static int test_h264_4k_400mbps_parity_and_bench(void) {
+    const int32_t w = 3840, h = 2160;
+    const int32_t stride = w * 4; /* 15360B per pair-row */
+    const int32_t y0l2_rows = h / 2;
+    const size_t y0l2_bytes = (size_t)y0l2_rows * (size_t)stride;
+    const int32_t page_count = (int32_t)((y0l2_bytes + 4095u) / 4096u);
+    const int32_t mb_w = (w + 15) / 16, mb_h = (h + 15) / 16, total_mbs = mb_w * mb_h;
+    const int32_t target_bytes = 1668333; /* 400 Mbps @ 29.97p */
+    const int32_t nal_cap = 20 * 1024 * 1024;
+    const int32_t pcm_cap = total_mbs * 384;
+
+    uint8_t* y0l2_buf = (uint8_t*)malloc(y0l2_bytes);
+    uint8_t* y0l2_buf2 = (uint8_t*)malloc(y0l2_bytes);
+    uint64_t* pages0 = (uint64_t*)malloc((size_t)page_count * sizeof(uint64_t));
+    uint64_t* pages1 = (uint64_t*)malloc((size_t)page_count * sizeof(uint64_t));
+    uint8_t* mb_y = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* mb_cb = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* mb_cr = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* detail = (uint8_t*)malloc((size_t)(mb_w * 4 * mb_h * 4));
+    uint8_t* mb_y2 = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* mb_cb2 = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* mb_cr2 = (uint8_t*)malloc((size_t)total_mbs);
+    uint8_t* detail2 = (uint8_t*)malloc((size_t)(mb_w * 4 * mb_h * 4));
+    uint8_t* edges0 = (uint8_t*)calloc((size_t)total_mbs * 10u, 1u);
+    uint8_t* cedges0 = (uint8_t*)calloc((size_t)total_mbs * 32u, 1u);
+    int32_t* poff0 = (int32_t*)malloc((size_t)total_mbs * sizeof(int32_t));
+    uint8_t* pslab0 = (uint8_t*)malloc((size_t)pcm_cap);
+    uint8_t* edges1 = (uint8_t*)calloc((size_t)total_mbs * 10u, 1u);
+    uint8_t* cedges1 = (uint8_t*)calloc((size_t)total_mbs * 32u, 1u);
+    int32_t* poff1 = (int32_t*)malloc((size_t)total_mbs * sizeof(int32_t));
+    uint8_t* pslab1 = (uint8_t*)malloc((size_t)pcm_cap);
+    uint8_t* nal_ref = (uint8_t*)malloc((size_t)nal_cap);
+    uint8_t* nal_cur = (uint8_t*)malloc((size_t)nal_cap);
+    uint8_t* nal_p_ref = (uint8_t*)malloc((size_t)nal_cap);
+    uint8_t* nal_p_cur = (uint8_t*)malloc((size_t)nal_cap);
+    if (!y0l2_buf || !y0l2_buf2 || !pages0 || !pages1 || !mb_y || !mb_cb || !mb_cr || !detail ||
+        !mb_y2 || !mb_cb2 || !mb_cr2 || !detail2 || !edges0 || !cedges0 || !poff0 || !pslab0 ||
+        !edges1 || !cedges1 || !poff1 || !pslab1 || !nal_ref || !nal_cur || !nal_p_ref || !nal_p_cur) {
+        return 1;
+    }
+    uint32_t rng = 0x13572468u;
+    for (int32_t py = 0; py < y0l2_rows; ++py) {
+        uint8_t* row = y0l2_buf + (size_t)py * (size_t)stride;
+        for (int32_t px = 0; px < w / 2; ++px) {
+            int32_t mb = (py / 8) * mb_w + (px / 8);
+            uint32_t y00, y01, y10, y11, cb, cr;
+            if ((mb % 7) == 0) {
+                /* Detailed 4x4 + fine texture (exercises Q4 + PCM promotion + CAVLC) */
+                rng = rng * 1664525u + 1013904223u;
+                y00 = ((rng >> 24) & 0x7Fu) + 40u;
+                y01 = ((rng >> 16) & 0x7Fu) + 40u;
+                y10 = ((rng >> 8) & 0x7Fu) + 40u;
+                y11 = (rng & 0x7Fu) + 40u;
+                cb = 96u + ((uint32_t)px & 63u);
+                cr = 96u + ((uint32_t)py & 63u);
+            } else {
+                uint32_t base = (uint32_t)((px + py * 3) & 0xFFu);
+                y00 = base; y01 = (base + 1u) & 0xFFu;
+                y10 = (base + 1u) & 0xFFu; y11 = base;
+                cb = 128u + (((uint32_t)mb) & 31u);
+                cr = 128u - (((uint32_t)mb) & 31u);
+            }
+            uint32_t w0 = (y00 << 2) | (cb << 12) | (y01 << 22);
+            uint32_t w1 = (y10 << 2) | (cr << 12) | (y11 << 22);
+            memcpy(row + (size_t)px * 8u, &w0, 4u);
+            memcpy(row + (size_t)px * 8u + 4u, &w1, 4u);
+        }
+    }
+    memcpy(y0l2_buf2, y0l2_buf, y0l2_bytes);
+    /* Modify top 25% of P frame */
+    memset(y0l2_buf2, 0x77, y0l2_bytes / 4u);
+    for (int32_t p = 0; p < page_count; ++p) {
+        pages0[p] = (uint64_t)(uintptr_t)(y0l2_buf + (size_t)p * 4096u);
+        pages1[p] = (uint64_t)(uintptr_t)(y0l2_buf2 + (size_t)p * 4096u);
+    }
+
+    int32_t cfg_idr[12] = { w, h, 0, 0, 0, target_bytes, 0, page_count, 0, stride, pcm_cap, nal_cap };
+    int32_t cfg_p[12]   = { w, h, 0, 1, 1, target_bytes, 0, page_count, 0, stride, pcm_cap, nal_cap };
+    int32_t pcm_used_ref = 0, pcm_used_p_ref = 0, ref_idr_len = 0, ref_p_len = 0;
+    const char* tiers[] = { "scalar", "sse2", "avx2" };
+    for (int ti = 0; ti < 3; ++ti) {
+        setenv("FUJI_ISP_SIMD_MAX", tiers[ti], 1);
+        if (fuji_mve_sample_macroblocks_y0l2(pages0, page_count, 0, w, h, stride, mb_y, mb_cb, mb_cr, detail) != 0 ||
+            fuji_mve_sample_macroblocks_y0l2(pages1, page_count, 0, w, h, stride, mb_y2, mb_cb2, mb_cr2, detail2) != 0) {
+            fprintf(stderr, "FAIL: 4K 400Mbps sample_macroblocks tier=%s\n", tiers[ti]);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            return 1;
+        }
+        int32_t pcm0 = 0, pcm1 = 0;
+        memset(edges0, 0, (size_t)total_mbs * 10u);
+        memset(cedges0, 0, (size_t)total_mbs * 32u);
+        memset(edges1, 0, (size_t)total_mbs * 10u);
+        memset(cedges1, 0, (size_t)total_mbs * 32u);
+        int32_t len_i = fuji_mve_encode_h264_slice_y0l2(
+            cfg_idr, mb_y, mb_cb, mb_cr, detail,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            edges0, cedges0, poff0, pslab0, &pcm0, pages0, (ti == 0) ? nal_ref : nal_cur
+        );
+        int32_t len_p = fuji_mve_encode_h264_slice_y0l2(
+            cfg_p, mb_y2, mb_cb2, mb_cr2, detail2,
+            mb_y, mb_cb, mb_cr, detail, edges0, cedges0, poff0, pslab0,
+            edges1, cedges1, poff1, pslab1, &pcm1, pages1, (ti == 0) ? nal_p_ref : nal_p_cur
+        );
+        if (len_i <= 0 || len_p <= 0) {
+            fprintf(stderr, "FAIL: 4K 400Mbps encode tier=%s len_i=%d len_p=%d\n", tiers[ti], len_i, len_p);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            return 1;
+        }
+        if (ti == 0) {
+            ref_idr_len = len_i; ref_p_len = len_p;
+            pcm_used_ref = pcm0; pcm_used_p_ref = pcm1;
+        } else if (len_i != ref_idr_len || len_p != ref_p_len || pcm0 != pcm_used_ref || pcm1 != pcm_used_p_ref ||
+                   memcmp(nal_ref, nal_cur, (size_t)ref_idr_len) != 0 ||
+                   memcmp(nal_p_ref, nal_p_cur, (size_t)ref_p_len) != 0) {
+            fprintf(stderr, "FAIL: 4K 400Mbps bit-exact mismatch tier=%s idr=(%d vs %d) p=(%d vs %d) pcm=(%d vs %d)\n",
+                    tiers[ti], len_i, ref_idr_len, len_p, ref_p_len, pcm0, pcm_used_ref);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            return 1;
+        }
+    }
+    unsetenv("FUJI_ISP_SIMD_MAX");
+
+    double t_s = now_ms();
+    for (int it = 0; it < 10; ++it) {
+        fuji_mve_sample_macroblocks_y0l2(pages0, page_count, 0, w, h, stride, mb_y, mb_cb, mb_cr, detail);
+    }
+    double ms_sample = (now_ms() - t_s) / 10.0;
+
+    int32_t pcm0 = 0, pcm1 = 0;
+    double t_idr = now_ms();
+    for (int it = 0; it < 5; ++it) {
+        fuji_mve_encode_h264_slice_y0l2(
+            cfg_idr, mb_y, mb_cb, mb_cr, detail,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            edges0, cedges0, poff0, pslab0, &pcm0, pages0, nal_cur
+        );
+    }
+    double ms_idr = (now_ms() - t_idr) / 5.0;
+
+    double t_p25 = now_ms();
+    for (int it = 0; it < 5; ++it) {
+        fuji_mve_encode_h264_slice_y0l2(
+            cfg_p, mb_y2, mb_cb2, mb_cr2, detail2,
+            mb_y, mb_cb, mb_cr, detail, edges0, cedges0, poff0, pslab0,
+            edges1, cedges1, poff1, pslab1, &pcm1, pages1, nal_p_cur
+        );
+    }
+    double ms_p25 = (now_ms() - t_p25) / 5.0;
+
+    printf("PASS: 4K 400Mbps H.264 IDR/P parity (scalar==sse2==avx2 exact, idr=%dB p=%dB pcm=%dB) | sample=%.3fms idr=%.3fms p25=%.3fms\n",
+           ref_idr_len, ref_p_len, pcm_used_p_ref, ms_sample, ms_idr, ms_p25);
+
+    free(y0l2_buf); free(y0l2_buf2); free(pages0); free(pages1);
+    free(mb_y); free(mb_cb); free(mb_cr); free(detail);
+    free(mb_y2); free(mb_cb2); free(mb_cr2); free(detail2);
+    free(edges0); free(cedges0); free(poff0); free(pslab0);
+    free(edges1); free(cedges1); free(poff1); free(pslab1);
+    free(nal_ref); free(nal_cur); free(nal_p_ref); free(nal_p_cur);
+    return 0;
+}
+
 int main(void) {
     printf("fuji_isp_simd ABI v%d | backend=%s | level=%d | default_threads=%d\n",
            fuji_isp_simd_abi_version(),
@@ -1021,6 +1314,7 @@ int main(void) {
     if (test_isp_parity() != 0) return 1;
     if (test_optics_parity() != 0) return 1;
     if (test_movie_pipeline_kernels() != 0) return 1;
+    if (test_h264_4k_400mbps_parity_and_bench() != 0) return 1;
     if (test_p0_y0l2_scale_and_bayer_ae_cdaf() != 0) return 1;
     run_bench_res(1024, 576, 30);
     run_bench_res(2048, 1536, 10);

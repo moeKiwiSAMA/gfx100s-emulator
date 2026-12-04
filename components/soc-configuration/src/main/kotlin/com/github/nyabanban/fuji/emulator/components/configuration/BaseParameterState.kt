@@ -132,10 +132,10 @@ internal class BaseParameterState(private val context: ComponentContext,file: St
     fun peekStatus(index: Int): Long = status[index]
     private fun tick()=context.clock.ticks().also {require(it>=0)}
     private fun access(index: Int,offset: Int,write: Boolean,value: Long,now: Long) {
-        val location=context.ports.find("cpu.execution-location",ExecutionLocationSource::class.java)?.current()
+        val location=context.ports.find("cpu.execution-location",ExecutionLocationSource::class.java)
         val slot=(accessCount%accessCapacity).toInt()
         accessIndices[slot]=index;accessOffsets[slot]=offset;accessWrites[slot]=write;accessValues[slot]=value;accessTicks[slot]=now
-        accessCores[slot]=location?.core?:-1;accessPcs[slot]=location?.pcVirtual?:-1
+        accessCores[slot]=location?.currentCore()?:-1;accessPcs[slot]=location?.currentPcVirtual()?:-1
         accessCount++;if(write)writeCount++ else readCount++
     }
     private fun preflightAccess() {require(accessCount<Long.MAX_VALUE&&readCount<Long.MAX_VALUE&&writeCount<Long.MAX_VALUE) { "base-parameter access counter overflow" }}

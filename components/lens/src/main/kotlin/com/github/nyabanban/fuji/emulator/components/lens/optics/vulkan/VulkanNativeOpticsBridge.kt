@@ -66,6 +66,7 @@ class VulkanNativeOpticsBridge private constructor(
     private val setCustomSpvStagesFn: MethodHandle?,
     private val customSpvCacheStatsFn: MethodHandle?,
     private val runCustomSpvPassFn: MethodHandle?,
+    private val copyStrided2dFn: MethodHandle?,
 ) : AutoCloseable {
 
     private data class AsyncTicketKey(val ctxAddr: Long, val ticket: Long)
@@ -564,7 +565,7 @@ class VulkanNativeOpticsBridge private constructor(
             outMsSeg,
         ) as Int
         if (rc == FUJI_VK_OK) {
-            copyIspReadback(params, ySeg, outYOrPacked, uvSeg, outUvPlane)
+            copyIspReadback(params, ySeg, outYOrPacked, uvSeg, outUvPlane, copyStrided2dFn = copyStrided2dFn)
         }
         rc to outMsSeg.get(ValueLayout.JAVA_DOUBLE, 0L)
     }
@@ -668,7 +669,7 @@ class VulkanNativeOpticsBridge private constructor(
                 -6
             }
             if (rc == FUJI_VK_OK) {
-                copyIspReadback(ispParams, ySeg, outYOrPacked, uvSeg, outUvPlane)
+                copyIspReadback(ispParams, ySeg, outYOrPacked, uvSeg, outUvPlane, copyStrided2dFn = copyStrided2dFn)
                 if (fnStats != null && outStatsWords != null) {
                     MemorySegment.copy(statsOutSeg, ValueLayout.JAVA_INT, 0L, outStatsWords, 0, LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
                 }
@@ -935,12 +936,12 @@ class VulkanNativeOpticsBridge private constructor(
             }
             if (rc == FUJI_VK_OK) {
                 if (mappedFn == null) {
-                    copyIspReadback(ispParams, ySeg, outYOrPacked, uvSeg, outUvPlane)
+                    copyIspReadback(ispParams, ySeg, outYOrPacked, uvSeg, outUvPlane, copyStrided2dFn = copyStrided2dFn)
                 } else {
                     // Consume the completed context-owned mapping under the same submission lock.
                     val bytes = ispParams.dstWidth.toLong() * 2 * ispParams.dstHeight
                     val view = mappedUyvyAddress.get(ValueLayout.ADDRESS, 0L).reinterpret(bytes)
-                    copyIspReadback(ispParams, view, outYOrPacked, MemorySegment.NULL, null, tightlyPacked = true)
+                    copyIspReadback(ispParams, view, outYOrPacked, MemorySegment.NULL, null, tightlyPacked = true, copyStrided2dFn = copyStrided2dFn)
                 }
                 if (wantStats && (mappedFn != null || fnStats != null)) {
                     MemorySegment.copy(statsOutSeg, ValueLayout.JAVA_INT, 0L, outStatsWords, 0, LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
@@ -1346,12 +1347,32 @@ class VulkanNativeOpticsBridge private constructor(
         private fun copyIspReadback(
             params: IspDemosaicParamsStruct, y: MemorySegment, yOutput: ByteArray,
             uv: MemorySegment, uvOutput: ByteArray?, tightlyPacked: Boolean = false,
+            copyStrided2dFn: MethodHandle? = null,
         ) {
             val semiPlanar = params.outputFormat == ISP_FMT_NV16 || params.outputFormat == ISP_FMT_NV12
             val rowBytes = if (semiPlanar) params.dstWidth else params.dstWidth * 2
             val stride = maxOf(params.dstStrideBytes, rowBytes)
             fun copyRows(from: MemorySegment, to: ByteArray, rows: Int) {
-                if (rowBytes == stride) {
+                if (rowBytes == stride && !tightlyPacked) {
+                    MemorySegment.copy(from, ValueLayout.JAVA_BYTE, 0L, to, 0, rows * rowBytes)
+                } else if (copyStrided2dFn != null && rows > 0 && rowBytes > 0 && stride >= rowBytes) {
+                    val srcStride = if (tightlyPacked) rowBytes else stride
+                    val rc = copyStrided2dFn.invokeExact(
+                        from,
+                        srcStride,
+                        MemorySegment.ofArray(to),
+                        stride,
+                        rowBytes,
+                        rows,
+                    ) as Int
+                    if (rc != FUJI_VK_OK) {
+                        for (row in 0 until rows) {
+                            val offset = row * stride
+                            val sourceOffset = row.toLong() * srcStride.toLong()
+                            MemorySegment.copy(from, ValueLayout.JAVA_BYTE, sourceOffset, to, offset, rowBytes)
+                        }
+                    }
+                } else if (rowBytes == stride) {
                     MemorySegment.copy(from, ValueLayout.JAVA_BYTE, 0L, to, 0, rows * rowBytes)
                 } else {
                     for (row in 0 until rows) {
@@ -1881,6 +1902,21 @@ class VulkanNativeOpticsBridge private constructor(
                                 ValueLayout.JAVA_INT,
                                 ValueLayout.ADDRESS,
                             ),
+                        )
+                    }.orElse(null),
+                    copyStrided2dFn = sym.find("fuji_vk_copy_strided_2d").map { addr ->
+                        linker.downcallHandle(
+                            addr,
+                            FunctionDescriptor.of(
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.ADDRESS,
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.ADDRESS,
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT,
+                                ValueLayout.JAVA_INT,
+                            ),
+                            Linker.Option.critical(true),
                         )
                     }.orElse(null),
                 )

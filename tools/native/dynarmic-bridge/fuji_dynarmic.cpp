@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -286,14 +287,112 @@ struct FastmemRegion {
 #endif
 };
 
+struct PageWatchBitmap {
+    alignas(8) std::array<uint64_t, 16384> words{};
+    std::atomic<uint32_t> min_page{0xFFFFFFFFu};
+    std::atomic<uint32_t> max_page{0u};
+
+    inline bool mark(uint32_t page) {
+        const uint32_t p = page & 0xFFFFFu;
+        const uint64_t bit = 1ull << (p & 63u);
+        std::atomic_ref<uint64_t> word(words[p >> 6]);
+        if ((word.load(std::memory_order_acquire) & bit) != 0ull) [[likely]] {
+            return false;
+        }
+        uint32_t cur_min = min_page.load(std::memory_order_relaxed);
+        while (p < cur_min && !min_page.compare_exchange_weak(cur_min, p, std::memory_order_release, std::memory_order_relaxed)) {}
+        uint32_t cur_max = max_page.load(std::memory_order_relaxed);
+        while (p > cur_max && !max_page.compare_exchange_weak(cur_max, p, std::memory_order_release, std::memory_order_relaxed)) {}
+        const uint64_t prev = word.fetch_or(bit, std::memory_order_seq_cst);
+        return (prev & bit) == 0ull;
+    }
+
+    inline bool contains(uint32_t page) const {
+        const uint32_t p = page & 0xFFFFFu;
+        return (std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[p >> 6]))
+                    .load(std::memory_order_acquire) & (1ull << (p & 63u))) != 0ull;
+    }
+
+    inline bool has_range(uint32_t base, uint32_t size) const {
+        if (size == 0u) return false;
+        const uint32_t first_p = base >> 12;
+        const uint64_t end_addr = static_cast<uint64_t>(base) + size - 1ull;
+        const uint32_t last_p = static_cast<uint32_t>(end_addr > 0xFFFFFFFFull ? 0xFFFFFu : (end_addr >> 12));
+        const uint32_t min_p = min_page.load(std::memory_order_acquire);
+        const uint32_t max_p = max_page.load(std::memory_order_acquire);
+        if (last_p < min_p || first_p > max_p) return false;
+        const uint32_t w0 = first_p >> 6;
+        const uint32_t w1 = last_p >> 6;
+        for (uint32_t w = w0; w <= w1; ++w) {
+            uint64_t mask = ~0ull;
+            if (w == w0) mask &= (~0ull << (first_p & 63u));
+            if (w == w1) {
+                const uint32_t hi = last_p & 63u;
+                if (hi < 63u) mask &= ((1ull << (hi + 1u)) - 1ull);
+            }
+            const uint64_t val = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[w]))
+                                     .load(std::memory_order_acquire);
+            if ((val & mask) != 0ull) return true;
+        }
+        return false;
+    }
+
+    inline bool has_and_clear_range(uint32_t base, uint32_t size) {
+        if (size == 0u) return false;
+        const uint32_t first_p = base >> 12;
+        const uint64_t end_addr = static_cast<uint64_t>(base) + size - 1ull;
+        const uint32_t last_p = static_cast<uint32_t>(end_addr > 0xFFFFFFFFull ? 0xFFFFFu : (end_addr >> 12));
+        const uint32_t min_p = min_page.load(std::memory_order_acquire);
+        const uint32_t max_p = max_page.load(std::memory_order_acquire);
+        if (last_p < min_p || first_p > max_p) return false;
+        const uint32_t w0 = first_p >> 6;
+        const uint32_t w1 = last_p >> 6;
+        bool any = false;
+        for (uint32_t w = w0; w <= w1; ++w) {
+            uint64_t mask = ~0ull;
+            if (w == w0) mask &= (~0ull << (first_p & 63u));
+            if (w == w1) {
+                const uint32_t hi = last_p & 63u;
+                if (hi < 63u) mask &= ((1ull << (hi + 1u)) - 1ull);
+            }
+            std::atomic_ref<uint64_t> word(words[w]);
+            if ((word.load(std::memory_order_acquire) & mask) == 0ull) continue;
+            const uint64_t cur = word.fetch_and(~mask, std::memory_order_acq_rel);
+            if ((cur & mask) != 0ull) {
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    inline void clear_all() {
+        const uint32_t min_p = min_page.load(std::memory_order_acquire);
+        const uint32_t max_p = max_page.load(std::memory_order_acquire);
+        if (min_p <= max_p) {
+            const uint32_t w0 = min_p >> 6;
+            const uint32_t w1 = std::min<uint32_t>(16383u, max_p >> 6);
+            for (uint32_t w = w0; w <= w1; ++w) {
+                std::atomic_ref<uint64_t>(words[w]).store(0ull, std::memory_order_release);
+            }
+        }
+        min_page.store(0xFFFFFFFFu, std::memory_order_release);
+        max_page.store(0u, std::memory_order_release);
+    }
+};
+
+struct CodeInvalRange {
+    uint32_t va = 0u;
+    uint32_t size = 0u;
+};
+
 struct FastmemSyncSig {
     alignas(4) uint32_t valid = 0u;
     bool mmu_on = false;
     bool user_mode = false;
     bool strict_align = false;
     uint32_t sctlr_bits = 0u;
-    uint32_t ttbr0 = 0u;
-    uint32_t ttbr1 = 0u;
+    uint64_t ttbr0_64 = 0u;
+    uint64_t ttbr1_64 = 0u;
     uint32_t ttbcr = 0u;
     uint32_t dacr = 0u;
     uint32_t prrr = 0u;
@@ -304,6 +403,14 @@ struct FastmemSyncSig {
 struct L2TableWatch {
     uint32_t base_1k = 0u; /* ARMv7 1 KiB coarse L2 page table base (phys_addr >> 10) */
     uint32_t sec = 0u;     /* 1 MiB virtual section index (0..4095) */
+};
+
+struct LpaeTableWatch {
+    uint64_t table_base = 0u;
+    uint32_t table_bytes = 0u;
+    uint32_t va_base = 0u;
+    uint32_t slot_span = 0u; /* 1 GiB (L1), 2 MiB (L2), or 4 KiB (L3) */
+    uint8_t level = 0u;
 };
 
 struct MixedL2CacheEntry {
@@ -324,7 +431,15 @@ struct FastmemCoreView {
     std::vector<uint32_t> last_l2_pages;
     std::vector<L2TableWatch> last_l2_tables;
     bool l2_tables_complete = false;
+    bool last_is_lpae = false;
+    std::vector<uint64_t> last_lpae_pt_pages;
+    std::vector<LpaeTableWatch> last_lpae_tables;
+    std::vector<uint32_t> tracked_low_pt_pages;
+    std::vector<uint64_t> high_pt_pages;
+    std::atomic<uint64_t> view_lpae_epoch{0u};
+    bool lpae_tables_complete = false;
     bool needs_ro_reset = false;
+    bool has_mode_sensitive_fm = false;
     alignas(4) uint32_t pt_dirty = 0u;
     FastmemSyncSig sig{};
 
@@ -412,9 +527,17 @@ struct FujiFastmemArena {
 #endif
     std::array<FastmemCoreView, FUJI_DYN_MAX_CORES> views{};
     std::vector<FastmemRegion> regions;
+    std::unique_ptr<std::array<std::atomic<uint8_t>, (1u << 20)>> arena_pt_watch_mask;
+    std::atomic<uint32_t> high_pt_watch_views_mask{0u};
+    mutable std::mutex high_pt_lock;
 
     bool init(uint32_t core_count) {
         const uint32_t clamped = std::max<uint32_t>(1u, std::min<uint32_t>(core_count, FUJI_DYN_MAX_CORES));
+        arena_pt_watch_mask = std::make_unique<std::array<std::atomic<uint8_t>, (1u << 20)>>();
+        for (auto& a : *arena_pt_watch_mask) {
+            a.store(0u, std::memory_order_relaxed);
+        }
+        high_pt_watch_views_mask.store(0u, std::memory_order_relaxed);
         for (auto& v : views) {
             v.base = nullptr;
 #if defined(__linux__)
@@ -429,7 +552,15 @@ struct FujiFastmemArena {
             v.last_l2_pages.clear();
             v.last_l2_tables.clear();
             v.l2_tables_complete = false;
+            v.last_is_lpae = false;
+            v.last_lpae_pt_pages.clear();
+            v.last_lpae_tables.clear();
+            v.tracked_low_pt_pages.clear();
+            v.high_pt_pages.clear();
+            v.view_lpae_epoch.store(0u, std::memory_order_relaxed);
+            v.lpae_tables_complete = false;
             v.needs_ro_reset = false;
+            v.has_mode_sensitive_fm = false;
             v.pt_dirty = false;
             v.sig = FastmemSyncSig{};
         }
@@ -541,6 +672,78 @@ struct FujiFastmemArena {
 #endif
         num_views = 0u;
         dual_view = false;
+        for (auto& v : views) {
+            v.tracked_low_pt_pages.clear();
+            v.high_pt_pages.clear();
+        }
+        arena_pt_watch_mask.reset();
+        high_pt_watch_views_mask.store(0u, std::memory_order_relaxed);
+    }
+
+    inline void set_view_pt_page(uint32_t vidx, FastmemCoreView& v, uint64_t ppage) {
+        if (ppage < (1ull << 20)) {
+            if (!arena_pt_watch_mask) return;
+            const uint32_t p32 = static_cast<uint32_t>(ppage);
+            const uint8_t bit = static_cast<uint8_t>(1u << vidx);
+            const uint8_t prev = (*arena_pt_watch_mask)[p32].fetch_or(bit, std::memory_order_acq_rel);
+            if ((prev & bit) == 0u) {
+                v.tracked_low_pt_pages.push_back(p32);
+            }
+            return;
+        }
+        std::lock_guard<std::mutex> hlk(high_pt_lock);
+        if (std::find(v.high_pt_pages.begin(), v.high_pt_pages.end(), ppage) == v.high_pt_pages.end()) {
+            v.high_pt_pages.push_back(ppage);
+            high_pt_watch_views_mask.fetch_or(1u << vidx, std::memory_order_acq_rel);
+        }
+    }
+
+    inline void clear_view_pt_page(uint32_t vidx, FastmemCoreView& v, uint64_t ppage,
+                                   std::atomic<uint8_t>* shared_pt_state) {
+        if (ppage < (1ull << 20)) {
+            if (!arena_pt_watch_mask) return;
+            const uint32_t p32 = static_cast<uint32_t>(ppage);
+            const uint8_t nbit = static_cast<uint8_t>(~(1u << vidx));
+            const uint8_t next = static_cast<uint8_t>(
+                (*arena_pt_watch_mask)[p32].fetch_and(nbit, std::memory_order_seq_cst) & nbit);
+            for (size_t k = 0u; k < v.tracked_low_pt_pages.size(); ++k) {
+                if (v.tracked_low_pt_pages[k] == p32) {
+                    v.tracked_low_pt_pages[k] = v.tracked_low_pt_pages.back();
+                    v.tracked_low_pt_pages.pop_back();
+                    break;
+                }
+            }
+            if (next == 0u && shared_pt_state != nullptr) {
+                shared_pt_state[p32].store(0u, std::memory_order_seq_cst);
+            }
+            return;
+        }
+        std::lock_guard<std::mutex> hlk(high_pt_lock);
+        for (size_t k = 0u; k < v.high_pt_pages.size(); ++k) {
+            if (v.high_pt_pages[k] == ppage) {
+                v.high_pt_pages[k] = v.high_pt_pages.back();
+                v.high_pt_pages.pop_back();
+                break;
+            }
+        }
+        if (v.high_pt_pages.empty()) {
+            high_pt_watch_views_mask.fetch_and(~(1u << vidx), std::memory_order_acq_rel);
+        }
+    }
+
+    inline void clear_view_all_pt_pages(uint32_t vidx, FastmemCoreView& v) {
+        if (arena_pt_watch_mask) {
+            const uint8_t nbit = static_cast<uint8_t>(~(1u << vidx));
+            for (uint32_t p32 : v.tracked_low_pt_pages) {
+                (*arena_pt_watch_mask)[p32].fetch_and(nbit, std::memory_order_acq_rel);
+            }
+        }
+        v.tracked_low_pt_pages.clear();
+        {
+            std::lock_guard<std::mutex> hlk(high_pt_lock);
+            v.high_pt_pages.clear();
+        }
+        high_pt_watch_views_mask.fetch_and(~(1u << vidx), std::memory_order_acq_rel);
     }
 
     inline bool active() const { return num_views > 0u && views[0].base != nullptr; }
@@ -558,7 +761,45 @@ struct FujiFastmemArena {
         if (!active()) return;
         FastmemCoreView& v = views[view_index(core)];
         std::atomic_ref<uint32_t>(v.sig.valid).store(0u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(v.pt_dirty).store(0u, std::memory_order_release);
         if (reset_ro) v.needs_ro_reset = true;
+    }
+
+    inline void reset_core_view(uint32_t core) {
+        if (!active()) return;
+        const uint32_t vidx = view_index(core);
+        FastmemCoreView& v = views[vidx];
+        std::atomic_ref<uint32_t>(v.sig.valid).store(0u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(v.pt_dirty).store(0u, std::memory_order_release);
+        v.sig.mmu_on = false;
+        v.last_l1_page = 0xFFFFFFFFu;
+        v.last_l2_pages.clear();
+        v.last_l2_tables.clear();
+        v.l2_tables_complete = false;
+        v.last_is_lpae = false;
+        v.last_lpae_pt_pages.clear();
+        v.last_lpae_tables.clear();
+        clear_view_all_pt_pages(vidx, v);
+        v.view_lpae_epoch.fetch_add(1u, std::memory_order_release);
+        v.lpae_tables_complete = false;
+        v.needs_ro_reset = true;
+    }
+
+    inline void mark_cp15_dirty_from_host(uint32_t core, bool mmu_on) {
+        if (!active()) return;
+        FastmemCoreView& v = views[view_index(core)];
+        std::atomic_ref<uint32_t>(v.sig.valid).store(0u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(v.pt_dirty).store(0u, std::memory_order_release);
+        v.sig.mmu_on = mmu_on;
+        v.l2_tables_complete = false;
+        v.lpae_tables_complete = false;
+    }
+
+    inline bool needs_resync_on_user_mode_switch(uint32_t core) const {
+        if (!active()) return false;
+        const FastmemCoreView& v = views[view_index(core)];
+        return std::atomic_ref<uint32_t>(const_cast<uint32_t&>(v.sig.valid)).load(std::memory_order_acquire) == 0u ||
+               v.has_mode_sensitive_fm;
     }
 
     inline void invalidate_all(bool reset_ro = false) {
@@ -570,7 +811,7 @@ struct FujiFastmemArena {
         }
     }
 
-    inline bool is_core_synced_fast(uint32_t core, const Cp15State& cp15, bool user_mode) const {
+    inline bool is_core_synced_fast(uint32_t core, const FujiCp15State& cp15, bool user_mode) const {
         if (!active()) return true;
         const FastmemCoreView& v = views[view_index(core)];
         if (std::atomic_ref<uint32_t>(const_cast<uint32_t&>(v.sig.valid)).load(std::memory_order_acquire) == 0u) {
@@ -579,9 +820,9 @@ struct FujiFastmemArena {
         const bool mmu_on = (cp15.sctlr & 1u) != 0u;
         const bool strict_align = (cp15.sctlr & 2u) != 0u;
         const uint32_t sctlr_bits = cp15.sctlr & ((1u << 29) | (1u << 28) | 3u);
-        return v.sig.mmu_on == mmu_on && v.sig.user_mode == user_mode &&
+        return v.sig.mmu_on == mmu_on && (!v.has_mode_sensitive_fm || v.sig.user_mode == user_mode) &&
                v.sig.strict_align == strict_align && v.sig.sctlr_bits == sctlr_bits &&
-               v.sig.ttbr0 == cp15.ttbr0 && v.sig.ttbr1 == cp15.ttbr1 &&
+               v.sig.ttbr0_64 == cp15.ttbr0_64 && v.sig.ttbr1_64 == cp15.ttbr1_64 &&
                v.sig.ttbcr == cp15.ttbcr && v.sig.dacr == cp15.dacr &&
                v.sig.prrr == cp15.prrr && v.sig.nmrr == cp15.nmrr &&
                v.sig.bus_gen == bus_gen;
@@ -592,26 +833,64 @@ struct FujiFastmemArena {
         return views[view_index(core)].is_page_protected(page);
     }
 
-    inline bool is_watched_pt_page(uint32_t core, uint32_t ppage) const {
+    inline bool is_watched_pt_page(uint32_t core, uint64_t ppage) const {
         if (!active()) return false;
-        const FastmemCoreView& v = views[view_index(core)];
-        if (v.last_l1_page != 0xFFFFFFFFu && ppage >= v.last_l1_page && ppage < v.last_l1_page + 4u) {
-            return true;
+        const uint32_t vidx = view_index(core);
+        if (ppage < (1ull << 20)) {
+            if (!arena_pt_watch_mask) return false;
+            return ((*arena_pt_watch_mask)[static_cast<uint32_t>(ppage)].load(std::memory_order_acquire) &
+                    static_cast<uint8_t>(1u << vidx)) != 0u;
         }
-        for (uint32_t l2p : v.last_l2_pages) {
-            if (l2p == ppage) return true;
+        if ((high_pt_watch_views_mask.load(std::memory_order_acquire) & (1u << vidx)) == 0u) return false;
+        std::lock_guard<std::mutex> hlk(high_pt_lock);
+        for (uint64_t hp : views[vidx].high_pt_pages) {
+            if (hp == ppage) return true;
         }
         return false;
     }
 
-    inline bool has_watched_pt_in_range(uint32_t core, uint32_t first_p, uint32_t last_p) const {
+    inline bool is_any_core_watched_pt_page(uint64_t ppage) const {
         if (!active()) return false;
-        const FastmemCoreView& v = views[view_index(core)];
-        if (v.last_l1_page != 0xFFFFFFFFu && last_p >= v.last_l1_page && first_p <= v.last_l1_page + 3u) {
+        if (ppage < (1ull << 20)) {
+            if (!arena_pt_watch_mask) return false;
+            return (*arena_pt_watch_mask)[static_cast<uint32_t>(ppage)].load(std::memory_order_acquire) != 0u;
+        }
+        if (high_pt_watch_views_mask.load(std::memory_order_acquire) == 0u) return false;
+        std::lock_guard<std::mutex> hlk(high_pt_lock);
+        for (uint32_t i = 0u; i < num_views; ++i) {
+            for (uint64_t hp : views[i].high_pt_pages) {
+                if (hp == ppage) return true;
+            }
+        }
+        return false;
+    }
+
+    inline bool has_watched_pt_in_range(uint32_t core, uint64_t first_p, uint64_t last_p) const {
+        if (!active()) return false;
+        const uint32_t vidx = view_index(core);
+        const FastmemCoreView& v = views[vidx];
+        if (first_p < (1ull << 20) && arena_pt_watch_mask && (last_p - first_p) <= 256ull) {
+            const uint32_t l32 = static_cast<uint32_t>(std::min<uint64_t>(last_p, 0xFFFFFull));
+            const uint8_t bit = static_cast<uint8_t>(1u << vidx);
+            for (uint32_t p = static_cast<uint32_t>(first_p); p <= l32; ++p) {
+                if (((*arena_pt_watch_mask)[p].load(std::memory_order_acquire) & bit) != 0u) {
+                    return true;
+                }
+            }
+            if (last_p < (1ull << 20)) return false;
+        }
+        if (v.last_is_lpae) {
+            auto it = std::lower_bound(v.last_lpae_pt_pages.begin(), v.last_lpae_pt_pages.end(), first_p);
+            return it != v.last_lpae_pt_pages.end() && *it <= last_p;
+        }
+        if (first_p >= 0x100000ull) return false;
+        const uint32_t f32 = static_cast<uint32_t>(first_p);
+        const uint32_t l32 = static_cast<uint32_t>(std::min<uint64_t>(last_p, 0xFFFFFull));
+        if (v.last_l1_page != 0xFFFFFFFFu && l32 >= v.last_l1_page && f32 <= v.last_l1_page + 3u) {
             return true;
         }
         for (uint32_t l2p : v.last_l2_pages) {
-            if (l2p >= first_p && l2p <= last_p) return true;
+            if (l2p >= f32 && l2p <= l32) return true;
         }
         return false;
     }
@@ -794,17 +1073,79 @@ struct FujiFastmemArena {
     }
 
     inline void protect_page_ro_all(uint32_t ppage, bool is_identity_va) {
-        if (!active()) return;
+        if (!active() || ppage >= (1u << 20)) return;
         const uint32_t va = ppage << 12;
         const uint32_t sec = ppage >> 8;
         for (uint32_t i = 0u; i < num_views; ++i) {
             FastmemCoreView& v = views[i];
-            if ((v.sec_base_prot[sec] == FM_RW || (is_identity_va && v.sec_base_prot[sec] == FM_MIXED)) &&
-                !v.is_page_protected(ppage)) {
+            bool need_prot = (v.sec_base_prot[sec] == FM_RW);
+            if (!need_prot && v.sec_base_prot[sec] == FM_MIXED) {
+                if (is_identity_va) {
+                    need_prot = true;
+                } else if (const auto* mc = v.find_mixed_l2(sec)) {
+                    need_prot = (mc->page_prot[ppage & 0xFFu] == FM_RW);
+                }
+            }
+            if (need_prot && !v.is_page_protected(ppage)) {
                 protect_mapped_span_view(v, va, 4096u, FM_RO);
                 v.mark_page_protected(ppage);
             }
         }
+    }
+
+    inline void on_dynamic_pt_watch(
+        uint32_t core, uint64_t ppage64,
+        const Dynarmic::A32Sys::ArmMmuTlb::LpaePtWatchMeta* lpae_meta = nullptr) {
+        if (!active()) return;
+        if (ppage64 < (1ull << 20)) {
+            protect_page_ro_all(static_cast<uint32_t>(ppage64), false);
+        }
+        const uint32_t vidx = view_index(core);
+        FastmemCoreView& v = views[vidx];
+        if (!v.sig.mmu_on) return;
+        const bool already_watched = is_watched_pt_page(core, ppage64);
+        if (v.last_is_lpae) {
+            bool added_table = false;
+            if (lpae_meta != nullptr) {
+                bool have_tbl = false;
+                for (const auto& existing : v.last_lpae_tables) {
+                    if (existing.table_base == lpae_meta->table_base &&
+                        existing.va_base == lpae_meta->va_base &&
+                        existing.level == lpae_meta->level) {
+                        have_tbl = true;
+                        break;
+                    }
+                }
+                if (!have_tbl) {
+                    v.last_lpae_tables.push_back(LpaeTableWatch{
+                        lpae_meta->table_base, lpae_meta->table_bytes,
+                        lpae_meta->va_base, lpae_meta->slot_span, lpae_meta->level});
+                    added_table = true;
+                }
+            }
+            if (already_watched && !added_table) return;
+            if (!already_watched) {
+                set_view_pt_page(vidx, v, ppage64);
+                auto pos = std::lower_bound(v.last_lpae_pt_pages.begin(), v.last_lpae_pt_pages.end(), ppage64);
+                if (pos == v.last_lpae_pt_pages.end() || *pos != ppage64) {
+                    v.last_lpae_pt_pages.insert(pos, ppage64);
+                }
+                if (lpae_meta == nullptr) {
+                    v.lpae_tables_complete = false;
+                }
+            }
+        } else {
+            if (already_watched) return;
+            if (ppage64 < 0x100000ull) {
+                const uint32_t p32 = static_cast<uint32_t>(ppage64);
+                set_view_pt_page(vidx, v, ppage64);
+                if (std::find(v.last_l2_pages.begin(), v.last_l2_pages.end(), p32) == v.last_l2_pages.end()) {
+                    v.last_l2_pages.push_back(p32);
+                }
+                v.l2_tables_complete = false;
+            }
+        }
+        std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
     }
 
     inline bool is_pt_dirty(uint32_t core) const {
@@ -819,26 +1160,429 @@ struct FujiFastmemArena {
         return false;
     }
 
+    struct TargetedInvalList {
+        std::array<CodeInvalRange, 256> items{};
+        uint32_t count = 0u;
+        bool overflow = false;
+
+        uint32_t remaining() const {
+            return static_cast<uint32_t>(items.size()) - count;
+        }
+
+        void add(uint32_t va, uint32_t size) {
+            if (size == 0u || overflow) return;
+            if (count > 0u) {
+                CodeInvalRange& prev = items[count - 1u];
+                if (static_cast<uint64_t>(prev.va) + prev.size == static_cast<uint64_t>(va)) {
+                    prev.size += size;
+                    return;
+                }
+            }
+            if (count < items.size()) {
+                items[count++] = CodeInvalRange{va, size};
+            } else {
+                overflow = true;
+            }
+        }
+    };
+
+    struct NewPtPagesList {
+        std::array<uint64_t, 64> pages{};
+        uint32_t count = 0u;
+        std::vector<uint64_t> overflow;
+
+        void add(uint64_t ppage) {
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (pages[i] == ppage) return;
+            }
+            if (count < pages.size()) {
+                pages[count++] = ppage;
+                return;
+            }
+            if (std::find(overflow.begin(), overflow.end(), ppage) == overflow.end()) {
+                overflow.push_back(ppage);
+            }
+        }
+    };
+
     /* O(1) architectural fastpath when guest modifies an active L1/L2 page-table entry:
      * demote ONLY the affected 1 MiB section(s) to FM_NONE and defer full resync until TLBI/CP15.
      * Tracks exact 1 KiB ARMv7 L2 tables (up to 4 share one 4 KiB page) and returns true ONLY if
-     * the modified VA range(s) contain translated code pages (or if tracking is incomplete). */
-    template <typename HasCodeFn>
-    bool on_pt_write_o1(uint32_t writer_core, uint32_t phys_addr, uint32_t write_sz,
-                        uint32_t old_val, uint32_t new_val, const Cp15State& cp15,
-                        HasCodeFn&& has_code_range) {
-        (void)writer_core;
+     * the modified VA range(s) contain translated code pages that require global invalidation
+     * (LPAE updates targeted-invalidate via `targeted_inval` without dirtying the whole JIT cache). */
+    template <typename BusT, typename HasExecVFn, typename ExecVPageFn, typename HasCodePFn>
+    bool on_pt_write_o1(uint32_t writer_core, uint64_t phys_addr, uint32_t write_sz,
+                        uint64_t old_val, uint64_t new_val, const FujiCp15State& cp15,
+                        const BusT& bus, HasExecVFn&& has_exec_vrange,
+                        ExecVPageFn&& has_and_clear_exec_vpage,
+                        HasCodePFn&& has_code_prange,
+                        TargetedInvalList& targeted_inval,
+                        NewPtPagesList& newly_linked_pt_pages,
+                        std::atomic<uint8_t>* shared_pt_state = nullptr) {
         (void)cp15;
+        (void)writer_core;
         if (!active()) return true;
-        const uint32_t ppage = phys_addr >> 12;
-        const uint32_t aligned_start = phys_addr & ~3u;
-        const uint32_t aligned_end = (phys_addr + std::max<uint32_t>(write_sz, 1u) + 3u) & ~3u;
-        bool any_valid_view = false;
+        const uint32_t wsize = std::max<uint32_t>(write_sz, 1u);
+        bool any_active_view = false;
         bool touches_code = false;
         for (uint32_t i = 0u; i < num_views; ++i) {
             FastmemCoreView& v = views[i];
-            if (std::atomic_ref<uint32_t>(v.sig.valid).load(std::memory_order_acquire) == 0u || !v.sig.mmu_on) continue;
-            any_valid_view = true;
+            if (!v.sig.mmu_on) continue;
+            any_active_view = true;
+
+            if (v.last_is_lpae) {
+                const uint64_t slot_start = phys_addr & ~7ull;
+                const uint64_t slot_end = (phys_addr + wsize + 7ull) & ~7ull;
+                const bool partial_write = (wsize < 8u) || ((phys_addr & 7ull) != 0ull);
+                bool matched_lpae = false;
+                std::vector<LpaeTableWatch> pending_new_tables;
+                std::vector<LpaeTableWatch> pending_remove_tables;
+                std::vector<uint64_t> pending_new_pt_pages;
+                auto queue_lpae_child = [&](uint64_t tbase, uint32_t tva, uint32_t tspan, uint8_t tlevel) {
+                    for (const auto& existing : v.last_lpae_tables) {
+                        if (existing.table_base == tbase && existing.va_base == tva && existing.level == tlevel) return;
+                    }
+                    for (const auto& queued : pending_new_tables) {
+                        if (queued.table_base == tbase && queued.va_base == tva && queued.level == tlevel) return;
+                    }
+                    pending_new_tables.push_back(LpaeTableWatch{tbase, 4096u, tva, tspan, tlevel});
+                    const uint64_t tpp = tbase >> 12;
+                    if (tpp < (1ull << 20)) {
+                        protect_page_ro_all(static_cast<uint32_t>(tpp), false);
+                    }
+                    newly_linked_pt_pages.add(tpp);
+                    if (!std::binary_search(v.last_lpae_pt_pages.begin(), v.last_lpae_pt_pages.end(), tpp) &&
+                        std::find(pending_new_pt_pages.begin(), pending_new_pt_pages.end(), tpp) == pending_new_pt_pages.end()) {
+                        pending_new_pt_pages.push_back(tpp);
+                    }
+                };
+                auto scan_l3_exec = [&](uint64_t l3_base, uint32_t l3_va_base) {
+                    if (!has_exec_vrange(l3_va_base, 2u << 20)) return;
+                    if (const auto* l3_ram = bus.find_ram(l3_base, 4096u)) {
+                        const uint64_t* l3_entries = reinterpret_cast<const uint64_t*>(
+                            l3_ram->ptr + (l3_base - l3_ram->base));
+                        struct LocalRun { uint32_t va; uint32_t size; };
+                        std::array<LocalRun, 8> runs{};
+                        uint32_t run_count = 0u;
+                        bool too_many_runs = false;
+                        uint32_t min_va = 0xFFFFFFFFu;
+                        uint32_t max_end = 0u;
+                        for (uint32_t k = 0u; k < 512u; ++k) {
+                            if ((l3_entries[k] & 1ull) == 0ull) continue;
+                            const uint32_t page_va = l3_va_base + (k << 12);
+                            if (!has_and_clear_exec_vpage(page_va, 4096u)) continue;
+                            const uint32_t page_end = page_va + 4096u;
+                            if (page_va < min_va) min_va = page_va;
+                            if (page_end > max_end) max_end = page_end;
+                            if (!too_many_runs) {
+                                if (run_count > 0u && runs[run_count - 1u].va + runs[run_count - 1u].size == page_va) {
+                                    runs[run_count - 1u].size += 4096u;
+                                } else if (run_count < runs.size()) {
+                                    runs[run_count++] = LocalRun{page_va, 4096u};
+                                } else {
+                                    too_many_runs = true;
+                                }
+                            }
+                        }
+                        if (min_va < max_end) {
+                            if (!too_many_runs && targeted_inval.remaining() >= run_count + 16u) {
+                                for (uint32_t r = 0u; r < run_count; ++r) {
+                                    targeted_inval.add(runs[r].va, runs[r].size);
+                                }
+                            } else {
+                                targeted_inval.add(min_va, max_end - min_va);
+                            }
+                            if (targeted_inval.overflow) touches_code = true;
+                        }
+                    } else if (has_and_clear_exec_vpage(l3_va_base, 2u << 20)) {
+                        targeted_inval.add(l3_va_base, 2u << 20);
+                        if (targeted_inval.overflow) touches_code = true;
+                    }
+                };
+                auto scan_l2_exec_and_prune = [&](uint64_t l2_base, uint32_t l2_va_base, bool do_inval, bool do_prune) {
+                    if (do_prune) {
+                        pending_remove_tables.push_back(LpaeTableWatch{l2_base, 4096u, l2_va_base, 1u << 21, 2u});
+                    }
+                    const bool any_exec = do_inval && has_exec_vrange(l2_va_base, 1u << 30);
+                    if (!do_prune && !any_exec) return;
+                    if (const auto* l2_ram = bus.find_ram(l2_base, 4096u)) {
+                        const uint64_t* l2_entries = reinterpret_cast<const uint64_t*>(
+                            l2_ram->ptr + (l2_base - l2_ram->base));
+                        for (uint32_t j = 0u; j < 512u; ++j) {
+                            const uint64_t l2e = l2_entries[j];
+                            const uint32_t l2_dt = static_cast<uint32_t>(l2e & 3ull);
+                            if (l2_dt == 0u) continue;
+                            const uint64_t l2_va64 = static_cast<uint64_t>(l2_va_base) +
+                                (static_cast<uint64_t>(j) << 21);
+                            if (l2_va64 >= 0x100000000ull) continue;
+                            const uint32_t l2_va = static_cast<uint32_t>(l2_va64);
+                            if (l2_dt == 3u) {
+                                const uint64_t l3_base = l2e & 0x000000FFFFFFF000ull;
+                                if (do_prune) {
+                                    pending_remove_tables.push_back(LpaeTableWatch{l3_base, 4096u, l2_va, 4096u, 3u});
+                                }
+                                if (any_exec) {
+                                    scan_l3_exec(l3_base, l2_va);
+                                }
+                            } else if (any_exec && l2_dt == 1u) {
+                                if (has_and_clear_exec_vpage(l2_va, 1u << 21)) {
+                                    targeted_inval.add(l2_va, 1u << 21);
+                                    if (targeted_inval.overflow) touches_code = true;
+                                }
+                            }
+                        }
+                    } else if (any_exec && has_and_clear_exec_vpage(l2_va_base, 1u << 30)) {
+                        touches_code = true;
+                    }
+                };
+                for (const auto& t : v.last_lpae_tables) {
+                    const uint64_t t_end = t.table_base + t.table_bytes;
+                    if (slot_end <= t.table_base || slot_start >= t_end) continue;
+                    matched_lpae = true;
+                    bool view_fm_affected = false;
+                    const uint64_t lo = std::max(slot_start, t.table_base);
+                    const uint64_t hi = std::min(slot_end, t_end);
+                    for (uint64_t slot_pa = lo; slot_pa < hi; slot_pa += 8ull) {
+                        const uint32_t idx = static_cast<uint32_t>((slot_pa - t.table_base) >> 3);
+                        const uint64_t va64 = static_cast<uint64_t>(t.va_base) +
+                            static_cast<uint64_t>(idx) * static_cast<uint64_t>(t.slot_span);
+                        if (va64 >= 0x100000000ull) continue;
+                        const uint32_t va_base = static_cast<uint32_t>(va64);
+                        if (t.level == 3u) {
+                            const uint32_t sec = va_base >> 20;
+                            const uint32_t page_in_sec = (va_base >> 12) & 0xFFu;
+                            if (v.sec_base_prot[sec] == FM_MIXED) {
+                                if (auto* mc = v.find_mixed_l2(sec)) {
+                                    if (mc->page_prot[page_in_sec] != FM_NONE) {
+                                        mc->page_prot[page_in_sec] = FM_NONE;
+                                        protect_mapped_span_view(v, va_base, 4096u, FM_NONE);
+                                        view_fm_affected = true;
+                                    }
+                                } else {
+                                    protect_mapped_span_view(v, sec << 20, 1u << 20, FM_NONE);
+                                    v.sec_base_prot[sec] = FM_NONE;
+                                    view_fm_affected = true;
+                                }
+                            } else if (v.sec_base_prot[sec] != FM_NONE) {
+                                protect_mapped_span_view(v, sec << 20, 1u << 20, FM_NONE);
+                                v.sec_base_prot[sec] = FM_NONE;
+                                view_fm_affected = true;
+                            } else if (has_ram_in_section(sec) &&
+                                       (partial_write ||
+                                        ((new_val & 3ull) == 3ull &&
+                                         (new_val & 0x000000FFFFFFF000ull) == static_cast<uint64_t>(va_base)))) {
+                                view_fm_affected = true;
+                            }
+                            /* Only unmap / PA-remap / NX-or-PXN / AF-or-AP1 revocation on an existing valid PTE
+                             * can invalidate live JIT blocks; 0 -> valid demand-paging preserves JIT caches. */
+                            const bool was_valid = (old_val & 1ull) != 0ull;
+                            if (was_valid &&
+                                ((new_val & 1ull) == 0ull ||
+                                 ((old_val ^ new_val) & 0x000000FFFFFFF003ull) != 0ull ||
+                                 ((new_val & ~old_val) & ((1ull << 54) | (1ull << 53))) != 0ull ||
+                                 ((old_val & ~new_val) & ((1ull << 10) | (1ull << 6))) != 0ull)) {
+                                if (has_and_clear_exec_vpage(va_base, 4096u)) {
+                                    targeted_inval.add(va_base, 4096u);
+                                    if (targeted_inval.overflow) touches_code = true;
+                                }
+                            }
+                        } else {
+                            const uint32_t s0 = va_base >> 20;
+                            const uint32_t s_count = t.slot_span >> 20;
+                            const uint32_t s_end = std::min<uint32_t>(4096u, s0 + s_count);
+                            bool span_has_ram = false;
+                            for (uint32_t s = s0; s < s_end; ++s) {
+                                if (v.sec_base_prot[s] != FM_NONE) {
+                                    protect_mapped_span_view(v, s << 20, 1u << 20, FM_NONE);
+                                    v.sec_base_prot[s] = FM_NONE;
+                                    v.erase_mixed_l2(s);
+                                    view_fm_affected = true;
+                                }
+                                if (!span_has_ram && has_ram_in_section(s)) {
+                                    span_has_ram = true;
+                                }
+                            }
+                            const uint32_t odt = static_cast<uint32_t>(old_val & 3ull);
+                            const uint32_t ndt = static_cast<uint32_t>(new_val & 3ull);
+                            if (!view_fm_affected && span_has_ram) {
+                                if (partial_write || ndt == 3u) {
+                                    view_fm_affected = true;
+                                } else if (ndt == 1u) {
+                                    const uint64_t bmask = (t.level == 1u) ? 0x000000FFC0000000ull : 0x000000FFFFE00000ull;
+                                    if ((new_val & bmask) == static_cast<uint64_t>(va_base)) {
+                                        view_fm_affected = true;
+                                    }
+                                }
+                            }
+                            const uint64_t old_child = (odt == 3u) ? (old_val & 0x000000FFFFFFF000ull) : 0ull;
+                            const uint64_t new_child = (ndt == 3u) ? (new_val & 0x000000FFFFFFF000ull) : 0ull;
+                            if (odt != 0u) {
+                                if (t.level == 2u) {
+                                    if (odt == 3u) {
+                                        const bool table_changed = (ndt != 3u) || (new_child != old_child);
+                                        const bool perm_tightened = (ndt == 3u) && (new_child == old_child) &&
+                                            (((new_val & ~old_val) & ((1ull << 60) | (1ull << 59) | (1ull << 61))) != 0ull);
+                                        if (table_changed) {
+                                            pending_remove_tables.push_back(LpaeTableWatch{old_child, 4096u, va_base, 4096u, 3u});
+                                            scan_l3_exec(old_child, va_base);
+                                        } else if (perm_tightened) {
+                                            scan_l3_exec(old_child, va_base);
+                                        }
+                                    } else if (odt == 1u &&
+                                               (ndt != 1u ||
+                                                ((old_val ^ new_val) & 0x000000FFFFE00003ull) != 0ull ||
+                                                ((new_val & ~old_val) & ((1ull << 54) | (1ull << 53))) != 0ull ||
+                                                ((old_val & ~new_val) & ((1ull << 10) | (1ull << 6))) != 0ull)) {
+                                        if (has_and_clear_exec_vpage(va_base, 1u << 21)) {
+                                            targeted_inval.add(va_base, 1u << 21);
+                                            if (targeted_inval.overflow) touches_code = true;
+                                        }
+                                    }
+                                } else if (t.level == 1u) {
+                                    if (odt == 3u) {
+                                        const bool table_changed = (ndt != 3u) || (new_child != old_child);
+                                        const bool perm_tightened = (ndt == 3u) && (new_child == old_child) &&
+                                            (((new_val & ~old_val) & ((1ull << 60) | (1ull << 59) | (1ull << 61))) != 0ull);
+                                        if (table_changed) {
+                                            scan_l2_exec_and_prune(old_child, va_base, true, true);
+                                        } else if (perm_tightened) {
+                                            scan_l2_exec_and_prune(old_child, va_base, true, false);
+                                        }
+                                    } else if (odt == 1u &&
+                                               (ndt != 1u ||
+                                                ((old_val ^ new_val) & 0x000000FFC0000003ull) != 0ull ||
+                                                ((new_val & ~old_val) & ((1ull << 54) | (1ull << 53))) != 0ull ||
+                                                ((old_val & ~new_val) & ((1ull << 10) | (1ull << 6))) != 0ull)) {
+                                        if (has_and_clear_exec_vpage(va_base, t.slot_span)) {
+                                            touches_code = true;
+                                        }
+                                    }
+                                } else if (has_and_clear_exec_vpage(va_base, t.slot_span)) {
+                                    touches_code = true;
+                                }
+                            }
+                            if (ndt == 3u) {
+                                const bool new_link = (odt != 3u) || (new_child != old_child);
+                                if (t.level == 2u) {
+                                    queue_lpae_child(new_child, va_base, 4096u, 3u);
+                                    if (new_link) {
+                                        scan_l3_exec(new_child, va_base);
+                                    }
+                                } else if (t.level == 1u) {
+                                    queue_lpae_child(new_child, va_base, 1u << 21, 2u);
+                                    if (const auto* l2_ram = bus.find_ram(new_child, 4096u)) {
+                                        const uint64_t* l2_entries = reinterpret_cast<const uint64_t*>(
+                                            l2_ram->ptr + (new_child - l2_ram->base));
+                                        for (uint32_t j = 0u; j < 512u; ++j) {
+                                            const uint64_t l2e = l2_entries[j];
+                                            const uint64_t l2_va64 = static_cast<uint64_t>(va_base) +
+                                                (static_cast<uint64_t>(j) << 21);
+                                            if (l2_va64 >= 0x100000000ull) continue;
+                                            const uint32_t l2_va = static_cast<uint32_t>(l2_va64);
+                                            const uint32_t l2_dt = static_cast<uint32_t>(l2e & 3ull);
+                                            if (l2_dt == 3u) {
+                                                const uint64_t l3_base = l2e & 0x000000FFFFFFF000ull;
+                                                queue_lpae_child(l3_base, l2_va, 4096u, 3u);
+                                                if (new_link) {
+                                                    scan_l3_exec(l3_base, l2_va);
+                                                }
+                                            } else if (new_link && l2_dt == 1u) {
+                                                if (has_and_clear_exec_vpage(l2_va, 1u << 21)) {
+                                                    targeted_inval.add(l2_va, 1u << 21);
+                                                    if (targeted_inval.overflow) touches_code = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (view_fm_affected) {
+                        std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
+                    }
+                }
+                bool any_removed = false;
+                if (!pending_remove_tables.empty()) {
+                    const size_t before_sz = v.last_lpae_tables.size();
+                    v.last_lpae_tables.erase(
+                        std::remove_if(v.last_lpae_tables.begin(), v.last_lpae_tables.end(),
+                                       [&](const LpaeTableWatch& e) {
+                                           for (const auto& rm : pending_remove_tables) {
+                                               if (e.table_base == rm.table_base &&
+                                                   e.va_base == rm.va_base &&
+                                                   e.level == rm.level) {
+                                                   return true;
+                                               }
+                                           }
+                                           return false;
+                                       }),
+                        v.last_lpae_tables.end());
+                    any_removed = (v.last_lpae_tables.size() != before_sz);
+                }
+                if (!pending_new_tables.empty()) {
+                    v.last_lpae_tables.insert(
+                        v.last_lpae_tables.end(), pending_new_tables.begin(), pending_new_tables.end());
+                }
+                if (any_removed) {
+                    v.view_lpae_epoch.fetch_add(1u, std::memory_order_release);
+                    if (v.lpae_tables_complete) {
+                        size_t widx = 0u;
+                        for (size_t ridx = 0u; ridx < v.last_lpae_pt_pages.size(); ++ridx) {
+                            const uint64_t pp = v.last_lpae_pt_pages[ridx];
+                            bool kept = false;
+                            for (const auto& e : v.last_lpae_tables) {
+                                if ((e.table_base >> 12) == pp) {
+                                    kept = true;
+                                    break;
+                                }
+                            }
+                            if (kept) {
+                                v.last_lpae_pt_pages[widx++] = pp;
+                            } else {
+                                clear_view_pt_page(i, v, pp, shared_pt_state);
+                            }
+                        }
+                        v.last_lpae_pt_pages.resize(widx);
+                    }
+                }
+                if (!pending_new_pt_pages.empty()) {
+                    for (uint64_t tpp : pending_new_pt_pages) {
+                        set_view_pt_page(i, v, tpp);
+                    }
+                    v.last_lpae_pt_pages.insert(
+                        v.last_lpae_pt_pages.end(), pending_new_pt_pages.begin(), pending_new_pt_pages.end());
+                    std::sort(v.last_lpae_pt_pages.begin(), v.last_lpae_pt_pages.end());
+                    v.last_lpae_pt_pages.erase(
+                        std::unique(v.last_lpae_pt_pages.begin(), v.last_lpae_pt_pages.end()),
+                        v.last_lpae_pt_pages.end());
+                }
+                if (!matched_lpae && !v.lpae_tables_complete &&
+                    std::binary_search(v.last_lpae_pt_pages.begin(), v.last_lpae_pt_pages.end(), phys_addr >> 12)) {
+                    const uint32_t ndt = static_cast<uint32_t>(new_val & 3ull);
+                    const uint32_t odt = static_cast<uint32_t>(old_val & 3ull);
+                    if (((odt & 1u) != 0u || ndt == 3u) &&
+                        (partial_write ||
+                         (ndt == 3u && (new_val & 0x000000FF00000000ull) == 0ull &&
+                          has_ram_in_section(static_cast<uint32_t>((new_val >> 20) & 0xFFFull))) ||
+                         (odt == 3u && (old_val & 0x000000FF00000000ull) == 0ull &&
+                          has_ram_in_section(static_cast<uint32_t>((old_val >> 20) & 0xFFFull))))) {
+                        std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
+                    }
+                    if (!touches_code && (odt & 1u) != 0u &&
+                        (old_val & 0x000000FF00000000ull) == 0ull &&
+                        has_code_prange(static_cast<uint32_t>(old_val & 0xFFFFF000ull), 4096u)) {
+                        touches_code = true;
+                    }
+                }
+                continue;
+            }
+
+            if (phys_addr >= 0x100000000ull) continue;
+            const uint32_t pa32 = static_cast<uint32_t>(phys_addr);
+            const uint32_t ppage = pa32 >> 12;
+            const uint32_t aligned_start = pa32 & ~3u;
+            const uint32_t aligned_end = (pa32 + wsize + 3u) & ~3u;
             if (v.last_l1_page != 0xFFFFFFFFu && ppage >= v.last_l1_page && ppage < v.last_l1_page + 4u) {
                 std::atomic_ref<uint32_t>(v.pt_dirty).store(1u, std::memory_order_release);
                 const uint32_t l1_base = v.last_l1_page << 12;
@@ -850,7 +1594,28 @@ struct FujiFastmemArena {
                             v.sec_base_prot[s] = FM_NONE;
                             v.erase_mixed_l2(s);
                         }
-                        if (!touches_code && has_code_range(s << 20, 1u << 20)) {
+                        if (wsize >= 4u && (pa32 & 3u) == 0u && (new_val & 3u) == 1u) {
+                            const uint32_t l2_base = static_cast<uint32_t>(new_val) & 0xFFFFFC00u;
+                            const uint32_t l2_1k = l2_base >> 10;
+                            const uint32_t l2_pp = l2_base >> 12;
+                            bool found_tbl = false;
+                            for (const auto& t2 : v.last_l2_tables) {
+                                if (t2.base_1k == l2_1k && t2.sec == s) {
+                                    found_tbl = true;
+                                    break;
+                                }
+                            }
+                            if (!found_tbl) {
+                                v.last_l2_tables.push_back(L2TableWatch{l2_1k, s});
+                            }
+                            if (std::find(v.last_l2_pages.begin(), v.last_l2_pages.end(), l2_pp) == v.last_l2_pages.end()) {
+                                v.last_l2_pages.push_back(l2_pp);
+                                set_view_pt_page(i, v, static_cast<uint64_t>(l2_pp));
+                            }
+                            protect_page_ro_all(l2_pp, false);
+                            newly_linked_pt_pages.add(static_cast<uint64_t>(l2_pp));
+                        }
+                        if (!touches_code && has_exec_vrange(s << 20, 1u << 20)) {
                             touches_code = true;
                         }
                     }
@@ -894,7 +1659,7 @@ struct FujiFastmemArena {
                                 protect_mapped_span_view(v, t.sec << 20, 1u << 20, FM_NONE);
                                 v.sec_base_prot[t.sec] = FM_NONE;
                             }
-                            if (!touches_code && has_code_range(va_base, span)) {
+                            if (!touches_code && has_exec_vrange(va_base, span)) {
                                 touches_code = true;
                             }
                         }
@@ -902,7 +1667,7 @@ struct FujiFastmemArena {
                 }
             }
         }
-        return !any_valid_view || touches_code;
+        return !any_active_view || touches_code;
     }
 
     inline bool has_ram_in_section(uint32_t sec) const {
@@ -947,18 +1712,22 @@ struct FujiFastmemArena {
         }
     }
 
-    void sync_for_core(uint32_t core, const PhysMemoryBus& bus, const Cp15State& cp15, bool user_mode,
-                       const std::vector<uint32_t>& watched_code_pages, bool force_resync = false) {
+    void sync_for_core(uint32_t core, const PhysMemoryBus& bus, const FujiCp15State& cp15, bool user_mode,
+                       const std::vector<uint32_t>& watched_code_pages, bool force_resync = false,
+                       Dynarmic::A32Sys::ArmMmuTlb* core_mmu = nullptr,
+                       std::vector<uint32_t>* out_unsynced_pt_pages = nullptr) {
         if (!active()) return;
-        FastmemCoreView& v = views[view_index(core)];
+        const uint32_t vidx = view_index(core);
+        FastmemCoreView& v = views[vidx];
         const bool mmu_on = (cp15.sctlr & 1u) != 0u;
         const bool strict_align = (cp15.sctlr & 2u) != 0u;
+        const bool is_lpae = mmu_on && cp15.is_lpae();
         const uint32_t sctlr_bits = cp15.sctlr & ((1u << 29) | (1u << 28) | 3u);
 
         if (!force_resync && std::atomic_ref<uint32_t>(v.sig.valid).load(std::memory_order_acquire) != 0u &&
-            v.sig.mmu_on == mmu_on && v.sig.user_mode == user_mode &&
+            v.sig.mmu_on == mmu_on && (!v.has_mode_sensitive_fm || v.sig.user_mode == user_mode) &&
             v.sig.strict_align == strict_align && v.sig.sctlr_bits == sctlr_bits &&
-            v.sig.ttbr0 == cp15.ttbr0 && v.sig.ttbr1 == cp15.ttbr1 &&
+            v.sig.ttbr0_64 == cp15.ttbr0_64 && v.sig.ttbr1_64 == cp15.ttbr1_64 &&
             v.sig.ttbcr == cp15.ttbcr && v.sig.dacr == cp15.dacr &&
             v.sig.prrr == cp15.prrr && v.sig.nmrr == cp15.nmrr &&
             v.sig.bus_gen == bus_gen) [[likely]] {
@@ -981,11 +1750,15 @@ struct FujiFastmemArena {
         std::vector<uint32_t> watched_l2_pages;
         std::vector<L2TableWatch> watched_l2_tables;
         bool l2_tables_complete = false;
+        std::vector<uint64_t> watched_lpae_pt_pages;
+        std::vector<LpaeTableWatch> watched_lpae_tables;
+        bool lpae_tables_complete = false;
         struct MixedL2Section {
             uint32_t sec;
             std::array<uint8_t, 256> page_prot;
         };
         std::vector<MixedL2Section> mixed_l2_sections;
+        bool mode_sensitive_fm = false;
 
         if (!strict_align) {
             if (!mmu_on) {
@@ -998,6 +1771,179 @@ struct FujiFastmemArena {
                         desired[s] = std::max(desired[s], rp);
                     }
                 }
+            } else if (is_lpae) {
+                const uint32_t ttbcr = cp15.ttbcr;
+                const uint32_t t0sz = ttbcr & 7u;
+                const uint32_t t1sz = (ttbcr >> 16) & 7u;
+                const bool epd0 = (ttbcr & (1u << 7)) != 0u;
+                const bool epd1 = (ttbcr & (1u << 23)) != 0u;
+
+                const uint64_t t1_lo = (t1sz > 0u)
+                    ? (0x100000000ull - (1ull << (32u - t1sz)))
+                    : (t0sz > 0u ? (1ull << (32u - t0sz)) : 0ull);
+                const uint64_t t0_hi_raw = (t0sz == 0u) ? 0x100000000ull : (1ull << (32u - t0sz));
+                const uint64_t t0_hi = (t1sz > 0u) ? std::min<uint64_t>(t0_hi_raw, t1_lo) : t0_hi_raw;
+
+                struct TtbrSpan {
+                    bool active;
+                    uint64_t lo;
+                    uint64_t hi;
+                    uint64_t ttbr64;
+                    uint32_t tsz;
+                    bool is_ttbr1;
+                };
+                const TtbrSpan spans[2] = {
+                    { !epd0 && t0_hi > 0ull, 0ull, t0_hi, cp15.ttbr0_64, t0sz, false },
+                    { !epd1 && !(t0sz == 0u && t1sz == 0u && !epd0), t1_lo, 0x100000000ull, cp15.ttbr1_64, t1sz, true },
+                };
+
+                auto lpae_leaf_prot = [&](uint64_t leaf, uint32_t ap_table) -> uint8_t {
+                    if ((leaf & (1ull << 10)) == 0ull) return FM_NONE;
+                    const uint8_t attr = ArmMmuTlb::lookup_lpae_mair_attr(
+                        cp15, static_cast<uint32_t>((leaf >> 2) & 7ull));
+                    if (ArmMmuTlb::is_lpae_device_or_so_attr(attr)) return FM_NONE;
+                    const uint32_t ap2 = static_cast<uint32_t>((leaf >> 7) & 1ull) | ((ap_table >> 1) & 1u);
+                    const uint32_t ap1 = static_cast<uint32_t>((leaf >> 6) & 1ull) & ((ap_table & 1u) ^ 1u);
+                    const uint8_t svc_p = (ap2 == 0u) ? FM_RW : FM_RO;
+                    const uint8_t usr_p = (ap1 != 0u) ? svc_p : static_cast<uint8_t>(FM_NONE);
+                    if (svc_p != usr_p) mode_sensitive_fm = true;
+                    return user_mode ? usr_p : svc_p;
+                };
+
+                auto read_table_entry = [&](uint64_t base, uint32_t idx, const RamRegion* ram, uint64_t& out) -> bool {
+                    if (ram != nullptr) {
+                        std::memcpy(&out, ram->ptr + (base - ram->base) + (static_cast<uint64_t>(idx) << 3), 8u);
+                        return true;
+                    }
+                    return bus.read_phys_u64(base + (static_cast<uint64_t>(idx) << 3), out);
+                };
+
+                auto walk_l2_table = [&](uint64_t l2_base, uint32_t l2_count, uint32_t l2_va_base,
+                                         uint32_t ap_t1, uint64_t span_lo, uint64_t span_hi) {
+                    watched_lpae_pt_pages.push_back(l2_base >> 12);
+                    watched_lpae_tables.push_back(
+                        LpaeTableWatch{l2_base, l2_count * 8u, l2_va_base, 1u << 21, 2u});
+                    const RamRegion* l2_ram = bus.find_ram(l2_base, static_cast<uint64_t>(l2_count) * 8ull);
+                    for (uint32_t j = 0u; j < l2_count; ++j) {
+                        const uint64_t va_j = static_cast<uint64_t>(l2_va_base) + (static_cast<uint64_t>(j) << 21);
+                        if ((va_j + (1ull << 21)) <= span_lo || va_j >= span_hi) continue;
+                        uint64_t l2 = 0ull;
+                        if (!read_table_entry(l2_base, j, l2_ram, l2)) continue;
+                        const uint32_t dt = static_cast<uint32_t>(l2 & 3ull);
+                        const uint32_t s_even = static_cast<uint32_t>(va_j >> 20);
+                        if (dt == 1u) {
+                            if ((l2 & 0x000000FFFFE00000ull) == va_j &&
+                                (has_ram_in_section(s_even) || has_ram_in_section(s_even + 1u))) {
+                                const uint8_t p = lpae_leaf_prot(l2, ap_t1);
+                                if (p != FM_NONE) {
+                                    if (has_ram_in_section(s_even)) desired[s_even] = p;
+                                    if (has_ram_in_section(s_even + 1u)) desired[s_even + 1u] = p;
+                                }
+                            }
+                        } else if (dt == 3u) {
+                            const uint64_t l3_base = l2 & 0x000000FFFFFFF000ull;
+                            const uint32_t ap_t2 = ap_t1 | static_cast<uint32_t>((l2 >> 61) & 3ull);
+                            watched_lpae_pt_pages.push_back(l3_base >> 12);
+                            watched_lpae_tables.push_back(
+                                LpaeTableWatch{l3_base, 4096u, static_cast<uint32_t>(va_j), 4096u, 3u});
+                            const bool has_h0 = has_ram_in_section(s_even);
+                            const bool has_h1 = has_ram_in_section(s_even + 1u);
+                            if (!has_h0 && !has_h1) continue;
+                            const RamRegion* l3_ram = bus.find_ram(l3_base, 4096ull);
+                            const uint8_t* l3_ptr = (l3_ram != nullptr) ? (l3_ram->ptr + (l3_base - l3_ram->base)) : nullptr;
+                            for (uint32_t half = 0u; half < 2u; ++half) {
+                                const uint32_t sec = s_even + half;
+                                if ((half == 0u && !has_h0) || (half == 1u && !has_h1)) continue;
+                                std::array<uint8_t, 256> pprot{};
+                                pprot.fill(FM_NONE);
+                                uint8_t first_p = FM_NONE;
+                                bool uniform = true;
+                                const uint32_t base_idx = half * 256u;
+                                const uint64_t sec_va_base = static_cast<uint64_t>(sec) << 20;
+                                for (uint32_t k = 0u; k < 256u; ++k) {
+                                    uint64_t l3 = 0ull;
+                                    uint8_t ep = FM_NONE;
+                                    bool ok3 = false;
+                                    if (l3_ptr != nullptr) {
+                                        std::memcpy(&l3, l3_ptr + ((base_idx + k) << 3), 8u);
+                                        ok3 = true;
+                                    } else {
+                                        ok3 = bus.read_phys_u64(l3_base + (static_cast<uint64_t>(base_idx + k) << 3), l3);
+                                    }
+                                    if (ok3 && (l3 & 3ull) == 3ull) {
+                                        const uint64_t page_va = sec_va_base + (static_cast<uint64_t>(k) << 12);
+                                        if ((l3 & 0x000000FFFFFFF000ull) == page_va) {
+                                            ep = lpae_leaf_prot(l3, ap_t2);
+                                        }
+                                    }
+                                    pprot[k] = ep;
+                                    if (k == 0u) first_p = ep;
+                                    else if (ep != first_p) uniform = false;
+                                }
+                                if (uniform) {
+                                    desired[sec] = first_p;
+                                } else {
+                                    desired[sec] = FM_MIXED;
+                                    mixed_l2_sections.push_back(MixedL2Section{sec, pprot});
+                                }
+                            }
+                        }
+                    }
+                };
+
+                for (const auto& sp : spans) {
+                    if (!sp.active) continue;
+                    const uint32_t start_level = (sp.tsz <= 1u) ? 1u : 2u;
+                    const uint32_t bits = (start_level == 1u) ? (2u - sp.tsz) : (11u - sp.tsz);
+                    const uint32_t count = 1u << bits;
+                    const uint64_t align_mask = ~((static_cast<uint64_t>(count) << 3u) - 1ull);
+                    const uint64_t root_base = sp.ttbr64 & 0x000000FFFFFFFFFFull & align_mask;
+                    const uint32_t va_base_idx0 = (start_level == 1u)
+                        ? ((sp.is_ttbr1 && sp.tsz == 1u) ? 0x80000000u : 0u)
+                        : static_cast<uint32_t>(sp.lo);
+                    if (start_level == 2u) {
+                        walk_l2_table(root_base, count, va_base_idx0, 0u, sp.lo, sp.hi);
+                    } else {
+                        watched_lpae_pt_pages.push_back(root_base >> 12);
+                        watched_lpae_tables.push_back(
+                            LpaeTableWatch{root_base, count * 8u, va_base_idx0, 1u << 30, 1u});
+                        const RamRegion* l1_ram = bus.find_ram(root_base, static_cast<uint64_t>(count) * 8ull);
+                        for (uint32_t i = 0u; i < count; ++i) {
+                            const uint64_t va_i = static_cast<uint64_t>(va_base_idx0) +
+                                (static_cast<uint64_t>(i) << 30);
+                            if ((va_i + (1ull << 30)) <= sp.lo || va_i >= sp.hi) continue;
+                            uint64_t l1 = 0ull;
+                            if (!read_table_entry(root_base, i, l1_ram, l1)) continue;
+                            const uint32_t dt = static_cast<uint32_t>(l1 & 3ull);
+                            if (dt == 1u) {
+                                if ((l1 & 0x000000FFC0000000ull) == va_i) {
+                                    const uint32_t s0 = static_cast<uint32_t>(va_i >> 20);
+                                    bool any_ram_1g = false;
+                                    for (uint32_t k = 0u; k < 1024u; ++k) {
+                                        if (has_ram_in_section(s0 + k)) { any_ram_1g = true; break; }
+                                    }
+                                    if (any_ram_1g) {
+                                        const uint8_t p = lpae_leaf_prot(l1, 0u);
+                                        if (p != FM_NONE) {
+                                            for (uint32_t k = 0u; k < 1024u; ++k) {
+                                                if (has_ram_in_section(s0 + k)) desired[s0 + k] = p;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (dt == 3u) {
+                                const uint64_t l2_base = l1 & 0x000000FFFFFFF000ull;
+                                const uint32_t ap_t1 = static_cast<uint32_t>((l1 >> 61) & 3ull);
+                                walk_l2_table(l2_base, 512u, static_cast<uint32_t>(va_i), ap_t1, sp.lo, sp.hi);
+                            }
+                        }
+                    }
+                }
+                std::sort(watched_lpae_pt_pages.begin(), watched_lpae_pt_pages.end());
+                watched_lpae_pt_pages.erase(
+                    std::unique(watched_lpae_pt_pages.begin(), watched_lpae_pt_pages.end()),
+                    watched_lpae_pt_pages.end());
+                lpae_tables_complete = true;
             } else {
                 const uint32_t ttbcr = cp15.ttbcr;
                 const uint32_t n = ttbcr & 7u;
@@ -1096,9 +2042,14 @@ struct FujiFastmemArena {
                                             const uint32_t ap2 = (l2 >> 9) & 1u;
                                             const uint32_t ap10 = (l2 >> 4) & 3u;
                                             if (!afe || (ap10 & 1u) != 0u) {
-                                                const bool cr = check_ap_l1(ap2, ap10, afe, user_mode, false);
-                                                const bool cw = check_ap_l1(ap2, ap10, afe, user_mode, true);
-                                                if (cr) ep = cw ? FM_RW : FM_RO;
+                                                const bool sr = check_ap_l1(ap2, ap10, afe, false, false);
+                                                const bool sw = check_ap_l1(ap2, ap10, afe, false, true);
+                                                const bool ur = check_ap_l1(ap2, ap10, afe, true, false);
+                                                const bool uw = check_ap_l1(ap2, ap10, afe, true, true);
+                                                const uint8_t sp = sr ? (sw ? FM_RW : FM_RO) : FM_NONE;
+                                                const uint8_t up = ur ? (uw ? FM_RW : FM_RO) : FM_NONE;
+                                                if (sp != up) mode_sensitive_fm = true;
+                                                ep = user_mode ? up : sp;
                                             }
                                         }
                                     }
@@ -1115,9 +2066,14 @@ struct FujiFastmemArena {
                                             const uint32_t ap2 = (l2 >> 9) & 1u;
                                             const uint32_t ap10 = (l2 >> 4) & 3u;
                                             if (!afe || (ap10 & 1u) != 0u) {
-                                                const bool cr = check_ap_l1(ap2, ap10, afe, user_mode, false);
-                                                const bool cw = check_ap_l1(ap2, ap10, afe, user_mode, true);
-                                                if (cr) ep = cw ? FM_RW : FM_RO;
+                                                const bool sr = check_ap_l1(ap2, ap10, afe, false, false);
+                                                const bool sw = check_ap_l1(ap2, ap10, afe, false, true);
+                                                const bool ur = check_ap_l1(ap2, ap10, afe, true, false);
+                                                const bool uw = check_ap_l1(ap2, ap10, afe, true, true);
+                                                const uint8_t sp = sr ? (sw ? FM_RW : FM_RO) : FM_NONE;
+                                                const uint8_t up = ur ? (uw ? FM_RW : FM_RO) : FM_NONE;
+                                                if (sp != up) mode_sensitive_fm = true;
+                                                ep = user_mode ? up : sp;
                                             }
                                         }
                                     }
@@ -1165,8 +2121,13 @@ struct FujiFastmemArena {
                             const uint32_t ap2 = (l1 >> 15) & 1u;
                             const uint32_t ap10 = (l1 >> 10) & 3u;
                             if (afe && (ap10 & 1u) == 0u) continue;
-                            can_r = check_ap_l1(ap2, ap10, afe, user_mode, false);
-                            can_w = check_ap_l1(ap2, ap10, afe, user_mode, true);
+                            const bool sr = check_ap_l1(ap2, ap10, afe, false, false);
+                            const bool sw = check_ap_l1(ap2, ap10, afe, false, true);
+                            const bool ur = check_ap_l1(ap2, ap10, afe, true, false);
+                            const bool uw = check_ap_l1(ap2, ap10, afe, true, true);
+                            if (sr != ur || (sr && sw != uw)) mode_sensitive_fm = true;
+                            can_r = user_mode ? ur : sr;
+                            can_w = user_mode ? uw : sw;
                         }
                         if (!can_r) continue;
                         desired[s] = can_w ? FM_RW : FM_RO;
@@ -1175,9 +2136,7 @@ struct FujiFastmemArena {
             }
         }
 
-        const bool pt_changed = (v.last_l1_page != watched_l1_page) || (v.last_l2_pages != watched_l2_pages);
-        const bool reset_ro = v.needs_ro_reset || pt_changed;
-        if (reset_ro) {
+        if (v.needs_ro_reset) {
             for (uint32_t ppage : v.ro_4k_pages) {
                 const uint32_t sec = ppage >> 8;
                 if (v.sec_base_prot[sec] == FM_RW && desired[sec] == FM_RW) {
@@ -1284,51 +2243,185 @@ struct FujiFastmemArena {
                 }
                 return false;
             };
-            auto ensure_ro_page = [&](uint32_t ppage) {
-                if (ppage >= (1u << 20)) return;
+            auto underlying_is_rw = [&](uint32_t ppage) -> bool {
                 const uint32_t sec = ppage >> 8;
-                if (desired[sec] == FM_RW) {
-                    if (sec_changed[sec] != 0u || !v.is_page_protected(ppage)) {
-                        protect_mapped_span_view(v, ppage << 12, 4096u, FM_RO);
-                        v.mark_page_protected(ppage);
+                if (desired[sec] == FM_RW) return true;
+                if (desired[sec] == FM_MIXED) {
+                    if (const auto* mc = v.find_mixed_l2(sec)) {
+                        return mc->page_prot[ppage & 0xFFu] == FM_RW;
                     }
-                } else if (desired[sec] == FM_MIXED) {
-                    const uint32_t idx = ppage & 0xFFu;
-                    if (mixed_page_rewritten(sec, idx) || !v.is_page_protected(ppage)) {
-                        for (const auto& ml2 : mixed_l2_sections) {
-                            if (ml2.sec == sec && ml2.page_prot[idx] == FM_RW) {
-                                protect_mapped_span_view(v, ppage << 12, 4096u, FM_RO);
-                                v.mark_page_protected(ppage);
-                                break;
+                }
+                return false;
+            };
+            std::vector<uint32_t> target_ro;
+            target_ro.reserve(watched_code_pages.size() + 32u);
+            for (uint32_t ppage : watched_code_pages) {
+                if (ppage < (1u << 20) && underlying_is_rw(ppage)) {
+                    target_ro.push_back(ppage);
+                }
+            }
+            if (mmu_on) {
+                if (is_lpae) {
+                    for (uint64_t ppage : watched_lpae_pt_pages) {
+                        if (ppage < (1ull << 20) && underlying_is_rw(static_cast<uint32_t>(ppage))) {
+                            target_ro.push_back(static_cast<uint32_t>(ppage));
+                        }
+                    }
+                } else if (watched_l1_page != 0xFFFFFFFFu) {
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const uint32_t p = watched_l1_page + i;
+                        if (p < (1u << 20) && underlying_is_rw(p)) target_ro.push_back(p);
+                    }
+                    for (uint32_t ppage : watched_l2_pages) {
+                        if (ppage < (1u << 20) && underlying_is_rw(ppage)) target_ro.push_back(ppage);
+                    }
+                }
+            }
+            if (num_views > 1u) {
+                const uint32_t self_idx = view_index(core);
+                for (uint32_t j = 0u; j < num_views; ++j) {
+                    if (j == self_idx) continue;
+                    const FastmemCoreView& pv = views[j];
+                    if (!pv.sig.mmu_on) continue;
+                    if (pv.last_is_lpae) {
+                        for (uint64_t ppage : pv.last_lpae_pt_pages) {
+                            if (ppage < (1ull << 20) && underlying_is_rw(static_cast<uint32_t>(ppage))) {
+                                target_ro.push_back(static_cast<uint32_t>(ppage));
                             }
+                        }
+                    } else if (pv.last_l1_page != 0xFFFFFFFFu) {
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const uint32_t p = pv.last_l1_page + i;
+                            if (p < (1u << 20) && underlying_is_rw(p)) target_ro.push_back(p);
+                        }
+                        for (uint32_t ppage : pv.last_l2_pages) {
+                            if (ppage < (1u << 20) && underlying_is_rw(ppage)) target_ro.push_back(ppage);
                         }
                     }
                 }
-            };
-            for (uint32_t ppage : watched_code_pages) {
-                ensure_ro_page(ppage);
             }
-            if (mmu_on && watched_l1_page != 0xFFFFFFFFu) {
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    ensure_ro_page(watched_l1_page + i);
+            std::sort(target_ro.begin(), target_ro.end());
+            target_ro.erase(std::unique(target_ro.begin(), target_ro.end()), target_ro.end());
+
+            if (!v.ro_4k_pages.empty()) {
+                std::vector<uint32_t> kept_ro;
+                kept_ro.reserve(v.ro_4k_pages.size());
+                for (uint32_t ppage : v.ro_4k_pages) {
+                    const uint32_t sec = ppage >> 8;
+                    const uint32_t idx = ppage & 0xFFu;
+                    const bool still_target = std::binary_search(target_ro.begin(), target_ro.end(), ppage);
+                    if (!still_target || !underlying_is_rw(ppage)) {
+                        if (underlying_is_rw(ppage) && !mixed_page_rewritten(sec, idx)) {
+                            protect_mapped_span_view(v, ppage << 12, 4096u, FM_RW);
+                        }
+                        v.protected_4k_pages[ppage >> 6] &= ~(1ull << (ppage & 63u));
+                    } else {
+                        kept_ro.push_back(ppage);
+                    }
                 }
-                for (uint32_t ppage : watched_l2_pages) {
-                    ensure_ro_page(ppage);
+                v.ro_4k_pages.swap(kept_ro);
+            }
+            for (uint32_t ppage : target_ro) {
+                const uint32_t sec = ppage >> 8;
+                const uint32_t idx = ppage & 0xFFu;
+                if (!v.is_page_protected(ppage) || mixed_page_rewritten(sec, idx)) {
+                    protect_mapped_span_view(v, ppage << 12, 4096u, FM_RO);
+                    v.mark_page_protected(ppage);
                 }
             }
+        } else {
+            v.clear_protected_pages_fast();
         }
 
         v.last_l1_page = watched_l1_page;
         v.last_l2_pages = std::move(watched_l2_pages);
         v.last_l2_tables = std::move(watched_l2_tables);
         v.l2_tables_complete = l2_tables_complete;
+        v.last_is_lpae = is_lpae;
+        v.last_lpae_pt_pages = std::move(watched_lpae_pt_pages);
+        v.last_lpae_tables = std::move(watched_lpae_tables);
+        v.lpae_tables_complete = lpae_tables_complete;
+        v.has_mode_sensitive_fm = mode_sensitive_fm;
+
+        {
+            std::vector<uint32_t> new_low_pt;
+            std::vector<uint64_t> new_high_pt;
+            if (mmu_on) {
+                if (is_lpae) {
+                    new_low_pt.reserve(v.last_lpae_pt_pages.size());
+                    for (uint64_t ppage : v.last_lpae_pt_pages) {
+                        if (ppage < (1ull << 20)) new_low_pt.push_back(static_cast<uint32_t>(ppage));
+                        else new_high_pt.push_back(ppage);
+                    }
+                } else if (v.last_l1_page != 0xFFFFFFFFu) {
+                    new_low_pt.reserve(v.last_l2_pages.size() + 4u);
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        if (v.last_l1_page + i < (1u << 20)) new_low_pt.push_back(v.last_l1_page + i);
+                    }
+                    for (uint32_t ppage : v.last_l2_pages) {
+                        if (ppage < (1u << 20)) new_low_pt.push_back(ppage);
+                    }
+                }
+                std::sort(new_low_pt.begin(), new_low_pt.end());
+                new_low_pt.erase(std::unique(new_low_pt.begin(), new_low_pt.end()), new_low_pt.end());
+            }
+            const uint8_t vbit = static_cast<uint8_t>(1u << vidx);
+            std::vector<uint32_t> old_tracked = std::move(v.tracked_low_pt_pages);
+            v.tracked_low_pt_pages = new_low_pt;
+            for (uint32_t np : new_low_pt) {
+                if (arena_pt_watch_mask) {
+                    (*arena_pt_watch_mask)[np].fetch_or(vbit, std::memory_order_acq_rel);
+                }
+                if (dual_view && core_mmu != nullptr) {
+                    bool already_synced = true;
+                    core_mmu->watch_pt_page_from_sync(np, already_synced);
+                    if (!already_synced && out_unsynced_pt_pages != nullptr) {
+                        out_unsynced_pt_pages->push_back(np);
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> hlk(high_pt_lock);
+                v.high_pt_pages = std::move(new_high_pt);
+                if (v.high_pt_pages.empty()) {
+                    high_pt_watch_views_mask.fetch_and(~(1u << vidx), std::memory_order_acq_rel);
+                } else {
+                    high_pt_watch_views_mask.fetch_or(1u << vidx, std::memory_order_acq_rel);
+                }
+            }
+            for (uint32_t old_p : old_tracked) {
+                if (!std::binary_search(new_low_pt.begin(), new_low_pt.end(), old_p)) {
+                    if (arena_pt_watch_mask) {
+                        (*arena_pt_watch_mask)[old_p].fetch_and(static_cast<uint8_t>(~vbit), std::memory_order_acq_rel);
+                    }
+                    if (dual_view && core_mmu != nullptr) {
+                        core_mmu->unwatch_pt_page_from_sync(old_p);
+                    }
+                }
+            }
+            v.view_lpae_epoch.fetch_add(1u, std::memory_order_release);
+        }
+        if (mmu_on && num_views > 1u) {
+            if (is_lpae) {
+                for (uint64_t ppage : v.last_lpae_pt_pages) {
+                    if (ppage < (1ull << 20)) protect_page_ro_all(static_cast<uint32_t>(ppage), false);
+                }
+            } else if (v.last_l1_page != 0xFFFFFFFFu) {
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    if (v.last_l1_page + i < (1u << 20)) protect_page_ro_all(v.last_l1_page + i, false);
+                }
+                for (uint32_t ppage : v.last_l2_pages) {
+                    if (ppage < (1u << 20)) protect_page_ro_all(ppage, false);
+                }
+            }
+        }
         std::atomic_ref<uint32_t>(v.pt_dirty).store(0u, std::memory_order_release);
         v.sig.mmu_on = mmu_on;
         v.sig.user_mode = user_mode;
         v.sig.strict_align = strict_align;
         v.sig.sctlr_bits = sctlr_bits;
-        v.sig.ttbr0 = cp15.ttbr0;
-        v.sig.ttbr1 = cp15.ttbr1;
+        v.sig.ttbr0_64 = cp15.ttbr0_64;
+        v.sig.ttbr1_64 = cp15.ttbr1_64;
         v.sig.ttbcr = cp15.ttbcr;
         v.sig.dacr = cp15.dacr;
         v.sig.prrr = cp15.prrr;
@@ -1418,10 +2511,11 @@ struct FujiDynEngine {
     std::atomic<uint32_t> cluster_irq_woken_mask{0u};
 
     /* Multi-core host-threaded SMP synchronization & persistent worker pool.
-     * Cache-line isolate hot cross-core atomics to eliminate dual-socket / SMP false sharing. */
-    mutable std::mutex gic_lock;
-    mutable std::mutex ro_mmio_lock;
-    mutable std::mutex meta_lock;
+     * Cache-line isolate hot cross-core locks & atomics to eliminate dual-socket / SMP false sharing. */
+    alignas(64) mutable std::mutex gic_lock;
+    alignas(64) mutable std::mutex timer_lock;
+    alignas(64) mutable std::mutex ro_mmio_lock;
+    alignas(64) mutable std::mutex meta_lock;
     std::atomic<bool> smp_host_threads{false};
     alignas(64) std::atomic<bool> mt_epoch_active{false};
     alignas(64) std::atomic<bool> mt_epoch_stop_requested{false};
@@ -1462,6 +2556,30 @@ struct FujiDynEngine {
     std::array<std::thread, FUJI_DYN_MAX_CORES> mt_workers{};
     bool mt_workers_started = false;
     bool mt_owner_in_mmio_cb = false;
+    struct alignas(64) PaddedCoreMmioEma {
+        std::atomic<uint32_t> rate{0u};
+    };
+    uint32_t mt_owner_core = 0u;
+    uint32_t mt_ema_epoch_counter = 0u;
+    std::array<PaddedCoreMmioEma, FUJI_DYN_MAX_CORES> core_mmio_ema{};
+    bool mt_diag_enabled = (std::getenv("FUJI_MT_DIAG") != nullptr);
+    struct MtDiagStats {
+        std::atomic<uint64_t> active_hist[5]{};
+        std::atomic<uint64_t> core_exec[4]{};
+        std::atomic<uint64_t> worker_mmio_r{0};
+        std::atomic<uint64_t> worker_mmio_w{0};
+        std::atomic<uint64_t> core0_mmio_r{0};
+        std::atomic<uint64_t> core0_mmio_w{0};
+        std::atomic<uint64_t> userdef2_r_halts{0};
+        std::atomic<uint64_t> userdef2_w_halts{0};
+        std::atomic<uint64_t> owner_parks{0};
+        std::atomic<uint64_t> worker_parks{0};
+        std::atomic<uint64_t> mt_core0_ns{0};
+        std::atomic<uint64_t> mt_wait_ns{0};
+        std::atomic<uint64_t> st_exec_ns{0};
+        std::atomic<uint64_t> mt_epochs{0};
+        std::atomic<uint64_t> mt_total_cap_short{0};
+    } mt_diag{};
 
     inline bool mt_should_stop_epoch() const {
         return host_halt_requested.load(std::memory_order_acquire) ||
@@ -1491,7 +2609,13 @@ struct FujiDynEngine {
                                         uint32_t size, uint64_t write_val, uint32_t pc, uint32_t cpsr);
     void halt_other_active_cores_mt(uint32_t except_core, Dynarmic::HaltReason hr);
     void request_mt_epoch_stop(uint32_t triggering_core);
-    void broadcast_xcore_op_mt(uint32_t sender_core, uint32_t op_mask);
+    bool finish_broadcast_xcore_mt(uint32_t sender_core, CoreState* self, bool defer_wait,
+                                 uint32_t prev_self_active, uint32_t active_wait_mask, uint32_t wait_ops);
+    bool broadcast_xcore_op_mt(uint32_t sender_core, uint32_t op_mask);
+    bool broadcast_xcore_ranges_inval_mt(uint32_t sender_core, const CodeInvalRange* ranges,
+                                         uint32_t range_count, uint32_t extra_ops);
+    bool broadcast_xcore_range_inval_mt(uint32_t sender_core, uint32_t va, uint32_t size, uint32_t extra_ops);
+    void wait_for_xcore_peers_mt(uint32_t sender_core, uint32_t active_wait_mask, uint32_t wait_ops);
 
     /* Shared off-heap live-state buffer written before MMIO upcalls & on run/CPSR updates */
     FujiDynLiveState* live_state = nullptr;
@@ -1853,13 +2977,12 @@ struct FujiDynEngine {
     };
     struct FlatMmioMirrorEntry {
         uint32_t phys_addr = 0u;
-        uint32_t width_bytes = 0u; /* 0 == empty */
-        uint32_t* value_ptr = nullptr;
-        uint64_t* valid_mask_ptr = nullptr;
-        FujiDynMmioRwControl* rw_control = nullptr;
-        uint64_t valid_bit = 0ull;
+        uint16_t bank_idx = 0u;
+        uint8_t  slot_idx = 0u;
+        uint8_t  width_bytes = 0u; /* 0 == empty */
     };
-    static constexpr uint32_t MMIO_MIRROR_TABLE_SIZE = 16384u;
+    static_assert(sizeof(FlatMmioMirrorEntry) == 8, "FlatMmioMirrorEntry must stay 8 bytes (8 entries/cache line)");
+    static constexpr uint32_t MMIO_MIRROR_TABLE_SIZE = 32768u;
     static constexpr uint32_t MMIO_MIRROR_TABLE_MASK = MMIO_MIRROR_TABLE_SIZE - 1u;
     std::array<MmioMirrorBank, FUJI_DYN_MMIO_MIRROR_MAX_BANKS> mmio_mirror_banks{};
     uint32_t mmio_mirror_bank_count = 0u;
@@ -1869,7 +2992,7 @@ struct FujiDynEngine {
     uint64_t mmio_mirror_max_end = 0u;
 
     static inline uint32_t hash_mmio_mirror_addr(uint32_t pa) {
-        return ((pa ^ (pa >> 12)) * 2654435761u) >> 18;
+        return ((pa ^ (pa >> 12)) * 2654435761u) >> 17;
     }
 
     void rebuild_mmio_mirror_table() {
@@ -1893,11 +3016,9 @@ struct FujiDynEngine {
                     if (e.width_bytes == 0u || e.phys_addr == pa) {
                         const bool is_new = (e.width_bytes == 0u);
                         e.phys_addr = pa;
-                        e.width_bytes = slot.width_bytes;
-                        e.value_ptr = &bank.slots[s].value;
-                        e.valid_mask_ptr = &bank.header->valid_mask;
-                        e.rw_control = bank.rw_control;
-                        e.valid_bit = 1ull << s;
+                        e.bank_idx = static_cast<uint16_t>(b);
+                        e.slot_idx = static_cast<uint8_t>(s);
+                        e.width_bytes = static_cast<uint8_t>(slot.width_bytes);
                         if (is_new) ++mmio_mirror_slot_total;
                         if (pa < mn) mn = pa;
                         if (pa64 + slot.width_bytes > mx) mx = pa64 + slot.width_bytes;
@@ -1924,17 +3045,21 @@ struct FujiDynEngine {
             if (e.width_bytes == 0u) return false;
             if (e.phys_addr == phys_addr) {
                 if (e.width_bytes != sz) return false;
-                const uint64_t mask = std::atomic_ref<uint64_t>(*e.valid_mask_ptr).load(std::memory_order_acquire);
-                if ((mask & e.valid_bit) == 0ull) return false;
-                if (e.rw_control != nullptr) {
-                    const uint64_t tmask = std::atomic_ref<uint64_t>(e.rw_control->timed_mask).load(std::memory_order_acquire);
-                    if ((tmask & e.valid_bit) != 0ull) {
-                        const uint64_t deadline = std::atomic_ref<uint64_t>(e.rw_control->timed_until_vtick).load(std::memory_order_acquire);
+                const MmioMirrorBank& bank = mmio_mirror_banks[e.bank_idx];
+                const uint64_t valid_bit = 1ull << e.slot_idx;
+                uint32_t* const value_ptr = &bank.slots[e.slot_idx].value;
+                FujiDynMmioRwControl* const rw_control = bank.rw_control;
+                const uint64_t mask = std::atomic_ref<uint64_t>(bank.header->valid_mask).load(std::memory_order_acquire);
+                if ((mask & valid_bit) == 0ull) return false;
+                if (rw_control != nullptr) {
+                    const uint64_t tmask = std::atomic_ref<uint64_t>(rw_control->timed_mask).load(std::memory_order_acquire);
+                    if ((tmask & valid_bit) != 0ull) {
+                        const uint64_t deadline = std::atomic_ref<uint64_t>(rw_control->timed_until_vtick).load(std::memory_order_acquire);
                         const uint64_t now = live_vtick();
                         if (now >= deadline) {
-                            const uint32_t upcall = std::atomic_ref<uint32_t>(e.rw_control->timed_upcall_on_expire).load(std::memory_order_acquire);
+                            const uint32_t upcall = std::atomic_ref<uint32_t>(rw_control->timed_upcall_on_expire).load(std::memory_order_acquire);
                             if (upcall != 0u) return false;
-                            out_val = std::atomic_ref<uint32_t>(e.rw_control->timed_expired_value).load(std::memory_order_acquire);
+                            out_val = std::atomic_ref<uint32_t>(rw_control->timed_expired_value).load(std::memory_order_acquire);
                             return true;
                         }
                         /* Flush block-linked ticks via C++-only UserDefined2 (0 JVM upcalls!) so
@@ -1945,8 +3070,21 @@ struct FujiDynEngine {
                             needs_tick_flush = true;
                         }
                     }
+                    if (valid_bit == 1ull &&
+                        (std::atomic_ref<uint32_t>(rw_control->rw_flags).load(std::memory_order_acquire) &
+                         FUJI_DYN_MMIO_RW_FLAG_READ_CLEAR_BIT0_SLOT0) != 0u) {
+                        uint32_t old = std::atomic_ref<uint32_t>(*value_ptr).load(std::memory_order_acquire);
+                        if ((old & 1u) != 0u) {
+                            old = std::atomic_ref<uint32_t>(*value_ptr).fetch_and(~1u, std::memory_order_acq_rel);
+                            if ((old & 1u) != 0u) {
+                                std::atomic_ref<uint64_t>(rw_control->dirty_mask).fetch_or(1ull, std::memory_order_release);
+                            }
+                        }
+                        out_val = old;
+                        return true;
+                    }
                 }
-                out_val = std::atomic_ref<uint32_t>(*e.value_ptr).load(std::memory_order_acquire);
+                out_val = std::atomic_ref<uint32_t>(*value_ptr).load(std::memory_order_acquire);
                 return true;
             }
             idx = (idx + 1u) & MMIO_MIRROR_TABLE_MASK;
@@ -1965,14 +3103,82 @@ struct FujiDynEngine {
             const FlatMmioMirrorEntry& e = mmio_mirror_table[idx];
             if (e.width_bytes == 0u) return false;
             if (e.phys_addr == phys_addr) {
-                if (e.width_bytes != sz || e.rw_control == nullptr) return false;
-                const uint64_t wmask = std::atomic_ref<uint64_t>(e.rw_control->writable_mask).load(std::memory_order_acquire);
-                if ((wmask & e.valid_bit) == 0ull) return false;
-                const uint32_t vmax = std::atomic_ref<uint32_t>(e.rw_control->write_value_max).load(std::memory_order_relaxed);
-                if (vmax != 0u && val > vmax) return false;
+                if (e.width_bytes != sz) return false;
+                const MmioMirrorBank& bank = mmio_mirror_banks[e.bank_idx];
+                FujiDynMmioRwControl* const rw_control = bank.rw_control;
+                if (rw_control == nullptr) return false;
+                const uint64_t valid_bit = 1ull << e.slot_idx;
+                uint32_t* const value_ptr = &bank.slots[e.slot_idx].value;
+                const uint32_t rw_flags = std::atomic_ref<uint32_t>(rw_control->rw_flags).load(std::memory_order_acquire);
+                if ((rw_flags & FUJI_DYN_MMIO_RW_FLAG_IDEMPOTENT_DMA_MUX) != 0u && sz == 4u) {
+                    if ((val & ~0x01013F3Fu) != 0u) return false;
+                    const uint64_t vmask = std::atomic_ref<uint64_t>(bank.header->valid_mask).load(std::memory_order_acquire);
+                    if ((vmask & valid_bit) == 0ull) return false;
+                    const uint32_t cur = std::atomic_ref<uint32_t>(*value_ptr).load(std::memory_order_acquire);
+                    const bool lo_chg = ((val & 0x00010000u) != 0u) && (((cur ^ val) & 0x0000003Fu) != 0u);
+                    const bool hi_chg = ((val & 0x01000000u) != 0u) && (((cur ^ val) & 0x00003F00u) != 0u);
+                    if (!lo_chg && !hi_chg) return true;
+                    const uint64_t wmask_mux = std::atomic_ref<uint64_t>(rw_control->writable_mask).load(std::memory_order_acquire);
+                    const uint32_t lane_shift = static_cast<uint32_t>(e.slot_idx) << 1;
+                    if (lo_chg && (wmask_mux & (1ull << lane_shift)) == 0ull) return false;
+                    if (hi_chg && (wmask_mux & (1ull << (lane_shift + 1u))) == 0ull) return false;
+                    uint32_t next = cur;
+                    if (lo_chg) next = (next & ~0x0000003Fu) | (val & 0x0000003Fu);
+                    if (hi_chg) next = (next & ~0x00003F00u) | (val & 0x00003F00u);
+                    std::atomic_ref<uint32_t>(*value_ptr).store(next, std::memory_order_release);
+                    std::atomic_ref<uint64_t>(rw_control->dirty_mask).fetch_or(valid_bit, std::memory_order_release);
+                    return true;
+                }
+                const uint64_t wmask = std::atomic_ref<uint64_t>(rw_control->writable_mask).load(std::memory_order_acquire);
+                if ((wmask & valid_bit) == 0ull) return false;
+                if ((rw_flags & FUJI_DYN_MMIO_RW_FLAG_DMA_IDLE_CHANNEL_FASTPATH) != 0u && sz == 4u) {
+                    const uint32_t reg_off = phys_addr & 0xFFFu;
+                    if (reg_off == 0x30u) {
+                        /* Channel is guaranteed idle with r[12]==0 && !pending whenever Java sets slot 9 writable. */
+                        return true;
+                    }
+                    if (reg_off == 0x28u) {
+                        if (val != 0u && val != 1u && val != 0x00201011u && val != 0x00200011u && val != 0x01100001u) {
+                            return false;
+                        }
+                        std::atomic_ref<uint32_t>(*value_ptr).store(val, std::memory_order_release);
+                        std::atomic_ref<uint64_t>(rw_control->dirty_mask).fetch_or(valid_bit, std::memory_order_release);
+                        return true;
+                    }
+                }
+                if ((rw_flags & FUJI_DYN_MMIO_RW_FLAG_SPI_IDLE_NOOP) != 0u && sz == 4u) {
+                    const uint32_t reg_off = phys_addr & 0x3Fu;
+                    if (reg_off == 0x04u) {
+                        return val == std::atomic_ref<uint32_t>(*value_ptr).load(std::memory_order_acquire);
+                    }
+                    if (reg_off == 0x14u) {
+                        return std::atomic_ref<uint32_t>(*value_ptr).load(std::memory_order_acquire) == 0u;
+                    }
+                    if (reg_off == 0x20u) {
+                        return (val & ~3u) == 0u;
+                    }
+                    if (reg_off == 0x24u) {
+                        return val == 0u && std::atomic_ref<uint32_t>(*value_ptr).load(std::memory_order_acquire) == 0u;
+                    }
+                }
+                if ((rw_flags & FUJI_DYN_MMIO_RW_FLAG_BLOCK_WRITE_WHILE_TIMED_BUSY) != 0u) {
+                    const uint64_t tmask = std::atomic_ref<uint64_t>(rw_control->timed_mask).load(std::memory_order_acquire);
+                    if (tmask != 0ull) {
+                        const uint64_t deadline = std::atomic_ref<uint64_t>(rw_control->timed_until_vtick).load(std::memory_order_acquire);
+                        if (live_vtick() < deadline) return false;
+                        const uint32_t upcall = std::atomic_ref<uint32_t>(rw_control->timed_upcall_on_expire).load(std::memory_order_acquire);
+                        if (upcall != 0u) return false;
+                    }
+                }
+                const uint32_t vmax = std::atomic_ref<uint32_t>(rw_control->write_value_max).load(std::memory_order_relaxed);
+                if ((rw_flags & FUJI_DYN_MMIO_RW_FLAG_WRITE_ALLOWED_BITMASK) != 0u) {
+                    if ((val & ~vmax) != 0u) return false;
+                } else if (vmax != 0u && val > vmax) {
+                    return false;
+                }
                 const uint32_t masked_val = (sz == 4u) ? val : ((sz == 2u) ? (val & 0xFFFFu) : (val & 0xFFu));
-                std::atomic_ref<uint32_t>(*e.value_ptr).store(masked_val, std::memory_order_release);
-                std::atomic_ref<uint64_t>(e.rw_control->dirty_mask).fetch_or(e.valid_bit, std::memory_order_release);
+                std::atomic_ref<uint32_t>(*value_ptr).store(masked_val, std::memory_order_release);
+                std::atomic_ref<uint64_t>(rw_control->dirty_mask).fetch_or(valid_bit, std::memory_order_release);
                 return true;
             }
             idx = (idx + 1u) & MMIO_MIRROR_TABLE_MASK;
@@ -2035,23 +3241,77 @@ struct FujiDynEngine {
             return false;
         }
     } fetched_words;
-    /* 128 KiB 4 KiB-page code-translated bitmap + compact watched list + O(1) bounding box */
-    alignas(8) std::array<uint64_t, 16384> code_pages{};
+
+    /* 128 KiB 4 KiB-page bitmaps: combined code_pages + separated virt/phys executed instruction pages */
+    PageWatchBitmap code_pages_bitmap;
+    PageWatchBitmap code_pages_rewatch;
+    PageWatchBitmap exec_vpages;
+    PageWatchBitmap exec_ppages;
     std::vector<uint32_t> watched_code_pages;
-    std::atomic<uint32_t> code_page_min{0xFFFFFFFFu};
-    std::atomic<uint32_t> code_page_max{0u};
     std::atomic<bool> code_pages_dirty{false};
+
+    struct PhysExecAliasEntry {
+        uint32_t vpages[4]{};
+        uint8_t count = 0u;
+        bool overflow = false;
+    };
+    std::mutex exec_alias_lock;
+    std::unordered_map<uint32_t, PhysExecAliasEntry> phys_exec_aliases;
+    std::atomic<uint32_t> phys_exec_epoch{1u};
+
+    std::mutex smc_dirty_lock;
+    std::unordered_set<uint32_t> smc_dirty_ppages;
+    bool smc_dirty_global = false;
+
+    inline void record_phys_exec_alias(uint32_t ppage, uint32_t vpage) {
+        std::lock_guard<std::mutex> lk(exec_alias_lock);
+        PhysExecAliasEntry& e = phys_exec_aliases[ppage];
+        for (uint8_t i = 0u; i < e.count; ++i) {
+            if (e.vpages[i] == vpage) return;
+        }
+        if (e.count < 4u) {
+            e.vpages[e.count++] = vpage;
+        } else {
+            e.overflow = true;
+        }
+    }
+
+    inline bool pop_phys_exec_aliases(uint32_t ppage, PhysExecAliasEntry& out) {
+        std::lock_guard<std::mutex> lk(exec_alias_lock);
+        auto it = phys_exec_aliases.find(ppage);
+        if (it == phys_exec_aliases.end()) {
+            out = PhysExecAliasEntry{};
+            return false;
+        }
+        out = it->second;
+        phys_exec_aliases.erase(it);
+        phys_exec_epoch.fetch_add(1u, std::memory_order_release);
+        return true;
+    }
+
+    inline void mark_smc_dirty_page(uint32_t ppage) {
+        std::lock_guard<std::mutex> lk(smc_dirty_lock);
+        smc_dirty_ppages.insert(ppage);
+        code_pages_dirty.store(true, std::memory_order_release);
+    }
+
+    inline void mark_smc_dirty_global() {
+        std::lock_guard<std::mutex> lk(smc_dirty_lock);
+        smc_dirty_global = true;
+        code_pages_dirty.store(true, std::memory_order_release);
+    }
+
+    inline void clear_smc_dirty_page(uint32_t ppage) {
+        if (!code_pages_dirty.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(smc_dirty_lock);
+        if (smc_dirty_ppages.erase(ppage) > 0u && smc_dirty_ppages.empty() && !smc_dirty_global) {
+            code_pages_dirty.store(false, std::memory_order_release);
+        }
+    }
 
     inline bool mark_code_page(uint32_t addr) {
         const uint32_t page = addr >> 12;
-        uint32_t cur_min = code_page_min.load(std::memory_order_relaxed);
-        while (page < cur_min && !code_page_min.compare_exchange_weak(cur_min, page, std::memory_order_release, std::memory_order_relaxed)) {}
-        uint32_t cur_max = code_page_max.load(std::memory_order_relaxed);
-        while (page > cur_max && !code_page_max.compare_exchange_weak(cur_max, page, std::memory_order_release, std::memory_order_relaxed)) {}
-        const uint64_t bit = 1ull << (page & 63u);
-        std::atomic_ref<uint64_t> word(code_pages[page >> 6]);
-        const uint64_t prev = word.fetch_or(bit, std::memory_order_acq_rel);
-        if ((prev & bit) == 0ull) {
+        if (code_pages_bitmap.mark(page)) {
             watched_code_pages.push_back(page);
             return true;
         }
@@ -2059,87 +3319,103 @@ struct FujiDynEngine {
     }
 
     inline bool is_code_page(uint32_t page) const {
-        const uint32_t p = page & 0xFFFFFu;
-        return (std::atomic_ref<uint64_t>(const_cast<uint64_t&>(code_pages[p >> 6]))
-                    .load(std::memory_order_relaxed) & (1ull << (p & 63u))) != 0ull;
+        return code_pages_bitmap.contains(page);
     }
 
     inline bool has_code_pages(uint32_t base, uint32_t size) const {
-        if (size == 0u) return false;
-        const uint32_t first_p = base >> 12;
-        const uint64_t end_addr = static_cast<uint64_t>(base) + size - 1ull;
-        const uint32_t last_p = static_cast<uint32_t>(end_addr > 0xFFFFFFFFull ? 0xFFFFFu : (end_addr >> 12));
-        const uint32_t min_p = code_page_min.load(std::memory_order_acquire);
-        const uint32_t max_p = code_page_max.load(std::memory_order_acquire);
-        if (last_p < min_p || first_p > max_p) return false;
-        const uint32_t w0 = first_p >> 6;
-        const uint32_t w1 = last_p >> 6;
-        for (uint32_t w = w0; w <= w1; ++w) {
-            uint64_t mask = ~0ull;
-            if (w == w0) mask &= (~0ull << (first_p & 63u));
-            if (w == w1) {
-                const uint32_t hi = last_p & 63u;
-                if (hi < 63u) mask &= ((1ull << (hi + 1u)) - 1ull);
-            }
-            const uint64_t val = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(code_pages[w]))
-                                     .load(std::memory_order_relaxed);
-            if ((val & mask) != 0ull) return true;
-        }
-        return false;
+        return code_pages_bitmap.has_range(base, size);
     }
 
     bool write_overlaps_code(uint32_t address, uint32_t size) const {
         if (!has_code_pages(address, size)) return false;
+        if (!exec_ppages.has_range(address, size)) return false;
         // On a single shared host/guest view, a host write can make the whole page writable.
         if (fastmem.active() && !fastmem.dual_view) return true;
         return fetched_words.overlaps(address, size);
     }
 
+    inline void clear_exec_tracking() {
+        exec_vpages.clear_all();
+        exec_ppages.clear_all();
+        std::lock_guard<std::mutex> lk(exec_alias_lock);
+        phys_exec_aliases.clear();
+        phys_exec_epoch.fetch_add(1u, std::memory_order_release);
+    }
+
     inline void clear_code_pages() {
         for (uint32_t page : watched_code_pages) {
-            std::atomic_ref<uint64_t>(code_pages[page >> 6])
+            std::atomic_ref<uint64_t>(code_pages_bitmap.words[page >> 6])
                 .fetch_and(~(1ull << (page & 63u)), std::memory_order_release);
         }
         watched_code_pages.clear();
-        code_page_min.store(0xFFFFFFFFu, std::memory_order_release);
-        code_page_max.store(0u, std::memory_order_release);
-        code_pages_dirty.store(false, std::memory_order_release);
+        code_pages_bitmap.min_page.store(0xFFFFFFFFu, std::memory_order_release);
+        code_pages_bitmap.max_page.store(0u, std::memory_order_release);
+        code_pages_rewatch.clear_all();
+        clear_exec_tracking();
+        {
+            std::lock_guard<std::mutex> lk(smc_dirty_lock);
+            smc_dirty_ppages.clear();
+            smc_dirty_global = false;
+            code_pages_dirty.store(false, std::memory_order_release);
+        }
     }
 
-    inline bool has_and_clear_code_pages(uint32_t base, uint32_t size) {
-        if (size == 0u) return false;
-        const uint32_t first_p = base >> 12;
-        const uint64_t end_addr = static_cast<uint64_t>(base) + size - 1ull;
-        const uint32_t last_p = static_cast<uint32_t>(end_addr > 0xFFFFFFFFull ? 0xFFFFFu : (end_addr >> 12));
-        const uint32_t min_p = code_page_min.load(std::memory_order_acquire);
-        const uint32_t max_p = code_page_max.load(std::memory_order_acquire);
-        if (last_p < min_p || first_p > max_p) return false;
-        const uint32_t w0 = first_p >> 6;
-        const uint32_t w1 = last_p >> 6;
-        bool any = false;
-        for (uint32_t w = w0; w <= w1; ++w) {
-            uint64_t mask = ~0ull;
-            if (w == w0) mask &= (~0ull << (first_p & 63u));
-            if (w == w1) {
-                const uint32_t hi = last_p & 63u;
-                if (hi < 63u) mask &= ((1ull << (hi + 1u)) - 1ull);
+    inline bool has_and_clear_code_pages(uint32_t base, uint32_t size,
+                                         std::vector<uint32_t>* out_alias_vpages = nullptr,
+                                         bool* out_alias_overflow = nullptr) {
+        const bool any_v = exec_vpages.has_and_clear_range(base, size);
+        const bool any_p = exec_ppages.has_and_clear_range(base, size);
+        const bool any_c = code_pages_bitmap.has_and_clear_range(base, size);
+        code_pages_rewatch.has_and_clear_range(base, size);
+        if (any_p && size > 0u) {
+            const uint32_t first_p = base >> 12;
+            const uint64_t end_addr = static_cast<uint64_t>(base) + size - 1ull;
+            const uint32_t last_p = static_cast<uint32_t>(end_addr > 0xFFFFFFFFull ? 0xFFFFFu : (end_addr >> 12));
+            std::lock_guard<std::mutex> lk(exec_alias_lock);
+            auto record_aliases = [&](const PhysExecAliasEntry& e) {
+                if (out_alias_overflow != nullptr && e.overflow) *out_alias_overflow = true;
+                if (out_alias_vpages != nullptr) {
+                    for (uint8_t k = 0u; k < e.count; ++k) {
+                        const uint32_t vp = e.vpages[k];
+                        if (std::find(out_alias_vpages->begin(), out_alias_vpages->end(), vp) == out_alias_vpages->end()) {
+                            out_alias_vpages->push_back(vp);
+                        }
+                    }
+                }
+            };
+            if (last_p - first_p <= 32u) {
+                for (uint32_t p = first_p; p <= last_p; ++p) {
+                    auto it = phys_exec_aliases.find(p);
+                    if (it != phys_exec_aliases.end()) {
+                        record_aliases(it->second);
+                        phys_exec_aliases.erase(it);
+                    }
+                }
+            } else {
+                for (auto it = phys_exec_aliases.begin(); it != phys_exec_aliases.end();) {
+                    if (it->first >= first_p && it->first <= last_p) {
+                        record_aliases(it->second);
+                        it = phys_exec_aliases.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
-            std::atomic_ref<uint64_t> word(code_pages[w]);
-            if ((word.load(std::memory_order_relaxed) & mask) == 0ull) continue;
-            const uint64_t cur = word.fetch_and(~mask, std::memory_order_acq_rel);
-            if ((cur & mask) != 0ull) {
-                any = true;
-            }
+            phys_exec_epoch.fetch_add(1u, std::memory_order_release);
         }
-        if (any && !watched_code_pages.empty()) {
+        if (any_c && !watched_code_pages.empty()) {
+            const uint32_t first_p = base >> 12;
+            const uint64_t end_addr = static_cast<uint64_t>(base) + size - 1ull;
+            const uint32_t last_p = static_cast<uint32_t>(end_addr > 0xFFFFFFFFull ? 0xFFFFFu : (end_addr >> 12));
             watched_code_pages.erase(
                 std::remove_if(watched_code_pages.begin(), watched_code_pages.end(),
                                [&](uint32_t p) { return p >= first_p && p <= last_p; }),
                 watched_code_pages.end());
         }
-        return any;
+        return any_c || any_v || any_p;
     }
 
+    std::unique_ptr<std::array<std::atomic<uint8_t>, (1u << 20)>> shared_pt_watch_state;
     std::vector<std::unique_ptr<CoreState>> cores;
 
     inline bool try_read_shared_timer32(uint32_t phys_addr, uint64_t now_tick,
@@ -2180,6 +3456,120 @@ struct FujiDynEngine {
                 } else if (reg_off == 4u) {
                     out_val = static_cast<uint32_t>(ch.reload);
                     needs_tick_flush = false;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static inline uint64_t timer_channel_value_u64(const FujiDynTimerChannel& ch, uint64_t now_tick) {
+        if (ch.has_deadline == 0u) [[unlikely]] {
+            return ch.stored;
+        }
+        if (now_tick < ch.deadline) [[likely]] {
+            return ch.deadline - now_tick - 1ull;
+        }
+        const uint64_t relv = ch.reload & 0xFFFFFFFFull;
+        const uint64_t period = relv + 1ull;
+        return relv - ((now_tick - ch.deadline) % period);
+    }
+
+    /* Native C++ soc-timer aligned u32 write fastpath (mirrors TimerFactory.Timer.access bit-exactly).
+     * Requires inline_timer_irq_active() so rw_timer_shadow (shared with Java) owns live deadlines.
+     * Falls back to Java (return false) for ch6 disable events, blind multi-channel disables with ch7,
+     * repeated non-ch6 disables before Java pull, overflow edges, or unmodeled/misaligned offsets. */
+    inline bool try_write_shared_timer32(uint32_t phys_addr, uint64_t now_tick, uint32_t val,
+                                         bool& need_resched, uint64_t& out_new_deadline) {
+        need_resched = false;
+        out_new_deadline = std::numeric_limits<uint64_t>::max();
+        if (!inline_timer_irq_active()) [[unlikely]] return false;
+        FujiDynTimerShadow* ts = rw_timer_shadow;
+        FujiDynTimerIrqShadow* is = timer_irq_shadow;
+        if (ts != shared_timer_shadow) [[unlikely]] return false;
+        const uint32_t offset = phys_addr - shared_timer_base;
+        if (offset >= 0x50u || (offset & 3u) != 0u) [[unlikely]] return false;
+        constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+        if (offset == 0u) {
+            if ((val & ~0x00FF00FFu) != 0u) return false;
+            const uint32_t write_mask = (val >> 16) & 0xFFu;
+            const uint32_t enable_bits = val & 0xFFu;
+            uint32_t disabled_mask = 0u;
+            uint64_t p_stored[FUJI_DYN_TIMER_CHANNELS]{};
+            uint64_t p_deadline[FUJI_DYN_TIMER_CHANNELS]{};
+            uint32_t p_enabled[FUJI_DYN_TIMER_CHANNELS]{};
+            uint32_t p_has_deadline[FUJI_DYN_TIMER_CHANNELS]{};
+            uint64_t min_armed = std::numeric_limits<uint64_t>::max();
+            bool any_armed = false;
+            for (uint32_t i = 0u; i < FUJI_DYN_TIMER_CHANNELS; ++i) {
+                if ((write_mask & (1u << i)) == 0u) continue;
+                const bool next_en = (enable_bits & (1u << i)) != 0u;
+                const FujiDynTimerChannel& ch = ts->channels[i];
+                const uint64_t v = timer_channel_value_u64(ch, now_tick);
+                p_stored[i] = v;
+                if (next_en) {
+                    if (v >= kMaxI64 || now_tick > kMaxI64 - (v + 1ull)) return false;
+                    const uint64_t dl = now_tick + v + 1ull;
+                    p_enabled[i] = 1u;
+                    p_has_deadline[i] = 1u;
+                    p_deadline[i] = dl;
+                    if (dl < min_armed) min_armed = dl;
+                    any_armed = true;
+                } else {
+                    p_enabled[i] = 0u;
+                    p_has_deadline[i] = 0u;
+                    p_deadline[i] = 0ull;
+                    if (ch.enabled != 0u) disabled_mask |= (1u << i);
+                }
+            }
+            if ((disabled_mask & (1u << 6)) != 0u) return false;
+            if ((disabled_mask & 0x80u) != 0u && (disabled_mask & 0x7Fu) != 0u) return false;
+            uint32_t res = ts->reserved;
+            const uint32_t prev_dis = (res >> 24) & 0xFFu;
+            if ((prev_dis & disabled_mask) != 0u) return false;
+            for (uint32_t i = 0u; i < FUJI_DYN_TIMER_CHANNELS; ++i) {
+                if ((write_mask & (1u << i)) == 0u) continue;
+                ts->channels[i].stored = p_stored[i];
+                ts->channels[i].enabled = p_enabled[i];
+                ts->channels[i].has_deadline = p_has_deadline[i];
+                ts->channels[i].deadline = p_deadline[i];
+            }
+            ts->reserved = (res & 0xFF0000FFu) | 3u | (write_mask << 8) | (enable_bits << 16) | ((prev_dis | disabled_mask) << 24);
+            is->dirty = 1u;
+            if (any_armed) {
+                need_resched = true;
+                out_new_deadline = min_armed;
+            }
+            return true;
+        }
+        if (offset >= 0x10u) [[likely]] {
+            const uint32_t rel = offset - 0x10u;
+            const uint32_t ch_idx = rel >> 3;
+            const uint32_t reg_off = rel & 7u;
+            if (ch_idx < FUJI_DYN_TIMER_CHANNELS) [[likely]] {
+                FujiDynTimerChannel& ch = ts->channels[ch_idx];
+                if (reg_off == 0u) [[likely]] {
+                    const uint64_t word = static_cast<uint64_t>(val);
+                    if (ch.enabled != 0u) {
+                        if (now_tick > kMaxI64 - (word + 1ull)) return false;
+                        const uint64_t dl = now_tick + word + 1ull;
+                        ch.deadline = dl;
+                        ch.has_deadline = 1u;
+                        need_resched = true;
+                        out_new_deadline = dl;
+                    } else {
+                        ch.has_deadline = 0u;
+                        ch.deadline = 0ull;
+                    }
+                    ch.stored = word;
+                    ts->reserved |= 1u;
+                    is->dirty = 1u;
+                    return true;
+                } else if (reg_off == 4u) {
+                    ch.reload = static_cast<uint64_t>(val);
+                    ts->reserved |= 1u;
+                    is->dirty = 1u;
                     return true;
                 }
             }
@@ -2229,7 +3619,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     FujiDynEngine* engine = nullptr;
     uint32_t core_id = 0;
 
-    Cp15State cp15;
+    FujiCp15State cp15;
     BankedRegs banked;
     ArmMmuTlb mmu;
 
@@ -2238,9 +3628,18 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         CoreState* owner = nullptr;
         uint32_t nop_sink = 0u;
         uint32_t mpidr_val = 0u;
+        struct AtsNode {
+            CoreState* owner = nullptr;
+            uint8_t opc2 = 0u;
+        };
+        std::array<AtsNode, 4> ats_nodes{};
 
-        FujiCp15Coprocessor(CoreState* core, Cp15State& st, Cp15HostHooks hooks)
-            : inner(st, std::move(hooks)), owner(core), mpidr_val(st.mpidr()) {}
+        FujiCp15Coprocessor(CoreState* core, FujiCp15State& st, Cp15HostHooks hooks)
+            : inner(st, std::move(hooks)), owner(core), mpidr_val(st.mpidr()) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                ats_nodes[i] = AtsNode{core, static_cast<uint8_t>(i)};
+            }
+        }
 
         static std::uint64_t tlb_va_local_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
@@ -2249,7 +3648,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             if (c->engine->fastmem.is_pt_dirty(c->core_id)) {
                 c->invalidate_fastmem_local();
             }
-            if (c->has_non_global_pages) {
+            if (c->engine->exec_vpages.has_and_clear_range(va, 4096u)) {
+                c->remove_ng_code_vpage(va >> 12);
                 c->request_jit_inval(va, 4096u);
             }
             return 0;
@@ -2257,13 +3657,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         static std::uint64_t tlb_va_all_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
             const uint32_t va = val & ~0xFFFu;
-            bool any_non_global = c->has_non_global_pages;
-            for (const auto& cc : c->engine->cores) {
-                if (cc && cc->has_non_global_pages) { any_non_global = true; break; }
-            }
+            const bool code_affected = c->engine->exec_vpages.has_and_clear_range(va, 4096u);
             if (c->engine->mt_epoch_active.load(std::memory_order_acquire)) {
                 c->mmu.flush_va(va);
                 bool pt_was_dirty = false;
+                std::vector<uint32_t> unsynced_pt_pages;
                 {
                     std::lock_guard<std::mutex> lk(c->engine->meta_lock);
                     pt_was_dirty = c->engine->fastmem.any_pt_dirty();
@@ -2271,16 +3669,35 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                         c->engine->fastmem.invalidate_all();
                         c->engine->fastmem.sync_for_core(
                             c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
-                            c->engine->watched_code_pages, true);
+                            c->engine->watched_code_pages, true, &c->mmu, &unsynced_pt_pages);
                     }
                 }
-                if (c->has_non_global_pages) c->request_jit_inval(va, 4096u);
-                uint32_t ops = XCORE_TLB_FLUSH_ALL;
-                if (pt_was_dirty) ops |= XCORE_FASTMEM_RESYNC;
-                if (any_non_global || c->engine->code_pages_dirty.load(std::memory_order_acquire)) {
-                    ops |= XCORE_ICACHE_CLEAR;
+                for (auto& cc : c->engine->cores) {
+                    if (cc && cc.get() != c) {
+                        cc->enqueue_tlb_va(va);
+                        for (uint32_t p32 : unsynced_pt_pages) {
+                            cc->enqueue_pt_unpublish(p32);
+                        }
+                    }
                 }
-                c->engine->broadcast_xcore_op_mt(c->core_id, ops);
+                const uint32_t ops = XCORE_TLB_FLUSH_VA |
+                    (pt_was_dirty ? XCORE_FASTMEM_RESYNC : 0u) |
+                    (!unsynced_pt_pages.empty() ? XCORE_PT_WATCH_SYNC : 0u);
+                bool synced = true;
+                if (code_affected) {
+                    c->remove_ng_code_vpage(va >> 12);
+                    c->request_jit_inval(va, 4096u);
+                    synced = c->engine->broadcast_xcore_range_inval_mt(c->core_id, va, 4096u, ops);
+                } else {
+                    synced = c->engine->broadcast_xcore_op_mt(c->core_id, ops);
+                }
+                if (!unsynced_pt_pages.empty()) {
+                    if (synced) {
+                        for (uint32_t p32 : unsynced_pt_pages) c->mmu.mark_pt_watch_synced_64(p32);
+                    } else {
+                        for (uint32_t p32 : unsynced_pt_pages) c->deferred_pt_watch_sync_pages.push_back(p32);
+                    }
+                }
                 return 0;
             }
             const bool pt_was_dirty = c->engine->fastmem.any_pt_dirty();
@@ -2288,35 +3705,35 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 if (cc) {
                     cc->mmu.flush_va(va);
                     if (pt_was_dirty) cc->invalidate_fastmem_local();
-                    if (cc->has_non_global_pages) cc->request_jit_inval(va, 4096u);
+                    if (code_affected) {
+                        cc->remove_ng_code_vpage(va >> 12);
+                        cc->request_jit_inval(va, 4096u);
+                    }
                 }
             }
             if (pt_was_dirty) {
-                c->engine->fastmem.sync_for_core(
-                    c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
-                    c->engine->watched_code_pages, true);
+                c->sync_fastmem_safe(true);
             }
             return 0;
         }
         static std::uint64_t tlb_asid_local_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
-            c->mmu.flush_asid(static_cast<uint8_t>(val & 0xFFu));
-            if (c->has_non_global_pages || c->engine->fastmem.is_pt_dirty(c->core_id)) {
+            const uint8_t asid = static_cast<uint8_t>(val & 0xFFu);
+            c->mmu.flush_asid(asid);
+            if ((c->has_non_global_pages && c->engine->fastmem.is_core_synced_fast(c->core_id, c->cp15, c->is_user_mode()) == false) ||
+                c->engine->fastmem.is_pt_dirty(c->core_id)) {
                 c->invalidate_fastmem_local();
             }
-            if (c->has_non_global_pages) c->request_jit_clear();
+            c->invalidate_ng_code_for_asid(asid);
             return 0;
         }
         static std::uint64_t tlb_asid_all_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
             const uint8_t asid = static_cast<uint8_t>(val & 0xFFu);
-            bool any_non_global = c->has_non_global_pages;
-            for (const auto& cc : c->engine->cores) {
-                if (cc && cc->has_non_global_pages) { any_non_global = true; break; }
-            }
             if (c->engine->mt_epoch_active.load(std::memory_order_acquire)) {
                 c->mmu.flush_asid(asid);
                 bool pt_was_dirty = false;
+                std::vector<uint32_t> unsynced_pt_pages;
                 {
                     std::lock_guard<std::mutex> lk(c->engine->meta_lock);
                     pt_was_dirty = c->engine->fastmem.any_pt_dirty();
@@ -2324,45 +3741,148 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                         c->engine->fastmem.invalidate_all();
                         c->engine->fastmem.sync_for_core(
                             c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
-                            c->engine->watched_code_pages, true);
+                            c->engine->watched_code_pages, true, &c->mmu, &unsynced_pt_pages);
                     }
                 }
-                if (c->has_non_global_pages) c->request_jit_clear();
-                uint32_t ops = XCORE_TLB_FLUSH_ALL;
-                if (pt_was_dirty) ops |= XCORE_FASTMEM_RESYNC;
-                if (any_non_global || c->engine->code_pages_dirty.load(std::memory_order_acquire)) {
-                    ops |= XCORE_ICACHE_CLEAR;
+                c->invalidate_ng_code_for_asid(asid);
+                for (auto& cc : c->engine->cores) {
+                    if (cc && cc.get() != c) {
+                        cc->enqueue_tlb_asid(asid);
+                        for (uint32_t p32 : unsynced_pt_pages) {
+                            cc->enqueue_pt_unpublish(p32);
+                        }
+                    }
                 }
-                c->engine->broadcast_xcore_op_mt(c->core_id, ops);
+                const uint32_t ops = XCORE_TLB_FLUSH_ASID |
+                    (pt_was_dirty ? XCORE_FASTMEM_RESYNC : 0u) |
+                    (!unsynced_pt_pages.empty() ? XCORE_PT_WATCH_SYNC : 0u);
+                const bool synced = c->engine->broadcast_xcore_op_mt(c->core_id, ops);
+                if (!unsynced_pt_pages.empty()) {
+                    if (synced) {
+                        for (uint32_t p32 : unsynced_pt_pages) c->mmu.mark_pt_watch_synced_64(p32);
+                    } else {
+                        for (uint32_t p32 : unsynced_pt_pages) c->deferred_pt_watch_sync_pages.push_back(p32);
+                    }
+                }
                 return 0;
             }
             const bool pt_was_dirty = c->engine->fastmem.any_pt_dirty();
             for (auto& cc : c->engine->cores) {
                 if (cc) {
                     cc->mmu.flush_asid(asid);
-                    if (pt_was_dirty || cc->has_non_global_pages) cc->invalidate_fastmem_local();
-                    if (cc->has_non_global_pages) cc->request_jit_clear();
+                    if (pt_was_dirty) cc->invalidate_fastmem_local();
+                    cc->invalidate_ng_code_for_asid(asid);
                 }
             }
             if (pt_was_dirty) {
-                c->engine->fastmem.sync_for_core(
-                    c->core_id, c->engine->bus, c->cp15, c->is_user_mode(),
-                    c->engine->watched_code_pages, true);
+                c->sync_fastmem_safe(true);
             }
             return 0;
         }
         static std::uint64_t ttbr0_write_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
-            if (c->cp15.ttbr0 == val) return 0;
+            const uint64_t val64 = static_cast<uint64_t>(val);
+            if (c->cp15.ttbr0_64 == val64 && c->cp15.ttbr0 == val) return 0;
+            const uint8_t old_asid = c->cp15.current_asid();
+            c->cp15.ttbr0_64 = val64;
             c->cp15.ttbr0 = val;
+            const uint8_t new_asid = c->cp15.current_asid();
+            if (old_asid != new_asid) {
+                c->mmu.on_asid_switch(new_asid);
+            } else {
+                c->mmu.flush();
+            }
+            c->sync_fastmem_safe(false);
+            c->invalidate_ng_code_on_asid_or_ttbr_change();
+            return 0;
+        }
+        static std::uint64_t ttbr1_write_cb(void* arg, std::uint32_t val, std::uint32_t) {
+            auto* c = static_cast<CoreState*>(arg);
+            const uint64_t val64 = static_cast<uint64_t>(val);
+            if (c->cp15.ttbr1_64 == val64 && c->cp15.ttbr1 == val) return 0;
+            c->cp15.ttbr1_64 = val64;
+            c->cp15.ttbr1 = val;
             c->mmu.flush();
-            c->invalidate_fastmem_local();
-            if (c->has_non_global_pages) {
-                c->engine->fastmem.jit_stats.last_dirty_cause.store(2u, std::memory_order_relaxed);
-                c->engine->code_pages_dirty.store(true, std::memory_order_release);
+            c->sync_fastmem_safe(false);
+            if ((c->cp15.sctlr & 1u) != 0u) {
                 c->request_jit_clear();
             }
             return 0;
+        }
+        static std::uint64_t ttbcr_write_cb(void* arg, std::uint32_t val, std::uint32_t) {
+            auto* c = static_cast<CoreState*>(arg);
+            const uint32_t prev = c->cp15.ttbcr;
+            c->cp15.ttbcr = val;
+            if (prev == val) return 0;
+            c->mmu.flush();
+            c->invalidate_fastmem_local();
+            c->sync_fastmem_safe(true);
+            if ((c->cp15.sctlr & 1u) != 0u) {
+                c->request_jit_clear();
+            }
+            return 0;
+        }
+        static std::uint64_t par32_write_cb(void* arg, std::uint32_t val, std::uint32_t) {
+            auto* c = static_cast<CoreState*>(arg);
+            c->cp15.par_64 = static_cast<uint64_t>(val);
+            c->cp15.par = val;
+            return 0;
+        }
+        static std::uint64_t ats1c_cb(void* arg, std::uint32_t va, std::uint32_t) {
+            const auto* node = static_cast<const AtsNode*>(arg);
+            CoreState* c = node->owner;
+            const uint32_t access = (node->opc2 & 1u) ? PERM_WRITE : PERM_READ;
+            const bool usr = (node->opc2 >= 2u);
+            const uint64_t p64 = c->mmu.translate_for_ats_64(c->engine->bus, c->cp15, va, access, usr);
+            c->cp15.par_64 = p64;
+            c->cp15.par = static_cast<uint32_t>(p64);
+            return 0;
+        }
+        static std::uint64_t ttbr0_64_write_cb(void* arg, std::uint32_t lo, std::uint32_t hi) {
+            auto* c = static_cast<CoreState*>(arg);
+            const uint64_t val = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+            if (c->cp15.ttbr0_64 == val && c->cp15.ttbr0 == lo) return 0;
+            const uint8_t old_asid = c->cp15.current_asid();
+            c->cp15.ttbr0_64 = val;
+            c->cp15.ttbr0 = lo;
+            const uint8_t new_asid = c->cp15.current_asid();
+            if (old_asid != new_asid) {
+                c->mmu.on_asid_switch(new_asid);
+            } else {
+                c->mmu.flush();
+            }
+            c->sync_fastmem_safe(false);
+            c->invalidate_ng_code_on_asid_or_ttbr_change();
+            return 0;
+        }
+        static std::uint64_t ttbr1_64_write_cb(void* arg, std::uint32_t lo, std::uint32_t hi) {
+            auto* c = static_cast<CoreState*>(arg);
+            const uint64_t val = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+            if (c->cp15.ttbr1_64 == val && c->cp15.ttbr1 == lo) return 0;
+            c->cp15.ttbr1_64 = val;
+            c->cp15.ttbr1 = lo;
+            c->mmu.flush();
+            c->sync_fastmem_safe(false);
+            if ((c->cp15.sctlr & 1u) != 0u) {
+                c->request_jit_clear();
+            }
+            return 0;
+        }
+        static std::uint64_t par_64_write_cb(void* arg, std::uint32_t lo, std::uint32_t hi) {
+            auto* c = static_cast<CoreState*>(arg);
+            const uint64_t val = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+            c->cp15.par_64 = val;
+            c->cp15.par = lo;
+            return 0;
+        }
+        static std::uint64_t ttbr0_64_read_cb(void* arg, std::uint32_t, std::uint32_t) {
+            return static_cast<const CoreState*>(arg)->cp15.ttbr0_64;
+        }
+        static std::uint64_t ttbr1_64_read_cb(void* arg, std::uint32_t, std::uint32_t) {
+            return static_cast<const CoreState*>(arg)->cp15.ttbr1_64;
+        }
+        static std::uint64_t par_64_read_cb(void* arg, std::uint32_t, std::uint32_t) {
+            return static_cast<const CoreState*>(arg)->cp15.par_64;
         }
         static std::uint64_t contextidr_cb(void* arg, std::uint32_t val, std::uint32_t) {
             auto* c = static_cast<CoreState*>(arg);
@@ -2370,14 +3890,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             c->cp15.contextidr = val;
             const uint8_t new_asid = c->cp15.current_asid();
             if (old_asid != new_asid) {
-                c->mmu.invalidate_mru();
-                if (c->has_non_global_pages) {
-                    c->mmu.flush_asid(old_asid);
-                    c->invalidate_fastmem_local();
-                    c->engine->fastmem.jit_stats.last_dirty_cause.store(2u, std::memory_order_relaxed);
-                c->engine->code_pages_dirty.store(true, std::memory_order_release);
-                    c->request_jit_clear();
+                c->mmu.on_asid_switch(new_asid);
+                if (c->has_non_global_pages && !c->cp15.is_lpae()) {
+                    c->sync_fastmem_safe(false);
                 }
+                c->invalidate_ng_code_on_asid_or_ttbr_change();
             }
             return 0;
         }
@@ -2391,11 +3908,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 c->mmu.flush();
                 c->has_non_global_pages = false;
                 c->mmu_ctrl_changed = true;
-                c->engine->fastmem.jit_stats.last_dirty_cause.store(2u, std::memory_order_relaxed);
-                c->engine->code_pages_dirty.store(true, std::memory_order_release);
                 if (((prev ^ val) & 1u) != 0u && c->jit) {
-                    (FUJI_JIT_CLEAR(c->engine, clear_sctlr_tlb), c->jit->ClearCache());
-                    c->mmu.clear_watched_code_pages();
+                    c->clear_jit_cache(c->engine->fastmem.jit_stats.clear_sctlr_tlb);
                     if (c->engine->num_cores == 1u) {
                         c->engine->clear_code_pages();
                         c->engine->fastmem.invalidate_all(true);
@@ -2435,9 +3949,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 /* CPACR: sync CP10/CP11 VFP/ASIMD access permissions into JIT LocationDescriptor */
                 return Callback{&cpacr_write_cb, owner};
             }
-            if (opc1 == 0u && n == 2u && m == 0u && opc2 == 0u) {
-                /* TTBR0: switch user page table, invalidate fastmem and (for non-global OS) JIT cache */
-                return Callback{&ttbr0_write_cb, owner};
+            if (opc1 == 0u && n == 2u && m == 0u) {
+                if (opc2 == 0u) return Callback{&ttbr0_write_cb, owner};
+                if (opc2 == 1u) return Callback{&ttbr1_write_cb, owner};
+                if (opc2 == 2u) return Callback{&ttbcr_write_cb, owner};
             }
             /* Direct inline pointer fastpaths for side-effect-free CP15 registers (CGO 2024
              * Coordination Elimination: Jinhu Jiang et al., "A System-Level Dynamic Binary
@@ -2461,7 +3976,12 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                     if (opc2 == 0u) return &owner->cp15.dfar;
                     if (opc2 == 2u) return &owner->cp15.ifar;
                 }
-                if (n == 7u && m == 4u && opc2 == 0u) return &owner->cp15.par;
+                if (n == 7u && m == 4u && opc2 == 0u) return Callback{&par32_write_cb, owner};
+                if (n == 7u && m == 8u && opc2 <= 3u) return Callback{&ats1c_cb, &ats_nodes[opc2]};
+                if (n == 10u && m == 3u) {
+                    if (opc2 == 0u) return &owner->cp15.amair0;
+                    if (opc2 == 1u) return &owner->cp15.amair1;
+                }
                 if (n == 13u && m == 0u) {
                     if (opc2 == 0u) return &owner->cp15.fcseidr;
                     if (opc2 == 2u) return &owner->cp15.tpidrurw;
@@ -2482,7 +4002,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 }
             } else if (opc1 == 0u && n == 8u) {
                 const bool all_cores = (m == 3u);
-                if (opc2 == 1u || opc2 == 3u) {
+                if (opc2 == 1u || opc2 == 3u || opc2 == 5u || opc2 == 7u) {
                     return Callback{all_cores ? &tlb_va_all_cb : &tlb_va_local_cb, owner};
                 }
                 if (opc2 == 2u) {
@@ -2497,6 +4017,12 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
 
         CallbackOrAccessTwoWords CompileSendTwoWords(
             bool two, unsigned opc, Dynarmic::A32::CoprocReg crm) override {
+            const uint32_t m = static_cast<uint32_t>(crm);
+            if (!two) {
+                if (m == 2u && opc == 0u) return Callback{&ttbr0_64_write_cb, owner};
+                if (m == 2u && opc == 1u) return Callback{&ttbr1_64_write_cb, owner};
+                if (m == 7u && opc == 0u) return Callback{&par_64_write_cb, owner};
+            }
             return inner.CompileSendTwoWords(two, opc, crm);
         }
 
@@ -2532,6 +4058,9 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 } else if (n == 10u && m == 2u) {
                     if (opc2 == 0u) return &owner->cp15.prrr;
                     if (opc2 == 1u) return &owner->cp15.nmrr;
+                } else if (n == 10u && m == 3u) {
+                    if (opc2 == 0u) return &owner->cp15.amair0;
+                    if (opc2 == 1u) return &owner->cp15.amair1;
                 } else if (n == 12u && m == 0u && opc2 == 0u) {
                     return &owner->cp15.vbar;
                 } else if (n == 13u && m == 0u) {
@@ -2547,6 +4076,12 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
 
         CallbackOrAccessTwoWords CompileGetTwoWords(
             bool two, unsigned opc, Dynarmic::A32::CoprocReg crm) override {
+            const uint32_t m = static_cast<uint32_t>(crm);
+            if (!two) {
+                if (m == 2u && opc == 0u) return Callback{&ttbr0_64_read_cb, owner};
+                if (m == 2u && opc == 1u) return Callback{&ttbr1_64_read_cb, owner};
+                if (m == 7u && opc == 0u) return Callback{&par_64_read_cb, owner};
+            }
             return inner.CompileGetTwoWords(two, opc, crm);
         }
 
@@ -2560,8 +4095,27 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             return inner.CompileStoreWords(two, long_transfer, crd, option);
         }
 
-        std::uint64_t read_64(std::uint32_t opc1, std::uint32_t crm) const { return inner.read_64(opc1, crm); }
-        void write_64(std::uint32_t opc1, std::uint32_t crm, std::uint64_t val) { inner.write_64(opc1, crm, val); }
+        std::uint64_t read_64(std::uint32_t opc1, std::uint32_t crm) const {
+            if (crm == 2u && opc1 == 0u) return owner->cp15.ttbr0_64;
+            if (crm == 2u && opc1 == 1u) return owner->cp15.ttbr1_64;
+            if (crm == 7u && opc1 == 0u) return owner->cp15.par_64;
+            return inner.read_64(opc1, crm);
+        }
+        void write_64(std::uint32_t opc1, std::uint32_t crm, std::uint64_t val) {
+            if (crm == 2u && opc1 == 0u) {
+                ttbr0_64_write_cb(owner, static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32));
+                return;
+            }
+            if (crm == 2u && opc1 == 1u) {
+                ttbr1_64_write_cb(owner, static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32));
+                return;
+            }
+            if (crm == 7u && opc1 == 0u) {
+                par_64_write_cb(owner, static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32));
+                return;
+            }
+            inner.write_64(opc1, crm, val);
+        }
     };
 
     /* CP14 (ThumbEE TEECR/TEEHBR + Debug RAZ/WI): Cortex-A7 ID_PFR0 advertises State3=1 (ThumbEE),
@@ -2745,14 +4299,42 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     std::shared_ptr<FujiVfpSystemCoprocessor> cp10_coproc;
     std::unique_ptr<Dynarmic::A32::Jit> jit;
     PrivMemCallbacks priv_mem_cbs;
+    PageWatchBitmap compiled_vpages;
+    struct NgCodeEntry {
+        uint32_t vpage = 0u;
+        uint64_t ppage = 0u;
+        uint8_t asid = 0u;
+        uint8_t user_exec = 0u;
+    };
+    static constexpr size_t MAX_NG_CODE_ENTRIES = 8192u;
+    std::vector<NgCodeEntry> ng_code_vpages;
+    std::unordered_map<uint32_t, uint32_t> ng_code_vpage_to_idx;
+    uint32_t last_ng_vpage = 0xFFFFFFFFu;
+    uint64_t last_ng_ppage = 0xFFFFFFFFFFFFFFFFull;
+    uint8_t last_ng_asid = 0xFFu;
+    uint8_t last_ng_user = 0xFFu;
     bool has_non_global_pages = false;
+    bool has_non_global_code_pages = false;
+    bool ng_code_vpages_overflow = false;
+    struct AliasCacheSlot {
+        uint32_t ppage = 0xFFFFFFFFu;
+        uint32_t vpage = 0xFFFFFFFFu;
+    };
+    static constexpr uint32_t ALIAS_CACHE_SIZE = 16u;
+    std::array<AliasCacheSlot, ALIAS_CACHE_SIZE> alias_cache{};
+    uint32_t alias_cache_epoch = 0u;
 
     /* Per-run execution state */
-    static constexpr uint32_t XCORE_TLB_FLUSH_ALL   = 1u << 0;
-    static constexpr uint32_t XCORE_ICACHE_CLEAR    = 1u << 1;
-    static constexpr uint32_t XCORE_FASTMEM_RESYNC  = 1u << 2;
-    static constexpr uint32_t XCORE_CODE_WATCH_SYNC = 1u << 3;
-    static constexpr uint32_t XCORE_IRQ_CHECK       = 1u << 4;
+    static constexpr uint32_t XCORE_TLB_FLUSH_ALL      = 1u << 0;
+    static constexpr uint32_t XCORE_ICACHE_CLEAR       = 1u << 1;
+    static constexpr uint32_t XCORE_FASTMEM_RESYNC     = 1u << 2;
+    static constexpr uint32_t XCORE_CODE_WATCH_SYNC    = 1u << 3;
+    static constexpr uint32_t XCORE_IRQ_CHECK          = 1u << 4;
+    static constexpr uint32_t XCORE_TLB_FLUSH_VA       = 1u << 5;
+    static constexpr uint32_t XCORE_TLB_FLUSH_ASID     = 1u << 6;
+    static constexpr uint32_t XCORE_CLEAR_WATCHED_CODE = 1u << 7;
+    static constexpr uint32_t XCORE_BARRIER_ACK        = 1u << 8;
+    static constexpr uint32_t XCORE_PT_WATCH_SYNC      = 1u << 9;
 
     uint64_t run_budget = 0;
     uint64_t run_executed = 0;
@@ -2764,11 +4346,24 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     uint64_t run_ro_mmio_fast_hits = 0;
     uint32_t run_timed_mirror_polls = 0;
     uint32_t run_mmio_write_upcalls = 0;
+    uint32_t run_mmio_read_upcalls = 0;
     alignas(4) uint32_t irq_pending = 0;
     alignas(64) std::atomic<uint32_t> pending_xcore_ops{0u};
+    alignas(64) std::atomic<uint32_t> xcore_in_progress{0u};
     alignas(64) std::atomic<uint32_t> mt_core_active{0u};
     alignas(64) std::atomic<uint64_t> mt_exec_atomic{0u};
+    uint32_t no_xcore_wait_depth = 0u;
+    uint32_t deferred_xcore_wait_mask = 0u;
+    uint32_t deferred_xcore_wait_ops = 0u;
+    std::vector<uint64_t> deferred_pt_watch_sync_pages;
+    std::mutex xcore_lock;
+    std::array<uint32_t, 64> pending_tlb_vas{};
+    uint32_t pending_tlb_va_count = 0u;
+    bool pending_tlb_va_overflow = false;
+    std::array<uint64_t, 4> pending_asid_bits{};
     std::vector<uint32_t> pending_watch_pages;
+    std::vector<uint32_t> pending_pt_unpublish_pages;
+    bool pending_pt_unpublish_overflow = false;
 
     bool stop_latched = false;
     bool dabt_latched = false;
@@ -2786,8 +4381,6 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     bool in_mmio_callback = false;
     bool mmu_ctrl_changed = false;
     bool pending_jit_clear = false;
-    uint32_t pending_jit_inval_va = 0;
-    uint32_t pending_jit_inval_sz = 0;
 
     inline void invalidate_fastmem_local() {
         if (!engine->fastmem.active()) return;
@@ -2799,6 +4392,200 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         }
     }
 
+    inline void clear_ng_code_vpages() {
+        ng_code_vpages.clear();
+        ng_code_vpage_to_idx.clear();
+        ng_code_vpages_overflow = false;
+        has_non_global_code_pages = false;
+        last_ng_vpage = 0xFFFFFFFFu;
+        last_ng_ppage = 0xFFFFFFFFFFFFFFFFull;
+        last_ng_asid = 0xFFu;
+        last_ng_user = 0xFFu;
+    }
+
+    inline void record_ng_code_vpage(uint32_t vpage, uint64_t ppage, uint8_t asid, uint8_t usr) {
+        if (vpage == last_ng_vpage && ppage == last_ng_ppage &&
+            asid == last_ng_asid && usr == last_ng_user) [[likely]] {
+            return;
+        }
+        has_non_global_code_pages = true;
+        last_ng_vpage = vpage;
+        last_ng_ppage = ppage;
+        last_ng_asid = asid;
+        last_ng_user = usr;
+        if (ng_code_vpages_overflow) return;
+        auto it = ng_code_vpage_to_idx.find(vpage);
+        if (it != ng_code_vpage_to_idx.end()) {
+            NgCodeEntry& e = ng_code_vpages[it->second];
+            e.ppage = ppage;
+            e.asid = asid;
+            e.user_exec = usr;
+            return;
+        }
+        if (ng_code_vpages.size() >= MAX_NG_CODE_ENTRIES) {
+            ng_code_vpages_overflow = true;
+            return;
+        }
+        ng_code_vpage_to_idx[vpage] = static_cast<uint32_t>(ng_code_vpages.size());
+        ng_code_vpages.push_back(NgCodeEntry{vpage, ppage, asid, usr});
+    }
+
+    inline void remove_ng_code_vpage(uint32_t vpage) {
+        if (!has_non_global_code_pages || ng_code_vpages.empty()) return;
+        auto it = ng_code_vpage_to_idx.find(vpage);
+        if (it == ng_code_vpage_to_idx.end()) return;
+        const uint32_t idx = it->second;
+        ng_code_vpage_to_idx.erase(it);
+        const uint32_t last_idx = static_cast<uint32_t>(ng_code_vpages.size() - 1u);
+        if (idx != last_idx) {
+            ng_code_vpages[idx] = ng_code_vpages[last_idx];
+            ng_code_vpage_to_idx[ng_code_vpages[idx].vpage] = idx;
+        }
+        ng_code_vpages.pop_back();
+        if (last_ng_vpage == vpage) last_ng_vpage = 0xFFFFFFFFu;
+        if (ng_code_vpages.empty() && !ng_code_vpages_overflow) {
+            has_non_global_code_pages = false;
+        }
+    }
+
+    inline uint32_t ttbr0_span_limit() const {
+        if ((cp15.sctlr & 1u) == 0u) return 0u;
+        if (cp15.is_lpae()) {
+            const uint32_t t0sz = cp15.ttbcr & 7u;
+            const uint32_t t1sz = (cp15.ttbcr >> 16) & 7u;
+            const uint64_t raw = (t0sz == 0u) ? 0x100000000ull : (1ull << (32u - t0sz));
+            const uint64_t lim = (t1sz > 0u)
+                ? std::min<uint64_t>(raw, 0x100000000ull - (1ull << (32u - t1sz)))
+                : raw;
+            return static_cast<uint32_t>(std::min<uint64_t>(lim, 0xFFFFFFFFull));
+        }
+        const uint32_t n = cp15.ttbcr & 7u;
+        return (n == 0u) ? 0xFFFFFFFFu : static_cast<uint32_t>(1ull << (32u - n));
+    }
+
+    inline void invalidate_coalesced_vpages(std::vector<uint32_t>& vpages) {
+        if (vpages.empty()) return;
+        std::sort(vpages.begin(), vpages.end());
+        size_t idx = 0u;
+        while (idx < vpages.size()) {
+            const uint32_t start_vp = vpages[idx];
+            uint32_t prev_vp = start_vp;
+            ++idx;
+            while (idx < vpages.size() && (vpages[idx] == prev_vp || vpages[idx] == prev_vp + 1u)) {
+                prev_vp = vpages[idx];
+                ++idx;
+            }
+            const uint64_t span = static_cast<uint64_t>(prev_vp - start_vp + 1u) << 12;
+            const uint32_t size = (span >= 0x100000000ull) ? 0xFFFFFFFFu : static_cast<uint32_t>(span);
+            request_jit_inval(start_vp << 12, size);
+        }
+    }
+
+    void invalidate_ng_code_for_asid(uint8_t asid) {
+        if (!has_non_global_code_pages) return;
+        if (ng_code_vpages_overflow) {
+            const uint32_t span = ttbr0_span_limit();
+            if (span > 0u) request_jit_inval(0u, span);
+            clear_ng_code_vpages();
+            return;
+        }
+        std::vector<uint32_t> inval_vps;
+        size_t i = 0u;
+        while (i < ng_code_vpages.size()) {
+            if (ng_code_vpages[i].asid == asid) {
+                const uint32_t vp = ng_code_vpages[i].vpage;
+                if (compiled_vpages.contains(vp)) {
+                    inval_vps.push_back(vp);
+                }
+                if (last_ng_vpage == vp) last_ng_vpage = 0xFFFFFFFFu;
+                ng_code_vpage_to_idx.erase(vp);
+                const size_t last_idx = ng_code_vpages.size() - 1u;
+                if (i != last_idx) {
+                    ng_code_vpages[i] = ng_code_vpages[last_idx];
+                    ng_code_vpage_to_idx[ng_code_vpages[i].vpage] = static_cast<uint32_t>(i);
+                }
+                ng_code_vpages.pop_back();
+            } else {
+                ++i;
+            }
+        }
+        invalidate_coalesced_vpages(inval_vps);
+        if (ng_code_vpages.empty()) {
+            has_non_global_code_pages = false;
+        }
+    }
+
+    void invalidate_ng_code_on_asid_or_ttbr_change() {
+        if (!has_non_global_code_pages) return;
+        if (ng_code_vpages_overflow) {
+            const uint32_t span = ttbr0_span_limit();
+            if (span > 0u) request_jit_inval(0u, span);
+            clear_ng_code_vpages();
+            return;
+        }
+        std::vector<uint32_t> inval_vps;
+        size_t i = 0u;
+        while (i < ng_code_vpages.size()) {
+            const NgCodeEntry e = ng_code_vpages[i];
+            Dynarmic::A32Sys::TranslationResult tr;
+            const bool mapped = mmu.probe_translation_no_side_effects(
+                engine->bus, cp15, e.vpage << 12, FUJI_DYN_PERM_EXEC, e.user_exec != 0u, tr);
+            const uint64_t new_pp = mapped ? (tr.phys_addr >> 12) : 0xFFFFFFFFFFFFFFFFull;
+            if (!mapped || !tr.is_ram || new_pp != e.ppage) {
+                if (compiled_vpages.contains(e.vpage)) {
+                    inval_vps.push_back(e.vpage);
+                }
+                if (last_ng_vpage == e.vpage) last_ng_vpage = 0xFFFFFFFFu;
+                ng_code_vpage_to_idx.erase(e.vpage);
+                const size_t last_idx = ng_code_vpages.size() - 1u;
+                if (i != last_idx) {
+                    ng_code_vpages[i] = ng_code_vpages[last_idx];
+                    ng_code_vpage_to_idx[ng_code_vpages[i].vpage] = static_cast<uint32_t>(i);
+                }
+                ng_code_vpages.pop_back();
+            } else {
+                ++i;
+            }
+        }
+        invalidate_coalesced_vpages(inval_vps);
+        if (ng_code_vpages.empty()) {
+            has_non_global_code_pages = false;
+        }
+    }
+
+    inline void enqueue_tlb_va(uint32_t va) {
+        std::lock_guard<std::mutex> lk(xcore_lock);
+        if (pending_tlb_va_overflow) return;
+        for (uint32_t i = 0u; i < pending_tlb_va_count; ++i) {
+            if (pending_tlb_vas[i] == va) return;
+        }
+        if (pending_tlb_va_count >= pending_tlb_vas.size()) {
+            pending_tlb_va_count = 0u;
+            pending_tlb_va_overflow = true;
+            return;
+        }
+        pending_tlb_vas[pending_tlb_va_count++] = va;
+    }
+
+    inline void enqueue_pt_unpublish(uint32_t ppage) {
+        std::lock_guard<std::mutex> lk(xcore_lock);
+        if (pending_pt_unpublish_overflow) return;
+        for (uint32_t p : pending_pt_unpublish_pages) {
+            if (p == ppage) return;
+        }
+        if (pending_pt_unpublish_pages.size() >= 256u) {
+            pending_pt_unpublish_pages.clear();
+            pending_pt_unpublish_overflow = true;
+            return;
+        }
+        pending_pt_unpublish_pages.push_back(ppage);
+    }
+
+    inline void enqueue_tlb_asid(uint8_t asid) {
+        std::lock_guard<std::mutex> lk(xcore_lock);
+        pending_asid_bits[asid >> 6] |= (1ull << (asid & 63u));
+    }
+
     inline void request_jit_clear() {
         pending_jit_clear = true;
         if (jit && jit->IsExecuting()) {
@@ -2806,34 +4593,69 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         }
     }
 
-    inline void request_jit_inval(uint32_t va, uint32_t sz) {
-        if (pending_jit_inval_sz != 0u) {
-            pending_jit_clear = true;
-        } else {
-            pending_jit_inval_va = va;
-            pending_jit_inval_sz = sz;
+    inline void clear_jit_cache(std::atomic<uint64_t>& ctr) {
+        if (jit) {
+            (FUJI_JIT_CLEAR_CTR(engine, ctr), jit->ClearCache());
         }
-        if (jit && jit->IsExecuting()) {
-            jit->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+        compiled_vpages.clear_all();
+        clear_ng_code_vpages();
+        mmu.clear_watched_code_pages();
+    }
+
+    inline void request_jit_inval(uint32_t va, uint32_t sz) {
+        if (jit && sz > 0u && compiled_vpages.has_and_clear_range(va, sz)) {
+            (FUJI_JIT_RANGE(engine), jit->InvalidateCacheRange(va, sz));
         }
     }
 
     inline void drain_pending_jit_inval() {
         if (pending_jit_clear) {
             pending_jit_clear = false;
-            pending_jit_inval_sz = 0;
             if (jit) {
-                (FUJI_JIT_CLEAR(engine, clear_sctlr_tlb), jit->ClearCache());
-                jit->ClearHalt(Dynarmic::HaltReason::CacheInvalidation);
+                clear_jit_cache(engine->fastmem.jit_stats.clear_sctlr_tlb);
             }
-        } else if (pending_jit_inval_sz != 0u) {
-            const uint32_t va = pending_jit_inval_va;
-            const uint32_t sz = pending_jit_inval_sz;
-            pending_jit_inval_sz = 0;
-            if (jit) {
-                (FUJI_JIT_RANGE(engine), jit->InvalidateCacheRange(va, sz));
-                jit->ClearHalt(Dynarmic::HaltReason::CacheInvalidation);
+        }
+    }
+
+    inline void enqueue_unsynced_pt_pages_to_peers(const std::vector<uint32_t>& unsynced_pt_pages) {
+        for (uint32_t p32 : unsynced_pt_pages) {
+            for (auto& cc : engine->cores) {
+                if (cc && cc.get() != this) {
+                    cc->enqueue_pt_unpublish(p32);
+                }
             }
+        }
+    }
+
+    inline void finish_unsynced_pt_watch(const std::vector<uint32_t>& unsynced_pt_pages) {
+        if (unsynced_pt_pages.empty()) return;
+        if (engine->num_cores <= 1u) {
+            for (uint32_t p32 : unsynced_pt_pages) {
+                mmu.mark_pt_watch_synced_64(p32);
+            }
+            return;
+        }
+        if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
+            enqueue_unsynced_pt_pages_to_peers(unsynced_pt_pages);
+            const bool synced = engine->broadcast_xcore_op_mt(core_id, XCORE_PT_WATCH_SYNC);
+            if (synced) {
+                for (uint32_t p32 : unsynced_pt_pages) {
+                    mmu.mark_pt_watch_synced_64(p32);
+                }
+            } else {
+                for (uint32_t p32 : unsynced_pt_pages) {
+                    deferred_pt_watch_sync_pages.push_back(p32);
+                }
+            }
+            return;
+        }
+        for (uint32_t p32 : unsynced_pt_pages) {
+            for (auto& cc : engine->cores) {
+                if (cc && cc.get() != this) {
+                    cc->mmu.unpublish_phys_page(p32);
+                }
+            }
+            mmu.mark_pt_watch_synced_64(p32);
         }
     }
 
@@ -2851,58 +4673,177 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         if (!force_resync && engine->fastmem.is_core_synced_fast(core_id, cp15, usr)) [[likely]] {
             return;
         }
+        std::vector<uint32_t> unsynced_pt_pages;
         if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(engine->meta_lock);
-            engine->fastmem.sync_for_core(core_id, engine->bus, cp15, usr, engine->watched_code_pages, force_resync);
+            engine->fastmem.sync_for_core(
+                core_id, engine->bus, cp15, usr, engine->watched_code_pages, force_resync, &mmu, &unsynced_pt_pages);
         } else {
-            engine->fastmem.sync_for_core(core_id, engine->bus, cp15, usr, engine->watched_code_pages, force_resync);
+            engine->fastmem.sync_for_core(
+                core_id, engine->bus, cp15, usr, engine->watched_code_pages, force_resync, &mmu, &unsynced_pt_pages);
         }
+        finish_unsynced_pt_watch(unsynced_pt_pages);
     }
 
     void process_pending_xcore_ops(bool allow_fastmem_sync = true) {
-        const uint32_t ops = pending_xcore_ops.load(std::memory_order_acquire);
-        if (ops == 0u) [[likely]] return;
-        if ((ops & XCORE_TLB_FLUSH_ALL) != 0u) {
-            mmu.flush();
-            has_non_global_pages = false;
-        }
-        if ((ops & XCORE_ICACHE_CLEAR) != 0u) {
-            if (jit) (FUJI_JIT_CLEAR(engine, clear_xcore_apply), jit->ClearCache());
-            mmu.clear_watched_code_pages();
-        }
-        if ((ops & XCORE_CODE_WATCH_SYNC) != 0u) {
-            std::vector<uint32_t> pages;
-            {
-                std::lock_guard<std::mutex> lk(engine->meta_lock);
-                pages.swap(pending_watch_pages);
+        if (pending_xcore_ops.load(std::memory_order_acquire) == 0u) [[likely]] return;
+        xcore_in_progress.store(1u, std::memory_order_seq_cst);
+        for (;;) {
+            const uint32_t ops = pending_xcore_ops.exchange(0u, std::memory_order_seq_cst);
+            if (ops == 0u) {
+                xcore_in_progress.store(0u, std::memory_order_seq_cst);
+                if (pending_xcore_ops.load(std::memory_order_seq_cst) == 0u) {
+                    break;
+                }
+                xcore_in_progress.store(1u, std::memory_order_seq_cst);
+                continue;
             }
-            for (uint32_t ppage : pages) {
-                if (engine->is_code_page(ppage)) {
-                    mmu.watch_code_page(ppage);
+            if ((ops & XCORE_TLB_FLUSH_ALL) != 0u) {
+                {
+                    std::lock_guard<std::mutex> lk(xcore_lock);
+                    pending_tlb_va_count = 0u;
+                    pending_tlb_va_overflow = false;
+                }
+                mmu.flush();
+                has_non_global_pages = false;
+            } else if ((ops & XCORE_TLB_FLUSH_VA) != 0u) {
+                std::array<uint32_t, 64> local_vas{};
+                uint32_t count = 0u;
+                bool overflow = false;
+                {
+                    std::lock_guard<std::mutex> lk(xcore_lock);
+                    overflow = pending_tlb_va_overflow;
+                    pending_tlb_va_overflow = false;
+                    count = pending_tlb_va_count;
+                    for (uint32_t i = 0u; i < count; ++i) {
+                        local_vas[i] = pending_tlb_vas[i];
+                    }
+                    pending_tlb_va_count = 0u;
+                }
+                if (overflow) {
+                    mmu.flush();
+                    has_non_global_pages = false;
                 } else {
-                    mmu.unwatch_code_page(ppage);
+                    for (uint32_t i = 0u; i < count; ++i) {
+                        mmu.flush_va(local_vas[i]);
+                    }
+                }
+            }
+            if ((ops & XCORE_TLB_FLUSH_ASID) != 0u) {
+                std::array<uint64_t, 4> local_bits{};
+                {
+                    std::lock_guard<std::mutex> lk(xcore_lock);
+                    local_bits = pending_asid_bits;
+                    pending_asid_bits.fill(0ull);
+                }
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    uint64_t mask = local_bits[w];
+                    while (mask != 0ull) {
+                        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mask));
+                        const uint8_t asid = static_cast<uint8_t>((w << 6) | bit);
+                        mmu.flush_asid(asid);
+                        invalidate_ng_code_for_asid(asid);
+                        mask &= (mask - 1ull);
+                    }
+                }
+            }
+            if ((ops & XCORE_ICACHE_CLEAR) != 0u) {
+                clear_jit_cache(engine->fastmem.jit_stats.clear_xcore_apply);
+            } else if ((ops & XCORE_CLEAR_WATCHED_CODE) != 0u) {
+                clear_ng_code_vpages();
+                mmu.clear_watched_code_pages();
+            }
+            if ((ops & XCORE_CODE_WATCH_SYNC) != 0u) {
+                std::vector<uint32_t> pages;
+                {
+                    std::lock_guard<std::mutex> lk(engine->meta_lock);
+                    pages.swap(pending_watch_pages);
+                }
+                for (uint32_t ppage : pages) {
+                    if (engine->is_code_page(ppage)) {
+                        mmu.watch_code_page(ppage);
+                    } else {
+                        mmu.unwatch_code_page(ppage);
+                    }
+                }
+            }
+            if ((ops & XCORE_PT_WATCH_SYNC) != 0u) {
+                std::vector<uint32_t> pt_pages;
+                bool pt_overflow = false;
+                {
+                    std::lock_guard<std::mutex> lk(xcore_lock);
+                    pt_overflow = pending_pt_unpublish_overflow;
+                    pending_pt_unpublish_overflow = false;
+                    pt_pages.swap(pending_pt_unpublish_pages);
+                }
+                if (pt_overflow) {
+                    mmu.flush_page_table_only();
+                } else {
+                    for (uint32_t ppage : pt_pages) {
+                        mmu.unpublish_phys_page(ppage);
+                    }
+                }
+            }
+            if ((ops & XCORE_FASTMEM_RESYNC) != 0u) {
+                if (allow_fastmem_sync) {
+                    sync_fastmem_safe(true);
+                } else {
+                    engine->fastmem.invalidate_core(core_id);
+                }
+            }
+            if ((ops & XCORE_IRQ_CHECK) != 0u) {
+                if (jit && load_irq_pending() != 0u && (jit->Cpsr() & CPSR_I_BIT) == 0u) {
+                    latch_stop(FUJI_DYN_STOP_IRQ);
                 }
             }
         }
-        if ((ops & XCORE_FASTMEM_RESYNC) != 0u) {
-            if (allow_fastmem_sync) {
-                sync_fastmem_safe(true);
-            } else {
-                engine->fastmem.invalidate_core(core_id);
-            }
+    }
+
+    /* Dekker-ordered restore of mt_core_active with x-core queue drain before returning to JIT. */
+    inline void restore_mt_active_and_drain(uint32_t prev_active, bool allow_fastmem_sync = true) {
+        while (pending_xcore_ops.load(std::memory_order_seq_cst) != 0u) {
+            process_pending_xcore_ops(allow_fastmem_sync);
         }
-        if ((ops & XCORE_IRQ_CHECK) != 0u) {
-            if (load_irq_pending() != 0u && (jit->Cpsr() & CPSR_I_BIT) == 0u) {
-                latch_stop(FUJI_DYN_STOP_IRQ);
-            }
+        mt_core_active.store(prev_active, std::memory_order_seq_cst);
+        if (prev_active != 0u && pending_xcore_ops.load(std::memory_order_seq_cst) != 0u) {
+            process_pending_xcore_ops(allow_fastmem_sync);
         }
-        /* Clear handled bits ONLY AFTER invalidations have fully completed so synchronous
-         * cross-core shootdown senders never proceed before target caches/TLBs are flushed! */
-        pending_xcore_ops.fetch_and(~ops, std::memory_order_acq_rel);
+        if ((stop_latched || pending_xcore_ops.load(std::memory_order_relaxed) != 0u) &&
+            jit && jit->IsExecuting()) {
+            jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+        }
+    }
+
+    struct DeferXcoreWaitGuard {
+        CoreState* self;
+        explicit DeferXcoreWaitGuard(CoreState* c) : self(c) {
+            if (self) ++self->no_xcore_wait_depth;
+        }
+        ~DeferXcoreWaitGuard() {
+            if (self && self->no_xcore_wait_depth > 0u) --self->no_xcore_wait_depth;
+        }
+    };
+
+    inline void flush_deferred_xcore_wait() {
+        if (deferred_xcore_wait_mask == 0u && deferred_pt_watch_sync_pages.empty()) return;
+        const uint32_t wait_mask = deferred_xcore_wait_mask;
+        const uint32_t wait_ops = deferred_xcore_wait_ops;
+        deferred_xcore_wait_mask = 0u;
+        deferred_xcore_wait_ops = 0u;
+        if (wait_mask != 0u && engine->mt_epoch_active.load(std::memory_order_acquire)) {
+            MtLockInactiveGuard inact(this, true);
+            engine->wait_for_xcore_peers_mt(core_id, wait_mask, wait_ops);
+        }
+        if (!deferred_pt_watch_sync_pages.empty()) {
+            for (uint64_t ppage64 : deferred_pt_watch_sync_pages) {
+                mmu.mark_pt_watch_synced_64(ppage64);
+            }
+            deferred_pt_watch_sync_pages.clear();
+        }
     }
 
     inline void publish_live_state() const {
-        if (engine->mt_epoch_active.load(std::memory_order_relaxed) && core_id != 0u) {
+        if (engine->mt_epoch_active.load(std::memory_order_relaxed) && core_id != engine->mt_owner_core) {
             /* In MT mode only the owner thread writes live_state (worker MMIO proxies write it on owner thread). */
             return;
         }
@@ -2917,24 +4858,31 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         ls->valid_mask |= (1u << core_id);
     }
 
+    inline void sync_fastmem_on_user_mode_switch(bool user_mode) {
+        if (!engine->fastmem.needs_resync_on_user_mode_switch(core_id)) [[likely]] return;
+        std::vector<uint32_t> unsynced_pt_pages;
+        if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(engine->meta_lock);
+            engine->fastmem.invalidate_core(core_id);
+            engine->fastmem.sync_for_core(
+                core_id, engine->bus, cp15, user_mode, engine->watched_code_pages,
+                false, &mmu, &unsynced_pt_pages);
+        } else {
+            engine->fastmem.invalidate_core(core_id);
+            engine->fastmem.sync_for_core(
+                core_id, engine->bus, cp15, user_mode, engine->watched_code_pages,
+                false, &mmu, &unsynced_pt_pages);
+        }
+        finish_unsynced_pt_watch(unsynced_pt_pages);
+    }
+
     static void on_mode_switch_cb(void* user, uint32_t old_mode, uint32_t new_mode) {
         auto* c = static_cast<CoreState*>(user);
         c->banked.switch_mode(old_mode, new_mode, c->jit->Regs());
         c->sync_vfp_enable_state_for_mode(new_mode);
         if ((old_mode == FUJI_DYN_MODE_USR) != (new_mode == FUJI_DYN_MODE_USR)) {
-            c->mmu.flush();
-            if (c->engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lk(c->engine->meta_lock);
-                c->engine->fastmem.invalidate_core(c->core_id);
-                c->engine->fastmem.sync_for_core(
-                    c->core_id, c->engine->bus, c->cp15, new_mode == FUJI_DYN_MODE_USR,
-                    c->engine->watched_code_pages);
-            } else {
-                c->engine->fastmem.invalidate_core(c->core_id);
-                c->engine->fastmem.sync_for_core(
-                    c->core_id, c->engine->bus, c->cp15, new_mode == FUJI_DYN_MODE_USR,
-                    c->engine->watched_code_pages);
-            }
+            c->mmu.flush_page_table_only();
+            c->sync_fastmem_on_user_mode_switch(new_mode == FUJI_DYN_MODE_USR);
         }
     }
 
@@ -3025,6 +4973,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         hooks.on_tlb_flush = [this](bool all_cores) {
             if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
                 bool pt_was_dirty = false;
+                std::vector<uint32_t> unsynced_pt_pages;
                 {
                     std::lock_guard<std::mutex> lk(engine->meta_lock);
                     pt_was_dirty = all_cores ? engine->fastmem.any_pt_dirty() : engine->fastmem.is_pt_dirty(core_id);
@@ -3033,13 +4982,25 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                     if (all_cores && pt_was_dirty) {
                         engine->fastmem.invalidate_all();
                     }
-                    engine->fastmem.sync_for_core(core_id, engine->bus, cp15, is_user_mode(), engine->watched_code_pages, pt_was_dirty);
+                    engine->fastmem.sync_for_core(
+                        core_id, engine->bus, cp15, is_user_mode(), engine->watched_code_pages,
+                        pt_was_dirty, &mmu, &unsynced_pt_pages);
                 }
                 if (all_cores) {
-                    const uint32_t ops = pt_was_dirty
-                        ? (XCORE_TLB_FLUSH_ALL | XCORE_FASTMEM_RESYNC)
-                        : XCORE_TLB_FLUSH_ALL;
-                    engine->broadcast_xcore_op_mt(core_id, ops);
+                    enqueue_unsynced_pt_pages_to_peers(unsynced_pt_pages);
+                    const uint32_t ops = XCORE_TLB_FLUSH_ALL |
+                        (pt_was_dirty ? XCORE_FASTMEM_RESYNC : 0u) |
+                        (!unsynced_pt_pages.empty() ? XCORE_PT_WATCH_SYNC : 0u);
+                    const bool synced = engine->broadcast_xcore_op_mt(core_id, ops);
+                    if (!unsynced_pt_pages.empty()) {
+                        if (synced) {
+                            for (uint32_t p32 : unsynced_pt_pages) mmu.mark_pt_watch_synced_64(p32);
+                        } else {
+                            for (uint32_t p32 : unsynced_pt_pages) deferred_pt_watch_sync_pages.push_back(p32);
+                        }
+                    }
+                } else {
+                    finish_unsynced_pt_watch(unsynced_pt_pages);
                 }
                 return;
             }
@@ -3061,7 +5022,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 has_non_global_pages = false;
             }
             /* Only resync Fastmem if CP15 MMU controls actually changed or PT pages were modified */
-            engine->fastmem.sync_for_core(core_id, engine->bus, cp15, is_user_mode(), engine->watched_code_pages, pt_was_dirty);
+            std::vector<uint32_t> unsynced_pt_pages;
+            engine->fastmem.sync_for_core(
+                core_id, engine->bus, cp15, is_user_mode(), engine->watched_code_pages,
+                pt_was_dirty, &mmu, &unsynced_pt_pages);
+            finish_unsynced_pt_watch(unsynced_pt_pages);
         };
         hooks.on_icache_invalidate = [this](bool all_cores) {
             /* Smart ICIALLU/ICIALLUIS retention: skip wiping 4x 64 MiB JIT caches when
@@ -3078,27 +5043,23 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                         engine->clear_code_pages();
                         engine->fastmem.invalidate_all(true);
                     }
-                    if (jit) (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), jit->ClearCache());
-                    mmu.clear_watched_code_pages();
+                    clear_jit_cache(_icache_clr);
                     engine->broadcast_xcore_op_mt(core_id, XCORE_ICACHE_CLEAR | XCORE_FASTMEM_RESYNC);
                 } else if (jit) {
-                    (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), jit->ClearCache());
-                    mmu.clear_watched_code_pages();
+                    clear_jit_cache(_icache_clr);
                 }
                 return;
             }
             if (all_cores) {
                 for (auto& c : engine->cores) {
                     if (c) {
-                        if (c->jit) (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), c->jit->ClearCache());
-                        c->mmu.clear_watched_code_pages();
+                        c->clear_jit_cache(_icache_clr);
                     }
                 }
                 engine->clear_code_pages();
                 engine->fastmem.invalidate_all(true);
             } else if (jit) {
-                (FUJI_JIT_CLEAR_CTR(engine, _icache_clr), jit->ClearCache());
-                mmu.clear_watched_code_pages();
+                clear_jit_cache(_icache_clr);
                 if (engine->num_cores == 1u) {
                     engine->clear_code_pages();
                     engine->fastmem.invalidate_all(true);
@@ -3106,8 +5067,110 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             }
         };
         hooks.on_icache_invalidate_range = [this](uint32_t mva, uint32_t size) {
-            if (jit && size > 0u) {
-                (FUJI_JIT_RANGE(engine), jit->InvalidateCacheRange(mva, size));
+            if (size == 0u) return;
+            const uint32_t p_base = mva & ~0xFFFu;
+            const uint64_t end_raw = static_cast<uint64_t>(mva) + size;
+            const uint64_t p_end = std::min<uint64_t>(0x100000000ull, (end_raw + 0xFFFull) & ~0xFFFull);
+            const uint32_t p_size = (p_end > p_base) ? static_cast<uint32_t>(p_end - p_base) : 4096u;
+            const bool mt = engine->mt_epoch_active.load(std::memory_order_acquire);
+            auto inval_ranges_all_cores = [this, mt](const CodeInvalRange* ranges, uint32_t count) {
+                if (count == 0u) return;
+                for (uint32_t r = 0u; r < count; ++r) {
+                    request_jit_inval(ranges[r].va, ranges[r].size);
+                }
+                if (engine->num_cores > 1u) {
+                    if (mt) {
+                        engine->broadcast_xcore_ranges_inval_mt(core_id, ranges, count, 0u);
+                    } else {
+                        for (auto& c : engine->cores) {
+                            if (c && c.get() != this) {
+                                for (uint32_t r = 0u; r < count; ++r) {
+                                    c->request_jit_inval(ranges[r].va, ranges[r].size);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            auto full_icache_clear_all_cores = [this, mt](bool inval_fastmem) {
+                if (mt) {
+                    {
+                        std::lock_guard<std::mutex> lk(engine->meta_lock);
+                        engine->clear_code_pages();
+                        if (inval_fastmem) engine->fastmem.invalidate_all(true);
+                    }
+                    clear_jit_cache(engine->fastmem.jit_stats.clear_iciallu);
+                    if (engine->num_cores > 1u) {
+                        engine->broadcast_xcore_op_mt(
+                            core_id,
+                            inval_fastmem ? (XCORE_ICACHE_CLEAR | XCORE_FASTMEM_RESYNC) : XCORE_ICACHE_CLEAR);
+                    }
+                } else {
+                    engine->clear_code_pages();
+                    if (inval_fastmem) engine->fastmem.invalidate_all(true);
+                    for (auto& c : engine->cores) {
+                        if (c) c->clear_jit_cache(engine->fastmem.jit_stats.clear_iciallu);
+                    }
+                }
+            };
+
+            const bool hit_v = engine->exec_vpages.has_and_clear_range(p_base, p_size);
+            if ((p_end - p_base) > (64ull << 12)) {
+                if (!hit_v && engine->exec_ppages.has_range(0u, 0xFFFFFFFFu)) {
+                    full_icache_clear_all_cores(false);
+                    return;
+                }
+                if (hit_v) {
+                    const CodeInvalRange r{p_base, p_size};
+                    inval_ranges_all_cores(&r, 1u);
+                }
+                return;
+            }
+            std::vector<CodeInvalRange> pending_invals;
+            if (hit_v) {
+                pending_invals.push_back(CodeInvalRange{p_base, p_size});
+            }
+            for (uint64_t va_cur = p_base; va_cur < p_end; va_cur += 4096ull) {
+                Dynarmic::A32Sys::TranslationResult tr;
+                const uint32_t probe_va = (va_cur == p_base && mva >= p_base && mva < p_end)
+                    ? mva : static_cast<uint32_t>(va_cur);
+                if (!mmu.probe_translation_no_side_effects(
+                        engine->bus, cp15, probe_va, FUJI_DYN_PERM_READ, is_user_mode(), tr) ||
+                    !tr.is_ram || tr.phys_addr >= 0x100000000ull) {
+                    continue;
+                }
+                const uint32_t pa_base = static_cast<uint32_t>(tr.phys_addr) & ~0xFFFu;
+                const uint32_t pa_page = pa_base >> 12;
+                const bool hit_p = engine->exec_ppages.has_and_clear_range(pa_base, 4096u);
+                if (!hit_p) {
+                    if (hit_v) {
+                        engine->clear_smc_dirty_page(pa_page);
+                    }
+                    continue;
+                }
+                FujiDynEngine::PhysExecAliasEntry aliases{};
+                const bool had_aliases = engine->pop_phys_exec_aliases(pa_page, aliases);
+                if ((had_aliases && aliases.overflow) || (!hit_v && !had_aliases)) {
+                    if (!pending_invals.empty()) {
+                        inval_ranges_all_cores(pending_invals.data(), static_cast<uint32_t>(pending_invals.size()));
+                    }
+                    full_icache_clear_all_cores(true);
+                    return;
+                }
+                if (had_aliases) {
+                    for (uint8_t k = 0u; k < aliases.count; ++k) {
+                        const uint32_t alias_va = aliases.vpages[k] << 12;
+                        if (hit_v && alias_va >= p_base && static_cast<uint64_t>(alias_va) < p_end) {
+                            continue;
+                        }
+                        (void)engine->exec_vpages.has_and_clear_range(alias_va, 4096u);
+                        pending_invals.push_back(CodeInvalRange{alias_va, 4096u});
+                    }
+                }
+                engine->clear_smc_dirty_page(pa_page);
+            }
+            if (!pending_invals.empty()) {
+                inval_ranges_all_cores(pending_invals.data(), static_cast<uint32_t>(pending_invals.size()));
             }
         };
         hooks.on_mmu_control_changed = [this]() {
@@ -3122,7 +5185,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             return engine->live_vtick();
         };
         hooks.translate_for_ats = [this](uint32_t va, uint32_t access, bool user_mode) -> uint32_t {
-            return mmu.translate_for_ats(engine->bus, cp15, va, access, user_mode);
+            const uint64_t p64 = mmu.translate_for_ats_64(engine->bus, cp15, va, access, user_mode);
+            cp15.par_64 = p64;
+            cp15.par = static_cast<uint32_t>(p64);
+            return static_cast<uint32_t>(p64);
         };
 
         cp15_coproc = std::make_shared<FujiCp15Coprocessor>(this, cp15, std::move(hooks));
@@ -3199,6 +5265,22 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         banked.reset();
         mmu.flush();
         has_non_global_pages = false;
+        clear_ng_code_vpages();
+        alias_cache_epoch = 0u;
+        {
+            std::lock_guard<std::mutex> lk(xcore_lock);
+            pending_tlb_va_count = 0u;
+            pending_tlb_va_overflow = false;
+            pending_asid_bits.fill(0ull);
+            pending_pt_unpublish_pages.clear();
+            pending_pt_unpublish_overflow = false;
+        }
+        pending_xcore_ops.store(0u, std::memory_order_release);
+        xcore_in_progress.store(0u, std::memory_order_release);
+        no_xcore_wait_depth = 0u;
+        deferred_xcore_wait_mask = 0u;
+        deferred_xcore_wait_ops = 0u;
+        deferred_pt_watch_sync_pages.clear();
         jit->Reset();
         jit->Regs().fill(0);
         jit->ExtRegs().fill(0);
@@ -3211,12 +5293,20 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         bypass_tp_once = false;
         bypass_tp_pc = 0u;
         deferred_stop_pending = false;
+        pending_jit_clear = false;
+        last_pabt_fsr = 0u;
         mt_exec_atomic.store(0u, std::memory_order_release);
         publish_live_state();
     }
 
     inline bool is_user_mode() const {
         return (jit->Cpsr() & CPSR_M_MASK) == FUJI_DYN_MODE_USR;
+    }
+
+    inline bool should_auto_deliver_dabt() const {
+        const uint32_t m = engine->auto_excp_mask;
+        return (m & FUJI_DYN_AUTO_EXCP_DABT) != 0u ||
+               ((m & FUJI_DYN_AUTO_EXCP_USR_DABT) != 0u && is_user_mode());
     }
 
     inline bool cpacr_allows_cp10(uint32_t mode) const {
@@ -3273,6 +5363,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     /* ---- Translation-time hooks ---- */
 
     bool PreCodeReadHook(bool is_thumb, Dynarmic::A32::VAddr pc, Dynarmic::A32::IREmitter& ir) override {
+        compiled_vpages.mark(pc >> 12);
         if (engine->has_tracepoints && !(bypass_tp_once && pc == bypass_tp_pc) && engine->tracepoints.count(pc) != 0) {
             ir.SetTerm(Dynarmic::IR::Term::Interpret(ir.current_location));
             return false;
@@ -3302,7 +5393,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     std::optional<std::uint32_t> peek_code_u32(uint32_t va) {
         auto tr = mmu.translate(engine->bus, cp15, va, FUJI_DYN_PERM_EXEC, is_user_mode(), true);
         if (!tr.ok || !tr.is_ram) return std::nullopt;
-        if (!tr.is_global) has_non_global_pages = true;
+        if (!tr.is_global) {
+            has_non_global_pages = true;
+            has_non_global_code_pages = true;
+        }
         uint32_t word = 0;
         if (tr.host_page_ptr != nullptr && (va & 0xFFFu) <= 4092u) {
             std::memcpy(&word, tr.host_page_ptr + (va & 0xFFFu), 4u);
@@ -3315,7 +5409,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     std::optional<std::uint16_t> peek_code_u16(uint32_t va) {
         auto tr = mmu.translate(engine->bus, cp15, va, FUJI_DYN_PERM_EXEC, is_user_mode(), true);
         if (!tr.ok || !tr.is_ram) return std::nullopt;
-        if (!tr.is_global) has_non_global_pages = true;
+        if (!tr.is_global) {
+            has_non_global_pages = true;
+            has_non_global_code_pages = true;
+        }
         uint16_t hw = 0;
         if (tr.host_page_ptr != nullptr && (va & 0xFFFu) <= 4094u) {
             std::memcpy(&hw, tr.host_page_ptr + (va & 0xFFFu), 2u);
@@ -3326,52 +5423,72 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     }
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A32::VAddr vaddr) override {
-        auto tr = mmu.translate(engine->bus, cp15, vaddr, FUJI_DYN_PERM_EXEC, is_user_mode(), true);
+        const uint32_t vp = vaddr >> 12;
+        compiled_vpages.mark(vp);
+        const bool usr = is_user_mode();
+        auto tr = mmu.translate(engine->bus, cp15, vaddr, FUJI_DYN_PERM_EXEC, usr, true);
         if (!tr.ok || !tr.is_ram) {
-            last_pabt_fsr = tr.ok ? FAULT_SYNC_EXTERNAL_ABORT : tr.fault_status;
+            last_pabt_fsr = tr.ok ? cp15.ext_abort_fault_fsr(false) : tr.fault_status;
             return std::nullopt;
         }
-        if (!tr.is_global) has_non_global_pages = true;
+        engine->exec_vpages.mark(vp);
+        if (!tr.is_global) {
+            has_non_global_pages = true;
+            record_ng_code_vpage(vp, tr.phys_addr >> 12, cp15.current_asid(), usr ? 1u : 0u);
+        }
         if (tr.phys_addr < 0x100000000ull) {
             const uint32_t pa32 = static_cast<uint32_t>(tr.phys_addr);
             const uint32_t ppage = pa32 >> 12;
+            const uint32_t ep = engine->phys_exec_epoch.load(std::memory_order_acquire);
+            if (alias_cache_epoch != ep) [[unlikely]] {
+                alias_cache.fill(AliasCacheSlot{});
+                alias_cache_epoch = ep;
+            }
+            AliasCacheSlot& slot = alias_cache[(ppage ^ vp) & (ALIAS_CACHE_SIZE - 1u)];
+            if (slot.ppage != ppage || slot.vpage != vp) [[unlikely]] {
+                engine->record_phys_exec_alias(ppage, vp);
+                slot.ppage = ppage;
+                slot.vpage = vp;
+            }
+            engine->exec_ppages.mark(ppage);
             engine->fetched_words.record(pa32);
-            if (!engine->is_code_page(ppage)) {
+            if (!engine->is_code_page(ppage) ||
+                engine->code_pages_rewatch.has_and_clear_range(ppage << 12, 4096u) ||
+                !mmu.is_watched_code_page(ppage)) {
                 if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                    bool newly_marked = false;
+                    bool newly_armed = false;
                     {
                         std::lock_guard<std::mutex> lk(engine->meta_lock);
-                        newly_marked = engine->mark_code_page(pa32);
-                        if (newly_marked) {
+                        const bool marked_bm = engine->mark_code_page(pa32);
+                        newly_armed = marked_bm || !mmu.is_watched_code_page(ppage);
+                        if (newly_armed) {
                             engine->fastmem.protect_page_ro_all(ppage, pa32 == vaddr);
                             for (auto& cc : engine->cores) {
                                 if (cc && cc.get() != this) {
-                                    cc->pending_watch_pages.push_back(ppage);
+                                    if (std::find(cc->pending_watch_pages.begin(), cc->pending_watch_pages.end(), ppage) ==
+                                        cc->pending_watch_pages.end()) {
+                                        cc->pending_watch_pages.push_back(ppage);
+                                    }
                                     cc->pending_xcore_ops.fetch_or(XCORE_CODE_WATCH_SYNC, std::memory_order_release);
                                 }
                             }
                         }
                     }
-                    if (newly_marked) {
+                    if (newly_armed) {
                         mmu.watch_code_page(ppage);
-                        if (!engine->fastmem.active() || pa32 != vaddr) {
+                        if (engine->num_cores > 1u) {
                             engine->broadcast_xcore_op_mt(core_id, XCORE_CODE_WATCH_SYNC);
                         }
                     }
-                } else if (engine->mark_code_page(pa32)) {
-                    for (auto& cc : engine->cores) {
-                        if (cc) cc->mmu.watch_code_page(ppage);
+                } else {
+                    const bool marked_bm = engine->mark_code_page(pa32);
+                    if (marked_bm || !mmu.is_watched_code_page(ppage)) {
+                        for (auto& cc : engine->cores) {
+                            if (cc) cc->mmu.watch_code_page(ppage);
+                        }
+                        engine->fastmem.protect_page_ro_all(ppage, pa32 == vaddr);
                     }
-                    engine->fastmem.protect_page_ro_all(ppage, pa32 == vaddr);
                 }
-            }
-        }
-        if (tr.phys_addr != static_cast<uint64_t>(vaddr) && !engine->is_code_page(vaddr >> 12)) {
-            if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lk(engine->meta_lock);
-                engine->mark_code_page(vaddr);
-            } else {
-                engine->mark_code_page(vaddr);
             }
         }
         if ((cp15.sctlr & 1u) != 0u) {
@@ -3383,7 +5500,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             return word;
         }
         if (engine->bus.read_phys_u32(tr.phys_addr, word)) return word;
-        last_pabt_fsr = FAULT_SYNC_EXTERNAL_ABORT;
+        last_pabt_fsr = cp15.ext_abort_fault_fsr(false);
         return std::nullopt;
     }
 
@@ -3397,14 +5514,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
               prev_active(active_mt ? c->mt_core_active.exchange(0u, std::memory_order_acq_rel) : 0u) {}
         ~MtLockInactiveGuard() {
             if (self) {
-                const uint32_t ops = self->pending_xcore_ops.load(std::memory_order_acquire);
-                if (ops != 0u) {
-                    self->process_pending_xcore_ops();
-                    if (((ops & CoreState::XCORE_ICACHE_CLEAR) != 0u || self->stop_latched) && self->jit && self->jit->IsExecuting()) {
-                        self->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
-                    }
-                }
-                self->mt_core_active.store(prev_active, std::memory_order_release);
+                self->restore_mt_active_and_drain(prev_active);
             }
         }
     };
@@ -3496,7 +5606,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 bool timer_hit = false;
                 if (mt) {
                     MtLockInactiveGuard inact(this, true);
-                    std::lock_guard<std::mutex> lk(engine->gic_lock);
+                    std::lock_guard<std::mutex> lk(engine->timer_lock);
                     timer_hit = engine->shared_timer_shadow != nullptr
                         ? engine->try_read_shared_timer32(phys_addr, now_vtick, fast_val, needs_tick_flush)
                         : engine->timer_bank.try_read32(phys_addr, now_vtick, fast_val, needs_tick_flush);
@@ -3531,7 +5641,11 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         }
         T result = 0;
         if (engine->mmio_read_cb) {
-            if (mt && core_id != 0u) {
+            if (mt) {
+                engine->core_mmio_ema[core_id].rate.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (mt && core_id != engine->mt_owner_core) {
+                if (engine->mt_diag_enabled) engine->mt_diag.worker_mmio_r.fetch_add(1u, std::memory_order_relaxed);
                 /* Proxy non-fastpath MMIO read strictly onto owner thread (emulation-owner) */
                 const uint64_t r = engine->submit_worker_mmio_request(
                     core_id, false, phys_addr, sz, 0u, jit->Regs()[15], jit->Cpsr());
@@ -3542,6 +5656,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                     latch_stop(FUJI_DYN_STOP_IRQ);
                 }
             } else if (mt) {
+                if (engine->mt_diag_enabled) engine->mt_diag.core0_mmio_r.fetch_add(1u, std::memory_order_relaxed);
                 engine->drain_worker_mmio_requests();
                 engine->active_core.store(core_id, std::memory_order_release);
                 engine->bump_stat(engine->mmio_stats.upcall_reads);
@@ -3551,6 +5666,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 {
                     MtLockInactiveGuard inact(this, true);
                     std::lock_guard<std::mutex> gic_lk(engine->gic_lock);
+                    std::unique_lock<std::mutex> timer_lk(engine->timer_lock, std::defer_lock);
+                    if (engine->is_timer_addr(phys_addr)) timer_lk.lock();
                     engine->mt_owner_in_mmio_cb = true;
                     in_mmio_callback = true;
                     uint64_t r = engine->mmio_read_cb(engine->mmio_user, phys_addr, sz);
@@ -3578,6 +5695,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             }
         }
         if (!stop_latched && jit->IsExecuting()) {
+            if (engine->mt_diag_enabled) engine->mt_diag.userdef2_r_halts.fetch_add(1u, std::memory_order_relaxed);
             jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
         }
         return result;
@@ -3653,8 +5771,45 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 return;
             }
         }
-        if (mt && core_id != 0u) {
+        /* 2.6 Native C++ soc-timer aligned u32 write fastpath (mirrors TimerFactory.Timer.access) */
+        if constexpr (sz == 4u) {
+            if (engine->is_timer_addr(phys_addr) && engine->inline_timer_irq_active()) {
+                const uint64_t now_vtick = engine->live_vtick();
+                bool timer_hit = false;
+                bool need_resched = false;
+                uint64_t new_dl = std::numeric_limits<uint64_t>::max();
+                if (mt) {
+                    MtLockInactiveGuard inact(this, true);
+                    std::lock_guard<std::mutex> lk(engine->timer_lock);
+                    timer_hit = engine->try_write_shared_timer32(phys_addr, now_vtick, static_cast<uint32_t>(val), need_resched, new_dl);
+                } else {
+                    timer_hit = engine->try_write_shared_timer32(phys_addr, now_vtick, static_cast<uint32_t>(val), need_resched, new_dl);
+                }
+                if (timer_hit) {
+                    ++run_timer_fast_hits;
+                    ++run_fast_mmio_hits;
+                    if (need_resched) {
+                        const uint64_t end_vt = engine->active_epoch_end_vtick.load(std::memory_order_acquire);
+                        const uint64_t horizon = (now_vtick <= std::numeric_limits<uint64_t>::max() - 256ull)
+                            ? (now_vtick + 256ull)
+                            : std::numeric_limits<uint64_t>::max();
+                        if (new_dl <= horizon || new_dl < end_vt) {
+                            if (mt) {
+                                engine->request_mt_epoch_stop(core_id);
+                            }
+                            latch_stop(FUJI_DYN_STOP_QUANTUM);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if (mt && engine->mmio_write_cb) {
+            engine->core_mmio_ema[core_id].rate.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (mt && core_id != engine->mt_owner_core) {
             if (engine->mmio_write_cb) {
+                if (engine->mt_diag_enabled) engine->mt_diag.worker_mmio_w.fetch_add(1u, std::memory_order_relaxed);
                 /* Owner thread invalidates ro_mmio/ro_ranges and runs mmio_write_cb strictly on owner thread */
                 (void)engine->submit_worker_mmio_request(
                     core_id, true, phys_addr, sz, static_cast<uint64_t>(val), jit->Regs()[15], jit->Cpsr());
@@ -3699,6 +5854,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         }
         if (engine->mmio_write_cb) {
             if (mt) {
+                if (engine->mt_diag_enabled) engine->mt_diag.core0_mmio_w.fetch_add(1u, std::memory_order_relaxed);
                 engine->drain_worker_mmio_requests();
                 engine->active_core.store(core_id, std::memory_order_release);
                 engine->bump_stat(engine->mmio_stats.upcall_writes);
@@ -3708,6 +5864,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 {
                     MtLockInactiveGuard inact(this, true);
                     std::lock_guard<std::mutex> gic_lk(engine->gic_lock);
+                    std::unique_lock<std::mutex> timer_lk(engine->timer_lock, std::defer_lock);
+                    if (engine->is_timer_addr(phys_addr)) timer_lk.lock();
                     engine->mt_owner_in_mmio_cb = true;
                     in_mmio_callback = true;
                     engine->mmio_write_cb(engine->mmio_user, phys_addr, sz, static_cast<uint64_t>(val));
@@ -3747,6 +5905,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             // ARMv7-A A3.2.1: With SCTLR.A == 0, word-aligned (va & 7 == 4) 64-bit accesses
             // are allowed on Normal memory (both Cacheable and Non-Cacheable) and fault only
             // on Device or Strongly-Ordered memory.
+            DeferXcoreWaitGuard defer_wait(this);
             const auto tr = mmu.translate(engine->bus, cp15, va, access, is_user_mode(), false);
             if (tr.ok && (tr.device_or_strongly_ordered || tr.is_mmio)) {
                 return true;
@@ -3765,10 +5924,13 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     template <typename T>
     T mem_read_impl(uint32_t va, bool force_user = false) {
         if (dabt_latched) return 0;
+        /* Dynarmic holds ExclusiveMonitor::lock across MemoryRead* during LDREX fastmem fallbacks;
+         * defer any peer spin-wait until block exit so peer LDREX/STREX SpinLocks cannot deadlock. */
+        DeferXcoreWaitGuard defer_wait(this);
         constexpr uint32_t sz = sizeof(T);
         const bool strict_align = (cp15.sctlr & 2u) != 0u;
         if (data_alignment_fault<T>(va, strict_align, FUJI_DYN_PERM_READ)) [[unlikely]] {
-            latch_dabt(va, FAULT_ALIGNMENT);
+            latch_dabt(va, cp15.alignment_fault_fsr(false));
             return 0;
         }
         if (sz > 1u && ((va & 0xFFFu) + sz) > 4096u) {
@@ -3801,14 +5963,75 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 return val;
             }
             if (engine->bus.mem_read(tr.phys_addr, &val, sz) == 0) return val;
-            latch_dabt(va, FAULT_SYNC_EXTERNAL_ABORT);
+            latch_dabt(va, cp15.ext_abort_fault_fsr(false));
             return 0;
         }
         if (tr.is_mmio) {
             return dispatch_mmio_read<T>(va, static_cast<uint32_t>(tr.phys_addr));
         }
-        latch_dabt(va, FAULT_SYNC_EXTERNAL_ABORT);
+        latch_dabt(va, cp15.ext_abort_fault_fsr(false));
         return 0;
+    }
+
+    void handle_watched_pt_write(uint64_t phys_addr, uint32_t sz, uint64_t old_pt_word, uint64_t new_pt_word) {
+        mmu.flush_tlb_preserving_pt_watch();
+        auto has_exec_v = [&](uint32_t va_base, uint32_t span) {
+            return engine->exec_vpages.has_range(va_base, span);
+        };
+        auto has_and_clear_exec = [&](uint32_t va_base, uint32_t span) {
+            return engine->exec_vpages.has_and_clear_range(va_base, span);
+        };
+        auto has_code_p = [&](uint32_t pa_base, uint32_t span) {
+            return engine->exec_ppages.has_range(pa_base, span);
+        };
+        FujiFastmemArena::TargetedInvalList targeted_inval;
+        FujiFastmemArena::NewPtPagesList newly_linked_pt_pages;
+        std::atomic<uint8_t>* shared_pt_state = engine->shared_pt_watch_state
+            ? engine->shared_pt_watch_state->data()
+            : nullptr;
+        bool touches_code = false;
+        if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(engine->meta_lock);
+            touches_code = engine->fastmem.on_pt_write_o1(
+                core_id, phys_addr, sz, old_pt_word, new_pt_word, cp15,
+                engine->bus, has_exec_v, has_and_clear_exec, has_code_p,
+                targeted_inval, newly_linked_pt_pages, shared_pt_state);
+        } else {
+            touches_code = engine->fastmem.on_pt_write_o1(
+                core_id, phys_addr, sz, old_pt_word, new_pt_word, cp15,
+                engine->bus, has_exec_v, has_and_clear_exec, has_code_p,
+                targeted_inval, newly_linked_pt_pages, shared_pt_state);
+        }
+        for (uint32_t idx = 0u; idx < newly_linked_pt_pages.count; ++idx) {
+            mmu.watch_pt_page_64(newly_linked_pt_pages.pages[idx]);
+        }
+        for (uint64_t extra_pp : newly_linked_pt_pages.overflow) {
+            mmu.watch_pt_page_64(extra_pp);
+        }
+        if (targeted_inval.count > 0u) {
+            for (uint32_t idx = 0u; idx < targeted_inval.count; ++idx) {
+                request_jit_inval(targeted_inval.items[idx].va, targeted_inval.items[idx].size);
+            }
+            if (engine->num_cores > 1u) {
+                if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
+                    engine->broadcast_xcore_ranges_inval_mt(
+                        core_id, targeted_inval.items.data(), targeted_inval.count, 0u);
+                } else {
+                    for (auto& cc : engine->cores) {
+                        if (cc && cc.get() != this) {
+                            for (uint32_t idx = 0u; idx < targeted_inval.count; ++idx) {
+                                cc->request_jit_inval(targeted_inval.items[idx].va, targeted_inval.items[idx].size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (touches_code) {
+            engine->fastmem.jit_stats.pt_write_code_dirty_total.fetch_add(1u, std::memory_order_relaxed);
+            engine->fastmem.jit_stats.last_dirty_cause.store(1u, std::memory_order_relaxed);
+            engine->mark_smc_dirty_global();
+        }
     }
 
     template <typename T>
@@ -3817,7 +6040,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         constexpr uint32_t sz = sizeof(T);
         const bool strict_align = (cp15.sctlr & 2u) != 0u;
         if (data_alignment_fault<T>(va, strict_align, FUJI_DYN_PERM_WRITE)) [[unlikely]] {
-            latch_dabt(va, (1u << 11) | FAULT_ALIGNMENT);
+            latch_dabt(va, cp15.alignment_fault_fsr(true));
             return;
         }
         if (sz > 1u && ((va & 0xFFFu) + sz) > 4096u) {
@@ -3845,13 +6068,13 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         if (!tr.is_global) has_non_global_pages = true;
         if (tr.is_ram) {
             const bool is_low32 = tr.phys_addr < 0x100000000ull;
-            uint32_t old_pt_word = 0u;
+            uint64_t old_pt_word = 0ull;
             bool have_old_pt_word = false;
-            const uint32_t wr_ppage = is_low32 ? static_cast<uint32_t>(tr.phys_addr >> 12) : 0u;
-            const bool watched_pt = is_low32 &&
-                (mmu.is_watched_pt_page(wr_ppage) || engine->fastmem.is_watched_pt_page(core_id, wr_ppage));
-            if (watched_pt && !mmu.is_watched_pt_page(wr_ppage)) {
-                mmu.watch_pt_pages(engine->fastmem.views[engine->fastmem.view_index(core_id)].last_l1_page, wr_ppage);
+            const uint64_t wr_ppage64 = tr.phys_addr >> 12;
+            const bool watched_pt = mmu.is_globally_watched_pt_page_64(wr_ppage64) ||
+                engine->fastmem.is_any_core_watched_pt_page(wr_ppage64);
+            if (watched_pt && is_low32) {
+                mmu.unpublish_phys_page(static_cast<uint32_t>(wr_ppage64));
             }
             if (tr.host_page_ptr != nullptr) {
                 if (is_low32 && !engine->fastmem.dual_view &&
@@ -3863,9 +6086,6 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 if constexpr (sizeof(T) == sizeof(uint32_t)) {
                     if (watched_pt && engine->fastmem.dual_view &&
                         (reinterpret_cast<uintptr_t>(ptr) % std::atomic_ref<uint32_t>::required_alignment) == 0) {
-                        // Firmware frequently reinstalls the same short descriptor. Use atomic_ref
-                        // consistently for both the unchanged-PTE check and the modified-PTE store
-                        // so concurrent MT cores never mix atomic_ref with non-atomic memcpy (UB).
                         std::atomic_ref<uint32_t> word(*reinterpret_cast<uint32_t*>(ptr));
                         uint32_t expected = static_cast<uint32_t>(val);
                         if (word.compare_exchange_strong(
@@ -3873,57 +6093,78 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                                 std::memory_order_acq_rel, std::memory_order_acquire)) {
                             return;
                         }
-                        old_pt_word = expected;
+                        if (cp15.is_lpae()) {
+                            (void)engine->bus.read_phys_u64(tr.phys_addr & ~7ull, old_pt_word);
+                        } else {
+                            old_pt_word = expected;
+                        }
                         have_old_pt_word = true;
                         word.store(static_cast<uint32_t>(val), std::memory_order_release);
+                        stored = true;
+                    }
+                } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+                    if (watched_pt && engine->fastmem.dual_view &&
+                        (reinterpret_cast<uintptr_t>(ptr) % std::atomic_ref<uint64_t>::required_alignment) == 0) {
+                        std::atomic_ref<uint64_t> word(*reinterpret_cast<uint64_t*>(ptr));
+                        uint64_t expected = static_cast<uint64_t>(val);
+                        if (word.compare_exchange_strong(
+                                expected, static_cast<uint64_t>(val),
+                                std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            return;
+                        }
+                        old_pt_word = expected;
+                        have_old_pt_word = true;
+                        word.store(static_cast<uint64_t>(val), std::memory_order_release);
                         stored = true;
                     }
                 }
                 if (!stored) {
                     if (watched_pt && !have_old_pt_word) {
-                        (void)engine->bus.read_phys_u32(static_cast<uint32_t>(tr.phys_addr) & ~3u, old_pt_word);
+                        if (cp15.is_lpae()) {
+                            (void)engine->bus.read_phys_u64(tr.phys_addr & ~7ull, old_pt_word);
+                        } else {
+                            uint32_t tmp32 = 0u;
+                            (void)engine->bus.read_phys_u32(tr.phys_addr & ~3ull, tmp32);
+                            old_pt_word = tmp32;
+                        }
                         have_old_pt_word = true;
                     }
                     std::memcpy(ptr, &val, sz);
                 }
             } else {
                 if (watched_pt) {
-                    (void)engine->bus.read_phys_u32(static_cast<uint32_t>(tr.phys_addr) & ~3u, old_pt_word);
+                    if (cp15.is_lpae()) {
+                        (void)engine->bus.read_phys_u64(tr.phys_addr & ~7ull, old_pt_word);
+                    } else {
+                        uint32_t tmp32 = 0u;
+                        (void)engine->bus.read_phys_u32(tr.phys_addr & ~3ull, tmp32);
+                        old_pt_word = tmp32;
+                    }
                     have_old_pt_word = true;
                 }
                 if (engine->bus.mem_write(tr.phys_addr, &val, sz) != 0) {
-                    latch_dabt(va, (1u << 11) | FAULT_SYNC_EXTERNAL_ABORT);
+                    latch_dabt(va, cp15.ext_abort_fault_fsr(true));
                     return;
+                }
+            }
+            if (watched_pt) {
+                uint64_t new_pt_word = static_cast<uint64_t>(val);
+                if (cp15.is_lpae() && sz < 8u) {
+                    (void)engine->bus.read_phys_u64(tr.phys_addr & ~7ull, new_pt_word);
+                }
+                if (!have_old_pt_word || old_pt_word != new_pt_word) {
+                    handle_watched_pt_write(tr.phys_addr, sz, old_pt_word, new_pt_word);
                 }
             }
             if (is_low32) {
                 const uint32_t pa32 = static_cast<uint32_t>(tr.phys_addr);
                 const uint32_t ppage = pa32 >> 12;
-                if (watched_pt) {
-                    mmu.flush();
-                    const uint32_t new_pt_word = static_cast<uint32_t>(val);
-                    auto has_code = [&](uint32_t va_base, uint32_t span) {
-                        return engine->has_code_pages(va_base, span);
-                    };
-                    bool touches_code = false;
-                    if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                        std::lock_guard<std::mutex> lk(engine->meta_lock);
-                        touches_code = engine->fastmem.on_pt_write_o1(
-                            core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
-                    } else {
-                        touches_code = engine->fastmem.on_pt_write_o1(
-                            core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
-                    }
-                    if (touches_code) {
-                        engine->fastmem.jit_stats.pt_write_code_dirty_total.fetch_add(1u, std::memory_order_relaxed);
-                        engine->fastmem.jit_stats.last_dirty_cause.store(1u, std::memory_order_relaxed);
-                        engine->code_pages_dirty.store(true, std::memory_order_release);
-                    }
-                }
                 if (engine->write_overlaps_code(pa32, sz)) {
-                    engine->code_pages_dirty.store(true, std::memory_order_release);
+                    engine->mark_smc_dirty_page(ppage);
                     mmu.unwatch_code_page(ppage);
-                    if (!engine->mt_epoch_active.load(std::memory_order_acquire)) {
+                    if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
+                        engine->code_pages_rewatch.mark(ppage);
+                    } else {
                         for (auto& cc : engine->cores) {
                             if (cc && cc.get() != this) cc->mmu.unwatch_code_page(ppage);
                         }
@@ -3936,24 +6177,26 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             dispatch_mmio_write<T>(va, static_cast<uint32_t>(tr.phys_addr), val);
             return;
         }
-        latch_dabt(va, (1u << 11) | FAULT_SYNC_EXTERNAL_ABORT);
+        latch_dabt(va, cp15.ext_abort_fault_fsr(true));
     }
 
     template <typename T>
     bool mem_write_exclusive_impl(uint32_t va, T val, T expected) {
         if (dabt_latched) return false;
+        /* MemoryWriteExclusive* always executes while ExclusiveMonitor::lock is held. */
+        DeferXcoreWaitGuard defer_wait(this);
         constexpr uint32_t sz = sizeof(T);
         const bool strict_align = (cp15.sctlr & 2u) != 0u;
         if constexpr (sz == 8u) {
             /* ARMv7-A A3.2.1: 64-bit exclusive store (STREXD) unconditionally requires
              * 8-byte alignment even when SCTLR.A == 0. */
             if ((va & 7u) != 0u) [[unlikely]] {
-                latch_dabt(va, (1u << 11) | FAULT_ALIGNMENT);
+                latch_dabt(va, cp15.alignment_fault_fsr(true));
                 return false;
             }
         } else if constexpr (sz > 1u) {
             if (strict_align && (va & (sz - 1u)) != 0u) [[unlikely]] {
-                latch_dabt(va, (1u << 11) | FAULT_ALIGNMENT);
+                latch_dabt(va, cp15.alignment_fault_fsr(true));
                 return false;
             }
         }
@@ -3989,38 +6232,30 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             }
             std::memcpy(ptr, &val, sz);
         }
+        const uint64_t wr_ppage64 = tr.phys_addr >> 12;
+        if (mmu.is_globally_watched_pt_page_64(wr_ppage64) || engine->fastmem.is_any_core_watched_pt_page(wr_ppage64)) {
+            if (is_low32) {
+                mmu.unpublish_phys_page(static_cast<uint32_t>(wr_ppage64));
+            }
+            uint64_t old_pt_word = static_cast<uint64_t>(expected);
+            uint64_t new_pt_word = static_cast<uint64_t>(val);
+            if (cp15.is_lpae() && sz < 8u) {
+                (void)engine->bus.read_phys_u64(tr.phys_addr & ~7ull, new_pt_word);
+                old_pt_word = new_pt_word;
+                const uint32_t byte_off = static_cast<uint32_t>(tr.phys_addr & 7ull);
+                std::memcpy(reinterpret_cast<uint8_t*>(&old_pt_word) + byte_off, &expected, sz);
+            }
+            handle_watched_pt_write(tr.phys_addr, sz, old_pt_word, new_pt_word);
+        }
         if (is_low32) {
             const uint32_t pa32 = static_cast<uint32_t>(tr.phys_addr);
             const uint32_t ppage = pa32 >> 12;
-            if (mmu.is_watched_pt_page(ppage) || engine->fastmem.is_watched_pt_page(core_id, ppage)) {
-                if (!mmu.is_watched_pt_page(ppage)) {
-                    mmu.watch_pt_pages(engine->fastmem.views[engine->fastmem.view_index(core_id)].last_l1_page, ppage);
-                }
-                mmu.flush();
-                const uint32_t old_pt_word = static_cast<uint32_t>(expected);
-                const uint32_t new_pt_word = static_cast<uint32_t>(val);
-                auto has_code = [&](uint32_t va_base, uint32_t span) {
-                    return engine->has_code_pages(va_base, span);
-                };
-                bool touches_code = false;
-                if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lk(engine->meta_lock);
-                    touches_code = engine->fastmem.on_pt_write_o1(
-                        core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
-                } else {
-                    touches_code = engine->fastmem.on_pt_write_o1(
-                        core_id, pa32, sz, old_pt_word, new_pt_word, cp15, has_code);
-                }
-                if (touches_code) {
-                    engine->fastmem.jit_stats.pt_write_code_dirty_total.fetch_add(1u, std::memory_order_relaxed);
-                    engine->fastmem.jit_stats.last_dirty_cause.store(1u, std::memory_order_relaxed);
-                    engine->code_pages_dirty.store(true, std::memory_order_release);
-                }
-            }
             if (engine->write_overlaps_code(pa32, sz)) {
-                engine->code_pages_dirty.store(true, std::memory_order_release);
+                engine->mark_smc_dirty_page(ppage);
                 mmu.unwatch_code_page(ppage);
-                if (!engine->mt_epoch_active.load(std::memory_order_acquire)) {
+                if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
+                    engine->code_pages_rewatch.mark(ppage);
+                } else {
                     for (auto& cc : engine->cores) {
                         if (cc && cc.get() != this) cc->mmu.unwatch_code_page(ppage);
                     }
@@ -4056,7 +6291,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
     /* ---- Privileged instruction & tracepoint fallback ---- */
 
     void InterpreterFallback(Dynarmic::A32::VAddr pc, size_t num_instructions) override {
-        for (size_t step = 0; step < num_instructions && !stop_latched; ++step) {
+        for (size_t step = 0; step < num_instructions && !stop_latched && deferred_xcore_wait_mask == 0u; ++step) {
             const uint32_t cur_pc = (step == 0) ? pc : jit->Regs()[15];
             if (engine->has_tracepoints && !(bypass_tp_once && cur_pc == bypass_tp_pc) && engine->tracepoints.count(cur_pc) != 0) {
                 jit->Regs()[15] = cur_pc;
@@ -4080,7 +6315,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 auto maybe_w = peek_code_u32(cur_pc);
                 if (!maybe_w.has_value()) {
                     fault_addr = cur_pc;
-                    fault_status = last_pabt_fsr ? last_pabt_fsr : FAULT_SECTION_TRANSLATION;
+                    fault_status = last_pabt_fsr ? last_pabt_fsr : cp15.default_pabt_fsr();
                     jit->Regs()[15] = cur_pc;
                     latch_stop(FUJI_DYN_STOP_FAULT_PABT, Dynarmic::HaltReason::MemoryAbort);
                     return;
@@ -4097,7 +6332,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
                 auto maybe_h1 = peek_code_u16(cur_pc);
                 if (!maybe_h1.has_value()) {
                     fault_addr = cur_pc;
-                    fault_status = last_pabt_fsr ? last_pabt_fsr : FAULT_SECTION_TRANSLATION;
+                    fault_status = last_pabt_fsr ? last_pabt_fsr : cp15.default_pabt_fsr();
                     jit->Regs()[15] = cur_pc;
                     latch_stop(FUJI_DYN_STOP_FAULT_PABT, Dynarmic::HaltReason::MemoryAbort);
                     return;
@@ -4136,15 +6371,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             sync_vfp_enable_state();
             const bool is_user_now = (cpsr & CPSR_M_MASK) == FUJI_DYN_MODE_USR;
             if (is_user_now != was_user) {
-                mmu.flush();
-                if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lk(engine->meta_lock);
-                    engine->fastmem.invalidate_core(core_id);
-                    engine->fastmem.sync_for_core(core_id, engine->bus, cp15, is_user_now, engine->watched_code_pages);
-                } else {
-                    engine->fastmem.invalidate_core(core_id);
-                    engine->fastmem.sync_for_core(core_id, engine->bus, cp15, is_user_now, engine->watched_code_pages);
-                }
+                mmu.flush_page_table_only();
+                sync_fastmem_on_user_mode_switch(is_user_now);
             }
 
             AddTicks(1);
@@ -4171,15 +6399,8 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
             sync_vfp_enable_state();
             jit->ClearExclusiveState();
             if (was_user) {
-                mmu.flush();
-                if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lk(engine->meta_lock);
-                    engine->fastmem.invalidate_core(core_id);
-                    engine->fastmem.sync_for_core(core_id, engine->bus, cp15, false, engine->watched_code_pages);
-                } else {
-                    engine->fastmem.invalidate_core(core_id);
-                    engine->fastmem.sync_for_core(core_id, engine->bus, cp15, false, engine->watched_code_pages);
-                }
+                mmu.flush_page_table_only();
+                sync_fastmem_on_user_mode_switch(false);
             }
             return;
         }
@@ -4245,11 +6466,10 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         case Exc::NoExecuteFault: {
             jit->Regs()[15] = pc;
             fault_addr = pc;
-            fault_status = last_pabt_fsr ? last_pabt_fsr : FAULT_SECTION_TRANSLATION;
-            /* Evict the cached NoExecuteFault stub block at pc so once the guest OS demand-pages
-             * the code page and returns to pc, Dynarmic re-fetches the real instruction. */
-            engine->code_pages_dirty.store(true, std::memory_order_release);
-            request_jit_inval(pc & ~3u, 4u);
+            fault_status = last_pabt_fsr ? last_pabt_fsr : cp15.default_pabt_fsr();
+            /* Evict ONLY the cached NoExecuteFault stub block at pc without marking global
+             * code_pages_dirty, so Linux ELF text page faults do not poison subsequent ICIALLUIS. */
+            request_jit_inval(pc & ~3u, 8u);
             if ((engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_PABT) != 0u) {
                 deliver_pabt_internal(fault_addr, fault_status);
                 return;
@@ -4435,6 +6655,12 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
 
     /* ---- Architectural exception delivery helpers ---- */
 
+    inline void sync_fastmem_after_user_exception(bool was_user) {
+        if (!was_user) return;
+        mmu.flush_page_table_only();
+        sync_fastmem_on_user_mode_switch(false);
+    }
+
     int32_t deliver_irq_internal() {
         uint32_t cpsr = jit->Cpsr();
         bool was_user = (cpsr & CPSR_M_MASK) == FUJI_DYN_MODE_USR;
@@ -4443,7 +6669,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         sync_vfp_enable_state();
         engine->exclusive_monitor->ClearProcessor(core_id);
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         publish_live_state();
         return 0;
     }
@@ -4456,7 +6682,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         sync_vfp_enable_state();
         engine->exclusive_monitor->ClearProcessor(core_id);
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         return 0;
     }
 
@@ -4467,7 +6693,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         jit->SetCpsr(cpsr);
         sync_vfp_enable_state();
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         publish_live_state();
         return 0;
     }
@@ -4480,7 +6706,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         jit->SetCpsr(cpsr);
         sync_vfp_enable_state();
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         publish_live_state();
         return 0;
     }
@@ -4492,7 +6718,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         jit->SetCpsr(cpsr);
         sync_vfp_enable_state();
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         publish_live_state();
         return 0;
     }
@@ -4504,7 +6730,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         jit->SetCpsr(cpsr);
         sync_vfp_enable_state();
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         publish_live_state();
         return 0;
     }
@@ -4580,7 +6806,7 @@ struct CoreState final : public Dynarmic::A32::UserCallbacks {
         jit->SetCpsr(cpsr);
         sync_vfp_enable_state();
         jit->ClearExclusiveState();
-        if (was_user) { mmu.flush(); engine->fastmem.invalidate_core(core_id); }
+        sync_fastmem_after_user_exception(was_user);
         publish_live_state();
         return 0;
     }
@@ -4599,7 +6825,7 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
             core->mt_core_active.store(0u, std::memory_order_release);
         }
     } active_guard{c};
-    c->mt_core_active.store(1u, std::memory_order_release);
+    c->mt_core_active.store(1u, std::memory_order_seq_cst);
 
     c->run_budget = budget;
     c->run_executed = 0u;
@@ -4611,6 +6837,7 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
     c->run_timer_fast_hits = 0u;
     c->run_ro_mmio_fast_hits = 0u;
     c->run_mmio_write_upcalls = 0u;
+    c->run_mmio_read_upcalls = 0u;
     if (c->deferred_stop_pending) {
         c->deferred_stop_pending = false;
         c->stop_latched = true;
@@ -4672,8 +6899,10 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
             c->jit->Step();
             c->bypass_tp_once = false;
             (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(cur_pc, 4u));
+            c->process_pending_xcore_ops();
+            c->flush_deferred_xcore_wait();
             if (c->stop_latched && c->stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
-                (engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_DABT) != 0u) {
+                c->should_auto_deliver_dabt()) {
                 c->deliver_dabt_internal(c->fault_addr, c->fault_status);
                 c->stop_latched = false;
                 c->dabt_latched = false;
@@ -4690,7 +6919,7 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
         c->jit->ClearHalt(Dynarmic::HaltReason::UserDefined1 |
                           Dynarmic::HaltReason::UserDefined2 |
                           Dynarmic::HaltReason::MemoryAbort);
-        if (c->core_id == 0u) {
+        if (c->core_id == engine->mt_owner_core) {
             if (engine->mt_mmio_pending_mask.load(std::memory_order_seq_cst) != 0u) {
                 engine->drain_worker_mmio_requests();
             }
@@ -4723,15 +6952,17 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
 
         Dynarmic::HaltReason hr = c->jit->Run();
         c->drain_pending_jit_inval();
+        c->flush_deferred_xcore_wait();
 
-        if (c->core_id == 0u && engine->mt_mmio_pending_mask.load(std::memory_order_acquire) != 0u) {
+        if (c->core_id == engine->mt_owner_core && engine->mt_mmio_pending_mask.load(std::memory_order_acquire) != 0u) {
             engine->drain_worker_mmio_requests();
         }
         c->process_pending_xcore_ops();
+        c->flush_deferred_xcore_wait();
 
         if (c->stop_latched) {
             if (c->stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
-                (engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_DABT) != 0u) {
+                c->should_auto_deliver_dabt()) {
                 c->deliver_dabt_internal(c->fault_addr, c->fault_status);
                 c->stop_latched = false;
                 c->dabt_latched = false;
@@ -4770,6 +7001,34 @@ static void execute_core_mt_epoch(FujiDynEngine* engine, CoreState* c,
 }
 
 FujiDynEngine::~FujiDynEngine() {
+    if (mt_diag_enabled) {
+        std::fprintf(stderr,
+            "[MT-DIAG] smp=%d epochs=%llu shortCap=%llu activeHist=[1:%llu,2:%llu,3:%llu,4:%llu] "
+            "coreExec=[%llu,%llu,%llu,%llu] workerMMIO(R=%llu,W=%llu) core0MMIO(R=%llu,W=%llu) "
+            "ud2Halts(R=%llu,W=%llu) parks(owner=%llu,worker=%llu) ns(mtC0=%.1fms,mtWait=%.1fms,st=%.1fms)\n",
+            smp_host_threads.load() ? 1 : 0,
+            (unsigned long long)mt_diag.mt_epochs.load(),
+            (unsigned long long)mt_diag.mt_total_cap_short.load(),
+            (unsigned long long)mt_diag.active_hist[1].load(),
+            (unsigned long long)mt_diag.active_hist[2].load(),
+            (unsigned long long)mt_diag.active_hist[3].load(),
+            (unsigned long long)mt_diag.active_hist[4].load(),
+            (unsigned long long)mt_diag.core_exec[0].load(),
+            (unsigned long long)mt_diag.core_exec[1].load(),
+            (unsigned long long)mt_diag.core_exec[2].load(),
+            (unsigned long long)mt_diag.core_exec[3].load(),
+            (unsigned long long)mt_diag.worker_mmio_r.load(),
+            (unsigned long long)mt_diag.worker_mmio_w.load(),
+            (unsigned long long)mt_diag.core0_mmio_r.load(),
+            (unsigned long long)mt_diag.core0_mmio_w.load(),
+            (unsigned long long)mt_diag.userdef2_r_halts.load(),
+            (unsigned long long)mt_diag.userdef2_w_halts.load(),
+            (unsigned long long)mt_diag.owner_parks.load(),
+            (unsigned long long)mt_diag.worker_parks.load(),
+            mt_diag.mt_core0_ns.load() / 1e6,
+            mt_diag.mt_wait_ns.load() / 1e6,
+            mt_diag.st_exec_ns.load() / 1e6);
+    }
     shutdown_mt_workers();
     for (const auto& hb : high_ram_backings) {
         free_demand_zero_ram(hb.ptr, hb.size);
@@ -4784,7 +7043,7 @@ void FujiDynEngine::ensure_mt_workers_started() {
         mt_worker_gen[i].value.store(0u, std::memory_order_release);
         mt_worker_gen[i].entered.store(0u, std::memory_order_release);
     }
-    for (uint32_t i = 1u; i < num_cores; ++i) {
+    for (uint32_t i = 0u; i < num_cores; ++i) {
         mt_workers[i] = std::thread(&FujiDynEngine::mt_worker_loop, this, i);
     }
     mt_workers_started = true;
@@ -4796,10 +7055,10 @@ void FujiDynEngine::shutdown_mt_workers() {
         std::lock_guard<std::mutex> lk(mt_pool_mutex);
         mt_shutdown.store(true, std::memory_order_release);
     }
-    for (uint32_t i = 1u; i < num_cores; ++i) {
+    for (uint32_t i = 0u; i < num_cores; ++i) {
         mt_worker_wake_cv[i].notify_one();
     }
-    for (uint32_t i = 1u; i < num_cores; ++i) {
+    for (uint32_t i = 0u; i < num_cores; ++i) {
         if (mt_workers[i].joinable()) {
             mt_workers[i].join();
         }
@@ -4811,8 +7070,8 @@ void FujiDynEngine::shutdown_mt_workers() {
 void FujiDynEngine::mt_worker_loop(uint32_t worker_core_id) {
     uint64_t seen_gen = 0u;
     const uint32_t my_bit = 1u << worker_core_id;
-    constexpr uint32_t BUSY_SPIN_ITERS = 3000u;
-    constexpr uint32_t IDLE_SPIN_ITERS = 512u;
+    constexpr uint32_t BUSY_SPIN_ITERS = 30000u;
+    constexpr uint32_t IDLE_SPIN_ITERS = 4000u;
     uint32_t spin_iters = IDLE_SPIN_ITERS;
     for (;;) {
         uint64_t cur_gen = mt_worker_gen[worker_core_id].value.load(std::memory_order_acquire);
@@ -4824,6 +7083,7 @@ void FujiDynEngine::mt_worker_loop(uint32_t worker_core_id) {
             }
         }
         if (cur_gen == seen_gen && !mt_shutdown.load(std::memory_order_acquire)) {
+            if (mt_diag_enabled) mt_diag.worker_parks.fetch_add(1u, std::memory_order_relaxed);
             std::unique_lock<std::mutex> lk(mt_pool_mutex);
             mt_workers_parked_mask.fetch_or(my_bit, std::memory_order_seq_cst);
             mt_worker_wake_cv[worker_core_id].wait(lk, [&]() {
@@ -4891,32 +7151,20 @@ uint64_t FujiDynEngine::live_vtick() {
     return current_vtick.load(std::memory_order_acquire);
 }
 
-void FujiDynEngine::broadcast_xcore_op_mt(uint32_t sender_core, uint32_t op_mask) {
-    CoreState* self = get_core(this, sender_core);
-    const uint32_t prev_self_active = self ? self->mt_core_active.exchange(0u, std::memory_order_acq_rel) : 0u;
-    const uint32_t epoch_mask = mt_epoch_mask.load(std::memory_order_acquire);
-    for (uint32_t i = 0u; i < num_cores; ++i) {
-        if (i == sender_core || !cores[i]) continue;
-        if ((op_mask & CoreState::XCORE_ICACHE_CLEAR) != 0u && cores[i]->jit) {
-            (FUJI_JIT_CLEAR(this, clear_xcore_apply), cores[i]->jit->ClearCache());
-        }
-        cores[i]->pending_xcore_ops.fetch_or(op_mask, std::memory_order_seq_cst);
-        if ((epoch_mask & (1u << i)) != 0u && cores[i]->jit) {
-            cores[i]->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
-        }
-    }
-    /* Synchronously wait for all active peer cores to exit JIT and finish flushing their TLB/ICache
-     * BEFORE the sender can publish visibility flags in subsequent instructions (DSB ISH semantics). */
-    for (;;) {
-        if (sender_core == 0u && !mt_owner_in_mmio_cb &&
+void FujiDynEngine::wait_for_xcore_peers_mt(uint32_t sender_core, uint32_t active_wait_mask, uint32_t wait_ops) {
+    /* Synchronously wait for all active peer cores to exit JIT and finish processing
+     * pending cross-core invalidations (including while xcore_in_progress == 1). */
+    while (active_wait_mask != 0u) {
+        if (sender_core == mt_owner_core && !mt_owner_in_mmio_cb &&
             mt_mmio_pending_mask.load(std::memory_order_acquire) != 0u) {
             drain_worker_mmio_requests();
         }
         bool all_flushed = true;
         for (uint32_t i = 0u; i < num_cores; ++i) {
-            if (i == sender_core || (epoch_mask & (1u << i)) == 0u || !cores[i]) continue;
-            if (cores[i]->mt_core_active.load(std::memory_order_acquire) != 0u &&
-                (cores[i]->pending_xcore_ops.load(std::memory_order_acquire) & op_mask) != 0u) {
+            if ((active_wait_mask & (1u << i)) == 0u || !cores[i]) continue;
+            if (cores[i]->mt_core_active.load(std::memory_order_seq_cst) != 0u &&
+                ((cores[i]->pending_xcore_ops.load(std::memory_order_seq_cst) & wait_ops) != 0u ||
+                 cores[i]->xcore_in_progress.load(std::memory_order_seq_cst) != 0u)) {
                 if (cores[i]->jit) {
                     cores[i]->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
                 }
@@ -4926,12 +7174,97 @@ void FujiDynEngine::broadcast_xcore_op_mt(uint32_t sender_core, uint32_t op_mask
         if (all_flushed) break;
         fuji_cpu_pause();
     }
-    if (self) {
-        while (self->pending_xcore_ops.load(std::memory_order_acquire) != 0u) {
-            self->process_pending_xcore_ops();
+}
+
+bool FujiDynEngine::finish_broadcast_xcore_mt(uint32_t sender_core, CoreState* self, bool defer_wait,
+                                                uint32_t prev_self_active, uint32_t active_wait_mask, uint32_t wait_ops) {
+    if (defer_wait) {
+        if (active_wait_mask != 0u) {
+            self->deferred_xcore_wait_mask |= active_wait_mask;
+            self->deferred_xcore_wait_ops |= wait_ops;
+            if (self->jit) {
+                self->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+            }
+            return false;
         }
-        self->mt_core_active.store(prev_self_active, std::memory_order_release);
+        return true;
     }
+    wait_for_xcore_peers_mt(sender_core, active_wait_mask, wait_ops);
+    if (self) {
+        self->restore_mt_active_and_drain(prev_self_active);
+    }
+    return true;
+}
+
+bool FujiDynEngine::broadcast_xcore_op_mt(uint32_t sender_core, uint32_t op_mask) {
+    CoreState* self = get_core(this, sender_core);
+    const bool defer_wait = (self != nullptr && self->no_xcore_wait_depth > 0u);
+    const uint32_t prev_self_active = (!defer_wait && self)
+        ? self->mt_core_active.exchange(0u, std::memory_order_acq_rel)
+        : 0u;
+    const uint32_t epoch_mask = mt_epoch_mask.load(std::memory_order_acquire);
+    uint32_t active_wait_mask = 0u;
+    for (uint32_t i = 0u; i < num_cores; ++i) {
+        if (i == sender_core || !cores[i]) continue;
+        const bool is_active = (epoch_mask & (1u << i)) != 0u;
+        uint32_t peer_ops = op_mask;
+        if (!is_active && (op_mask & CoreState::XCORE_ICACHE_CLEAR) != 0u && cores[i]->jit) {
+            cores[i]->clear_jit_cache(fastmem.jit_stats.clear_xcore_apply);
+            peer_ops = op_mask & ~CoreState::XCORE_ICACHE_CLEAR;
+        }
+        if (peer_ops != 0u) {
+            cores[i]->pending_xcore_ops.fetch_or(peer_ops, std::memory_order_seq_cst);
+        }
+        if (is_active && cores[i]->jit) {
+            active_wait_mask |= (1u << i);
+            cores[i]->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+        }
+    }
+    return finish_broadcast_xcore_mt(sender_core, self, defer_wait, prev_self_active, active_wait_mask, op_mask);
+}
+
+bool FujiDynEngine::broadcast_xcore_ranges_inval_mt(uint32_t sender_core, const CodeInvalRange* ranges,
+                                                    uint32_t range_count, uint32_t extra_ops) {
+    if (range_count == 0u && extra_ops == 0u) return true;
+    CoreState* self = get_core(this, sender_core);
+    const bool defer_wait = (self != nullptr && self->no_xcore_wait_depth > 0u);
+    const uint32_t prev_self_active = (!defer_wait && self)
+        ? self->mt_core_active.exchange(0u, std::memory_order_acq_rel)
+        : 0u;
+    const uint32_t epoch_mask = mt_epoch_mask.load(std::memory_order_acquire);
+    const uint32_t wait_ops = extra_ops | CoreState::XCORE_BARRIER_ACK;
+    uint32_t active_wait_mask = 0u;
+    for (uint32_t i = 0u; i < num_cores; ++i) {
+        if (i == sender_core || !cores[i]) continue;
+        bool peer_hit_jit = false;
+        if (cores[i]->jit) {
+            for (uint32_t r = 0u; r < range_count; ++r) {
+                const uint32_t va = ranges[r].va;
+                const uint32_t sz = ranges[r].size;
+                if (sz > 0u && cores[i]->compiled_vpages.has_and_clear_range(va, sz)) {
+                    (FUJI_JIT_RANGE(this), cores[i]->jit->InvalidateCacheRange(va, sz));
+                    peer_hit_jit = true;
+                }
+            }
+        }
+        const uint32_t peer_ops = extra_ops | (peer_hit_jit ? CoreState::XCORE_BARRIER_ACK : 0u);
+        if (peer_ops == 0u) continue;
+        if ((epoch_mask & (1u << i)) != 0u) {
+            cores[i]->pending_xcore_ops.fetch_or(peer_ops, std::memory_order_seq_cst);
+            active_wait_mask |= (1u << i);
+            if (cores[i]->jit) {
+                cores[i]->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+            }
+        } else if (extra_ops != 0u) {
+            cores[i]->pending_xcore_ops.fetch_or(extra_ops, std::memory_order_release);
+        }
+    }
+    return finish_broadcast_xcore_mt(sender_core, self, defer_wait, prev_self_active, active_wait_mask, wait_ops);
+}
+
+bool FujiDynEngine::broadcast_xcore_range_inval_mt(uint32_t sender_core, uint32_t va, uint32_t size, uint32_t extra_ops) {
+    const CodeInvalRange single{va, size};
+    return broadcast_xcore_ranges_inval_mt(sender_core, &single, size > 0u ? 1u : 0u, extra_ops);
 }
 
 uint64_t FujiDynEngine::submit_worker_mmio_request(uint32_t worker_core_id, bool is_write,
@@ -4950,10 +7283,11 @@ uint64_t FujiDynEngine::submit_worker_mmio_request(uint32_t worker_core_id, bool
     req.pc = pc;
     req.cpsr = cpsr;
     req.state.store(1u, std::memory_order_release);
-    /* seq_cst fetch_or pairs with Core 0's ClearHalt + seq_cst load(mt_mmio_pending_mask) */
+    /* seq_cst fetch_or pairs with owner core's ClearHalt + seq_cst load(mt_mmio_pending_mask) */
     mt_mmio_pending_mask.fetch_or(1u << worker_core_id, std::memory_order_seq_cst);
-    if (cores[0] && cores[0]->jit) {
-        cores[0]->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+    const uint32_t oc_id = mt_owner_core;
+    if (oc_id < num_cores && cores[oc_id] && cores[oc_id]->jit) {
+        cores[oc_id]->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
     }
     if (mt_owner_parked.load(std::memory_order_seq_cst) != 0u) {
         std::lock_guard<std::mutex> lk(mt_pool_mutex);
@@ -4962,7 +7296,7 @@ uint64_t FujiDynEngine::submit_worker_mmio_request(uint32_t worker_core_id, bool
     /* Hybrid spin-wait before parking for low-latency owner MMIO handoff.
      * Dekker seq_cst req.parked lets drain_worker_mmio_requests() skip mt_pool_mutex + notify_one()
      * on the common fast-path where the worker is still spinning. */
-    for (uint32_t spin = 0u; spin < 2000u; ++spin) {
+    for (uint32_t spin = 0u; spin < 8000u; ++spin) {
         if (req.state.load(std::memory_order_acquire) == 2u) break;
         fuji_cpu_pause();
     }
@@ -4977,31 +7311,30 @@ uint64_t FujiDynEngine::submit_worker_mmio_request(uint32_t worker_core_id, bool
     const uint64_t result = req.read_result;
     req.state.store(0u, std::memory_order_release);
     if (wc) {
-        wc->mt_core_active.store(1u, std::memory_order_release);
+        wc->restore_mt_active_and_drain(1u);
     }
     return result;
 }
 
 void FujiDynEngine::drain_worker_mmio_requests() {
-    CoreState* c0 = get_core(this, 0u);
-    const uint32_t prev_c0_active = c0 ? c0->mt_core_active.exchange(0u, std::memory_order_acq_rel) : 0u;
+    if (mt_mmio_pending_mask.load(std::memory_order_acquire) == 0u) return;
+    const uint32_t oc_id = mt_owner_core;
+    CoreState* oc = get_core(this, oc_id);
+    const uint32_t prev_oc_active = oc ? oc->mt_core_active.exchange(0u, std::memory_order_acq_rel) : 0u;
     struct DrainGuard {
-        CoreState* c0;
+        CoreState* oc;
         uint32_t prev;
         ~DrainGuard() {
-            if (c0) {
-                if (prev != 0u && c0->pending_xcore_ops.load(std::memory_order_acquire) != 0u) {
-                    c0->process_pending_xcore_ops();
-                }
-                c0->mt_core_active.store(prev, std::memory_order_release);
+            if (oc) {
+                oc->restore_mt_active_and_drain(prev);
             }
         }
-    } drain_guard{c0, prev_c0_active};
+    } drain_guard{oc, prev_oc_active};
     for (;;) {
         uint32_t pending = mt_mmio_pending_mask.exchange(0u, std::memory_order_acq_rel);
         if (pending == 0u) return;
-        for (uint32_t k = 1u; k < num_cores; ++k) {
-            if ((pending & (1u << k)) == 0u) continue;
+        for (uint32_t k = 0u; k < num_cores; ++k) {
+            if (k == oc_id || (pending & (1u << k)) == 0u) continue;
             MtMmioRequest& req = mt_mmio_reqs[k];
             if (req.state.load(std::memory_order_acquire) != 1u) continue;
             CoreState* wc = get_core(this, k);
@@ -5029,6 +7362,8 @@ void FujiDynEngine::drain_worker_mmio_requests() {
                 if (mmio_write_cb) {
                     bump_stat(mmio_stats.upcall_writes);
                     std::lock_guard<std::mutex> gic_lk(gic_lock);
+                    std::unique_lock<std::mutex> timer_lk(timer_lock, std::defer_lock);
+                    if (is_timer_addr(req.phys_addr)) timer_lk.lock();
                     mt_owner_in_mmio_cb = true;
                     if (wc) wc->in_mmio_callback = true;
                     mmio_write_cb(mmio_user, req.phys_addr, req.size, req.write_val);
@@ -5040,6 +7375,8 @@ void FujiDynEngine::drain_worker_mmio_requests() {
                 if (mmio_read_cb) {
                     bump_stat(mmio_stats.upcall_reads);
                     std::lock_guard<std::mutex> gic_lk(gic_lock);
+                    std::unique_lock<std::mutex> timer_lk(timer_lock, std::defer_lock);
+                    if (is_timer_addr(req.phys_addr)) timer_lk.lock();
                     mt_owner_in_mmio_cb = true;
                     if (wc) wc->in_mmio_callback = true;
                     req.read_result = mmio_read_cb(mmio_user, req.phys_addr, req.size);
@@ -5051,7 +7388,7 @@ void FujiDynEngine::drain_worker_mmio_requests() {
             if (wc && any_woken) {
                 wc->notify_mt_irq_targets(woken_mask);
             }
-            active_core.store(0u, std::memory_order_release);
+            active_core.store(oc_id, std::memory_order_release);
             req.state.store(2u, std::memory_order_seq_cst);
             if (req.parked.load(std::memory_order_seq_cst) != 0u) {
                 std::lock_guard<std::mutex> lk(mt_pool_mutex);
@@ -5081,9 +7418,63 @@ FUJI_DYN_EXPORT FujiDynEngine* fuji_dyn_create(uint32_t num_cores, uint32_t cbar
 #if defined(__linux__)
     fuji_sig_before_jit_create();
 #endif
+    engine->shared_pt_watch_state = std::make_unique<std::array<std::atomic<uint8_t>, (1u << 20)>>();
+    for (auto& e : *engine->shared_pt_watch_state) {
+        e.store(0u, std::memory_order_relaxed);
+    }
     engine->cores.resize(num_cores);
     for (uint32_t i = 0; i < num_cores; ++i) {
         engine->cores[i] = std::make_unique<CoreState>(engine.get(), i);
+    }
+    {
+        std::array<const ArmMmuTlb*, FUJI_DYN_MAX_CORES> peer_mmus{};
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            peer_mmus[i] = &engine->cores[i]->mmu;
+        }
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            CoreState* cs = engine->cores[i].get();
+            cs->mmu.set_shared_pt_watch(engine->shared_pt_watch_state->data(), static_cast<uint8_t>(1u << i));
+            if (engine->fastmem.active()) {
+                cs->mmu.set_view_lpae_epoch(&engine->fastmem.views[engine->fastmem.view_index(i)].view_lpae_epoch);
+            }
+            cs->mmu.set_peer_tlbs(peer_mmus.data(), num_cores);
+            cs->mmu.set_on_pt_watch(
+                [eng = engine.get(), cs](uint64_t ppage64,
+                                           const Dynarmic::A32Sys::ArmMmuTlb::LpaePtWatchMeta* lpae_meta,
+                                           bool already_synced) {
+                if (eng->fastmem.active()) {
+                    if (eng->mt_epoch_active.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lk(eng->meta_lock);
+                        eng->fastmem.on_dynamic_pt_watch(cs->core_id, ppage64, lpae_meta);
+                    } else {
+                        eng->fastmem.on_dynamic_pt_watch(cs->core_id, ppage64, lpae_meta);
+                    }
+                }
+                if (already_synced || eng->num_cores <= 1u) return;
+                const uint32_t p32 = static_cast<uint32_t>(ppage64);
+                bool synced = true;
+                if (eng->mt_epoch_active.load(std::memory_order_acquire)) {
+                    for (auto& cc : eng->cores) {
+                        if (cc && cc.get() != cs) {
+                            cc->enqueue_pt_unpublish(p32);
+                        }
+                    }
+                    synced = eng->broadcast_xcore_op_mt(cs->core_id, CoreState::XCORE_PT_WATCH_SYNC);
+                    if (!synced) {
+                        cs->deferred_pt_watch_sync_pages.push_back(ppage64);
+                    }
+                } else {
+                    for (auto& cc : eng->cores) {
+                        if (cc && cc.get() != cs) {
+                            cc->mmu.unpublish_phys_page(p32);
+                        }
+                    }
+                }
+                if (synced) {
+                    cs->mmu.mark_pt_watch_synced_64(ppage64);
+                }
+            });
+        }
     }
 #if defined(__linux__)
     fuji_sig_after_jit_create();
@@ -5103,7 +7494,7 @@ FUJI_DYN_EXPORT void fuji_dyn_destroy(FujiDynEngine* engine) {
 FUJI_DYN_EXPORT void fuji_dyn_reset_core(FujiDynEngine* engine, uint32_t core) {
     if (auto* c = get_core(engine, core)) {
         c->reset_arch_state();
-        engine->fastmem.invalidate_core(core);
+        engine->fastmem.reset_core_view(core);
     }
 }
 
@@ -5138,7 +7529,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_unmap_ram(FujiDynEngine* engine, uint32_t phys_
         for (auto& c : engine->cores) {
             if (c) {
                 c->mmu.flush();
-                (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
+                c->clear_jit_cache(engine->fastmem.jit_stats.clear_host_api);
             }
         }
         engine->fastmem.invalidate_all(true);
@@ -5190,7 +7581,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_unmap_ram64(FujiDynEngine* engine, uint64_t phy
         for (auto& c : engine->cores) {
             if (c) {
                 c->mmu.flush();
-                (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
+                c->clear_jit_cache(engine->fastmem.jit_stats.clear_host_api);
             }
         }
     }
@@ -5245,60 +7636,75 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_mem_write(FujiDynEngine* engine, uint32_t phys_
     if (rc == 0 && size > 0) {
         const bool mt = engine->mt_epoch_active.load(std::memory_order_acquire);
         if (engine->has_code_pages(phys_addr, size)) {
-            engine->code_pages_dirty.store(true, std::memory_order_release);
+            engine->mark_smc_dirty_global();
         }
-        const uint32_t caller_core = engine->active_core.load(std::memory_order_acquire);
+        const uint32_t caller_core = engine->mt_owner_in_mmio_cb
+            ? engine->mt_owner_core
+            : engine->active_core.load(std::memory_order_acquire);
         for (auto& c : engine->cores) {
             if (!c) continue;
             if ((c->cp15.sctlr & 1u) != 0u) {
                 /* Check if host write touched active page tables */
                 uint32_t first_p = phys_addr >> 12;
                 uint32_t last_p = (phys_addr + size - 1u) >> 12;
-                bool touched_pt = false;
-                if (mt && c->core_id != caller_core) {
-                    std::lock_guard<std::mutex> lk(engine->meta_lock);
-                    const uint32_t n = c->cp15.ttbcr & 7u;
-                    const uint32_t ttbr0_mask = (0xFFFFC000u >> n) & 0xFFFFFF80u;
-                    const uint32_t l1_p = (c->cp15.ttbr0 & ttbr0_mask) >> 12;
-                    if (last_p >= l1_p && first_p <= l1_p + 3u) {
-                        touched_pt = true;
-                    } else if (engine->fastmem.has_watched_pt_in_range(c->core_id, first_p, last_p)) {
-                        touched_pt = true;
-                    } else if (!engine->fastmem.active()) {
-                        touched_pt = true;
+                auto check_range_touches_pt = [&](const CoreState* cc) -> bool {
+                    if (cc->cp15.is_lpae()) {
+                        const uint64_t t0p = (cc->cp15.ttbr0_64 & 0xFFFFFFFFFFull) >> 12;
+                        const uint64_t t1p = (cc->cp15.ttbr1_64 & 0xFFFFFFFFFFull) >> 12;
+                        if ((first_p <= t0p && t0p <= last_p) || (first_p <= t1p && t1p <= last_p)) {
+                            return true;
+                        }
+                    } else {
+                        const uint32_t n = cc->cp15.ttbcr & 7u;
+                        const uint32_t ttbr0_mask = (0xFFFFC000u >> n) & 0xFFFFFF80u;
+                        const uint32_t l1_p = (cc->cp15.ttbr0 & ttbr0_mask) >> 12;
+                        if (last_p >= l1_p && first_p <= l1_p + 3u) return true;
                     }
-                    if (touched_pt) {
-                        engine->fastmem.invalidate_core(c->core_id);
-                        c->pending_xcore_ops.fetch_or(CoreState::XCORE_TLB_FLUSH_ALL | CoreState::XCORE_FASTMEM_RESYNC,
-                                                      std::memory_order_acq_rel);
-                        if (c->jit) c->jit->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+                    if (engine->fastmem.has_watched_pt_in_range(cc->core_id, first_p, last_p)) {
+                        return true;
+                    }
+                    if (!engine->fastmem.active()) return true;
+                    return false;
+                };
+                bool touched_pt = false;
+                if (mt) {
+                    const bool is_stopped_caller = (c->core_id == caller_core && engine->mt_owner_in_mmio_cb);
+                    {
+                        std::lock_guard<std::mutex> lk(engine->meta_lock);
+                        touched_pt = check_range_touches_pt(c.get());
+                        if (!touched_pt && is_stopped_caller && (last_p - first_p) <= 64u) {
+                            for (uint32_t p = first_p; p <= last_p; ++p) {
+                                if (c->mmu.is_watched_pt_page_64(p)) { touched_pt = true; break; }
+                            }
+                        }
+                        if (touched_pt) {
+                            engine->fastmem.invalidate_core(c->core_id);
+                            if (!is_stopped_caller) {
+                                c->pending_xcore_ops.fetch_or(
+                                    CoreState::XCORE_TLB_FLUSH_ALL | CoreState::XCORE_FASTMEM_RESYNC,
+                                    std::memory_order_acq_rel);
+                                if (c->jit) c->jit->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+                            }
+                        }
+                    }
+                    if (touched_pt && is_stopped_caller) {
+                        c->mmu.flush();
                     }
                     continue;
                 }
                 if (last_p - first_p <= 64u) {
                     for (uint32_t p = first_p; p <= last_p; ++p) {
-                        if (c->mmu.is_watched_pt_page(p)) { touched_pt = true; break; }
+                        if (c->mmu.is_watched_pt_page_64(p)) { touched_pt = true; break; }
+                    }
+                    if (!touched_pt) {
+                        touched_pt = engine->fastmem.has_watched_pt_in_range(c->core_id, first_p, last_p);
                     }
                 } else {
-                    const uint32_t n = c->cp15.ttbcr & 7u;
-                    const uint32_t ttbr0_mask = (0xFFFFC000u >> n) & 0xFFFFFF80u;
-                    const uint32_t l1_p = (c->cp15.ttbr0 & ttbr0_mask) >> 12;
-                    if (last_p >= l1_p && first_p <= l1_p + 3u) {
-                        touched_pt = true;
-                    } else if (engine->fastmem.has_watched_pt_in_range(c->core_id, first_p, last_p)) {
-                        touched_pt = true;
-                    } else if (!engine->fastmem.active()) {
-                        touched_pt = true;
-                    }
+                    touched_pt = check_range_touches_pt(c.get());
                 }
                 if (touched_pt) {
                     c->mmu.flush();
-                    if (mt) {
-                        std::lock_guard<std::mutex> lk(engine->meta_lock);
-                        engine->fastmem.invalidate_core(c->core_id);
-                    } else {
-                        engine->fastmem.invalidate_core(c->core_id);
-                    }
+                    engine->fastmem.invalidate_core(c->core_id);
                 }
             }
         }
@@ -5319,32 +7725,107 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_mem_write64(FujiDynEngine* engine, uint64_t phy
     if (phys_addr < PHYS_ADDR_32BIT && (phys_addr + size) <= PHYS_ADDR_32BIT) {
         return fuji_dyn_mem_write(engine, static_cast<uint32_t>(phys_addr), src, size);
     }
-    return engine->bus.mem_write(phys_addr, src, size);
+    const int32_t rc = engine->bus.mem_write(phys_addr, src, size);
+    if (rc == 0 && size > 0u) {
+        const uint64_t first_p = phys_addr >> 12;
+        const uint64_t last_p = (phys_addr + size - 1ull) >> 12;
+        for (auto& c : engine->cores) {
+            if (!c || (c->cp15.sctlr & 1u) == 0u) continue;
+            bool touched_pt = false;
+            if (last_p - first_p <= 64ull) {
+                for (uint64_t p = first_p; p <= last_p; ++p) {
+                    if (c->mmu.is_watched_pt_page_64(p)) { touched_pt = true; break; }
+                }
+            } else {
+                touched_pt = true;
+            }
+            if (touched_pt) {
+                c->mmu.flush();
+            }
+        }
+    }
+    return rc;
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_invalidate_range(FujiDynEngine* engine, uint32_t phys_base, uint32_t size) {
     if (!engine || size == 0) return;
-    if (!engine->has_code_pages(phys_base, size)) return;
+    if (!engine->has_code_pages(phys_base, size) &&
+        !engine->exec_vpages.has_range(phys_base, size) &&
+        !engine->exec_ppages.has_range(phys_base, size)) {
+        return;
+    }
+    std::vector<uint32_t> alias_vpages;
+    bool alias_overflow = false;
+    auto collect_aliases_and_clear = [&]() -> bool {
+        if (!engine->has_and_clear_code_pages(phys_base, size, &alias_vpages, &alias_overflow)) {
+            return false;
+        }
+        engine->fastmem.invalidate_all(true);
+        return true;
+    };
+    const uint64_t end_phys = static_cast<uint64_t>(phys_base) + size;
+    auto alias_outside_phys = [&](uint32_t vp) {
+        const uint32_t ava = vp << 12;
+        return ava < phys_base || static_cast<uint64_t>(ava) >= end_phys;
+    };
+
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
         {
             std::lock_guard<std::mutex> lk(engine->meta_lock);
-            if (!engine->has_and_clear_code_pages(phys_base, size)) return;
-            engine->fastmem.invalidate_all(true);
+            if (!collect_aliases_and_clear()) return;
+            if (alias_overflow || alias_vpages.size() > 64u) {
+                engine->clear_code_pages();
+            }
         }
-        const uint32_t caller = engine->active_core.load(std::memory_order_acquire);
+        const uint32_t caller = engine->mt_owner_in_mmio_cb
+            ? engine->mt_owner_core
+            : engine->active_core.load(std::memory_order_acquire);
+        if (alias_overflow || alias_vpages.size() > 64u) {
+            if (auto* cc = get_core(engine, caller)) {
+                cc->clear_jit_cache(engine->fastmem.jit_stats.clear_host_api);
+                cc->pending_xcore_ops.fetch_or(CoreState::XCORE_FASTMEM_RESYNC, std::memory_order_acq_rel);
+            }
+            engine->broadcast_xcore_op_mt(caller, CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC);
+            return;
+        }
+        std::vector<CodeInvalRange> ranges;
+        ranges.reserve(1u + alias_vpages.size());
+        ranges.push_back(CodeInvalRange{phys_base, size});
+        for (uint32_t avp : alias_vpages) {
+            if (!alias_outside_phys(avp)) continue;
+            const uint32_t ava = avp << 12;
+            (void)engine->exec_vpages.has_and_clear_range(ava, 4096u);
+            ranges.push_back(CodeInvalRange{ava, 4096u});
+        }
         if (auto* cc = get_core(engine, caller)) {
-            if (cc->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), cc->jit->ClearCache());
-            cc->pending_xcore_ops.fetch_or(CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC,
-                                           std::memory_order_acq_rel);
+            for (const auto& r : ranges) {
+                cc->request_jit_inval(r.va, r.size);
+            }
+            cc->pending_xcore_ops.fetch_or(CoreState::XCORE_FASTMEM_RESYNC, std::memory_order_acq_rel);
         }
-        engine->broadcast_xcore_op_mt(caller, CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC);
+        engine->broadcast_xcore_ranges_inval_mt(
+            caller, ranges.data(), static_cast<uint32_t>(ranges.size()), CoreState::XCORE_FASTMEM_RESYNC);
         return;
     }
-    if (!engine->has_and_clear_code_pages(phys_base, size)) return;
-    engine->fastmem.invalidate_all(true);
+    if (!collect_aliases_and_clear()) return;
+    if (alias_overflow || alias_vpages.size() > 64u) {
+        engine->clear_code_pages();
+        for (auto& c : engine->cores) {
+            if (c) c->clear_jit_cache(engine->fastmem.jit_stats.clear_host_api);
+        }
+        return;
+    }
+    for (uint32_t avp : alias_vpages) {
+        if (!alias_outside_phys(avp)) continue;
+        (void)engine->exec_vpages.has_and_clear_range(avp << 12, 4096u);
+    }
     for (auto& c : engine->cores) {
         if (!c || !c->jit) continue;
-        (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(phys_base, size));
+        c->request_jit_inval(phys_base, size);
+        for (uint32_t avp : alias_vpages) {
+            if (!alias_outside_phys(avp)) continue;
+            c->request_jit_inval(avp << 12, 4096u);
+        }
     }
 }
 
@@ -5374,11 +7855,12 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_cache(FujiDynEngine* engine) {
             engine->clear_code_pages();
             engine->fastmem.invalidate_all(true);
         }
-        const uint32_t caller = engine->active_core.load(std::memory_order_acquire);
+        const uint32_t caller = engine->mt_owner_in_mmio_cb
+            ? engine->mt_owner_core
+            : engine->active_core.load(std::memory_order_acquire);
         if (auto* cc = get_core(engine, caller)) {
-            if (cc->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), cc->jit->ClearCache());
-            cc->pending_xcore_ops.fetch_or(CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC,
-                                           std::memory_order_acq_rel);
+            cc->clear_jit_cache(engine->fastmem.jit_stats.clear_host_api);
+            cc->pending_xcore_ops.fetch_or(CoreState::XCORE_FASTMEM_RESYNC, std::memory_order_acq_rel);
         }
         engine->broadcast_xcore_op_mt(caller, CoreState::XCORE_ICACHE_CLEAR | CoreState::XCORE_FASTMEM_RESYNC);
         return;
@@ -5386,17 +7868,16 @@ FUJI_DYN_EXPORT void fuji_dyn_clear_cache(FujiDynEngine* engine) {
     engine->clear_code_pages();
     engine->fastmem.invalidate_all(true);
     for (auto& c : engine->cores) {
-        if (c) {
-            if (c->jit) (FUJI_JIT_CLEAR(engine, clear_host_api), c->jit->ClearCache());
-            c->mmu.clear_watched_code_pages();
-        }
+        if (c) c->clear_jit_cache(engine->fastmem.jit_stats.clear_host_api);
     }
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_flush_tlb(FujiDynEngine* engine, uint32_t core) {
     if (!engine) return;
     if (engine->mt_epoch_active.load(std::memory_order_acquire)) {
-        const uint32_t caller = engine->active_core.load(std::memory_order_acquire);
+        const uint32_t caller = engine->mt_owner_in_mmio_cb
+            ? engine->mt_owner_core
+            : engine->active_core.load(std::memory_order_acquire);
         if (core == 0xFFFFFFFFu) {
             if (auto* cc = get_core(engine, caller)) {
                 cc->pending_xcore_ops.fetch_or(CoreState::XCORE_TLB_FLUSH_ALL, std::memory_order_acq_rel);
@@ -5463,6 +7944,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
     c->run_timer_fast_hits = 0;
     c->run_ro_mmio_fast_hits = 0;
     c->run_mmio_write_upcalls = 0;
+    c->run_mmio_read_upcalls = 0;
     const uint32_t effective_irq = engine->gic_fastpath.is_active()
         ? (engine->gic_fastpath.core_has_pending(core) ? 1u : 0u)
         : irq_pending;
@@ -5534,8 +8016,10 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
             c->jit->Step();
             c->bypass_tp_once = false;
             (FUJI_JIT_RANGE(engine), c->jit->InvalidateCacheRange(cur_pc, 4u));
+            c->process_pending_xcore_ops();
+            c->flush_deferred_xcore_wait();
             if (c->stop_latched && c->stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
-                (engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_DABT) != 0u) {
+                c->should_auto_deliver_dabt()) {
                 c->deliver_dabt_internal(c->fault_addr, c->fault_status);
                 c->stop_latched = false;
                 c->dabt_latched = false;
@@ -5545,16 +8029,17 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_fast(FujiDynEngine* engine, uint32_t core,
     }
 
     while (!c->stop_latched && c->run_executed < c->run_budget) {
-        engine->fastmem.sync_for_core(core, engine->bus, c->cp15, c->is_user_mode(), engine->watched_code_pages);
+        c->sync_fastmem_safe(false);
         c->jit->ClearHalt(Dynarmic::HaltReason::UserDefined1 |
                           Dynarmic::HaltReason::UserDefined2 |
                           Dynarmic::HaltReason::MemoryAbort);
         Dynarmic::HaltReason hr = c->jit->Run();
         c->drain_pending_jit_inval();
+        c->flush_deferred_xcore_wait();
 
         if (c->stop_latched) {
             if (c->stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
-                (engine->auto_excp_mask & FUJI_DYN_AUTO_EXCP_DABT) != 0u) {
+                c->should_auto_deliver_dabt()) {
                 c->deliver_dabt_internal(c->fault_addr, c->fault_status);
                 c->stop_latched = false;
                 c->dabt_latched = false;
@@ -5826,6 +8311,10 @@ FUJI_DYN_EXPORT void fuji_dyn_set_banked_reg(FujiDynEngine* engine, uint32_t cor
 FUJI_DYN_EXPORT uint32_t fuji_dyn_get_cp15(FujiDynEngine* engine, uint32_t core, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2) {
     auto* c = get_core(engine, core);
     if (!c) return 0u;
+    if (opc1 == 0u && crn == 10u && crm == 3u) {
+        if (opc2 == 0u) return c->cp15.amair0;
+        if (opc2 == 1u) return c->cp15.amair1;
+    }
     Cp15HostHooks hooks;
     hooks.get_virtual_tick = [engine]() -> uint64_t { return engine->current_vtick.load(std::memory_order_acquire); };
     return cp15_read_reg(c->cp15, hooks, opc1, crn, crm, opc2);
@@ -5834,6 +8323,15 @@ FUJI_DYN_EXPORT uint32_t fuji_dyn_get_cp15(FujiDynEngine* engine, uint32_t core,
 FUJI_DYN_EXPORT void fuji_dyn_set_cp15(FujiDynEngine* engine, uint32_t core, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2, uint32_t value) {
     auto* c = get_core(engine, core);
     if (!c) return;
+    if (opc1 == 0u && crn == 2u && crm == 0u) {
+        if (opc2 == 0u) c->cp15.ttbr0_64 = static_cast<uint64_t>(value);
+        else if (opc2 == 1u) c->cp15.ttbr1_64 = static_cast<uint64_t>(value);
+    } else if (opc1 == 0u && crn == 7u && crm == 4u && opc2 == 0u) {
+        c->cp15.par_64 = static_cast<uint64_t>(value);
+    } else if (opc1 == 0u && crn == 10u && crm == 3u) {
+        if (opc2 == 0u) { c->cp15.amair0 = value; return; }
+        if (opc2 == 1u) { c->cp15.amair1 = value; return; }
+    }
     Cp15HostHooks hooks;
     hooks.on_tlb_flush = [engine, c](bool all_cores) {
         if (all_cores) {
@@ -5850,9 +8348,15 @@ FUJI_DYN_EXPORT void fuji_dyn_set_cp15(FujiDynEngine* engine, uint32_t core, uin
         }
     };
     hooks.get_virtual_tick = [engine]() -> uint64_t { return engine->current_vtick.load(std::memory_order_acquire); };
+    hooks.translate_for_ats = [engine, c](uint32_t va, uint32_t access, bool user_mode) -> uint32_t {
+        const uint64_t p64 = c->mmu.translate_for_ats_64(engine->bus, c->cp15, va, access, user_mode);
+        c->cp15.par_64 = p64;
+        c->cp15.par = static_cast<uint32_t>(p64);
+        return static_cast<uint32_t>(p64);
+    };
     cp15_write_reg(c->cp15, hooks, opc1, crn, crm, opc2, value, false);
     c->sync_vfp_enable_state();
-    engine->fastmem.invalidate_core(core);
+    engine->fastmem.mark_cp15_dirty_from_host(core, (c->cp15.sctlr & 1u) != 0u);
 }
 
 FUJI_DYN_EXPORT uint64_t fuji_dyn_get_cp15_64(FujiDynEngine* engine, uint32_t core, uint32_t opc1, uint32_t crm) {
@@ -5937,6 +8441,8 @@ FUJI_DYN_EXPORT uint64_t fuji_dyn_get_current_vtick(FujiDynEngine* engine) {
 
 FUJI_DYN_EXPORT void fuji_dyn_set_timer_shadow(FujiDynEngine* engine, uint32_t phys_base, const FujiDynTimerShadow* shadow) {
     if (!engine) return;
+    std::unique_lock<std::mutex> lk(engine->timer_lock, std::defer_lock);
+    if (engine->mt_epoch_active.load(std::memory_order_acquire) && !engine->mt_owner_in_mmio_cb) lk.lock();
     if (!shadow) {
         engine->timer_bank.disable();
         return;
@@ -5955,12 +8461,16 @@ FUJI_DYN_EXPORT void fuji_dyn_set_timer_shadow(FujiDynEngine* engine, uint32_t p
 
 FUJI_DYN_EXPORT void fuji_dyn_set_timer_shadow_ptr(FujiDynEngine* engine, uint32_t phys_base, const FujiDynTimerShadow* shared_shadow) {
     if (!engine) return;
+    std::unique_lock<std::mutex> lk(engine->timer_lock, std::defer_lock);
+    if (engine->mt_epoch_active.load(std::memory_order_acquire)) lk.lock();
     engine->shared_timer_base = phys_base;
     engine->shared_timer_shadow = shared_shadow;
 }
 
 FUJI_DYN_EXPORT void fuji_dyn_clear_timer_shadow(FujiDynEngine* engine) {
     if (!engine) return;
+    std::unique_lock<std::mutex> lk(engine->timer_lock, std::defer_lock);
+    if (engine->mt_epoch_active.load(std::memory_order_acquire)) lk.lock();
     engine->timer_bank.reset();
     engine->shared_timer_base = 0u;
     engine->shared_timer_shadow = nullptr;
@@ -6172,11 +8682,22 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
 
     uint32_t wfi_skips_this_call = 0u;
     auto try_inline_wfi_fastforward = [&]() -> bool {
-        if (wfi_skips_this_call >= 8u || !engine->inline_timer_irq_active()) return false;
-        if ((engine->timer_irq_shadow->active & 2u) == 0u) return false;
+        if (!engine->inline_timer_irq_active()) return false;
         const uint64_t next_dl = engine->earliest_inline_timer_deadline();
-        if (next_dl == std::numeric_limits<uint64_t>::max() || next_dl <= vtick) return false;
-        if (next_dl > engine->timer_irq_shadow->next_other_deadline) return false;
+        if (next_dl == std::numeric_limits<uint64_t>::max()) return false;
+        const uint64_t other_dl = engine->timer_irq_shadow->next_other_deadline;
+        if (next_dl <= vtick) {
+            /* Deadline was already reached/overshot within the preceding block or MT epoch
+             * (e.g., Core writes short reload/load before WFI under vtick_divider > 1):
+             * fire inline at current vtick without advancing virtual time or checking active bit1. */
+            if (other_dl != std::numeric_limits<uint64_t>::max() && vtick >= other_dl) return false;
+            const int32_t fired = engine->try_fire_inline_timers(vtick);
+            if (fired <= 0) return false;
+            return apply_inline_irq_wakeups() != 0u;
+        }
+        if (wfi_skips_this_call >= 8u) return false;
+        if ((engine->timer_irq_shadow->active & 2u) == 0u) return false;
+        if (next_dl > other_dl) return false;
         vtick = next_dl;
         out->virtual_tick = vtick;
         engine->current_vtick.store(vtick, std::memory_order_release);
@@ -6231,6 +8752,9 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
 
         const bool single_runnable = (runnable & (runnable - 1u)) == 0u;
         const uint32_t active_count = static_cast<uint32_t>(std::popcount(runnable));
+        if (engine->mt_diag_enabled && active_count <= 4u) {
+            engine->mt_diag.active_hist[active_count].fetch_add(1u, std::memory_order_relaxed);
+        }
 
         /* ============================================================================
          * Multi-Core Host-Threaded Parallel Epoch Path (active_count >= 2 && mt_enabled)
@@ -6252,8 +8776,35 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 if (until_insns < mt_total_cap) mt_total_cap = until_insns;
             }
         }
-        if (mt_enabled && active_count >= 2u && mt_total_cap >= static_cast<uint64_t>(active_count) * 512u) {
+        const uint64_t mt_min_cap = ((engine->mt_workers_parked_mask.load(std::memory_order_relaxed) & runnable) == 0u)
+            ? (static_cast<uint64_t>(active_count) * 64u)
+            : (static_cast<uint64_t>(active_count) * 384u);
+        if (mt_enabled && active_count >= 2u && mt_total_cap < mt_min_cap && engine->mt_diag_enabled) {
+            engine->mt_diag.mt_total_cap_short.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (mt_enabled && active_count >= 2u && mt_total_cap >= mt_min_cap) {
+            if (engine->mt_diag_enabled) engine->mt_diag.mt_epochs.fetch_add(1u, std::memory_order_relaxed);
             const uint32_t epoch_mask = runnable;
+            /* Dynamic Owner-Core Affinity: run the runnable core with the highest recent
+             * MMIO upcall rate directly on the JVM Owner thread so it incurs ZERO proxy
+             * round-trips and ZERO cross-core HaltExecution interrupts! */
+            if ((++engine->mt_ema_epoch_counter & 127u) == 0u) {
+                for (uint32_t i = 0u; i < ncores; ++i) {
+                    const uint32_t v = engine->core_mmio_ema[i].rate.load(std::memory_order_relaxed);
+                    engine->core_mmio_ema[i].rate.store(v >> 1, std::memory_order_relaxed);
+                }
+            }
+            uint32_t owner_core = static_cast<uint32_t>(std::countr_zero(epoch_mask));
+            uint32_t best_mmio = engine->core_mmio_ema[owner_core].rate.load(std::memory_order_relaxed);
+            for (uint32_t i = 0u; i < ncores; ++i) {
+                if ((epoch_mask & (1u << i)) == 0u) continue;
+                const uint32_t rate = engine->core_mmio_ema[i].rate.load(std::memory_order_relaxed);
+                if (rate > best_mmio) {
+                    best_mmio = rate;
+                    owner_core = i;
+                }
+            }
+            engine->mt_owner_core = owner_core;
             const uint64_t mt_epoch_cap = static_cast<uint64_t>(quantum) * 16u;
             const uint64_t overshoot_margin = static_cast<uint64_t>(active_count) * 32u;
             const uint64_t safe_total_cap = (mt_total_cap > overshoot_margin)
@@ -6278,7 +8829,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
 
             const uint64_t epoch_start_vtick = vtick;
             const uint32_t epoch_start_subticks = engine->vtick_subticks;
-            const uint32_t worker_mask = epoch_mask & ~1u;
+            const uint32_t worker_mask = epoch_mask & ~(1u << owner_core);
             const uint32_t worker_count = static_cast<uint32_t>(std::popcount(worker_mask));
 
             engine->mt_epoch_stop_requested.store(false, std::memory_order_release);
@@ -6310,7 +8861,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
              * followed by a single seq_cst fence before reading mt_workers_parked_mask replace
              * N per-core LOCK XADDs while preserving exact Dekker wakeup safety. */
             uint64_t target_gen[FUJI_DYN_MAX_CORES]{};
-            for (uint32_t i = 1u; i < ncores; ++i) {
+            for (uint32_t i = 0u; i < ncores; ++i) {
                 if ((worker_mask & (1u << i)) != 0u) {
                     const uint64_t next_gen = engine->mt_worker_gen[i].value.load(std::memory_order_relaxed) + 1u;
                     target_gen[i] = next_gen;
@@ -6322,18 +8873,18 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
             if (need_wake != 0u) {
                 {
                     std::lock_guard<std::mutex> lk(engine->mt_pool_mutex);
-                    for (uint32_t i = 1u; i < ncores; ++i) {
+                    for (uint32_t i = 0u; i < ncores; ++i) {
                         if ((need_wake & (1u << i)) != 0u) {
                             engine->mt_worker_wake_cv[i].notify_one();
                         }
                     }
                 }
-                /* Start barrier ONLY for condvar-parked workers: do not let core 0 run ahead
+                /* Start barrier ONLY for condvar-parked workers: do not let owner core run ahead
                  * while a worker is still waking from futex/condvar park, while skipping all
                  * start-barrier waiting & shared-counter contention when workers are spinning hot. */
                 for (uint32_t spin = 0u; ; ++spin) {
                     bool all_entered = true;
-                    for (uint32_t i = 1u; i < ncores; ++i) {
+                    for (uint32_t i = 0u; i < ncores; ++i) {
                         if ((need_wake & (1u << i)) != 0u &&
                             engine->mt_worker_gen[i].entered.load(std::memory_order_acquire) < target_gen[i]) {
                             all_entered = false;
@@ -6349,14 +8900,21 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 }
             }
 
-            /* Core 0 runs directly on owner thread so its MMIO upcalls have zero handoff latency */
-            if ((epoch_mask & 1u) != 0u && engine->cores[0]) {
-                engine->active_core.store(0u, std::memory_order_release);
-                execute_core_mt_epoch(engine, engine->cores[0].get(), epoch_budget,
+            /* Run highest-MMIO runnable core directly on owner thread so its MMIO upcalls have zero handoff latency */
+            const auto mt_t0 = engine->mt_diag_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if ((epoch_mask & (1u << owner_core)) != 0u && engine->cores[owner_core]) {
+                engine->active_core.store(owner_core, std::memory_order_release);
+                execute_core_mt_epoch(engine, engine->cores[owner_core].get(), epoch_budget,
                                       epoch_start_vtick, epoch_start_subticks);
             }
+            const auto mt_t1 = engine->mt_diag_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (engine->mt_diag_enabled) {
+                engine->mt_diag.mt_core0_ns.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(mt_t1 - mt_t0).count()),
+                    std::memory_order_relaxed);
+            }
 
-            /* Wait for worker cores 1..N-1 while serving all proxied MMIO upcalls on owner thread */
+            /* Wait for worker cores while serving all proxied MMIO upcalls on owner thread */
             for (;;) {
                 if (engine->mt_mmio_pending_mask.load(std::memory_order_acquire) != 0u) {
                     engine->drain_worker_mmio_requests();
@@ -6365,7 +8923,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                     break;
                 }
                 bool woke = false;
-                for (uint32_t spin = 0u; spin < 1000u; ++spin) {
+                for (uint32_t spin = 0u; spin < 12000u; ++spin) {
                     if (engine->mt_mmio_pending_mask.load(std::memory_order_acquire) != 0u ||
                         engine->mt_workers_remaining.load(std::memory_order_acquire) == 0u) {
                         woke = true;
@@ -6374,6 +8932,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                     fuji_cpu_pause();
                 }
                 if (woke) continue;
+                if (engine->mt_diag_enabled) engine->mt_diag.owner_parks.fetch_add(1u, std::memory_order_relaxed);
                 std::unique_lock<std::mutex> lk(engine->mt_pool_mutex);
                 engine->mt_owner_parked.store(1u, std::memory_order_seq_cst);
                 engine->mt_owner_cv.wait(lk, [&]() {
@@ -6383,6 +8942,12 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 engine->mt_owner_parked.store(0u, std::memory_order_relaxed);
             }
             engine->drain_worker_mmio_requests();
+            if (engine->mt_diag_enabled) {
+                const auto mt_t2 = std::chrono::steady_clock::now();
+                engine->mt_diag.mt_wait_ns.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(mt_t2 - mt_t1).count()),
+                    std::memory_order_relaxed);
+            }
             engine->active_epoch_end_vtick.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
             engine->mt_epoch_active.store(false, std::memory_order_release);
             engine->mt_epoch_mask.store(0u, std::memory_order_release);
@@ -6409,6 +8974,7 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
                 const CoreState* c = engine->cores[i].get();
                 sum_exec += c->run_executed;
                 out->core_executed[i] += c->run_executed;
+                if (engine->mt_diag_enabled && i < 4u) engine->mt_diag.core_exec[i].fetch_add(c->run_executed, std::memory_order_relaxed);
                 out->translated_fetches += c->run_translated_fetches;
                 out->fast_mmio_hits += c->run_fast_mmio_hits;
                 engine->mmio_stats.timer_fast_hits += c->run_timer_fast_hits;
@@ -6623,7 +9189,15 @@ FUJI_DYN_EXPORT int32_t fuji_dyn_run_cluster_fast(FujiDynEngine* engine, const F
         const uint32_t core_irq = engine->gic_fastpath.is_active()
             ? (engine->gic_fastpath.core_has_pending(core) ? 1u : 0u)
             : (engine->cores[core] ? engine->cores[core]->load_irq_pending() : 0u);
+        const auto st_t0 = engine->mt_diag_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         int32_t rc = fuji_dyn_run_fast(engine, core, slice_budget, vtick, core_irq, &rr);
+        if (engine->mt_diag_enabled) {
+            const auto st_t1 = std::chrono::steady_clock::now();
+            engine->mt_diag.st_exec_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(st_t1 - st_t0).count()),
+                std::memory_order_relaxed);
+            if (core < 4u) engine->mt_diag.core_exec[core].fetch_add(rr.executed_ticks, std::memory_order_relaxed);
+        }
         engine->active_epoch_end_vtick.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
         if (rc != 0) return rc;
 

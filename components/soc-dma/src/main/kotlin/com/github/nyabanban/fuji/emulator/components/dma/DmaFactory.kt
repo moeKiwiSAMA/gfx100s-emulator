@@ -129,10 +129,21 @@ class DmaFactory : ComponentFactory {
             else -> -1
         }
 
+        private fun canUseIdleChannelFastpath(): Boolean =
+            (values.getValue("flashPeerPort") as String).isNotEmpty() &&
+                softwareEnabled() &&
+                (spi0Enabled || spi2Enabled || audioRxEnabled || routesFile.isNotEmpty() || transmitName().isNotEmpty())
+
+        private fun channelIdleWritableMaskBits(channelIdx: Int): Long {
+            val ch = channels[channelIdx]
+            if (ch.submittedAt != null) return 0L
+            return if (canUseIdleChannelFastpath() && !ch.pending && ch.registers[12] == 0L) 0x7FFL else 0x57FL
+        }
+
         private fun pullDirtyChannel(channelIdx: Int) {
             val h = registersMirrors[channelIdx / 5] ?: return
             val slotBase = (channelIdx % 5) * 11
-            val dirty = h.consumeDirtyMask(0x57FL shl slotBase)
+            val dirty = h.consumeDirtyMask(0x5FFL shl slotBase)
             if (dirty == 0L) return
             val r = channels[channelIdx].registers
             if ((dirty and (1L shl slotBase)) != 0L) {
@@ -147,6 +158,40 @@ class DmaFactory : ComponentFactory {
 
         private fun pullAllDirtyChannels() {
             for (ch in channels.indices) pullDirtyChannel(ch)
+        }
+
+        private fun pullDirtyMux() {
+            val h = muxMirror ?: return
+            var rem = h.consumeDirtyMask()
+            if (rem == 0L) return
+            val now = context.clock.ticks()
+            while (rem != 0L) {
+                val idx = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                val next = h.readSlot(idx).toLong() and 0xFFFF_FFFFL
+                val old = mux[idx]
+                if (((old xor next) and 0x3FL) != 0L) muxChanged[idx * 2] = now
+                if (((old xor next) and 0x3F00L) != 0L) muxChanged[idx * 2 + 1] = now
+                mux[idx] = next
+            }
+        }
+
+        private fun syncMuxWritableMask(channelIdx: Int) {
+            val h = muxMirror ?: return
+            if (!h.hasRwControl) return
+            val bit = 1L shl channelIdx
+            val idle = channels[channelIdx].submittedAt == null
+            val cur = h.currentWritableMask()
+            val next = if (idle) (cur or bit) else (cur and bit.inv())
+            if (next != cur) h.setWritableMaskRaw(next)
+        }
+
+        private fun computeAllMuxWritableMask(): Long {
+            var m = 0L
+            for (ch in channels.indices) {
+                if (channels[ch].submittedAt == null) m = m or (1L shl ch)
+            }
+            return m
         }
 
         private fun pullDirtyRequests() {
@@ -229,23 +274,28 @@ class DmaFactory : ComponentFactory {
 
         private fun pullAllDirtyMirrors() {
             pullAllDirtyChannels()
+            pullDirtyMux()
             pullDirtyRequests()
             pullDirtyTimers()
         }
 
         private fun discardAllDirtyMirrors() {
             for (h in registersMirrors) h?.consumeDirtyMask()
+            muxMirror?.consumeDirtyMask()
             requestsMirror?.consumeDirtyMask()
             for (h in timerControlMirrors) h?.consumeDirtyMask()
             for (h in timerParamsMirrors) h?.consumeDirtyMask()
         }
 
         private fun syncChannelWritableMask(channelIdx: Int) {
+            syncMuxWritableMask(channelIdx)
             val h = registersMirrors[channelIdx / 5] ?: return
             if (!h.hasRwControl) return
-            val bits = 0x57FL shl ((channelIdx % 5) * 11)
+            val shift = (channelIdx % 5) * 11
+            val clearBits = 0x7FFL shl shift
+            val setBits = channelIdleWritableMaskBits(channelIdx) shl shift
             val cur = h.currentWritableMask()
-            val next = if (channels[channelIdx].submittedAt == null) (cur or bits) else (cur and bits.inv())
+            val next = (cur and clearBits.inv()) or setBits
             if (next != cur) h.setWritableMask(next)
         }
 
@@ -274,9 +324,7 @@ class DmaFactory : ComponentFactory {
                 val base = (ch - startCh) * 11
                 h.writeSlotRaw(base, r[0].toInt())
                 for (k in 0..9) h.writeSlotRaw(base + 1 + k, r[4 + k].toInt())
-                if (channels[ch].submittedAt == null) {
-                    wMask = wMask or (0x57FL shl base)
-                }
+                wMask = wMask or (channelIdleWritableMaskBits(ch) shl base)
             }
             if (h.hasRwControl) h.setWritableMask(wMask)
             h.setValidMask(h.allSlotsMask)
@@ -286,6 +334,7 @@ class DmaFactory : ComponentFactory {
             for (w in registersMirrors.indices) syncRegistersWindowMirror(w)
             muxMirror?.let { h ->
                 for (i in mux.indices) h.writeSlotRaw(i, mux[i].toInt())
+                if (h.hasRwControl) h.setWritableMaskRaw(computeAllMuxWritableMask())
                 h.setValidMask(h.allSlotsMask)
             }
             requestsMirror?.let { h ->
@@ -367,9 +416,7 @@ class DmaFactory : ComponentFactory {
                     val base = localCh.toLong() shl 12
                     slots.add(MmioMirrorSlotSpec(base, 4))
                     for (off in 0x10..0x34 step 4) slots.add(MmioMirrorSlotSpec(base + off.toLong(), 4))
-                    if (channels[startCh + localCh].submittedAt == null) {
-                        wMask = wMask or (0x57FL shl (localCh * 11))
-                    }
+                    wMask = wMask or (channelIdleWritableMaskBits(startCh + localCh) shl (localCh * 11))
                 }
                 add(
                     MmioMirrorWindowSpec(
@@ -381,7 +428,14 @@ class DmaFactory : ComponentFactory {
                     ),
                 )
             }
-            add(MmioMirrorWindowSpec("$id.mux", 0x20L, List(8) { i -> MmioMirrorSlotSpec(i * 4L, 4) }))
+            add(
+                MmioMirrorWindowSpec(
+                    portName = "$id.mux",
+                    windowSize = 0x20L,
+                    slots = List(8) { i -> MmioMirrorSlotSpec(i * 4L, 4) },
+                    writableMask = computeAllMuxWritableMask(),
+                ),
+            )
             add(
                 MmioMirrorWindowSpec(
                     portName = "$id.requests",
@@ -424,13 +478,20 @@ class DmaFactory : ComponentFactory {
                 "$id.registers" -> {
                     val winIdx = (handle.spec.addressOffset ushr 12).toInt() / 5
                     if (winIdx in registersMirrors.indices) {
+                        if (canUseIdleChannelFastpath()) {
+                            handle.setRwFlags(MmioMirrorHandle.RW_FLAG_DMA_IDLE_CHANNEL_FASTPATH)
+                        }
                         registersMirrors[winIdx] = handle
                         syncRegistersWindowMirror(winIdx)
                     }
                 }
                 "$id.mux" -> {
                     muxMirror = handle
+                    if (handle.hasRwControl) {
+                        handle.setRwFlags(MmioMirrorHandle.RW_FLAG_IDEMPOTENT_DMA_MUX)
+                    }
                     for (i in mux.indices) handle.writeSlotRaw(i, mux[i].toInt())
+                    if (handle.hasRwControl) handle.setWritableMaskRaw(computeAllMuxWritableMask())
                     handle.setValidMask(handle.allSlotsMask)
                 }
                 "$id.requests" -> {
@@ -593,7 +654,100 @@ class DmaFactory : ComponentFactory {
         private val mux = LongArray(8)
         private val muxChanged = LongArray(16)
         private val requests = LongArray(32)
-        private val events = ArrayDeque<Map<String, Any>>()
+        private class EventRecord {
+            var channel: Int = 0
+            var source: Long = 0L
+            var destination: Long = 0L
+            var size: Long = 0L
+            var completedAt: Long = 0L
+            var observedAt: Long = 0L
+            var sourceFixed: Boolean = false
+            var sourceSha256: String = ""
+            var destinationSha256: String? = null
+            var spi0Fifo: String? = null
+            var spi2Fifo: String? = null
+            var destinationFixed: Boolean = false
+            var destinationPeer: String? = null
+            var request: Long = 0L
+
+            fun toMap(): LinkedHashMap<String, Any> {
+                val out = LinkedHashMap<String, Any>(16)
+                out["channel"] = channel
+                out["source"] = source
+                out["destination"] = destination
+                out["size"] = size
+                out["completedAt"] = completedAt
+                out["observedAt"] = observedAt
+                out["sourceFixed"] = sourceFixed
+                out["sourceSha256"] = sourceSha256
+                destinationSha256?.let { out["destinationSha256"] = it }
+                spi0Fifo?.let {
+                    out["spi0Fifo"] = it
+                    out["request"] = request
+                }
+                spi2Fifo?.let {
+                    out["spi2Fifo"] = it
+                    out["request"] = request
+                }
+                if (destinationPeer != null) {
+                    out["destinationFixed"] = destinationFixed
+                    out["destinationPeer"] = destinationPeer!!
+                    out["request"] = request
+                }
+                return out
+            }
+        }
+        private val eventRing = Array(256) { EventRecord() }
+        private var eventRingHead = 0
+        private var eventRingSize = 0
+        private fun recordEvent(
+            channel: Int,
+            source: Long,
+            destination: Long,
+            size: Long,
+            completedAt: Long,
+            observedAt: Long,
+            sourceFixed: Boolean,
+            sourceSha256: String,
+            destinationSha256: String? = sourceSha256,
+            spi0Fifo: String? = null,
+            spi2Fifo: String? = null,
+            destinationFixed: Boolean = false,
+            destinationPeer: String? = null,
+            request: Long = 0L,
+        ) {
+            val slot = if (eventRingSize == 256) {
+                val s = eventRingHead
+                eventRingHead = (eventRingHead + 1) and 255
+                s
+            } else {
+                val s = (eventRingHead + eventRingSize) and 255
+                eventRingSize++
+                s
+            }
+            val rec = eventRing[slot]
+            rec.channel = channel
+            rec.source = source
+            rec.destination = destination
+            rec.size = size
+            rec.completedAt = completedAt
+            rec.observedAt = observedAt
+            rec.sourceFixed = sourceFixed
+            rec.sourceSha256 = sourceSha256
+            rec.destinationSha256 = destinationSha256
+            rec.spi0Fifo = spi0Fifo
+            rec.spi2Fifo = spi2Fifo
+            rec.destinationFixed = destinationFixed
+            rec.destinationPeer = destinationPeer
+            rec.request = request
+        }
+        private fun materializeEvents(): List<Map<String, Any>> {
+            val out = ArrayList<Map<String, Any>>(eventRingSize)
+            for (i in 0 until eventRingSize) {
+                out.add(eventRing[(eventRingHead + i) and 255].toMap())
+            }
+            return out
+        }
         private var eventCount = 0L
         private val buffer = ByteArray(65536)
         private val verification = ByteArray(65536)
@@ -735,10 +889,15 @@ class DmaFactory : ComponentFactory {
         private fun muxRequest(index: Int, words: LongArray = mux) = (words[index / 2] ushr (index % 2 * 8)) and 63L
         private fun peer(): DmaSourcePeer? = flashPeer
         private fun transmitName() = values["transmitPeerPort"] as? String ?: ""
-        private fun transmit(): DmaDestinationPeer? { val name=transmitName();return if(name.isEmpty())null else context.ports.find(name,DmaDestinationPeer::class.java)?:error("DMA transmit peer missing") }
+        private val transmitPeerPortName = (values["transmitPeerPort"] as? String ?: "")
+        private val transmitPort by lazy {
+            if (transmitPeerPortName.isEmpty()) null
+            else context.ports.find(transmitPeerPortName, DmaDestinationPeer::class.java) ?: error("DMA transmit peer missing")
+        }
+        private fun transmit(): DmaDestinationPeer? = transmitPort
         private val routesFile=(config["destinationPeersFile"]?:"").also{require(it is String){"DMA destination file must be text"}} as String
         private val destinationRoutes=if(routesFile.isEmpty())null else DestinationRoutes(context,transmitName(),context.readData(routesFile))
-        private fun destinationBindingFor(address:Long):DestinationRoutes.Binding? = destinationRoutes?.select(address) ?: if(destinationRoutes!=null)null else transmit()?.takeIf{it.matches(address)}?.let{DestinationRoutes.Binding(transmitName(),it)}
+        private fun destinationBindingFor(address:Long):DestinationRoutes.Binding? = destinationRoutes?.select(address) ?: if(destinationRoutes!=null)null else transmit()?.takeIf{it.matches(address)}?.let{DestinationRoutes.Binding(transmitPeerPortName,it)}
         private data class Submission(val deadline:Long?,val fromFlash:Boolean=false,val toPeer:Boolean=false,val binding:DestinationRoutes.Binding?=null,val audioRxPeerName:String?=null,val audioRxPeer:DmaSourcePeer?=null,val spi0:Spi0Dma?=null,val spi2:Spi2Dma?=null,val chainedRing:Boolean=false,val softwareChain:Boolean=false,val ringEnd:Long=0L,val ringChunkBytes:Long=0L)
         private var pendingBitmask = 0
         private fun setChannelPending(channel: Channel, value: Boolean) {
@@ -887,9 +1046,10 @@ class DmaFactory : ComponentFactory {
                 }
             })
             context.ports.register(id, "$id.mux", MmioDevice::class.java, object : MmioDevice {
-                override fun read(offset: Long, size: Int): Long { word(offset, size, 0x20); return mux[(offset / 4).toInt()] }
+                override fun read(offset: Long, size: Int): Long { word(offset, size, 0x20); pullDirtyMux(); return mux[(offset / 4).toInt()] }
                 override fun write(offset: Long, size: Int, value: Long) {
                     word(offset, size, 0x20); require(value in 0..0xffffffffL && value and 0x01013f3fL.inv() == 0L)
+                    pullDirtyMux()
                     val index = (offset / 4).toInt(); var old = mux[index]
                     for (lane in 0..1) {
                         val shift = lane * 8; val strobe = if (lane == 0) 0x10000L else 0x1000000L
@@ -1217,6 +1377,7 @@ class DmaFactory : ComponentFactory {
                     r[index] = 0
                     setChannelPending(channel, false)
                     syncChannelRegMirror(channelIndex, 0x30, 0L)
+                    syncChannelWritableMask(channelIndex)
                     if (registersMirrors[0] != null) sync()
                 }
                 else -> { check(channel.submittedAt == null) { "DMA reconfiguration while active" }; r[index] = value; syncChannelRegMirror(channelIndex, register, value) }
@@ -1225,6 +1386,7 @@ class DmaFactory : ComponentFactory {
             return 0
         }
         private fun validate(channel: Channel, control: Long, channelIndex: Int): Submission {
+            pullDirtyMux()
             check(channel.submittedAt == null) { "DMA start while busy" }
             val r = channel.registers; val count = r[4] + 1; val source = r[5]; val destination = r[6]
             val flash = peer()
@@ -1477,6 +1639,19 @@ class DmaFactory : ComponentFactory {
                 }
                 ready = ready and (1 shl index).inv(); complete(index,tick); syncChannelMirror(index)
             }
+            if (spi0Enabled || spi2Enabled) {
+                for (channel in channels) {
+                    if (channel.deadline != null) continue
+                    channel.spi0?.let { direction ->
+                        val remaining = ((channel.registers[4] + 1L) - channel.spi0Offset).toInt()
+                        if (direction.ready(spi0Fifo(), remaining)) channel.deadline = Math.addExact(tick, 17L)
+                    }
+                    channel.spi2?.let { direction ->
+                        val remaining = ((channel.registers[4] + 1L) - channel.spi2Offset).toInt()
+                        if (direction.ready(spi2Fifo(), remaining)) channel.deadline = Math.addExact(tick, 17L)
+                    }
+                }
+            }
         }
         private fun complete(index: Int, tick: Long) {
                 val channel = channels[index]; val deadline = checkNotNull(channel.deadline)
@@ -1660,11 +1835,20 @@ class DmaFactory : ComponentFactory {
                         channel.deadline = null
                         return
                     }
-                    val details = direction.finishReceipt(memory(), r, auditTransfersEnabled())
-                    if (events.size == 256) events.removeFirst()
-                    events.addLast(mapOf("channel" to index, "source" to source, "destination" to destination,
-                        "size" to count, "completedAt" to deadline, "observedAt" to tick,
-                        "sourceFixed" to (direction == Spi0Dma.RX)) + details)
+                    val hash = direction.finishDigest(memory(), r, auditTransfersEnabled())
+                    recordEvent(
+                        channel = index,
+                        source = source,
+                        destination = destination,
+                        size = count,
+                        completedAt = deadline,
+                        observedAt = tick,
+                        sourceFixed = (direction == Spi0Dma.RX),
+                        sourceSha256 = hash,
+                        destinationSha256 = if (direction == Spi0Dma.TX) null else hash,
+                        spi0Fifo = direction.name,
+                        request = direction.request,
+                    )
                     eventCount++
                     if (direction == Spi0Dma.RX) r[6] += count else r[5] += count
                     channel.spi0 = null
@@ -1683,11 +1867,20 @@ class DmaFactory : ComponentFactory {
                         channel.deadline = null
                         return
                     }
-                    val details = direction.finishReceipt(memory(), r, auditTransfersEnabled())
-                    if (events.size == 256) events.removeFirst()
-                    events.addLast(mapOf("channel" to index, "source" to source, "destination" to destination,
-                        "size" to count, "completedAt" to deadline, "observedAt" to tick,
-                        "sourceFixed" to (direction == Spi2Dma.RX)) + details)
+                    val hash = direction.finishDigest(memory(), r, auditTransfersEnabled())
+                    recordEvent(
+                        channel = index,
+                        source = source,
+                        destination = destination,
+                        size = count,
+                        completedAt = deadline,
+                        observedAt = tick,
+                        sourceFixed = (direction == Spi2Dma.RX),
+                        sourceSha256 = hash,
+                        destinationSha256 = if (direction == Spi2Dma.TX) null else hash,
+                        spi2Fifo = direction.name,
+                        request = direction.request,
+                    )
                     eventCount++
                     if (direction == Spi2Dma.RX) r[6] += count else r[5] += count
                     channel.spi2 = null
@@ -1716,9 +1909,17 @@ class DmaFactory : ComponentFactory {
                     }
                     val digestHex = if (transferHash != null) hexFormat.formatHex(transferHash.digest()) else UNAUDITED_SHA256
                     rxPeer.consume(index)
-                    if (events.size == 256) events.removeFirst()
-                    events.addLast(mapOf("channel" to index, "source" to source, "destination" to effectiveDestination, "size" to count,
-                        "completedAt" to deadline, "observedAt" to tick, "sourceFixed" to true, "sourceSha256" to digestHex, "destinationSha256" to digestHex))
+                    recordEvent(
+                        channel = index,
+                        source = source,
+                        destination = effectiveDestination,
+                        size = count,
+                        completedAt = deadline,
+                        observedAt = tick,
+                        sourceFixed = true,
+                        sourceSha256 = digestHex,
+                        destinationSha256 = digestHex,
+                    )
                     eventCount++
                     r[6] += count
                     channel.audioRxPeer = null
@@ -1773,9 +1974,20 @@ class DmaFactory : ComponentFactory {
                     digestHex = if (transferHash != null) hexFormat.formatHex(transferHash.digest()) else UNAUDITED_SHA256
                 }
                 if(tx!=null)tx.finish(index,deadline,tick)
-                if (events.size == 256) events.removeFirst()
-                events.addLast(mapOf("channel" to index, "source" to effectiveSource, "destination" to effectiveDestination, "size" to count,
-                    "completedAt" to deadline, "observedAt" to tick, "sourceFixed" to fixed, "sourceSha256" to digestHex, "destinationSha256" to digestHex)+(if(tx==null)emptyMap()else mapOf("destinationFixed" to true,"destinationPeer" to checkNotNull(channel.destinationBinding).name,"request" to ((mux[index/2] ushr ((index%2)*8))and 63))))
+                recordEvent(
+                    channel = index,
+                    source = effectiveSource,
+                    destination = effectiveDestination,
+                    size = count,
+                    completedAt = deadline,
+                    observedAt = tick,
+                    sourceFixed = fixed,
+                    sourceSha256 = digestHex,
+                    destinationSha256 = digestHex,
+                    destinationFixed = tx != null,
+                    destinationPeer = if (tx != null) checkNotNull(channel.destinationBinding).name else null,
+                    request = if (tx != null) ((mux[index / 2] ushr ((index % 2) * 8)) and 63) else 0L,
+                )
                 eventCount++
                 if (channel.fromFlash) checkNotNull(peer()).consume(index)
                 if (!fixed) r[5] += count
@@ -1915,19 +2127,16 @@ class DmaFactory : ComponentFactory {
             }
             flushDirtyRange()
             val digestHex = if (transferHash != null) hexFormat.formatHex(transferHash.digest()) else UNAUDITED_SHA256
-            if (events.size == 256) events.removeFirst()
-            events.addLast(
-                mapOf(
-                    "channel" to index,
-                    "source" to firstSrc,
-                    "destination" to firstDst,
-                    "size" to maxOf(1L, totalBytes),
-                    "completedAt" to deadline,
-                    "observedAt" to tick,
-                    "sourceFixed" to firstFixed,
-                    "sourceSha256" to digestHex,
-                    "destinationSha256" to digestHex,
-                ),
+            recordEvent(
+                channel = index,
+                source = firstSrc,
+                destination = firstDst,
+                size = maxOf(1L, totalBytes),
+                completedAt = deadline,
+                observedAt = tick,
+                sourceFixed = firstFixed,
+                sourceSha256 = digestHex,
+                destinationSha256 = digestHex,
             )
             eventCount++
             channel.softwareChain = false
@@ -1996,7 +2205,7 @@ class DmaFactory : ComponentFactory {
                 )) else emptyMap()) +
                 mapOf("resetProfile" to "experimental-zero-registers-v1", "timingProfile" to "functional-16-setup-16-bytes-v1",
                 "irqDelivery" to ((values.getValue("interruptPort") as String).isNotEmpty()), "channels" to channels.map { c -> mapOf("registers" to offsets.associate { "0x${it.toString(16)}" to c.registers[it / 4] }, "deadline" to c.deadline, "submittedAt" to c.submittedAt, "irqPending" to c.pending, "completed" to c.completed)+(if(transmitName().isEmpty())emptyMap()else mapOf("toPeer" to c.toPeer)) },
-                "mux" to mux.toList(), "requests" to requests.toList(), "events" to events.toList(), "eventCount" to eventCount, "eventLogTruncated" to (eventCount > events.size))
+                "mux" to mux.toList(), "requests" to requests.toList(), "events" to materializeEvents(), "eventCount" to eventCount, "eventLogTruncated" to (eventCount > eventRingSize))
         }
 
         override fun saveSnapshot(): Map<String, Any?> {
@@ -2045,7 +2254,7 @@ class DmaFactory : ComponentFactory {
                 "muxChanged" to muxChanged.toList(),
                 "requests" to requests.toList(),
                 "eventCount" to eventCount,
-                "events" to events.map { entry -> LinkedHashMap(entry) },
+                "events" to materializeEvents(),
             ).apply {
                 if (anyProgrammingEnabled) {
                     val prog = linkedMapOf<String, Any?>(
@@ -2577,8 +2786,26 @@ class DmaFactory : ComponentFactory {
                 setChannelPending(target, validated.pending)
                 target.completed = validated.completed
             }
-            events.clear()
-            events.addAll(nextEvents)
+            eventRingHead = 0
+            eventRingSize = 0
+            for (ev in nextEvents) {
+                recordEvent(
+                    channel = (ev["channel"] as Number).toInt(),
+                    source = (ev["source"] as Number).toLong(),
+                    destination = (ev["destination"] as Number).toLong(),
+                    size = (ev["size"] as Number).toLong(),
+                    completedAt = (ev["completedAt"] as Number).toLong(),
+                    observedAt = (ev["observedAt"] as Number).toLong(),
+                    sourceFixed = ev["sourceFixed"] as Boolean,
+                    sourceSha256 = ev["sourceSha256"] as String,
+                    destinationSha256 = ev["destinationSha256"] as? String,
+                    spi0Fifo = ev["spi0Fifo"] as? String,
+                    spi2Fifo = ev["spi2Fifo"] as? String,
+                    destinationFixed = (ev["destinationFixed"] as? Boolean) ?: false,
+                    destinationPeer = ev["destinationPeer"] as? String,
+                    request = (ev["request"] as? Number)?.toLong() ?: 0L,
+                )
+            }
             eventCount = nextEventCount
             ch4ControlWord = nextCh4Control
             ch4ControlWritten = nextCh4Written

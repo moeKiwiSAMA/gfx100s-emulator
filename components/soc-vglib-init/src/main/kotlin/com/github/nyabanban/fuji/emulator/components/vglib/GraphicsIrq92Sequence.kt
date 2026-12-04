@@ -29,8 +29,28 @@ internal class GraphicsIrq92Sequence(
     private val order = GraphicsSuccessors.checkedOrder(selection, tail.fillLimit.toLong(), tail.copyLimit.toLong())
     private fun matches(token: String?, operation: Operation) = token == "either" || token == operation.name.lowercase()
 
-    data class Event(val operation: Operation, val armed: Long, val fired: Long? = null, val reads: List<Long> = emptyList(), val cleared: Long? = null) {
-        val complete get() = reads.size == 2
+    class Event(
+        val operation: Operation,
+        val armed: Long,
+        var fired: Long? = null,
+        var read0: Long = -1L,
+        var read1: Long = -1L,
+        var readCount: Int = 0,
+        var cleared: Long? = null,
+    ) {
+        constructor(operation: Operation, armed: Long, fired: Long? = null, reads: List<Long> = emptyList(), cleared: Long? = null) :
+            this(operation, armed, fired, reads.getOrElse(0) { -1L }, reads.getOrElse(1) { -1L }, reads.size, cleared)
+        val reads: List<Long>
+            get() = when (readCount) {
+                0 -> emptyList()
+                1 -> listOf(read0)
+                else -> listOf(read0, read1)
+            }
+        fun addRead(tick: Long) {
+            if (readCount == 0) read0 = tick else read1 = tick
+            readCount++
+        }
+        val complete get() = readCount == 2
         fun snapshot() = mapOf("armedAt" to armed, "firedAt" to fired, "statusReadTicks" to reads, "clearedAt" to cleared)
     }
     private val events = mutableListOf<Event>()
@@ -57,30 +77,35 @@ internal class GraphicsIrq92Sequence(
         val event = active ?: return
         if (event.fired != null || tick <= event.armed) return
         first.assertIdleLevel()
-        events[events.lastIndex] = event.copy(fired = tick)
+        event.fired = tick
     }
 
     override fun read(offset: Long, size: Int): Long {
         tail.commandIrq?.access(offset,size,false,0,context.clock.ticks(),first::lowerLevel)?.let { return it }
         val event = active ?: return copy.read(offset, size)
         if (offset != 52L) return copy.read(offset, size)
-        require(size == 4 && event.fired != null && event.reads.size == (if (event.cleared == null) 0 else 1)) {
+        require(size == 4 && event.fired != null && event.readCount == (if (event.cleared == null) 0 else 1)) {
             "IRQ92 successor status outside callback order"
         }
-        events[events.lastIndex] = event.copy(reads = event.reads + context.clock.ticks())
-        return if (event.reads.isEmpty()) event.operation.bit else 0L
+        val firstRead = event.readCount == 0
+        event.addRead(context.clock.ticks())
+        return if (firstRead) event.operation.bit else 0L
     }
 
     override fun write(offset: Long, size: Int, value: Long) {
         if (!prefixComplete()) return copy.write(offset, size, value)
         tail.commandIrq?.access(offset,size,true,value,context.clock.ticks(),first::lowerLevel)?.let { return }
         val event = active
-        val operation = Operation.entries.firstOrNull { it.submits(offset, value) }
+        val operation = when {
+            offset == Operation.FILL.control && (value and 1L) != 0L -> Operation.FILL
+            offset == Operation.COPY.control && value == 1L -> Operation.COPY
+            else -> null
+        }
         if (event != null && offset == event.operation.control) {
-            require(value == 0L && event.reads.size == 1 && event.cleared == null) { "IRQ92 successor control is busy" }
+            require(value == 0L && event.readCount == 1 && event.cleared == null) { "IRQ92 successor control is busy" }
             copy.write(offset, size, value)
             first.lowerLevel()
-            events[events.lastIndex] = event.copy(cleared = context.clock.ticks())
+            event.cleared = context.clock.ticks()
             return
         }
         if (operation == null) return copy.write(offset, size, value)
@@ -142,10 +167,11 @@ internal class GraphicsIrq92Sequence(
             require(fired == null || fired > event.armed && fired <= now)
             require(fired != null || event.armed == now)
             require(event.reads.size <= 2 && event.reads == event.reads.sorted() && event.reads.all { fired != null && it in fired..now })
-            require(event.cleared == clearWrites.firstOrNull()?.tick && clearWrites.firstOrNull()?.value in listOf(null, 0L))
+            val cleared = event.cleared
+            require(cleared == clearWrites.firstOrNull()?.tick && clearWrites.firstOrNull()?.value in listOf(null, 0L))
             require(clearWrites.drop(1).all { event.complete && it.tick >= event.reads.last() })
-            if (event.cleared != null) require(event.reads.isNotEmpty() && event.cleared >= event.reads.first())
-            if (event.complete) require(event.cleared != null && event.reads.last() >= event.cleared)
+            if (cleared != null) require(event.reads.isNotEmpty() && cleared >= event.reads.first())
+            if (event.complete) require(cleared != null && event.reads.last() >= cleared)
             precedingZero = event.reads.getOrNull(1)
             event
         }

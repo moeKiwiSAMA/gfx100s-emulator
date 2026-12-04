@@ -247,21 +247,38 @@ class SpiFactory : ComponentFactory {
                 MmioMirrorSlotSpec(0x10L, 4), // divider
                 MmioMirrorSlotSpec(0x14L, 4), // causes
                 MmioMirrorSlotSpec(0x24L, 4), // requestEnable
+                MmioMirrorSlotSpec(0x20L, 4), // fifoClear (write-only; kept invalid for reads)
             ),
-            writableMask = if (pending == null) (1L shl 3) else 0L,
+            writableMask = if (pending == null) computeIdleWritableMask() else 0L,
+            writeValueMax = 0xFFFF,
         )
+        private fun computeIdleWritableMask(): Long {
+            var m = (1L shl 0) or (1L shl 3) or (1L shl 4) or (1L shl 5)
+            if (tx.isEmpty()) {
+                m = m or (1L shl 1)
+                if (rx.isEmpty()) m = m or (1L shl 6)
+            }
+            return m
+        }
         fun attachMirror(handle: MmioMirrorHandle) {
+            handle.setRwFlags(MmioMirrorHandle.RW_FLAG_SPI_IDLE_NOOP)
             mirror = handle
             mirror?.consumeDirtyMask()
             syncMirror()
         }
         fun detachMirror() {
+            pullDirtyDivider()
             mirror?.invalidateAll()
             mirror = null
         }
         private fun pullDirtyDivider() {
             val h = mirror ?: return
-            if (h.consumeDirtyMask(1L shl 3) != 0L) {
+            val dirty = h.consumeDirtyMask((1L shl 0) or (1L shl 3))
+            if (dirty == 0L) return
+            if ((dirty and (1L shl 0)) != 0L) {
+                control = (h.readSlot(0).toLong() and 0xFFFFL) and 0x30L.inv()
+            }
+            if ((dirty and (1L shl 3)) != 0L) {
                 divider = h.readSlot(3).toLong() and 0xFFFF_FFFFL
             }
         }
@@ -272,6 +289,7 @@ class SpiFactory : ComponentFactory {
                 (if (rx.size == 8) 8 else 0) or
                 (if (pending != null) 16 else 0)
         private fun updateMirrorTimingAndWritable(h: MmioMirrorHandle) {
+            val readableMask = 0x3FL // slots 0..5 readable; slot 6 (0x20 fifoClear) is write-only
             val p = pending
             if (p != null) {
                 if (h.hasRwControl) {
@@ -279,16 +297,16 @@ class SpiFactory : ComponentFactory {
                     // Serve status (slot 2) and causes (slot 4) lock-free while live_vtick < p.at;
                     // upcall Java on expiration so drainDueShifts(now) completes the shift lazily.
                     h.setTimedBusy((1L shl 2) or (1L shl 4), p.at, expiredValue = 0, upcallOnExpire = true)
-                    h.setValidMask(h.allSlotsMask)
+                    h.setValidMask(readableMask)
                 } else {
-                    h.setValidMask(h.allSlotsMask and ((1L shl 2) or (1L shl 4)).inv())
+                    h.setValidMask(readableMask and ((1L shl 2) or (1L shl 4)).inv())
                 }
             } else {
                 if (h.hasRwControl) {
                     h.clearTimedBusy()
-                    h.setWritableMask(1L shl 3)
+                    h.setWritableMask(computeIdleWritableMask())
                 }
-                h.setValidMask(h.allSlotsMask)
+                h.setValidMask(readableMask)
             }
         }
         private fun syncMirror() {

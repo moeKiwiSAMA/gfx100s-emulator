@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.runtime
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DmaBoundsUnavailableException
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
@@ -114,6 +115,93 @@ internal class ImageScalerF000 private constructor(
     fun nextDeadline(): Long? = if (profile == IRQ133_PROFILE) pendingCompletionTick else null
     fun nextDeadlinePrimitive(): Long = if (profile == IRQ133_PROFILE) (pendingCompletionTick ?: Long.MAX_VALUE) else Long.MAX_VALUE
 
+    private fun slotForAddress(address: Long): Int {
+        val rel = address - BASE
+        if (rel < 0L || rel >= SIZE.toLong() || (rel and 3L) != 0L) return -1
+        return when {
+            rel <= 0xe8L -> (rel ushr 2).toInt()
+            rel == 0x100L -> 59
+            rel == 0x104L -> 60
+            else -> -1
+        }
+    }
+
+    private fun applyWrite(
+        address: Long,
+        slot: Int,
+        value: Long,
+        tick: Long,
+        onAckIrq133: (() -> Unit)?,
+    ) {
+        if (profile == IRQ133_PROFILE) {
+            when {
+                address == 0xfff7f000L && value == 0L -> {
+                    pendingCompletionTick = null
+                    if (irqAsserted) {
+                        irqAsserted = false
+                        onAckIrq133?.invoke()
+                    }
+                    registerValues[F004_SLOT] = registerValues[F004_SLOT] and 1L.inv()
+                    f014Written = false
+                    registerValues[slot] = value
+                }
+                address == 0xfff7f0e4L -> {
+                    if ((value and 1L) != 0L && irqAsserted) {
+                        irqAsserted = false
+                        onAckIrq133?.invoke()
+                    }
+                    registerValues[slot] = value and 1L.inv()
+                }
+                address == 0xfff7f004L -> {
+                    registerValues[slot] = value
+                    if ((value and 1L) != 0L && (sourceAddress != 0L || destinationAddress != 0L)) {
+                        pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
+                    }
+                }
+                address == 0xfff7f014L -> {
+                    f014Written = true
+                    registerValues[slot] = value
+                }
+                else -> registerValues[slot] = value
+            }
+        } else {
+            when {
+                address == 0xfff7f000L && value == 0L -> {
+                    registerValues[F004_SLOT] = registerValues[F004_SLOT] and 1L.inv()
+                    f014Written = false
+                    registerValues[slot] = value
+                }
+                address == 0xfff7f014L -> {
+                    f014Written = true
+                    registerValues[slot] = value
+                }
+                else -> registerValues[slot] = value
+            }
+        }
+        if (address == 0xfff7f000L || address == 0xfff7f004L || address == 0xfff7f0dcL ||
+            address == 0xfff7f0e0L || address == 0xfff7f0e4L
+        ) {
+            syncStatusSlots()
+        } else {
+            mirror?.writeSlotRaw(slot, registerValues[slot].toInt())
+        }
+    }
+
+    /** Allocation-free 32-bit aligned access fast path for valid non-hole registers. */
+    fun accessFast(
+        address: Long,
+        write: Boolean,
+        value: Long,
+        tick: Long,
+        onAckIrq133: () -> Unit,
+    ): Long {
+        val slot = slotForAddress(address)
+        pullDirtyMirrors()
+        if (!write) return observableWord(address, slot)
+        applyWrite(address, slot, value, tick, onAckIrq133)
+        return value
+    }
+
     fun access(
         address: Long,
         write: Boolean,
@@ -122,69 +210,12 @@ internal class ImageScalerF000 private constructor(
         onAckIrq133: (() -> Unit)? = null,
         @Suppress("UNUSED_PARAMETER") dmaMemory: DmaMemory? = null,
     ): Triple<Long, Long, Long>? {
-        val rel = address - BASE
-        if (rel < 0L || rel >= SIZE.toLong() || (rel and 3L) != 0L) return null
-        val slot = when {
-            rel <= 0xe8L -> (rel ushr 2).toInt()
-            rel == 0x100L -> 59
-            rel == 0x104L -> 60
-            else -> return null
-        }
+        val slot = slotForAddress(address)
+        if (slot < 0) return null
         pullDirtyMirrors()
         val prior = observableWord(address, slot)
         if (write) {
-            if (profile == IRQ133_PROFILE) {
-                when {
-                    address == 0xfff7f000L && value == 0L -> {
-                        pendingCompletionTick = null
-                        if (irqAsserted) {
-                            irqAsserted = false
-                            onAckIrq133?.invoke()
-                        }
-                        registerValues[F004_SLOT] = registerValues[F004_SLOT] and 1L.inv()
-                        f014Written = false
-                        registerValues[slot] = value
-                    }
-                    address == 0xfff7f0e4L -> {
-                        if ((value and 1L) != 0L && irqAsserted) {
-                            irqAsserted = false
-                            onAckIrq133?.invoke()
-                        }
-                        registerValues[slot] = value and 1L.inv()
-                    }
-                    address == 0xfff7f004L -> {
-                        registerValues[slot] = value
-                        if ((value and 1L) != 0L && (sourceAddress != 0L || destinationAddress != 0L)) {
-                            pendingCompletionTick = tick + COMPLETION_DELAY_TICKS
-                        }
-                    }
-                    address == 0xfff7f014L -> {
-                        f014Written = true
-                        registerValues[slot] = value
-                    }
-                    else -> registerValues[slot] = value
-                }
-            } else {
-                when {
-                    address == 0xfff7f000L && value == 0L -> {
-                        registerValues[F004_SLOT] = registerValues[F004_SLOT] and 1L.inv()
-                        f014Written = false
-                        registerValues[slot] = value
-                    }
-                    address == 0xfff7f014L -> {
-                        f014Written = true
-                        registerValues[slot] = value
-                    }
-                    else -> registerValues[slot] = value
-                }
-            }
-            if (address == 0xfff7f000L || address == 0xfff7f004L || address == 0xfff7f0dcL ||
-                address == 0xfff7f0e0L || address == 0xfff7f0e4L
-            ) {
-                syncStatusSlots()
-            } else {
-                mirror?.writeSlotRaw(slot, registerValues[slot].toInt())
-            }
+            applyWrite(address, slot, value, tick, onAckIrq133)
             val next = observableWord(address, slot)
             return Triple(value, prior, next)
         }
@@ -295,6 +326,24 @@ internal class ImageScalerF000 private constructor(
         ) {
             val directDst = directMem.sliceDirect(dstAddr, dstSpan, write = true)
             val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
+            if (skipUnmappedDma && directDst != null && disjoint && NativeRuntimeSimdBridge.isAvailable) {
+                val worker = AsyncPipelineFences.scalerF000Thread()
+                if (directSrc.isAccessibleBy(worker) && directDst.isAccessibleBy(worker)) {
+                    val ispTicket = AsyncPipelineFences.currentIspTicket()
+                    directMem.notifyDirectWrite(dstAddr, dstSpan)
+                    AsyncPipelineFences.submitScalerF000(srcAddr, srcSpan, dstAddr, dstSpan) {
+                        AsyncPipelineFences.awaitIspTicket(ispTicket)
+                        check(
+                            NativeRuntimeSimdBridge.scaleFacePreviewDirect(
+                                directSrc, srcStrideBytes, directDst, yyuv422Out, threads = 2,
+                            ),
+                        ) { "Async scaleFacePreviewDirect failed" }
+                    }
+                    return
+                }
+            }
+            AsyncPipelineFences.awaitIsp()
+            AsyncPipelineFences.awaitScalerF000()
             if (directDst != null && disjoint &&
                 NativeRuntimeSimdBridge.scaleFacePreviewDirect(directSrc, srcStrideBytes, directDst, yyuv422Out)
             ) {
@@ -305,6 +354,37 @@ internal class ImageScalerF000 private constructor(
                 (srcStrideBytes == 2048 || srcStrideBytes == 2560) &&
                 directSrc.isNative && directDst != null && directDst.isNative &&
                 scaler.resizeFacePreview(directSrc, srcStrideBytes, directDst, yyuv422Out, yyuvIn = true)
+            ) {
+                directMem.notifyDirectWrite(dstAddr, dstSpan)
+                return
+            }
+        }
+        AsyncPipelineFences.awaitIsp()
+        AsyncPipelineFences.awaitScaler()
+        // General multi-threaded native C zero-copy bilinear/box-decimated scaler for EVF/decimated
+        // UniResz geometries (e.g. 1280x720 / 1280x960 -> 640x360 in EVF Movie Standby/Rec),
+        // bit-exact with the Kotlin fallback below including inline Milbeaut black-margin normalization.
+        if (yyuv422Out && directSrc != null) {
+            val directDst = directMem.sliceDirect(dstAddr, dstSpan, write = true)
+            val disjoint = srcAddr + srcSpan <= dstAddr || dstAddr + dstSpan <= srcAddr
+            if (directDst != null && disjoint &&
+                NativeRuntimeSimdBridge.scaleYyuv422Direct(
+                    src = directSrc,
+                    srcLen = srcSpan,
+                    dst = directDst,
+                    srcStride = srcStrideBytes,
+                    dstStride = dstStrideBytes,
+                    cropX = cropX,
+                    cropY = cropY,
+                    cropW = cropW,
+                    cropH = cropH,
+                    effectiveCropW = cropW,
+                    dstW = dstW,
+                    dstH = dstH,
+                    stepX = stepX,
+                    stepY = stepY,
+                    nearestMode = false,
+                )
             ) {
                 directMem.notifyDirectWrite(dstAddr, dstSpan)
                 return

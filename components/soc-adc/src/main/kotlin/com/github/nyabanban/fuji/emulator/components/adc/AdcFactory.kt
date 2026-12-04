@@ -108,9 +108,17 @@ class AdcFactory : ComponentFactory {
         private val inputs=IntArray(12) { -1 }
         private var sampleTicks=0L;private var word44: Int?=null
         private var specification: Map<String,Any?> = emptyMap()
-        private data class Registers(val control: Long=0,val divider: Long=0,val gate: Long=0,val status: Long=0,val trim: Long=0,
-            val samples: IntArray=IntArray(12),val deadline: Long?=null,val lastEdge: Long?=null)
-        private var s=Registers()
+        private class Registers(
+            var control: Long = 0,
+            var divider: Long = 0,
+            var gate: Long = 0,
+            var status: Long = 0,
+            var trim: Long = 0,
+            val samples: IntArray = IntArray(12),
+            var deadline: Long? = null,
+            var lastEdge: Long? = null,
+        )
+        private var s = Registers()
         private var armedAt: Long = 0L
         private var mirror: MmioMirrorHandle? = null
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> =
@@ -138,14 +146,16 @@ class AdcFactory : ComponentFactory {
             mirror?.invalidateAll()
             mirror = null
         }
-        private fun syncMirror() {
+        private fun syncMirror(samplesChanged: Boolean = true) {
             val h = mirror ?: return
             h.writeSlotRaw(0, s.control.toInt())
             h.writeSlotRaw(1, s.divider.toInt())
             h.writeSlotRaw(2, s.gate.toInt())
             h.writeSlotRaw(3, s.status.toInt())
-            val smp = s.samples
-            for (ch in 0..11) h.writeSlotRaw(4 + ch, smp[ch])
+            if (samplesChanged) {
+                val smp = s.samples
+                for (ch in 0..11) h.writeSlotRaw(4 + ch, smp[ch])
+            }
             h.writeSlotRaw(16, s.trim.toInt())
             val w44 = word44
             val baseValid = if (w44 != null) {
@@ -450,18 +460,20 @@ class AdcFactory : ComponentFactory {
             super.applySettings(settings)
             syncRearDialFromConfig(prevDetents)
         }
-        private fun arm(candidate: Registers,now: Long,restart: Boolean): Registers {
-            require(now>=0) { "ADC tick out of range" }
-            val state=if(restart) candidate.copy(deadline=null,lastEdge=null) else candidate
-            val mask=(state.control ushr 16).toInt() and 4095
-            if(state.control and 1==0L || state.gate==0L || mask==0 || state.deadline!=null) return state
-            val period=sampleTicks*(state.divider+1)*Integer.bitCount(mask)
-            val edge=state.lastEdge
-            require(edge==null || edge<=now) { "ADC clock moved backwards" }
-            val delay=if(edge==null) period else period-(now-edge)%period
-            val deadline=try { Math.addExact(now,delay) } catch(error: ArithmeticException) { throw IllegalArgumentException("ADC deadline overflow",error) }
+        private fun computeArmDeadline(control: Long, divider: Long, gate: Long, deadline: Long?, lastEdge: Long?, now: Long, restart: Boolean): Pair<Long?, Long?> {
+            require(now >= 0) { "ADC tick out of range" }
+            val effDeadline = if (restart) null else deadline
+            val effEdge = if (restart) null else lastEdge
+            val mask = (control ushr 16).toInt() and 4095
+            if (control and 1L == 0L || gate == 0L || mask == 0 || effDeadline != null) {
+                return effDeadline to effEdge
+            }
+            val period = sampleTicks * (divider + 1L) * Integer.bitCount(mask)
+            require(effEdge == null || effEdge <= now) { "ADC clock moved backwards" }
+            val delay = if (effEdge == null) period else period - (now - effEdge) % period
+            val nextDl = try { Math.addExact(now, delay) } catch (error: ArithmeticException) { throw IllegalArgumentException("ADC deadline overflow", error) }
             armedAt = now
-            return state.copy(deadline=deadline)
+            return nextDl to effEdge
         }
         override fun beforeInstruction(tick: Long) {
             check(enabled);require(tick>=0)
@@ -508,9 +520,12 @@ class AdcFactory : ComponentFactory {
             if ((mask and ((1 shl 7) or (1 shl 11))) != 0) {
                 recordRearDialObservation(mask)
             }
-            s = s.copy(samples = samples, status = 1, deadline = null, lastEdge = at, control = if (s.control and 2 != 0L) s.control else s.control and 1L.inv())
+            s.status = 1
+            s.deadline = null
+            s.lastEdge = at
+            if (s.control and 2L == 0L) s.control = s.control and 1L.inv()
             events.add(at, mask, samples, menuSelected || dirSelected || hasActiveLiveAdcControl(mask), tick); eventCount++
-            syncMirror()
+            syncMirror(samplesChanged = true)
         }
         private fun check(offset: Long,size: Int) { require(size==4 && offset in 0..0x44 && (offset and 3L) == 0L) { "ADC aligned word access required" } }
         override fun read(offset: Long,size: Int): Long {
@@ -524,15 +539,38 @@ class AdcFactory : ComponentFactory {
         override fun write(offset: Long,size: Int,value: Long) {
             beforeInstruction(context.clock.ticks());check(offset,size);require(value in 0..0xffffffffL)
             val now=context.clock.ticks()
-            s=when(offset) {
-                0L->{require(value and 0x0fff0003L.inv()==0L);if(value==s.control) s else arm(s.copy(control=value),now,true)}
-                4L->{require(value<0x100000);arm(s.copy(divider=value),now,true)}
-                8L->{require(value<=1);arm(s.copy(gate=value),now,true)}
-                0xcL->{require(value<=1);val next=s.copy(status=s.status and value.inv());if(s.control and 2!=0L) arm(next,now,false) else next}
-                0x40L->{require(value<=255);s.copy(trim=value)}
+            when(offset) {
+                0L->{
+                    require(value and 0x0fff0003L.inv()==0L)
+                    if(value!=s.control) {
+                        val (nextDl, nextEdge) = computeArmDeadline(value, s.divider, s.gate, s.deadline, s.lastEdge, now, true)
+                        s.control = value; s.deadline = nextDl; s.lastEdge = nextEdge
+                    }
+                }
+                4L->{
+                    require(value<0x100000)
+                    val (nextDl, nextEdge) = computeArmDeadline(s.control, value, s.gate, s.deadline, s.lastEdge, now, true)
+                    s.divider = value; s.deadline = nextDl; s.lastEdge = nextEdge
+                }
+                8L->{
+                    require(value<=1)
+                    val (nextDl, nextEdge) = computeArmDeadline(s.control, s.divider, value, s.deadline, s.lastEdge, now, true)
+                    s.gate = value; s.deadline = nextDl; s.lastEdge = nextEdge
+                }
+                0xcL->{
+                    require(value<=1)
+                    val nextStatus = s.status and value.inv()
+                    if (s.control and 2L != 0L) {
+                        val (nextDl, nextEdge) = computeArmDeadline(s.control, s.divider, s.gate, s.deadline, s.lastEdge, now, false)
+                        s.status = nextStatus; s.deadline = nextDl; s.lastEdge = nextEdge
+                    } else {
+                        s.status = nextStatus
+                    }
+                }
+                0x40L->{require(value<=255);s.trim=value}
                 else->error("unmodeled ADC register/value/write")
             }
-            syncMirror()
+            syncMirror(samplesChanged = false)
         }
         override fun saveSnapshot(): Map<String,Any?> {
             check(!closed) { "soc-adc closed" }

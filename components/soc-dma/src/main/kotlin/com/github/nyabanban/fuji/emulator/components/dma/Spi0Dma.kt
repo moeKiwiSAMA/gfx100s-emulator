@@ -57,17 +57,18 @@ internal enum class Spi0Dma(val channel: Int, val request: Long) {
         check(!data.hasRemaining()) { "short SPI0 DMA destination" }
     }
 
+    fun finishDigest(ram: DmaMemory, registers: LongArray, auditTransfers: Boolean = true): String {
+        if (!auditTransfers) return ""
+        val size = totalBytes(registers)
+        val address = ramAddress(registers)
+        val full = ByteBuffer.allocate(size)
+        ram.read(address, full)
+        check(!full.hasRemaining()) { "short SPI0 DMA RAM readback" }
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(full.array()))
+    }
+
     fun finishReceipt(ram: DmaMemory, registers: LongArray, auditTransfers: Boolean = true): Map<String, Any> {
-        val hash = if (auditTransfers) {
-            val size = totalBytes(registers)
-            val address = ramAddress(registers)
-            val full = ByteBuffer.allocate(size)
-            ram.read(address, full)
-            check(!full.hasRemaining()) { "short SPI0 DMA RAM readback" }
-            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(full.array()))
-        } else {
-            ""
-        }
+        val hash = finishDigest(ram, registers, auditTransfers)
         val receipt = mapOf("spi0Fifo" to name, "request" to request, "sourceSha256" to hash)
         if (this == TX) return receipt
         return receipt + ("destinationSha256" to hash)

@@ -416,4 +416,139 @@ class MovieClockAndThumbLiveTest {
             assertEquals(0, grid100Green.totalGreen, "100-frame playback grid must have 0 green pixels: $grid100Green")
         }
     }
+
+    @Test
+    fun movie4k2997p400MbpsLongGopMovAndPixelShiftCompleteWithZeroWriteErrors(@TempDir tempRoot: Path) {
+        assumeTrue(
+            System.getenv("FUJI_RUN_MOVIE_CLOCK_THUMB_LIVE") == "1" ||
+                System.getenv("FUJI_RUN_MOVIE_4K400_LIVE") == "1",
+        )
+        val repo = Path.of(System.getProperty("componentProjectRoot"))
+        val stagedRoot = repo.resolve("build/release-stage/linux-x86_64")
+        fun bootOobeToStill(rt: EmulatorRuntime) {
+            rt.owner.submit { rt.session.initialize() }.join()
+            for (i in 0 until 80) {
+                stepVirtualMs(rt, 200L)
+                if (readU32(rt, 0x01CC6424L) == 0x0421) break
+            }
+            stepVirtualMs(rt, 400L)
+            for (attempt in 0 until 3) {
+                if (readU32(rt, 0x01CC6424L) != 0x0421) break
+                tapButton(rt, "menu", 95L, 550L)
+            }
+            tapButton(rt, "down", 95L, 350L)
+            tapButton(rt, "down", 95L, 350L)
+            tapButton(rt, "menu", 95L, 550L)
+            tapButton(rt, "up", 85L, 250L)
+            tapButton(rt, "menu", 95L, 550L)
+            tapButton(rt, "menu", 95L, 550L)
+            for (i in 0 until 40) {
+                stepVirtualMs(rt, 250L)
+                if (readU32(rt, 0x01CC6424L) == 0x0100) break
+            }
+            stepVirtualMs(rt, 500L)
+        }
+
+        // 1. 4K 29.97p H.264 LongGOP 400 Mbps MOV recording (Regression for Bug #1: [!] [1] WRITE ERROR)
+        val workMovie = tempRoot.resolve("movie-4k400")
+        copyDirectory(stagedRoot, workMovie)
+        val rawConfig = Formats.read(workMovie.resolve("configs/emulator.yaml"))
+        val config = rawConfig + ("realTimePacer" to mapOf("enabled" to false))
+        EmulatorRuntime(workMovie, config, telemetryDisabled = true).use { rt ->
+            bootOobeToStill(rt)
+            patchComp(rt, "buttons", mapOf("movieMode" to true))
+            stepVirtualMs(rt, 2_500L)
+
+            // MENU -> MOVIE MODE -> 4K 16:9 | 29.97P | 400Mbps -> OK SET -> BACK
+            tapButton(rt, "menu", 95L, 500L)
+            tapButton(rt, "right", 95L, 450L)
+            repeat(3) { tapButton(rt, "up", 85L, 300L) }
+            tapButton(rt, "right", 95L, 400L)
+            tapButton(rt, "right", 95L, 400L)
+            repeat(2) { tapButton(rt, "up", 85L, 250L) }
+            tapButton(rt, "menu", 95L, 500L)
+            tapButton(rt, "back", 95L, 600L)
+            stepVirtualMs(rt, 800L)
+
+            patchComp(rt, "buttons", mapOf("shutterHalf" to true))
+            stepVirtualMs(rt, 220L)
+            patchComp(rt, "buttons", mapOf("shutterFull" to true))
+            stepVirtualMs(rt, 180L)
+            patchComp(rt, "buttons", mapOf("shutterFull" to false, "shutterHalf" to false))
+
+            for (sec in 1..3) {
+                stepVirtualTicks(rt, 54_000_000L)
+                val vpu = compState(rt, "soc-isp")["maliV61"] as Map<*, *>
+                val sdHost = compState(rt, "soc-sd-host")
+                assertEquals(0x0208, readU32(rt, 0x01CC6424L), "4K 400Mbps recording exited REC screen prematurely (sec=$sec)")
+                assertEquals(0L, (vpu["encodeErrorCount"] as Number).toLong(), "4K 400Mbps must hit 0 VPU encode errors (sec=$sec)")
+                assertEquals(0L, (sdHost["failedTransactions"] as Number).toLong(), "4K 400Mbps must hit 0 SD write failures (sec=$sec)")
+                assertEquals(1_801_800L, (vpu["activeVideoFramePeriodTicks"] as Number).toLong(), "4K 29.97p period must be exact 1,801,800 ticks")
+            }
+
+            patchComp(rt, "buttons", mapOf("shutterHalf" to true))
+            stepVirtualMs(rt, 160L)
+            patchComp(rt, "buttons", mapOf("shutterFull" to true))
+            stepVirtualMs(rt, 180L)
+            patchComp(rt, "buttons", mapOf("shutterFull" to false, "shutterHalf" to false))
+
+            var movFile: Path? = null
+            var lastSz = -1L
+            var stable = 0
+            for (w in 0 until 45) {
+                stepVirtualMs(rt, 300L)
+                val movs = listDcimMovs(workMovie)
+                val activePeriod = (compState(rt, "soc-isp")["maliV61"] as Map<*, *>)["activeVideoFramePeriodTicks"]
+                if (movs.isNotEmpty() && activePeriod == null) {
+                    val sz = Files.size(movs.last())
+                    if (sz > 1_000_000L) {
+                        if (sz == lastSz) stable++ else { lastSz = sz; stable = 1 }
+                        movFile = movs.last()
+                        if (stable >= 2) break
+                    }
+                }
+            }
+            val mov = assertNotNull(movFile, "Expected finalized 4K 400Mbps .MOV file on SD1")
+            val (movieSec, tracks) = readTrackDurations(mov)
+            val videTrack = assertNotNull(tracks.firstOrNull { it.handler == "vide" }, "Missing video track in 4K .MOV")
+            val sounTrack = assertNotNull(tracks.firstOrNull { it.handler == "soun" }, "Missing audio track in 4K .MOV")
+            assertTrue(videTrack.durationSec >= 2.5 && abs(videTrack.durationSec - sounTrack.durationSec) < 0.25 && movieSec >= 2.5)
+            val relaxed = rt.owner.submit { rt.session.relaxedFeedbackSummaryReport() }.join().orEmpty()
+            assertTrue(!relaxed.contains("[RELAXED/MMIO]"), "Expected 0 [RELAXED/MMIO], got $relaxed")
+        }
+
+        // 2. Pixel Shift Multi-Shot 16/16 capture (Regression for Bug #2: isp82000 RetainedMmioBank overdue deadline)
+        val workPsms = tempRoot.resolve("psms-16")
+        copyDirectory(stagedRoot, workPsms)
+        val rawPsms = Formats.read(workPsms.resolve("configs/emulator.yaml"))
+        val configPsms = rawPsms + ("realTimePacer" to mapOf("enabled" to false))
+        EmulatorRuntime(workPsms, configPsms, telemetryDisabled = true).use { rt ->
+            bootOobeToStill(rt)
+            patchComp(rt, "soc-gpio", mapOf("focusMode" to "MF"))
+            stepVirtualMs(rt, 400L)
+            tapButton(rt, "drive", 90L, 400L)
+            tapButton(rt, "up", 85L, 250L)
+            tapButton(rt, "menu", 90L, 400L)
+
+            val dcim = workPsms.resolve("runtime/compoments/sdcard-reader/sd-card-slot-1/DCIM")
+            val beforeRafs = if (Files.isDirectory(dcim)) Files.walk(dcim).use { s -> s.filter { it.toString().endsWith(".RAF", true) }.count() } else 0L
+            patchComp(rt, "buttons", mapOf("shutterHalf" to true))
+            stepVirtualMs(rt, 200L)
+            patchComp(rt, "buttons", mapOf("shutterFull" to true))
+            stepVirtualMs(rt, 180L)
+            patchComp(rt, "buttons", mapOf("shutterFull" to false, "shutterHalf" to false))
+
+            var capturedRafs = 0L
+            for (step in 1..60) {
+                stepVirtualMs(rt, 500L)
+                capturedRafs = if (Files.isDirectory(dcim)) Files.walk(dcim).use { s -> s.filter { it.toString().endsWith(".RAF", true) }.count() } - beforeRafs else 0L
+                val sess = rt.owner.submit { rt.session.state() }.join()
+                assertEquals("running", sess["status"], "Emulator halted during Pixel Shift step=$step: $sess")
+                if (capturedRafs >= 16L && readU32(rt, 0x01CC6424L) in listOf(0x0100, 0x0102)) break
+            }
+            assertEquals(16L, capturedRafs, "Expected all 16/16 Pixel Shift .RAF files")
+            val relaxed = rt.owner.submit { rt.session.relaxedFeedbackSummaryReport() }.join().orEmpty()
+            assertTrue(!relaxed.contains("[RELAXED/MMIO]"), "Expected 0 [RELAXED/MMIO] in Pixel Shift, got $relaxed")
+        }
+    }
 }

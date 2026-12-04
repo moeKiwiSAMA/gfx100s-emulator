@@ -429,6 +429,23 @@ class SocIspFactoryTest {
         assertEquals(0x41L, core.read(0x00c, 4))
         assertTrue(autoGic.lineTransitions.contains(SocIspFactory.IRQ_108 to true))
 
+        // When soc-gic.distributor routes IRQ 106 to CPU 0 (e.g. Linux GIC default ITARGETSR=1),
+        // auto-frame-irqs honours the programmed target mask instead of hardcoding CPU 1 (2).
+        autoCtx.ports.register("soc-gic", "soc-gic.distributor", MmioDevice::class.java, object : MmioDevice {
+            override fun read(offset: Long, size: Int): Long = when (offset) {
+                0x000L -> 1L
+                0x800L + SocIspFactory.IRQ_106 -> 1L
+                else -> 0L
+            }
+            override fun write(offset: Long, size: Int, value: Long) = Unit
+        })
+        core.write(0x00c, 4, 0x41L)
+        autoGic.states[SocIspFactory.IRQ_106] = EdgeInterruptState(edge = true, high = false, pending = false)
+        autoGic.pulseCalls.clear()
+        core.beforeInstruction(SocIspFactory.AUTO_FRAME_IRQ_PERIOD * 6)
+        assertEquals(listOf(SocIspFactory.IRQ_106 to 1), autoGic.pulseCalls)
+        assertEquals(0x41L, core.read(0x00c, 4))
+
         autoIsp.close()
     }
 
@@ -1228,7 +1245,143 @@ class SocIspFactoryTest {
 
                 assertEquals(0x0FED_CBA9, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_90000 to 0x7F00L]).readSlot(63))
                 assertEquals(0x0102_0304, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_89000 to 0x0F00L]).readSlot(39))
-                assertEquals(0x0506_0708, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_8A000 to 0x0600L]).readSlot(26))
+            assertEquals(0x0506_0708, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_8A000 to 0x0600L]).readSlot(26))
+                } finally {
+                    mirrorPort.detachMmioMirrors()
+                }
+            }
+        } finally {
+            isp.close()
+        }
+    }
+
+    @Test
+    fun isp82000To98000CompanionMirrorsSyncDirtyWritesAndStillTrigger(@TempDir tempDir: Path) {
+        val ctx = StubContext(tempDir)
+        val gic = StubGicSink().apply {
+            for (line in listOf(100, 101, 102, 105, 107, 108, 109, 110, 122, 126, 127, 129, 134, 137, 138, 139, 140, 142, 297, 298)) {
+                states.putIfAbsent(line, EdgeInterruptState(edge = false, high = false, pending = false))
+            }
+            states[ImagingCompanionEngines.IRQ_ISP_82000] = EdgeInterruptState(edge = true, high = false, pending = false)
+            enabledLines += ImagingCompanionEngines.IRQ_ISP_82000
+        }
+        ctx.ports.register("soc-gic", "soc-gic.lines", InterruptSink::class.java, gic)
+        val dstAddr = 0x8A00_0000L
+        val width = 32
+        val height = 16
+        val stride = width * 2
+        val ram = ByteArray(height * stride)
+        ctx.ports.register("cpu", "cpu.memory", DmaMemory::class.java, object : DmaMemory {
+            override fun check(address: Long, size: Long, write: Boolean) {
+                require(write && address >= dstAddr && address + size <= dstAddr + ram.size)
+            }
+            override fun read(address: Long, destination: ByteBuffer) = error("unused")
+            override fun write(address: Long, source: ByteBuffer) {
+                source.get(ram, (address - dstAddr).toInt(), source.remaining())
+            }
+        })
+        ctx.ports.register("cmos", "cmos", SensorPort::class.java, object : SensorPort {
+            override fun expose(exposure: Exposure, destination: ByteBuffer): Int = error("unused")
+            override fun exposeStill(exposure: Exposure, destination: ByteBuffer): Int {
+                for (i in 0 until 1024 * 576) {
+                    destination.putShort(2048.toShort())
+                }
+                return 1024 * 576 * 2
+            }
+        })
+        val isp = SocIspFactory().create(
+            ctx,
+            mapOf(
+                "profile" to SocIspFactory.PROFILE_V3,
+                "initialFill" to 0L,
+                "resultSurfaceFile" to "",
+                "resultSurfaceSha256" to "",
+            ),
+        ) as StatefulComponent
+        isp.start()
+        val mirrorPort = assertIs<NativeMmioMirrorPort>(isp)
+        try {
+            val specs = mirrorPort.describeMmioMirrorWindows()
+            val expectedSizes = mapOf(
+                ImagingCompanionEngines.PORT_ISP_82000 to 38,
+                ImagingCompanionEngines.PORT_ISP_83000 to 431,
+                ImagingCompanionEngines.PORT_ISP_84000 to 30,
+                ImagingCompanionEngines.PORT_ISP_85000 to 60,
+                ImagingCompanionEngines.PORT_ISP_86000 to 193,
+                ImagingCompanionEngines.PORT_ISP_87000 to 961,
+                ImagingCompanionEngines.PORT_ISP_88000 to 1001,
+                ImagingCompanionEngines.PORT_ISP_98000 to 106,
+            )
+            for ((portName, expectedCount) in expectedSizes) {
+                assertEquals(expectedCount, specs.filter { it.portName == portName }.sumOf { it.slots.size }, portName)
+            }
+
+            java.lang.foreign.Arena.ofConfined().use { arena ->
+                val handles = LinkedHashMap<Pair<String, Long>, MmioMirrorHandle>()
+                try {
+                    for (spec in specs.filter { it.portName in expectedSizes }) {
+                        val seg = arena.allocate(MmioMirrorHandle.requiredBytes(spec.slots.size), 8L)
+                        val rw = arena.allocate(MmioMirrorHandle.RW_CONTROL_BYTES, 8L)
+                        val h = MmioMirrorHandle(spec, seg, rw)
+                        mirrorPort.attachMmioMirror(spec.portName, h)
+                        handles[spec.portName to spec.addressOffset] = h
+                    }
+
+                    val h82 = requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_82000 to 0L])
+                    assertEquals(1, h82.readSlot(0) and 1, "0xFFF82000 bit 0 must mirror ready bit")
+                    assertEquals(0x111, h82.readSlot(37) and 0x111, "0xFFF82094 must mirror 0x111 poll bits")
+                    assertEquals(0L, h82.currentWritableMask() and ((1L shl 0) or (1L shl 1) or (1L shl 37)))
+
+                    fun simNativeWrite(portName: String, offset: Long, value: Int) {
+                        val chunkOff = offset and 0xFFL.inv()
+                        val slot = ((offset ushr 2) and 63L).toInt()
+                        val h = requireNotNull(handles[portName to chunkOff])
+                        assertTrue((h.currentWritableMask() and (1L shl slot)) != 0L, "$portName +0x${offset.toString(16)} must be writable")
+                        h.writeSlotRaw(slot, value)
+                        val rw = requireNotNull(h.rwControlSegment)
+                        val cur = rw.get(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, MmioMirrorHandle.RW_OFF_DIRTY_MASK)
+                        rw.set(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, MmioMirrorHandle.RW_OFF_DIRTY_MASK, cur or (1L shl slot))
+                    }
+
+                    // Populate companion banks + 0xFFF82000 STILL geometry solely through native mirror dirty writes.
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_83000, 0x6B8L, 0x5566_7788)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_84000, 0x074L, 0x1122_3344)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_85000, 0x0D4L, (460 shl 16) or 256)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_85000, 0x0D8L, 486)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_86000, 0x300L, 0x0A0B_0C0D)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_87000, 0xF00L, 0x2233_4455)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_88000, 0xFA0L, 0x6677_8899)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_98000, 0x1A4L, 0x7654_3210)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_82000, 0x050L, width)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_82000, 0x058L, height)
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_82000, 0x070L, dstAddr.toInt())
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_82000, 0x074L, (dstAddr ushr 32).toInt())
+                    simNativeWrite(ImagingCompanionEngines.PORT_ISP_82000, 0x080L, stride)
+
+                    val dev82 = assertIs<TickAwareMmioDevice>(ctx.ports.find(ImagingCompanionEngines.PORT_ISP_82000, MmioDevice::class.java))
+                    assertFalse(dev82 is RetainedMmioBank, "0xFFF82000 wrapper must NOT implement RetainedMmioBank or MmioRouter suppresses scheduling")
+                    dev82.write(0x000L, 4, 0L)
+                    dev82.write(0x094L, 4, 0L)
+                    assertEquals(1, h82.readSlot(0) and 1)
+                    assertEquals(0x111, h82.readSlot(37) and 0x111)
+
+                    ctx.currentTick = 2000L
+                    dev82.write(0x004L, 4, 1L)
+                    assertEquals(1, h82.readSlot(1) and 1)
+                    val due = requireNotNull(dev82.nextDeadline())
+                    assertEquals(due, dev82.nextInterestedTick(), "0xFFF82000 nextInterestedTick must track pending completion deadline")
+                    ctx.currentTick = due
+                    dev82.beforeInstruction(due)
+                    assertEquals(null, dev82.nextDeadline(), "0xFFF82000 completion must clear pending deadline")
+                    assertEquals(0, h82.readSlot(1) and 1, "RECC_S completion must clear START bit 0 inside mirror")
+                    assertTrue(ram.any { it.toInt() != 0 }, "Dirty mirrored 0xFFF82000 geometry must drive RECC_S DMA output")
+
+                    val dev83 = requireNotNull(ctx.ports.find(ImagingCompanionEngines.PORT_ISP_83000, MmioDevice::class.java))
+                    assertEquals(0x5566_7788L, dev83.read(0x6B8L, 4))
+                    val snap = isp.saveSnapshot()
+                    dev83.write(0x6B8L, 4, 0L)
+                    isp.restoreSnapshot(snap)
+                    assertEquals(0x5566_7788, requireNotNull(handles[ImagingCompanionEngines.PORT_ISP_83000 to 0x600L]).readSlot(46))
                 } finally {
                     mirrorPort.detachMmioMirrors()
                 }

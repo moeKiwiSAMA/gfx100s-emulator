@@ -82,6 +82,7 @@ data class DiscoveryRegion(
     val dspFa00StatusReady: Boolean = false,
 ) {
     val endExclusive = Math.addExact(base, length.toLong())
+    internal val widthMask: Int = widths.fold(0) { acc, w -> acc or (1 shl w) }
     init {
         require(id.isNotBlank() && deviceId.isNotBlank())
         require(length in 1..1048576 && base >= 0 && endExclusive <= 0x1_0000_0000L)
@@ -1061,6 +1062,33 @@ class DiscoveryBus(
                     onDeassertIrq130 = deassertFace7c000Irq130,
                     onAssertIrq130 = assertFace7c000Irq,
                 )
+            } else if (scalerE000FastIndex >= 0 && width == 4 &&
+                address >= ImageScalerE000.BASE && address < ImageScalerE000.BASE + ImageScalerE000.SIZE &&
+                (address and 3L) == 0L && (!write || value in 0L..0xffff_ffffL)
+            ) {
+                accessAttempts[scalerE000FastIndex]++
+                journal.bumpAttemptFast()
+                return scalerE000!!.accessFast(
+                    address = address,
+                    write = write,
+                    value = value,
+                    tick = context.tick(),
+                    onAckIrq132 = ackScalerE000Irq132,
+                )
+            } else if (scalerF000FastIndex >= 0 && width == 4 &&
+                (address and 3L) == 0L &&
+                ((address >= ImageScalerF000.BASE && address <= 0xfff7f0e8L) || address == 0xfff7f100L || address == 0xfff7f104L) &&
+                (!write || value in 0L..0xffff_ffffL)
+            ) {
+                accessAttempts[scalerF000FastIndex]++
+                journal.bumpAttemptFast()
+                return scalerF000!!.accessFast(
+                    address = address,
+                    write = write,
+                    value = value,
+                    tick = context.tick(),
+                    onAckIrq133 = ackScalerF000Irq133,
+                )
             }
         }
         val index=find(address)
@@ -1071,7 +1099,7 @@ class DiscoveryBus(
         if(closed)refuse(DiscoveryJournal.CLOSED)
         if(index<0)refuse(DiscoveryJournal.OUTSIDE)
         val r=regions[index]
-        if(width !in r.widths)refuse(DiscoveryJournal.WIDTH)
+        if(width <= 0 || width > 4 || (r.widthMask and (1 shl width)) == 0)refuse(DiscoveryJournal.WIDTH)
         if(address % r.alignment != 0L || address % width != 0L)refuse(DiscoveryJournal.ALIGNMENT)
         if(address<0 || address>0x1_0000_0000L-width || address+width>r.endExclusive)refuse(DiscoveryJournal.CROSSING)
         val end=address+width
@@ -1651,6 +1679,7 @@ class DiscoveryBus(
                         sensor = context.sensorPort(),
                         lens = context.lensParameters(),
                         exposurePort = context.exposurePort(),
+                        asyncAllowed = relaxedContinuous,
                         assertIrq132 = assertScalerE000Irq,
                     )
                 } finally {
@@ -1741,10 +1770,10 @@ class DiscoveryBus(
                     mapOf("image6eBank" to checkNotNull(image6eBank).snapshot()) else emptyMap()) +
                 (if (r.strategy.isProgrammedReply) mapOf("programmedReply" to programmedReply!!.snapshot()) else emptyMap()) +
                 (if (r.id == ImageLiveViewBanks.PRIMARY_REGION && liveViewBanks != null) mapOf(ImageLiveViewBanks.KEY to liveViewBanks!!.snapshot()) else emptyMap()) +
-                (if (r.id == ImageScalerF000.REGION && scalerF000 != null) mapOf(ImageScalerF000.KEY to scalerF000!!.snapshot()) else emptyMap()) +
+                (if (r.id == ImageScalerF000.REGION && scalerF000 != null) { com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitScaler(); mapOf(ImageScalerF000.KEY to scalerF000!!.snapshot()) } else emptyMap()) +
                 (if (r.id == ImageFace7c000.REGION && face7c000 != null) mapOf(ImageFace7c000.KEY to face7c000!!.snapshot()) else emptyMap()) +
                 (if (r.id == BootRomColdStart.PRIMARY_REGION && bootRomColdStart != null) mapOf(BootRomColdStart.KEY to bootRomColdStart!!.snapshot()) else emptyMap()) +
-                (if (r.id == ImageScalerE000.REGION && scalerE000 != null) mapOf(ImageScalerE000.KEY to scalerE000!!.snapshot()) else emptyMap()) +
+                (if (r.id == ImageScalerE000.REGION && scalerE000 != null) { com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitScaler(); mapOf(ImageScalerE000.KEY to scalerE000!!.snapshot()) } else emptyMap()) +
                 (if (r.id == PLAY_DSP_FA00_REGION && (playDspPendingDueTick != null || playDspIrqActive)) mapOf(
                     "playDspPendingDueTick" to playDspPendingDueTick,
                     "playDspIrqActive" to playDspIrqActive,

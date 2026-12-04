@@ -69,12 +69,13 @@ typedef enum FujiDynStopReason {
 } FujiDynStopReason;
 
 /* Auto-exception vectoring bitmask for fuji_dyn_set_auto_exceptions */
-#define FUJI_DYN_AUTO_EXCP_SVC   (1u << 0)
-#define FUJI_DYN_AUTO_EXCP_UNDEF (1u << 1)
-#define FUJI_DYN_AUTO_EXCP_PABT  (1u << 2)
-#define FUJI_DYN_AUTO_EXCP_DABT  (1u << 3)
-#define FUJI_DYN_AUTO_EXCP_IRQ   (1u << 4)
-#define FUJI_DYN_AUTO_EXCP_ALL   (FUJI_DYN_AUTO_EXCP_SVC | FUJI_DYN_AUTO_EXCP_UNDEF | FUJI_DYN_AUTO_EXCP_PABT | FUJI_DYN_AUTO_EXCP_DABT)
+#define FUJI_DYN_AUTO_EXCP_SVC      (1u << 0)
+#define FUJI_DYN_AUTO_EXCP_UNDEF    (1u << 1)
+#define FUJI_DYN_AUTO_EXCP_PABT     (1u << 2)
+#define FUJI_DYN_AUTO_EXCP_DABT     (1u << 3)
+#define FUJI_DYN_AUTO_EXCP_IRQ      (1u << 4)
+#define FUJI_DYN_AUTO_EXCP_USR_DABT (1u << 5)
+#define FUJI_DYN_AUTO_EXCP_ALL      (FUJI_DYN_AUTO_EXCP_SVC | FUJI_DYN_AUTO_EXCP_UNDEF | FUJI_DYN_AUTO_EXCP_PABT | FUJI_DYN_AUTO_EXCP_DABT)
 
 /* Fixed 64-byte ABI result struct filled by fuji_dyn_run_fast */
 typedef struct FujiDynRunResult {
@@ -138,8 +139,15 @@ typedef struct FujiDynMmioRwControl {
     uint32_t timed_expired_value;    /* offset 0x20 */
     uint32_t timed_upcall_on_expire; /* offset 0x24 */
     uint32_t write_value_max;        /* offset 0x28 */
-    uint32_t reserved;               /* offset 0x2C */
+    uint32_t rw_flags;               /* offset 0x2C: bit 0 = block writes while timed_mask busy; bit 1 = idempotent DMA mux strobe write */
 } FujiDynMmioRwControl;
+
+#define FUJI_DYN_MMIO_RW_FLAG_BLOCK_WRITE_WHILE_TIMED_BUSY 1u
+#define FUJI_DYN_MMIO_RW_FLAG_IDEMPOTENT_DMA_MUX           2u
+#define FUJI_DYN_MMIO_RW_FLAG_READ_CLEAR_BIT0_SLOT0        4u
+#define FUJI_DYN_MMIO_RW_FLAG_DMA_IDLE_CHANNEL_FASTPATH    8u
+#define FUJI_DYN_MMIO_RW_FLAG_SPI_IDLE_NOOP                16u
+#define FUJI_DYN_MMIO_RW_FLAG_WRITE_ALLOWED_BITMASK        32u
 
 /* Shared off-heap live-state struct (48 bytes) written by C++ before MMIO upcalls & on run exit */
 typedef struct FujiDynLiveState {
@@ -212,8 +220,8 @@ typedef struct FujiDynTimerChannel {
 } FujiDynTimerChannel;
 
 typedef struct FujiDynTimerShadow {
-    uint32_t active;       /* offset 0x00: non-zero enables C++ read fastpath */
-    uint32_t reserved;     /* offset 0x04 */
+    uint32_t active;       /* offset 0x00: non-zero enables C++ read/write fastpath */
+    uint32_t reserved;     /* offset 0x04: C++ inline write-dirty + control audit bits */
     FujiDynTimerChannel channels[FUJI_DYN_TIMER_CHANNELS]; /* offset 0x08..0x107 */
 } FujiDynTimerShadow;
 

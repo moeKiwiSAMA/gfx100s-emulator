@@ -381,7 +381,9 @@ class IspCmdFactory : ComponentFactory {
                 return
             }
             val slot0SideEffect = clearC204Start && (c204Words[0] and 1L) != 0L
-            if (slot0SideEffect) {
+            val nativeReadClear = h.hasRwControl &&
+                (h.rwFlags and MmioMirrorHandle.RW_FLAG_READ_CLEAR_BIT0_SLOT0) != 0
+            if (slot0SideEffect && !nativeReadClear) {
                 // Clear slot 0 valid bit BEFORE publishing START=1 so SMP cores never bypass read-clear.
                 h.setSlotValid(0, false)
                 h.writeSlotRaw(0, c204Words[0].toInt())
@@ -459,14 +461,17 @@ class IspCmdFactory : ComponentFactory {
                 return
             }
             val ptr = if (replyProfile == REPLY_IMX461_SILICON) imx461LastReadPtr else REQUEST_ADDR
-            val validHeader = runCatching {
-                readRequestHeader(ptr)[0] == 0x82.toByte()
-            }.getOrDefault(false)
-            if (validHeader) {
+            val header = runCatching { readRequestHeader(ptr) }.getOrNull()
+            if (header != null && header[0] == 0x82.toByte()) {
                 for (i in 0 until 7) h.writeSlotRaw(i, 0)
-                // Keep slot 7 (0x1C) invalid so the final word always traps to JVM to read
-                // the shadowed IMX461/stateful register and preserve readOps / gate accounting.
-                h.setValidMask(0x7FL)
+                val selector = ((header[1].toInt() and 0xff) shl 8) or (header[2].toInt() and 0xff)
+                val regVal = if (replyProfile == REPLY_IMX461_SILICON) {
+                    (imx461Shadow?.peekRegister(selector) ?: 0) and 0xff
+                } else {
+                    (statefulRegisters[selector] ?: 0) and 0xff
+                }
+                h.writeSlotRaw(7, regVal shl 16)
+                h.setValidMask(0xFFL)
             } else {
                 h.setValidMask(0L)
             }
@@ -560,6 +565,9 @@ class IspCmdFactory : ComponentFactory {
                     }
                 }
                 PORT_C204 -> {
+                    if (clearC204Start && programmedReply == null) {
+                        handle.setRwFlags(MmioMirrorHandle.RW_FLAG_READ_CLEAR_BIT0_SLOT0)
+                    }
                     c204Mirror = handle
                     syncC204Mirror()
                 }
@@ -1322,8 +1330,11 @@ class IspCmdFactory : ComponentFactory {
                     stillExposureSpiWritten = true
                 }
                 observeCurrentExposureLatch(commitFrameRows = true)
+                syncReplyMirror()
             } else if (modeOp == 3L && pointer != 0L) {
                 imx461LastReadPtr = pointer
+                syncReplyMirror()
+            } else {
                 syncReplyMirror()
             }
         }
@@ -1334,7 +1345,10 @@ class IspCmdFactory : ComponentFactory {
             val mode = c204Words[1]
             val count = (mode and 0xffL).toInt()
             val pointer = c20cWords[1]
-            if ((mode ushr 16) != 1L || count !in 1..255 || pointer == 0L) return
+            if ((mode ushr 16) != 1L || count !in 1..255 || pointer == 0L) {
+                syncReplyMirror()
+                return
+            }
             val size = count * 8
             val mem = dmaMemory
             mem.check(pointer, size.toLong(), false)
@@ -1357,6 +1371,7 @@ class IspCmdFactory : ComponentFactory {
                 stillExposureSpiWritten = true
             }
             observeCurrentExposureLatch(commitFrameRows = true)
+            syncReplyMirror()
         }
 
         private fun isStillExposureSelector(selector: Int): Boolean =
@@ -1375,9 +1390,24 @@ class IspCmdFactory : ComponentFactory {
                 require(header[0] == 0x82.toByte()) {
                     "$PORT_REPLY expected 0x82 header in guest RAM at 0x${imx461LastReadPtr.toString(16)}"
                 }
-                if (offset != 0x1cL) return 0L
                 val selector = ((header[1].toInt() and 0xff) shl 8) or (header[2].toInt() and 0xff)
-                return (checkNotNull(imx461Shadow).readRegister(selector).toLong() and 0xffL) shl 16
+                val shadow = checkNotNull(imx461Shadow)
+                if (offset != 0x1cL) {
+                    replyMirror?.let { h ->
+                        val peekVal = shadow.peekRegister(selector) and 0xff
+                        for (i in 0 until 7) h.writeSlotRaw(i, 0)
+                        h.writeSlotRaw(7, peekVal shl 16)
+                        h.setValidMask(0xFFL)
+                    }
+                    return 0L
+                }
+                val regVal = shadow.readRegister(selector) and 0xff
+                replyMirror?.let { h ->
+                    for (i in 0 until 7) h.writeSlotRaw(i, 0)
+                    h.writeSlotRaw(7, regVal shl 16)
+                    h.setValidMask(0xFFL)
+                }
+                return (regVal.toLong() and 0xffL) shl 16
             }
             val header = readRequestHeader()
             if (replyProfile == REPLY_STATEFUL) {
@@ -1385,7 +1415,13 @@ class IspCmdFactory : ComponentFactory {
                     "$PORT_REPLY expected 0x82 header in guest RAM at 0x028f2000"
                 }
                 val selector = ((header[1].toInt() and 0xff) shl 8) or (header[2].toInt() and 0xff)
-                return if (offset == 0x1cL) (statefulRegisters[selector] ?: 0).toLong() shl 16 else 0L
+                val regVal = (statefulRegisters[selector] ?: 0) and 0xff
+                replyMirror?.let { h ->
+                    for (i in 0 until 7) h.writeSlotRaw(i, 0)
+                    h.writeSlotRaw(7, regVal shl 16)
+                    h.setValidMask(0xFFL)
+                }
+                return if (offset == 0x1cL) (regVal.toLong() and 0xffL) shl 16 else 0L
             }
             require(header[0] == 0x82.toByte() && header[1] == 0.toByte()) {
                 "$PORT_REPLY expected 0x82 0x00 header in guest RAM at 0x028f2000"
@@ -1401,7 +1437,10 @@ class IspCmdFactory : ComponentFactory {
                         "$PORT_REPLY expected offset 0x${expectedOffset.toString(16)} got 0x${offset.toString(16)}"
                     }
                     reply01Position++
-                    if (reply01Position == 8) syncC204Mirror()
+                    if (reply01Position == 8) {
+                        pullDirtyC204FromMirror()
+                        syncC204Mirror()
+                    }
                     return if (word == 0 && interleaved820001 == REPLY_AF_ONCE) 0x00af0000L else 0L
                 }
                 val model = programmedReply ?: error("$PORT_REPLY 82 00 01 exhausted")

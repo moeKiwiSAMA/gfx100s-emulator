@@ -200,13 +200,16 @@ class SocSdioFactoryTest {
         }
         bg.start()
         bg.join()
-        // Off-owner thread must NOT touch GIC directly; instead schedules immediate tick 0 wakeup
+        // Off-owner thread must NOT touch GIC directly; instead schedules immediate tick 0 / now+1 wakeup
         assertNull(gicCallerThread)
         assertEquals(0L, strictMmio.nextInterestedTick())
-        strictMmio.beforeInstruction(100L)
+        assertNull(strictMmio.nextDeadline())
+        assertEquals(3_387_718_713L, strictMmio.nextDeadline(3_387_718_712L))
+        strictMmio.beforeInstruction(3_387_718_713L)
         assertSame(ownerThread, gicCallerThread)
         assertEquals(true, strictIrqState[225])
         assertEquals(Long.MAX_VALUE, strictMmio.nextInterestedTick())
+        assertNull(strictMmio.nextDeadline(3_387_718_713L))
         strictComp.close()
 
         // 6. Socionext F_SDH30 vendor register bank (+0x100..+0x1FF / 0xFFFCC100..0xFFFCC1FF)
@@ -240,5 +243,197 @@ class SocSdioFactoryTest {
         assertEquals(0, comp2.state()["vendorIoCtrl100"])
         comp.close()
         comp2.close()
+    }
+
+    @Test
+    fun realSiliconSwResetClockGateAndDualIrqRouting() {
+        val ctx = TestContext()
+        val irqState = mutableMapOf<Int, Boolean>()
+        ctx.claims["soc-gic.lines"] = object : InterruptSink {
+            override fun setLine(irq: Int, high: Boolean) {
+                irqState[irq] = high
+            }
+        }
+        val comp = SocSdioFactory().create(
+            ctx,
+            mapOf("profile" to SocSdioFactory.PROFILE, "irqEnabled" to true),
+        ) as StatefulComponent
+        comp.start()
+
+        val mmio = ctx.ports.find(SocSdioFactory.MMIO_PORT, MmioDevice::class.java)!!
+        val bus = ctx.ports.find(SocSdioFactory.BUS_PORT, SdioBusPort::class.java)!!
+
+        // (a) F_SDH30 SW_RST_ALL (+0x2F bit 0) requires Internal Clock Enable (+0x2C bit 0)
+        mmio.write(0x28, 1, 0x06L) // hostControl1 non-zero
+        mmio.write(0x04, 2, 0x0200L) // blockSizeReg non-zero
+        assertEquals(0L, mmio.read(0x2C, 2) and 0x0001L)
+
+        // Writing SW_RST_ALL while internal clock is off latches +0x2F and does NOT reset yet
+        mmio.write(0x2F, 1, 0x01L)
+        assertEquals(0x01L, mmio.read(0x2F, 1))
+        assertEquals(1, comp.state()["pendingSwReset"])
+        assertEquals(0x06L, mmio.read(0x28, 1))
+        assertEquals(0x0200L, mmio.read(0x04, 2))
+
+        // Snapshot round-trip preserves pendingSwReset; legacy snapshot defaults to 0
+        val pendingSnap = comp.saveSnapshot()
+        val ctxSnap = TestContext()
+        ctxSnap.claims["soc-gic.lines"] = ctx.claims["soc-gic.lines"]!!
+        val compSnap = SocSdioFactory().create(ctxSnap, mapOf("profile" to SocSdioFactory.PROFILE, "irqEnabled" to true)) as StatefulComponent
+        compSnap.start()
+        compSnap.restoreSnapshot(pendingSnap)
+        val mmioSnap = ctxSnap.ports.find(SocSdioFactory.MMIO_PORT, MmioDevice::class.java)!!
+        assertEquals(0x01L, mmioSnap.read(0x2F, 1))
+        assertEquals(1, compSnap.state()["pendingSwReset"])
+        compSnap.restoreSnapshot(pendingSnap.filterKeys { it != "pendingSwReset" })
+        assertEquals(0L, mmioSnap.read(0x2F, 1))
+        assertEquals(0, compSnap.state()["pendingSwReset"])
+        compSnap.close()
+
+        // Enabling Internal Clock (+0x2C bit 0) triggers deferred SW_RST_ALL and self-clears +0x2F
+        mmio.write(0x2C, 2, 0x0001L)
+        assertEquals(0x00L, mmio.read(0x2F, 1))
+        assertEquals(0, comp.state()["pendingSwReset"])
+        assertEquals(0x00L, mmio.read(0x28, 1))
+        assertEquals(0x0000L, mmio.read(0x04, 2))
+
+        // With internal clock already enabled, SW_RST_ALL executes immediately and self-clears
+        mmio.write(0x2C, 2, 0x0001L)
+        mmio.write(0x28, 1, 0x04L)
+        mmio.write(0x2F, 1, 0x01L)
+        assertEquals(0x00L, mmio.read(0x2F, 1))
+        assertEquals(0x00L, mmio.read(0x28, 1))
+
+        // (b) CARD_INT with INT_SIG bit 8 enabled asserts BOTH GIC 224 (HOST) and GIC 225 (CARD)
+        mmio.write(0x34, 2, SocSdioFactory.INT_CARD_INT.toLong())
+        mmio.write(0x38, 2, SocSdioFactory.INT_CARD_INT.toLong())
+        assertEquals(false, irqState[SocSdioFactory.HOST_GIC_IRQ])
+        assertEquals(false, irqState[SocSdioFactory.CARD_GIC_IRQ])
+
+        bus.setCardInterrupt(true)
+        assertEquals(true, irqState[SocSdioFactory.HOST_GIC_IRQ])
+        assertEquals(true, irqState[SocSdioFactory.CARD_GIC_IRQ])
+
+        // Clearing INT_SIG bit 8 de-asserts both GIC 224 and GIC 225 when Async Int is off
+        mmio.write(0x38, 2, 0x0000L)
+        assertEquals(false, irqState[SocSdioFactory.HOST_GIC_IRQ])
+        assertEquals(false, irqState[SocSdioFactory.CARD_GIC_IRQ])
+
+        // Byte write +0x30 (low byte W1C) must preserve upper byte bit 8 (CardInt) and other status bits
+        mmio.write(0x34, 2, (SocSdioFactory.INT_CMD_COMPLETE or SocSdioFactory.INT_CARD_INT).toLong())
+        mmio.write(0x38, 2, SocSdioFactory.INT_CARD_INT.toLong())
+        bus.setCardInterrupt(true)
+        assertEquals(SocSdioFactory.INT_CARD_INT.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_CARD_INT.toLong())
+        mmio.write(0x30, 1, SocSdioFactory.INT_CMD_COMPLETE.toLong())
+        assertEquals(SocSdioFactory.INT_CARD_INT.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_CARD_INT.toLong())
+        mmio.write(0x38, 2, 0x0000L)
+
+        // (c) HOST_CTRL2 bit 14 (0x4000, Async Int) asserts GIC 225 on DAT1 even with INT_SIG bit 8 cleared
+        mmio.write(0x34, 2, 0x0000L)
+        mmio.write(0x3E, 2, 0x4000L)
+        assertEquals(false, irqState[SocSdioFactory.HOST_GIC_IRQ])
+        assertEquals(true, irqState[SocSdioFactory.CARD_GIC_IRQ])
+
+        // Clearing HOST_CTRL2 bit 14 de-asserts GIC 225 cleanly
+        mmio.write(0x3E, 2, 0x0000L)
+        assertEquals(false, irqState[SocSdioFactory.HOST_GIC_IRQ])
+        assertEquals(false, irqState[SocSdioFactory.CARD_GIC_IRQ])
+
+        bus.setCardInterrupt(false)
+        comp.close()
+    }
+
+    @Test
+    fun cmd7BusyCheckCompletesXferDoneAndMultiBlockPioSignalsEveryBlock() {
+        val ctx = TestContext()
+        val irqState = mutableMapOf<Int, Boolean>()
+        ctx.claims["soc-gic.lines"] = object : InterruptSink {
+            override fun setLine(irq: Int, high: Boolean) {
+                irqState[irq] = high
+            }
+        }
+        val comp = SocSdioFactory().create(
+            ctx,
+            mapOf("profile" to SocSdioFactory.PROFILE, "irqEnabled" to true),
+        ) as StatefulComponent
+        comp.start()
+
+        val mmio = ctx.ports.find(SocSdioFactory.MMIO_PORT, MmioDevice::class.java)!!
+        val bus = ctx.ports.find(SocSdioFactory.BUS_PORT, SdioBusPort::class.java)!!
+        var writtenBlock: ByteArray? = null
+        val card = object : SdioCardPort {
+            override fun reset() {}
+            override fun isCardInterruptAsserted(): Boolean = false
+            override fun executeCommand(cmdIndex: Int, argument: Long, blockSize: Int, blockCount: Int): SdioCommandResult =
+                when (cmdIndex) {
+                    7 -> SdioCommandResult(intArrayOf(0x00001E00, 0, 0, 0), accepted = true)
+                    53 -> if (((argument ushr 31) and 1L) != 0L) {
+                        SdioCommandResult(intArrayOf(0x1000, 0, 0, 0), accepted = true, expectDataInBytes = blockSize * blockCount)
+                    } else {
+                        SdioCommandResult(
+                            intArrayOf(0x1000, 0, 0, 0),
+                            accepted = true,
+                            dataOut = ByteArray(blockSize * blockCount) { i -> (0x30 + i).toByte() },
+                        )
+                    }
+                    else -> SdioCommandResult(intArrayOf(0, 0, 0, 0), accepted = true)
+                }
+
+            override fun writeTransferData(cmdIndex: Int, argument: Long, data: ByteArray): SdioCommandResult {
+                writtenBlock = data.copyOf()
+                return SdioCommandResult(intArrayOf(0x1000, 0, 0, 0), accepted = true)
+            }
+        }
+        bus.attachCard(card)
+
+        mmio.write(0x34, 2, 0x00FFL) // INT_EN: CMD_DONE | XFER_DONE | BUF_W_RDY | BUF_R_RDY
+        // CMD7 with RESP_SHORT_BUSY (0x03), no data present -> must assert BOTH CMD_COMPLETE and XFER_COMPLETE!
+        mmio.write(0x08, 4, 0x0001_0000L)
+        mmio.write(0x0E, 2, (7L shl 8) or 0x1BL)
+        assertEquals(0x0003L, mmio.read(0x30, 2) and 0x0003L)
+        mmio.write(0x30, 2, 0x0003L)
+
+        // Multi-block PIO Read (2 blocks x 8 bytes, no DMA): BUF_R_RDY must re-arm for block 2, then XFER_COMPLETE.
+        mmio.write(0x04, 2, 8L)
+        mmio.write(0x06, 2, 2L)
+        mmio.write(0x08, 4, (1L shl 28) or (1L shl 27) or 2L)
+        mmio.write(0x0C, 2, 0x0032L) // MULTI | BLK_CNT_EN | READ (DMA off)
+        mmio.write(0x0E, 2, (53L shl 8) or 0x3AL)
+        assertEquals(SocSdioFactory.INT_BUF_READ_READY.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_BUF_READ_READY.toLong())
+        mmio.write(0x30, 2, (SocSdioFactory.INT_CMD_COMPLETE or SocSdioFactory.INT_BUF_READ_READY).toLong())
+        assertEquals(0x33323130L, mmio.read(0x20, 4))
+        assertEquals(0L, mmio.read(0x30, 2) and SocSdioFactory.INT_BUF_READ_READY.toLong())
+        assertEquals(0x37363534L, mmio.read(0x20, 4))
+        // After block 0 completes, block 1 must signal BUF_READ_READY immediately (not XFER_COMPLETE yet).
+        assertEquals(SocSdioFactory.INT_BUF_READ_READY.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_BUF_READ_READY.toLong())
+        assertEquals(0L, mmio.read(0x30, 2) and SocSdioFactory.INT_XFER_COMPLETE.toLong())
+        mmio.write(0x30, 2, SocSdioFactory.INT_BUF_READ_READY.toLong())
+        assertEquals(0x3B3A3938L, mmio.read(0x20, 4))
+        assertEquals(0x3F3E3D3CL, mmio.read(0x20, 4))
+        assertEquals(SocSdioFactory.INT_XFER_COMPLETE.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_XFER_COMPLETE.toLong())
+        mmio.write(0x30, 2, SocSdioFactory.INT_XFER_COMPLETE.toLong())
+
+        // Multi-block PIO Write (2 blocks x 8 bytes, no DMA): BUF_W_RDY re-arms for block 2, then XFER_COMPLETE.
+        mmio.write(0x04, 2, 8L)
+        mmio.write(0x06, 2, 2L)
+        mmio.write(0x08, 4, (1L shl 31) or (1L shl 28) or (1L shl 27) or 2L)
+        mmio.write(0x0C, 2, 0x0022L) // MULTI | BLK_CNT_EN | WRITE (DMA off)
+        mmio.write(0x0E, 2, (53L shl 8) or 0x3AL)
+        assertEquals(SocSdioFactory.INT_BUF_WRITE_READY.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_BUF_WRITE_READY.toLong())
+        mmio.write(0x30, 2, (SocSdioFactory.INT_CMD_COMPLETE or SocSdioFactory.INT_BUF_WRITE_READY).toLong())
+        mmio.write(0x20, 4, 0x04030201L)
+        mmio.write(0x20, 4, 0x08070605L)
+        assertEquals(SocSdioFactory.INT_BUF_WRITE_READY.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_BUF_WRITE_READY.toLong())
+        assertNull(writtenBlock)
+        mmio.write(0x30, 2, SocSdioFactory.INT_BUF_WRITE_READY.toLong())
+        mmio.write(0x20, 4, 0x0C0B0A09L)
+        mmio.write(0x20, 4, 0x100F0E0DL)
+        assertEquals(SocSdioFactory.INT_XFER_COMPLETE.toLong(), mmio.read(0x30, 2) and SocSdioFactory.INT_XFER_COMPLETE.toLong())
+        val written = requireNotNull(writtenBlock)
+        assertEquals(16, written.size)
+        assertEquals(0x01, written[0].toInt() and 0xff)
+        assertEquals(0x10, written[15].toInt() and 0xff)
+
+        comp.close()
     }
 }

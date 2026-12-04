@@ -24,27 +24,44 @@ internal object SolidCommandRects {
         0x1a02004,0x1a21004,0x1a4f004,0x1a51004,0x1842004,0x1a74004,0x11c8004,0x1401004,0x14df004,
         0x14df004,0xc0f00e,0x1001004,0x1151004,0x1a04004,0x1848004,0x1841004,0x1401004,0x14df004,
         0x14df004,0x1402004,0x14df004,0x14df004,0x115c004,0x185f004,0x1863004,0xa0f02e,0x101004)
-    private val values = mapOf(0x1a61004 to 1,0x1a11004 to 0,0x1b01004 to 11,0x1b31004 to 0,
-        0x1aa1004 to 0,0x1842004 to 0,0x1a02004 to 0,0x1a21004 to 0,0x1a51004 to 1,0x1a74004 to 0,
-        0x11c8004 to 0,0x1401004 to 0,0x14df004 to 0,0x1001004 to 1,0x1a04004 to 0x10000,
-        0x1402004 to 0,0x115c004 to 0,0x1863004 to 0x100,0x101004 to 1)
+    private fun expectedSolidValue(header: Int): Int = when (header) {
+        0x1a61004, 0x1a51004, 0x1001004, 0x101004 -> 1
+        0x1a11004, 0x1b31004, 0x1aa1004, 0x1842004, 0x1a02004, 0x1a21004,
+        0x1a74004, 0x11c8004, 0x1401004, 0x14df004, 0x1402004, 0x115c004 -> 0
+        0x1b01004 -> 11
+        0x1a04004 -> 0x10000
+        0x1863004 -> 0x100
+        else -> Int.MIN_VALUE
+    }
     private val gradientMaterial = listOf(0x1a61004,0x1a11004,0x1b01004,0x1b31004,0x1aa1004,0x1841004,0x1842004,
         0x1a02004,0x1a21004,0x1a4f004,0x1a51004,0x1842004,0x1a74004,0x11c8004,0x1401004,0x14df004,
         0x14df004,0xc0f00e,0x1001004,0x1151004,0x1a04004,0x1848004,0x1841004,0x1401004,0x14df004,
         0x14df004,0x1402004,0x14df004,0x14df004,0x115c004,0x1037046,0x168f016,0x16df004,0x14e1004,
         0x16bf004,0x16cf3fc,0x16bf004,0x16cf3fc,0x1863004,0xa0f02e,0x101004)
-    private val gradientValues = mapOf(0x1a61004 to 1,0x1a11004 to 0,0x1b01004 to 11,0x1b31004 to 0,
-        0x1aa1004 to 0,0x1842004 to 0,0x1a02004 to 0,0x1a21004 to 0,0x1a51004 to 1,0x1a74004 to 0,
-        0x11c8004 to 0,0x1401004 to 0,0x14df004 to 0,0x1001004 to 1,0x1a04004 to 0x10000,
-        0x1402004 to 0x400,0x115c004 to 0x10000,0x14e1004 to 0x20,0x1863004 to 0x100,0x101004 to 1)
+    private fun expectedGradientValue(header: Int): Int = when (header) {
+        0x1a61004, 0x1a51004, 0x1001004, 0x101004 -> 1
+        0x1a11004, 0x1b31004, 0x1aa1004, 0x1842004, 0x1a02004, 0x1a21004,
+        0x1a74004, 0x11c8004, 0x1401004, 0x14df004 -> 0
+        0x1b01004 -> 11
+        0x1a04004, 0x115c004 -> 0x10000
+        0x1402004 -> 0x400
+        0x14e1004 -> 0x20
+        0x1863004 -> 0x100
+        else -> Int.MIN_VALUE
+    }
     private val strokeGeometry = listOf(0x4f004,0x5f004,0x2f004,0x3f004,0x5af01e,0x654004,0x653004,
         0x66f004,0x80f026,0x6f004)
     private val fullStrokeGeometry = listOf(0x5ef00e,0x63f004,0x40f004,0x40f004,0x41f046,
         0x4f004,0x5f004,0x2f004,0x3f004,0x5af01e,0x654004,0x653004,0x66f004,0x80f026,0x6f004)
     private val strokeMaterial = listOf(0x1a61004,0x1a04004,0x1848004,0x1841004,0x1401004,0x14df004,
         0x14df004,0x1402004,0x14df004,0x14df004,0x115c004,0x185f004,0x1863004,0xa0f02e,0x101004)
-    private val strokeMaterialValues = mapOf(0x1a61004 to 1,0x1a04004 to 0x10000,
-        0x1401004 to 0,0x14df004 to 0,0x1402004 to 0,0x115c004 to 0,0x1863004 to 0x100,0x101004 to 1)
+    private fun expectedStrokeMaterialValue(header: Int): Int = when (header) {
+        0x1a61004, 0x101004 -> 1
+        0x1a04004 -> 0x10000
+        0x1401004, 0x14df004, 0x1402004, 0x115c004 -> 0
+        0x1863004 -> 0x100
+        else -> Int.MIN_VALUE
+    }
     private val fullScissor = listOf(0x03ff0000, 0x02ff0000)
     private val group0Prologue = listOf(0x14ee004, 0x156e004, 0x1a7b004, 0x11cf004, 0x1471004, 0x1571004, 0x1a08004, 0x1d21004)
 
@@ -711,11 +728,12 @@ internal object SolidCommandRects {
         depth: Int,
         out: MutableList<Point>,
     ) {
-        val e1x = abs(x1 - (2.0 * x0 + x3) / 3.0)
-        val e1y = abs(y1 - (2.0 * y0 + y3) / 3.0)
-        val e2x = abs(x2 - (x0 + 2.0 * x3) / 3.0)
-        val e2y = abs(y2 - (y0 + 2.0 * y3) / 3.0)
-        if (0.75 * maxOf(e1x, e1y, e2x, e2y) <= CUBIC_TOLERANCE || depth >= MAX_CUBIC_DEPTH) {
+        /* Exact algebraic identity: 0.75 * abs(x1 - (2*x0 + x3)/3) <= tol <=> abs(3*x1 - 2*x0 - x3) <= 4*tol (0 FP divisions). */
+        val e1x = abs(3.0 * x1 - 2.0 * x0 - x3)
+        val e1y = abs(3.0 * y1 - 2.0 * y0 - y3)
+        val e2x = abs(3.0 * x2 - x0 - 2.0 * x3)
+        val e2y = abs(3.0 * y2 - y0 - 2.0 * y3)
+        if (maxOf(e1x, e1y, e2x, e2y) <= 4.0 * CUBIC_TOLERANCE || depth >= MAX_CUBIC_DEPTH) {
             out.add(Point(x3, y3))
             return
         }
@@ -870,7 +888,11 @@ internal object SolidCommandRects {
 
     fun decode(vertex: List<Packet>, fragment: List<Packet>, target: Long, extended: Boolean = false, read: (Long,Int) -> ByteArray): Rect? {
         if (!GraphicsCommandExecution.headersMatch(vertex, geometry) || !GraphicsCommandExecution.headersMatch(fragment, material)) return null
-        if (fragment.any { packet -> values[packet.header]?.let { packet.data.single() != it } == true }) return null
+        for (i in fragment.indices) {
+            val packet = fragment[i]
+            val expectedVal = expectedSolidValue(packet.header)
+            if (expectedVal != Int.MIN_VALUE && packet.data.single() != expectedVal) return null
+        }
         val blendMode = fragment[5].data.single()
         if (blendMode !in listOf(0,8) || fragment[22].data.single() != 8 ||
             fragment[17].data != fullScissor) return null
@@ -975,11 +997,10 @@ internal object SolidCommandRects {
         val isSolidMaterial = GraphicsCommandExecution.headersMatch(normFragment, material)
         val isGradientMaterial = !isSolidMaterial && GraphicsCommandExecution.headersMatch(normFragment, gradientMaterial)
         if (GraphicsCommandExecution.headersMatch(normVertex, geometry) && (isSolidMaterial || isGradientMaterial)) {
-            val expectedValues = if (isGradientMaterial) gradientValues else values
             for (i in normFragment.indices) {
                 val packet = normFragment[i]
-                val expectedVal = expectedValues[packet.header]
-                if (expectedVal != null && packet.data.single() != expectedVal) return null
+                val expectedVal = if (isGradientMaterial) expectedGradientValue(packet.header) else expectedSolidValue(packet.header)
+                if (expectedVal != Int.MIN_VALUE && packet.data.single() != expectedVal) return null
             }
             val w19 = normFragment[19].data.single()
             if (w19 != 0 && w19 != 1) return null // 0x1151004
@@ -1084,8 +1105,8 @@ internal object SolidCommandRects {
         if (GraphicsCommandExecution.headersMatch(normVertex, fullStrokeGeometry) && isSolidMaterial) {
             for (i in normFragment.indices) {
                 val packet = normFragment[i]
-                val expectedVal = values[packet.header]
-                if (expectedVal != null && packet.data.single() != expectedVal) return null
+                val expectedVal = expectedSolidValue(packet.header)
+                if (expectedVal != Int.MIN_VALUE && packet.data.single() != expectedVal) return null
             }
             val w19 = normFragment[19].data.single()
             if (w19 != 0 && w19 != 1) return null // 0x1151004
@@ -1135,8 +1156,8 @@ internal object SolidCommandRects {
         if (GraphicsCommandExecution.headersMatch(vertex, strokeGeometry) && GraphicsCommandExecution.headersMatch(fragNoXform, strokeMaterial)) {
             for (i in fragNoXform.indices) {
                 val packet = fragNoXform[i]
-                val expectedVal = strokeMaterialValues[packet.header]
-                if (expectedVal != null && packet.data.single() != expectedVal) return null
+                val expectedVal = expectedStrokeMaterialValue(packet.header)
+                if (expectedVal != Int.MIN_VALUE && packet.data.single() != expectedVal) return null
             }
             val xformEnableWord = fragNoXform[2].data.single() // 0x1848004
             if (xformEnableWord != 0 && !(xformEnableWord == 0x01000000 && colorTransform != null)) return null

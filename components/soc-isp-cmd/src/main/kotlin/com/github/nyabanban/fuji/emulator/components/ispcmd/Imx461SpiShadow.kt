@@ -95,6 +95,17 @@ internal class Imx461SpiShadow(
         }
     }
 
+    /** Side-effect-free read of the value `[0x82, hi, lo]` would return (for native MMIO mirror sync). */
+    fun peekRegister(selector: Int): Int {
+        if (!isReadGateOpen) return 0
+        val sel = selector and 0xFFFF
+        return when (sel) {
+            REG_TEMP_LO -> activeRegisters[REG_TEMP_LO] ?: (temperatureRawProvider() and 0xFF)
+            REG_TEMP_HI -> activeRegisters[REG_TEMP_HI] ?: ((temperatureRawProvider() ushr 8) and 0xFF)
+            else -> activeRegisters[sel] ?: 0
+        }
+    }
+
     /**
      * Executes one `[0x82, hi, lo]` SPI register read subject to `0x004F bit 3 = 0x08` read-gate.
      * Returns the 8-bit register value (`0..0xFF`), or `0` if the SPI read-gate is closed.

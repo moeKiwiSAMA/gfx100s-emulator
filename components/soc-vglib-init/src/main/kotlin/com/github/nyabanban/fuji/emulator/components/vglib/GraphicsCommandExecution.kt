@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
+import com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences
 import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.GraphicsMode2Workspace
@@ -17,7 +18,8 @@ import kotlin.math.ceil
 internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace, private val target: Long,
                                        private val solidRects: Boolean = false, private val extended: Boolean = false,
                                        private val continuous: Boolean = false,
-                                       private val skipAuditDigests: Boolean = continuous) {
+                                       private val skipAuditDigests: Boolean = continuous,
+                                       private val asyncDirect: Boolean = false) {
     companion object {
         const val PROFILE = "axis-rect-morton-rgba-low-alpha-over-v1"
         private const val WIDTH = 1024
@@ -33,11 +35,19 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             0x155f004,0x1a04004,0x1848004,0x1841004,0x1401004,0x14df004,0x14df004,0x1402004,0x14df004,
             0x14df004,0x115c004,0x1aa1004,0x1841004,0x1863004,0x1842004,0x1a02004,0x1a21004,0x1a4f004,
             0x1a51004,0x1842004,0x1a74004,0x1158004,0x1531004,0x1431004,0xa0f02e,0x101004)
-        private val fragmentConstants = mapOf(0x1a61004 to 1,0x1a11004 to 0,0x1b01004 to 11,0x1b31004 to 0,
-            0x1001004 to 1,0x1151004 to 1,0x1567004 to 0x1b0000,0x1401004 to 2,0x14df004 to 0,
-            0x1404004 to 0x210000,0x1a04004 to 0x10000,0x1848004 to 0,0x1402004 to 0,0x115c004 to 0x1000000,
-            0x1aa1004 to 0,0x1863004 to 0x100,0x1842004 to 0,0x1a02004 to 0,0x1a21004 to 0,0x1a51004 to 1,
-            0x1a74004 to 0,0x1158004 to 0x1000000,0x101004 to 1)
+        private fun expectedFragmentConstant(header: Int): Int = when (header) {
+            0x1a61004, 0x1001004, 0x1151004, 0x1a51004, 0x101004 -> 1
+            0x1a11004, 0x1b31004, 0x14df004, 0x1848004, 0x1402004,
+            0x1aa1004, 0x1842004, 0x1a02004, 0x1a21004, 0x1a74004 -> 0
+            0x1b01004 -> 11
+            0x1567004 -> 0x1b0000
+            0x1401004 -> 2
+            0x1404004 -> 0x210000
+            0x1a04004 -> 0x10000
+            0x115c004, 0x1158004 -> 0x1000000
+            0x1863004 -> 0x100
+            else -> Int.MIN_VALUE
+        }
         private fun hash(bytes: ByteArray, length: Int = bytes.size): String {
             val md = MessageDigest.getInstance("SHA-256")
             md.update(bytes, 0, length)
@@ -72,6 +82,98 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
     private var textureScratch = ByteArray(0)
     private var geometryScratch = ByteArray(0)
     private var bindingsScratch = ByteArray(0)
+
+    private class GroupTable {
+        var size: Int = 0
+        var ids = IntArray(64)
+        var lists = arrayOfNulls<ArrayList<Packet>>(64)
+        private var hashKeys = IntArray(128)
+        private var hashVals = IntArray(128)
+        private var hashMask = 127
+
+        fun reset() {
+            for (i in 0 until size) lists[i]?.clear()
+            size = 0
+            java.util.Arrays.fill(hashVals, 0)
+        }
+
+        private fun rehash(newCap: Int) {
+            val hk = IntArray(newCap)
+            val hv = IntArray(newCap)
+            val mask = newCap - 1
+            for (i in 0 until size) {
+                val id = ids[i]
+                var slot = (id * -1640531527) and mask
+                while (hv[slot] != 0) slot = (slot + 1) and mask
+                hk[slot] = id
+                hv[slot] = i + 1
+            }
+            hashKeys = hk
+            hashVals = hv
+            hashMask = mask
+        }
+
+        fun indexOf(id: Int): Int {
+            val mask = hashMask
+            val hk = hashKeys
+            val hv = hashVals
+            var slot = (id * -1640531527) and mask
+            while (true) {
+                val v = hv[slot]
+                if (v == 0) return -1
+                if (hk[slot] == id) return v - 1
+                slot = (slot + 1) and mask
+            }
+        }
+
+        fun containsId(id: Int): Boolean = indexOf(id) >= 0
+
+        fun getOrNull(id: Int): ArrayList<Packet>? {
+            val idx = indexOf(id)
+            return if (idx >= 0) lists[idx] else null
+        }
+
+        fun addGroup(id: Int): ArrayList<Packet>? {
+            if ((size + 1) * 2 >= hashVals.size) {
+                rehash(hashVals.size shl 1)
+            }
+            val mask = hashMask
+            val hk = hashKeys
+            val hv = hashVals
+            var slot = (id * -1640531527) and mask
+            while (true) {
+                val v = hv[slot]
+                if (v == 0) break
+                if (hk[slot] == id) return null
+                slot = (slot + 1) and mask
+            }
+            val idx = size
+            if (idx == ids.size) {
+                val next = ids.size shl 1
+                ids = ids.copyOf(next)
+                lists = lists.copyOf(next)
+            }
+            ids[idx] = id
+            val list = lists[idx] ?: ArrayList<Packet>(16).also { lists[idx] = it }
+            hk[slot] = id
+            hv[slot] = idx + 1
+            size = idx + 1
+            return list
+        }
+
+        fun toLinkedMap(): Map<Int, List<Packet>> {
+            val map = LinkedHashMap<Int, List<Packet>>(size * 2)
+            for (i in 0 until size) {
+                map[ids[i]] = lists[i]!!
+            }
+            return map
+        }
+    }
+
+    private val vertexTable = GroupTable()
+    private val materialTable = GroupTable()
+    private var extDrawSlots = arrayOfNulls<Draw>(64)
+    private var extSolidSlots = arrayOfNulls<SolidCommandRects.Shape>(64)
 
     init {
         require(target in 0..0x100000000L-BYTES && target and 3L == 0L)
@@ -122,9 +224,16 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
 
     private var lastGroupsExceededLcd: Boolean = false
 
-    private fun groups(bytes: ByteArray, marker: Int, terminalPadding: Boolean = false, maxGroups: Int = 128, length: Int = bytes.size): Map<Int,List<Packet>> {
-        val result = linkedMapOf<Int,MutableList<Packet>>()
-        var current: MutableList<Packet>? = null
+    private fun parseGroupsInto(
+        table: GroupTable,
+        bytes: ByteArray,
+        marker: Int,
+        terminalPadding: Boolean = false,
+        maxGroups: Int = 128,
+        length: Int = bytes.size,
+    ) {
+        table.reset()
+        var current: ArrayList<Packet>? = null
         var pos = 0
         var exceededLcd = false
         val checkViewport = (marker == 0x85f004)
@@ -140,9 +249,10 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
                 require(count == 1) { "Duplicate or excess graphics sequence" }
                 val groupId = INT_LE_HANDLE.get(bytes, pos) as Int
                 pos += 4
-                val list = ArrayList<Packet>(16)
+                require(table.size < maxGroups) { "Duplicate or excess graphics sequence" }
+                val list = table.addGroup(groupId)
+                require(list != null) { "Duplicate or excess graphics sequence" }
                 current = list
-                require(result.size < maxGroups && result.put(groupId, list) == null) { "Duplicate or excess graphics sequence" }
             } else {
                 val cur = current
                 if (cur != null) {
@@ -173,7 +283,6 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         }
         require(pos == length) { "Truncated graphics packet" }
         lastGroupsExceededLcd = exceededLcd
-        return result
     }
 
     private fun range(address: Long, size: Int) {
@@ -210,8 +319,12 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
     ): Draw {
         val vertex = if (vertices.size == vertexHeaders.size + 1 && vertices.first().header == 0x41f046) vertices.subList(1, vertices.size) else vertices
         require(headersMatch(vertex, vertexHeaders) && headersMatch(fragments, fragmentHeaders)) { "Unsupported inline draw packets" }
-        require(fragments.all { fragmentConstants[it.header]?.let { value -> it.data.single() == value } ?: true }) {
-            "Unexpected fragment constant in inline draw"
+        for (i in 0 until fragments.size) {
+            val pkt = fragments[i]
+            val expected = expectedFragmentConstant(pkt.header)
+            if (expected != Int.MIN_VALUE) {
+                require(pkt.singleWord() == expected) { "Unexpected fragment constant in inline draw" }
+            }
         }
         require(fragments[18].data.single() in listOf(0,2) && fragments[27].data.single() == 2) {
             "Unexpected fragment blend mode: f18=${fragments[18].data.single()} f27=${fragments[27].data.single()}"
@@ -881,6 +994,57 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         val (geometryDescriptor,materialDescriptor) = descriptors(first,second,successor)
         val (geometryAddress,geometryBytes) = geometryDescriptor
         val (materialAddress,materialBytes) = materialDescriptor
+        if (extended && asyncDirect && skipAuditDigests && memory is DirectGuestRamPort && NativeRenderBridge.isAvailable) {
+            val vglibWorker = AsyncPipelineFences.vglibThread()
+            val heapSeg = memory.sliceDirect(heap.base, heap.bytes, write = false)
+            val stdDstBytes = canvasWidth.toLong() * canvasHeight.toLong() * 4L
+            val stdDstSeg = memory.sliceDirect(target, stdDstBytes, write = true)
+            if (heapSeg != null && stdDstSeg != null &&
+                heapSeg.isAccessibleBy(vglibWorker) && stdDstSeg.isAccessibleBy(vglibWorker)
+            ) {
+                val evfDstSeg = if (canvasWidth == WIDTH && canvasHeight == HEIGHT) {
+                    runCatching { memory.sliceDirect(target, 1280L * 960L * 4L, write = true) }
+                        .getOrNull()?.takeIf { it.isAccessibleBy(vglibWorker) }
+                } else null
+                val geomCopy = ByteArray(geometryBytes)
+                MemorySegment.copy(heapSeg, ValueLayout.JAVA_BYTE, geometryAddress - heap.base, geomCopy, 0, geometryBytes)
+                val matCopy = ByteArray(materialBytes)
+                MemorySegment.copy(heapSeg, ValueLayout.JAVA_BYTE, materialAddress - heap.base, matCopy, 0, materialBytes)
+                val firstCountWord = first["countWord"]
+                val receipt = LinkedHashMap<String, Any>(16)
+                receipt["target"] = target
+                receipt["sequences"] = emptyList<Long>()
+                receipt["geometryGroups"] = 0
+                receipt["materialGroups"] = 0
+                receipt["beforeSha256"] = FAST_CONTINUOUS_SHA256
+                receipt["sha256"] = FAST_CONTINUOUS_SHA256
+                receipt["geometrySha256"] = FAST_CONTINUOUS_SHA256
+                receipt["materialSha256"] = FAST_CONTINUOUS_SHA256
+                receipt["geometryAddress"] = geometryAddress
+                receipt["geometryBytes"] = geometryBytes
+                receipt["materialAddress"] = materialAddress
+                receipt["materialBytes"] = materialBytes
+                if (solidRects) receipt["solidSequences"] = emptyList<Long>()
+                memory.notifyDirectWrite(target, if (evfDstSeg != null) maxOf(stdDstBytes, 1280L * 960L * 4L) else stdDstBytes)
+                AsyncPipelineFences.submitVglib {
+                    executeExtendedAsyncOnWorker(
+                        heapSeg = heapSeg,
+                        stdDstSeg = stdDstSeg,
+                        evfDstSeg = evfDstSeg,
+                        geometry = geomCopy,
+                        geometryBytes = geometryBytes,
+                        bindings = matCopy,
+                        materialBytes = materialBytes,
+                        firstCountWord = firstCountWord,
+                        canvasWidth = canvasWidth,
+                        canvasHeight = canvasHeight,
+                        receipt = receipt,
+                    )
+                }
+                return receipt
+            }
+        }
+        if (asyncDirect) AsyncPipelineFences.awaitVglib()
         val geometry: ByteArray
         val bindings: ByteArray
         if (skipAuditDigests) {
@@ -894,9 +1058,9 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
         }
         val datePage = first["countWord"] == 1724L
         val maxGroups = if (extended) 16384 else 128
-        val vertices = groups(geometry,0x85f004,extended || datePage || first["countWord"] == 1578L,maxGroups,geometryBytes)
+        parseGroupsInto(vertexTable, geometry, 0x85f004, extended || datePage || first["countWord"] == 1578L, maxGroups, geometryBytes)
         val vertExceedsLcd = lastGroupsExceededLcd
-        val materials = groups(bindings,0xa6f004,extended,maxGroups = maxGroups,length = materialBytes)
+        parseGroupsInto(materialTable, bindings, 0xa6f004, extended, maxGroups = maxGroups, length = materialBytes)
         val matExceedsLcd = lastGroupsExceededLcd
         var effWidth = canvasWidth
         var effHeight = canvasHeight
@@ -904,45 +1068,53 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             effWidth = 1280
             effHeight = 960
         }
+        val vSize = vertexTable.size
+        val mSize = materialTable.size
         val pairGroupZero = extended &&
-            vertices.keys.firstOrNull() == 0xffff &&
-            materials.keys.firstOrNull() == 0 &&
-            0 !in vertices &&
-            0xffff !in materials
+            vSize > 0 && vertexTable.ids[0] == 0xffff &&
+            mSize > 0 && materialTable.ids[0] == 0 &&
+            !vertexTable.containsId(0) &&
+            !materialTable.containsId(0xffff)
         fun materialKey(vertexId: Int): Int = if (pairGroupZero && vertexId == 0xffff) 0 else vertexId
         val areaPage = first["countWord"] == 1751L || first["countWord"] == 1598L
-        val draws: Map<Int, Draw>
-        val solids: Map<Int, SolidCommandRects.Shape>
         if (extended) {
-            // Single-pass candidate & material key-order validation (zero temporary List/Set/Map allocations)
+            // Single-pass candidate & material key-order validation (zero boxed HashMap / List / Set allocations)
             var candidateCount = 0
-            val matKeyIter = materials.keys.iterator()
-            var curMatKey = if (matKeyIter.hasNext()) matKeyIter.next() else null
-            for ((vid, pkts) in vertices) {
+            var matPos = 0
+            val vIds = vertexTable.ids
+            val vLists = vertexTable.lists
+            val mIds = materialTable.ids
+            for (vi in 0 until vSize) {
+                val vid = vIds[vi]
+                val pkts = vLists[vi]!!
                 var isCand = false
                 for (i in 0 until pkts.size) {
                     if (pkts[i].header == 0x22) { isCand = true; break }
                 }
                 if (isCand) candidateCount++
                 val mKey = materialKey(vid)
-                val inMat = materials.containsKey(mKey)
+                val inMat = materialTable.containsId(mKey)
                 if (isCand) {
                     require(inMat) { "Draw candidate/material mismatch candidates=$candidateCount" }
                 }
                 if (inMat && (isCand || solidRects)) {
-                    while (curMatKey != null && curMatKey != mKey) {
-                        curMatKey = if (matKeyIter.hasNext()) matKeyIter.next() else null
-                    }
-                    require(curMatKey == mKey) {
+                    while (matPos < mSize && mIds[matPos] != mKey) matPos++
+                    require(matPos < mSize && mIds[matPos] == mKey) {
                         if (isCand) "Draw candidate/material mismatch candidates=$candidateCount"
                         else "Solid vertex/material key order mismatch"
                     }
-                    curMatKey = if (matKeyIter.hasNext()) matKeyIter.next() else null
+                    matPos++
                 }
             }
             require(candidateCount in drawCounts(datePage)) {
                 "Draw candidate/material mismatch candidates=$candidateCount"
             }
+            if (extDrawSlots.size < vSize) {
+                extDrawSlots = arrayOfNulls(maxOf(vSize, extDrawSlots.size shl 1))
+                extSolidSlots = arrayOfNulls(extDrawSlots.size)
+            }
+            java.util.Arrays.fill(extDrawSlots, 0, vSize, null)
+            java.util.Arrays.fill(extSolidSlots, 0, vSize, null)
             var streamState = SolidCommandRects.StreamState()
             var texStorage: Int? = null
             var texSize: Int? = null
@@ -953,10 +1125,13 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             var solidColor: Int? = null
             var blendWord = 0
             var ropEnableWord = 0x10000
-            val extDraws = linkedMapOf<Int, Draw>()
-            val extSolids = linkedMapOf<Int, SolidCommandRects.Shape>()
-            for ((id, packets) in vertices) {
-                val material = materials[materialKey(id)]
+            var extDrawCount = 0
+            var extSolidCount = 0
+            var allCanPaintDirect = true
+            for (vi in 0 until vSize) {
+                val id = vIds[vi]
+                val packets = vLists[vi]!!
+                val material = materialTable.getOrNull(materialKey(id))
                 var matrixPacket: Packet? = null
                 var hasRect0x22 = false
                 for (i in 0 until packets.size) {
@@ -1039,24 +1214,157 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
                         decodeExtended(
                             packets, material, streamState, texStorage, texSize, texAddr, uvMatrix,
                             textureFilter, imagePaintActive = true, effWidth, effHeight,
-                        )?.let { extDraws[id] = it }
+                        )?.let { d ->
+                            extDrawSlots[vi] = d
+                            extDrawCount++
+                            if (allCanPaintDirect && !canPaintDrawDirect(d)) allCanPaintDirect = false
+                        }
                     } else {
                         decodeSolidQuad0x22(packets, material, streamState, solidColor, blendWord, ropEnableWord, effWidth, effHeight)
-                            ?.let { extSolids[id] = it }
+                            ?.let { s ->
+                                extSolidSlots[vi] = s
+                                extSolidCount++
+                                if (allCanPaintDirect && !s.canPaintDirect()) allCanPaintDirect = false
+                            }
                     }
                 } else if (solidRects) {
                     SolidCommandRects.decodeShape(packets, material, target, true, streamState, effWidth, effHeight) { address, size ->
                         range(address, size)
                         read(memory, address, size)
-                    }?.let { extSolids[id] = it }
+                    }?.let { s ->
+                        extSolidSlots[vi] = s
+                        extSolidCount++
+                        if (allCanPaintDirect && !s.canPaintDirect()) allCanPaintDirect = false
+                    }
                 }
             }
-            require(extSolids.size <= SolidCommandRects.EXTENDED_LIMIT) {
-                "Extended solid count ${extSolids.size} exceeds limit ${SolidCommandRects.EXTENDED_LIMIT} (vertices=${vertices.size}, materials=${materials.size}, draws=${extDraws.size})"
+            require(extSolidCount <= SolidCommandRects.EXTENDED_LIMIT) {
+                "Extended solid count $extSolidCount exceeds limit ${SolidCommandRects.EXTENDED_LIMIT} (vertices=$vSize, materials=$mSize, draws=$extDrawCount)"
             }
-            draws = extDraws
-            solids = extSolids
-        } else {
+            val frameBytes = effWidth * effHeight * 4
+            memory.check(target, frameBytes.toLong(), true)
+            val directPort = memory as? DirectGuestRamPort
+            val directDst = directPort?.sliceDirect(target, frameBytes.toLong(), write = true)
+            val before: String
+            val afterSha: String
+            if (skipAuditDigests && extSolidCount == 0 && extDrawCount == 0) {
+                before = FAST_CONTINUOUS_SHA256
+                afterSha = FAST_CONTINUOUS_SHA256
+            } else if (skipAuditDigests && directDst != null && NativeRenderBridge.isAvailable && allCanPaintDirect) {
+                before = FAST_CONTINUOUS_SHA256
+                val vglibWorker = if (asyncDirect) AsyncPipelineFences.vglibThread() else null
+                if (vglibWorker != null && directDst.isAccessibleBy(vglibWorker)) {
+                    val totalOps = extSolidCount + extDrawCount
+                    val opShapes = arrayOfNulls<SolidCommandRects.Shape>(totalOps)
+                    val opDraws = arrayOfNulls<Draw>(totalOps)
+                    val opTexSegs = arrayOfNulls<MemorySegment>(totalOps)
+                    var opIdx = 0
+                    for (vi in 0 until vSize) {
+                        extSolidSlots[vi]?.let { shape ->
+                            opShapes[opIdx++] = shape
+                        }
+                        extDrawSlots[vi]?.let { draw ->
+                            val texBytes = draw.pitch * draw.rows * 4
+                            val directTex = directPort.sliceDirect(draw.texture, texBytes.toLong(), write = false)
+                            val texSeg = if (directTex != null && directTex.isAccessibleBy(vglibWorker)) {
+                                directTex
+                            } else {
+                                val tex = ByteArray(texBytes)
+                                readInto(memory, draw.texture, tex, texBytes)
+                                MemorySegment.ofArray(tex)
+                            }
+                            opDraws[opIdx] = draw
+                            opTexSegs[opIdx] = texSeg
+                            opIdx++
+                        }
+                    }
+                    val capturedEffW = effWidth
+                    directPort.notifyDirectWrite(target, frameBytes.toLong())
+                    AsyncPipelineFences.submitVglib {
+                        for (i in 0 until opIdx) {
+                            opShapes[i]?.let { shape ->
+                                check(shape.paintDirect(directDst)) { "Direct shape paint failed for ${shape.javaClass.simpleName}" }
+                            }
+                            opDraws[i]?.let { draw ->
+                                check(paintDrawDirect(draw, opTexSegs[i]!!, directDst, capturedEffW)) { "Direct draw paint failed" }
+                            }
+                        }
+                    }
+                    afterSha = FAST_CONTINUOUS_SHA256
+                } else {
+                    AsyncPipelineFences.awaitVglib()
+                    for (vi in 0 until vSize) {
+                        extSolidSlots[vi]?.let { shape ->
+                            check(shape.paintDirect(directDst)) { "Direct shape paint failed for ${shape.javaClass.simpleName}" }
+                        }
+                        extDrawSlots[vi]?.let { draw ->
+                            val texBytes = draw.pitch * draw.rows * 4
+                            val directTex = directPort.sliceDirect(draw.texture, texBytes.toLong(), write = false)
+                            val texSeg = if (directTex != null) {
+                                directTex
+                            } else {
+                                val tex = if (textureScratch.size >= texBytes) textureScratch else ByteArray(texBytes).also { textureScratch = it }
+                                readInto(memory, draw.texture, tex, texBytes)
+                                MemorySegment.ofArray(tex)
+                            }
+                            check(paintDrawDirect(draw, texSeg, directDst, effWidth)) { "Direct draw paint failed" }
+                        }
+                    }
+                    directPort.notifyDirectWrite(target, frameBytes.toLong())
+                    afterSha = FAST_CONTINUOUS_SHA256
+                }
+            } else {
+                AsyncPipelineFences.awaitVglib()
+                val frame = frameScratch?.takeIf { it.size >= frameBytes } ?: ByteArray(frameBytes).also { frameScratch = it }
+                readInto(memory, target, frame, frameBytes)
+                before = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(frame, frameBytes)
+                for (vi in 0 until vSize) {
+                    extSolidSlots[vi]?.paint(frame)
+                    extDrawSlots[vi]?.let { draw ->
+                        val texBytes = draw.pitch * draw.rows * 4
+                        val tex = if (textureScratch.size >= texBytes) textureScratch else ByteArray(texBytes).also { textureScratch = it }
+                        readInto(memory, draw.texture, tex, texBytes)
+                        paint(draw, tex, frame, effWidth)
+                    }
+                }
+                if (directDst != null) {
+                    MemorySegment.copy(frame, 0, directDst, ValueLayout.JAVA_BYTE, 0L, frameBytes)
+                    directPort.notifyDirectWrite(target, frameBytes.toLong())
+                } else {
+                    val buffer = ByteBuffer.wrap(frame, 0, frameBytes).asReadOnlyBuffer()
+                    memory.write(target, buffer)
+                    check(!buffer.hasRemaining()) { "Command framebuffer write incomplete" }
+                }
+                afterSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(frame, frameBytes)
+            }
+            val drawSeqs = ArrayList<Long>(extDrawCount)
+            val solidSeqs = if (solidRects) ArrayList<Long>(extSolidCount) else null
+            for (vi in 0 until vSize) {
+                if (extDrawSlots[vi] != null) drawSeqs.add(vIds[vi].toUInt().toLong())
+                if (solidSeqs != null && extSolidSlots[vi] != null) solidSeqs.add(vIds[vi].toUInt().toLong())
+            }
+            java.util.Arrays.fill(extDrawSlots, 0, vSize, null)
+            java.util.Arrays.fill(extSolidSlots, 0, vSize, null)
+            val geomSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(geometry, geometryBytes)
+            val matSha = if (skipAuditDigests) FAST_CONTINUOUS_SHA256 else hash(bindings, materialBytes)
+            return if (solidSeqs != null) {
+                mapOf("target" to target, "sequences" to drawSeqs, "geometryGroups" to vSize, "materialGroups" to mSize,
+                    "beforeSha256" to before, "sha256" to afterSha, "geometrySha256" to geomSha, "materialSha256" to matSha,
+                    "geometryAddress" to geometryAddress, "geometryBytes" to geometryBytes,
+                    "materialAddress" to materialAddress, "materialBytes" to materialBytes,
+                    "solidSequences" to solidSeqs)
+            } else {
+                mapOf("target" to target, "sequences" to drawSeqs, "geometryGroups" to vSize, "materialGroups" to mSize,
+                    "beforeSha256" to before, "sha256" to afterSha, "geometrySha256" to geomSha, "materialSha256" to matSha,
+                    "geometryAddress" to geometryAddress, "geometryBytes" to geometryBytes,
+                    "materialAddress" to materialAddress, "materialBytes" to materialBytes)
+            }
+        }
+        val vertices = vertexTable.toLinkedMap()
+        val materials = materialTable.toLinkedMap()
+        val draws: Map<Int, Draw>
+        val solids: Map<Int, SolidCommandRects.Shape>
+        run {
             val candidates = vertices.filterValues { packets -> packets.any { it.header == 0x22 } }
             require(candidates.size in drawCounts(datePage) &&
                 materials.keys.filter { it in candidates || (pairGroupZero && it == 0 && 0xffff in candidates) } == candidates.keys.map(::materialKey)) {
@@ -1145,6 +1453,246 @@ internal class GraphicsCommandExecution(private val heap: GraphicsMode2Workspace
             "sha256" to afterSha, "geometrySha256" to geomSha, "materialSha256" to matSha,
             "geometryAddress" to geometryAddress, "geometryBytes" to geometryBytes, "materialAddress" to materialAddress, "materialBytes" to materialBytes) +
             (if (solidRects) mapOf("solidSequences" to solids.keys.map { it.toUInt().toLong() }) else emptyMap())
+    }
+
+    private fun executeExtendedAsyncOnWorker(
+        heapSeg: MemorySegment,
+        stdDstSeg: MemorySegment,
+        evfDstSeg: MemorySegment?,
+        geometry: ByteArray,
+        geometryBytes: Int,
+        bindings: ByteArray,
+        materialBytes: Int,
+        firstCountWord: Long?,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        receipt: LinkedHashMap<String, Any>,
+    ) {
+        val datePage = firstCountWord == 1724L
+        parseGroupsInto(vertexTable, geometry, 0x85f004, true, 16384, geometryBytes)
+        val vertExceedsLcd = lastGroupsExceededLcd
+        parseGroupsInto(materialTable, bindings, 0xa6f004, true, maxGroups = 16384, length = materialBytes)
+        val matExceedsLcd = lastGroupsExceededLcd
+        var effWidth = canvasWidth
+        var effHeight = canvasHeight
+        var directDst = stdDstSeg
+        if (effWidth == WIDTH && effHeight == HEIGHT && (vertExceedsLcd || matExceedsLcd) && evfDstSeg != null) {
+            effWidth = 1280
+            effHeight = 960
+            directDst = evfDstSeg
+        }
+        val vSize = vertexTable.size
+        val mSize = materialTable.size
+        val pairGroupZero =
+            vSize > 0 && vertexTable.ids[0] == 0xffff &&
+            mSize > 0 && materialTable.ids[0] == 0 &&
+            !vertexTable.containsId(0) &&
+            !materialTable.containsId(0xffff)
+        fun materialKey(vertexId: Int): Int = if (pairGroupZero && vertexId == 0xffff) 0 else vertexId
+        var candidateCount = 0
+        var matPos = 0
+        val vIds = vertexTable.ids
+        val vLists = vertexTable.lists
+        val mIds = materialTable.ids
+        for (vi in 0 until vSize) {
+            val vid = vIds[vi]
+            val pkts = vLists[vi]!!
+            var isCand = false
+            for (i in 0 until pkts.size) {
+                if (pkts[i].header == 0x22) { isCand = true; break }
+            }
+            if (isCand) candidateCount++
+            val mKey = materialKey(vid)
+            val inMat = materialTable.containsId(mKey)
+            if (isCand) {
+                require(inMat) { "Draw candidate/material mismatch candidates=$candidateCount" }
+            }
+            if (inMat && (isCand || solidRects)) {
+                while (matPos < mSize && mIds[matPos] != mKey) matPos++
+                require(matPos < mSize && mIds[matPos] == mKey) {
+                    if (isCand) "Draw candidate/material mismatch candidates=$candidateCount"
+                    else "Solid vertex/material key order mismatch"
+                }
+                matPos++
+            }
+        }
+        require(candidateCount in drawCounts(datePage)) {
+            "Draw candidate/material mismatch candidates=$candidateCount"
+        }
+        if (extDrawSlots.size < vSize) {
+            extDrawSlots = arrayOfNulls(maxOf(vSize, extDrawSlots.size shl 1))
+            extSolidSlots = arrayOfNulls(extDrawSlots.size)
+        }
+        java.util.Arrays.fill(extDrawSlots, 0, vSize, null)
+        java.util.Arrays.fill(extSolidSlots, 0, vSize, null)
+        var streamState = SolidCommandRects.StreamState()
+        var texStorage: Int? = null
+        var texSize: Int? = null
+        var texAddr: Long? = null
+        var uvMatrix: List<Int>? = null
+        var textureFilter = 0
+        var imagePaintActive = false
+        var solidColor: Int? = null
+        var blendWord = 0
+        var ropEnableWord = 0x10000
+        var extDrawCount = 0
+        var extSolidCount = 0
+        var allCanPaintDirect = true
+        for (vi in 0 until vSize) {
+            val id = vIds[vi]
+            val packets = vLists[vi]!!
+            val material = materialTable.getOrNull(materialKey(id))
+            var matrixPacket: Packet? = null
+            var hasRect0x22 = false
+            for (i in 0 until packets.size) {
+                val p = packets[i]
+                val h = p.header
+                if (h == 0x41f046) matrixPacket = p
+                else if (h == 0x22) hasRect0x22 = true
+            }
+            var targetPacket: Packet? = null
+            var scissorPacket: Packet? = null
+            var storagePacket: Packet? = null
+            var texSizePacket: Packet? = null
+            var texAddrPacket: Packet? = null
+            var uvPacket: Packet? = null
+            var texEnablePacket: Packet? = null
+            var hasTexStatePacket = false
+            var hasSolidOrGradPacket = false
+            if (material != null) {
+                for (i in 0 until material.size) {
+                    val p = material[i]
+                    val h = p.header
+                    when (h) {
+                        0x1a4f004 -> targetPacket = p
+                        0xc0f00e -> scissorPacket = p
+                        0x152f004 -> { storagePacket = p; hasTexStatePacket = true }
+                        0x158f004 -> { texSizePacket = p; hasTexStatePacket = true }
+                        0x155f004 -> { texAddrPacket = p; hasTexStatePacket = true }
+                        0x10c7046 -> { uvPacket = p; hasTexStatePacket = true }
+                        0x185f004 -> { p.singleWordOrNull()?.let { solidColor = it }; hasSolidOrGradPacket = true }
+                        0x16cf3fc -> hasSolidOrGradPacket = true
+                        else -> {
+                            val reg = h ushr 16
+                            if (reg == 0x184 && (h and 0x1000) != 0) {
+                                p.singleWordOrNull()?.let { blendWord = it }
+                            } else if (reg == 0x1a0 && (h and 0x4000) != 0) {
+                                p.singleWordOrNull()?.let { ropEnableWord = it }
+                            } else if (reg == 0x140 && (h and 0x1000) != 0) {
+                                texEnablePacket = p
+                            } else if (reg == TEXTURE_FILTER_REG) {
+                                p.singleWordOrNull()?.let { textureFilter = it }
+                            }
+                        }
+                    }
+                }
+            }
+            if (matrixPacket != null || targetPacket != null || scissorPacket != null) {
+                val nextMat = if (matrixPacket != null && matrixPacket.data.size == 9) {
+                    val md = matrixPacket.data
+                    ArrayList<Double>(9).apply {
+                        for (k in 0 until 9) add(Float.fromBits(md[k]).toDouble())
+                    }
+                } else streamState.matrix
+                streamState = SolidCommandRects.StreamState(
+                    matrix = nextMat,
+                    target = targetPacket?.singleWordOrNull()?.toUInt()?.toLong() ?: streamState.target,
+                    scissor = scissorPacket?.data ?: streamState.scissor,
+                )
+            }
+            if (storagePacket != null) texStorage = storagePacket.singleWordOrNull() ?: texStorage
+            if (texSizePacket != null) {
+                texSize = texSizePacket.singleWordOrNull() ?: texSize
+            } else if (storagePacket != null || texAddrPacket != null) {
+                texSize = null
+            }
+            if (texAddrPacket != null) texAddr = texAddrPacket.singleWordOrNull()?.toUInt()?.toLong() ?: texAddr
+            if (uvPacket != null) {
+                uvMatrix = uvPacket.data
+            } else if (matrixPacket != null || texAddrPacket != null) {
+                uvMatrix = null
+            }
+            if (material == null) continue
+            imagePaintActive = when {
+                texEnablePacket != null -> (texEnablePacket.singleWordOrNull()?.and(0xff) == 2)
+                hasTexStatePacket -> true
+                hasSolidOrGradPacket -> false
+                else -> imagePaintActive
+            }
+            if (hasRect0x22) {
+                if (imagePaintActive) {
+                    decodeExtended(
+                        packets, material, streamState, texStorage, texSize, texAddr, uvMatrix,
+                        textureFilter, imagePaintActive = true, effWidth, effHeight,
+                    )?.let { d ->
+                        extDrawSlots[vi] = d
+                        extDrawCount++
+                        if (allCanPaintDirect && !canPaintDrawDirect(d)) allCanPaintDirect = false
+                    }
+                } else {
+                    decodeSolidQuad0x22(packets, material, streamState, solidColor, blendWord, ropEnableWord, effWidth, effHeight)
+                        ?.let { s ->
+                            extSolidSlots[vi] = s
+                            extSolidCount++
+                            if (allCanPaintDirect && !s.canPaintDirect()) allCanPaintDirect = false
+                        }
+                }
+            } else if (solidRects) {
+                SolidCommandRects.decodeShape(packets, material, target, true, streamState, effWidth, effHeight) { address, size ->
+                    range(address, size)
+                    val out = ByteArray(size)
+                    MemorySegment.copy(heapSeg, ValueLayout.JAVA_BYTE, address - heap.base, out, 0, size)
+                    out
+                }?.let { s ->
+                    extSolidSlots[vi] = s
+                    extSolidCount++
+                    if (allCanPaintDirect && !s.canPaintDirect()) allCanPaintDirect = false
+                }
+            }
+        }
+        require(extSolidCount <= SolidCommandRects.EXTENDED_LIMIT) {
+            "Extended solid count $extSolidCount exceeds limit ${SolidCommandRects.EXTENDED_LIMIT}"
+        }
+        val frameBytes = effWidth * effHeight * 4
+        if (extSolidCount > 0 || extDrawCount > 0) {
+            if (allCanPaintDirect) {
+                for (vi in 0 until vSize) {
+                    extSolidSlots[vi]?.let { shape ->
+                        check(shape.paintDirect(directDst)) { "Direct shape paint failed for ${shape.javaClass.simpleName}" }
+                    }
+                    extDrawSlots[vi]?.let { draw ->
+                        val texBytes = draw.pitch * draw.rows * 4
+                        val texSeg = heapSeg.asSlice(draw.texture - heap.base, texBytes.toLong())
+                        check(paintDrawDirect(draw, texSeg, directDst, effWidth)) { "Direct draw paint failed" }
+                    }
+                }
+            } else {
+                val frame = frameScratch?.takeIf { it.size >= frameBytes } ?: ByteArray(frameBytes).also { frameScratch = it }
+                MemorySegment.copy(directDst, ValueLayout.JAVA_BYTE, 0L, frame, 0, frameBytes)
+                for (vi in 0 until vSize) {
+                    extSolidSlots[vi]?.paint(frame)
+                    extDrawSlots[vi]?.let { draw ->
+                        val texBytes = draw.pitch * draw.rows * 4
+                        val tex = if (textureScratch.size >= texBytes) textureScratch else ByteArray(texBytes).also { textureScratch = it }
+                        MemorySegment.copy(heapSeg, ValueLayout.JAVA_BYTE, draw.texture - heap.base, tex, 0, texBytes)
+                        paint(draw, tex, frame, effWidth)
+                    }
+                }
+                MemorySegment.copy(frame, 0, directDst, ValueLayout.JAVA_BYTE, 0L, frameBytes)
+            }
+        }
+        val drawSeqs = ArrayList<Long>(extDrawCount)
+        val solidSeqs = if (solidRects) ArrayList<Long>(extSolidCount) else null
+        for (vi in 0 until vSize) {
+            if (extDrawSlots[vi] != null) drawSeqs.add(vIds[vi].toUInt().toLong())
+            if (solidSeqs != null && extSolidSlots[vi] != null) solidSeqs.add(vIds[vi].toUInt().toLong())
+        }
+        java.util.Arrays.fill(extDrawSlots, 0, vSize, null)
+        java.util.Arrays.fill(extSolidSlots, 0, vSize, null)
+        receipt["sequences"] = drawSeqs
+        receipt["geometryGroups"] = vSize
+        receipt["materialGroups"] = mSize
+        if (solidSeqs != null) receipt["solidSequences"] = solidSeqs
     }
 
     private fun drawCounts(datePage: Boolean) = if (extended) 0..2048 else if (datePage) 14..14 else 1..11

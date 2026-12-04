@@ -44,8 +44,11 @@ object NativeIspSimdBridge {
     @Volatile private var demosaicMtHandle: MethodHandle? = null
     @Volatile private var mveSampleY0l2Handle: MethodHandle? = null
     @Volatile private var mveEncodeH264Y0l2Handle: MethodHandle? = null
+    @Volatile private var mveWriteRunsHandle: MethodHandle? = null
     @Volatile private var mvePackDecodedY0l2Handle: MethodHandle? = null
     @Volatile private var copyStrided2dHandle: MethodHandle? = null
+    @Volatile private var copyStrided2dExHandle: MethodHandle? = null
+    @Volatile private var packReccMovieStripHandle: MethodHandle? = null
     @Volatile private var bayerAeCdafHistHandle: MethodHandle? = null
     @Volatile private var simdLevelHandle: MethodHandle? = null
     @Volatile private var defaultThreadsHandle: MethodHandle? = null
@@ -189,6 +192,20 @@ object NativeIspSimdBridge {
                         critical,
                     )
                 }
+                val hMveWriteRuns = lib.find("fuji_mve_write_runs").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,  // src
+                            ValueLayout.JAVA_INT, // len
+                            ValueLayout.ADDRESS,  // run_ptrs
+                            ValueLayout.ADDRESS,  // run_lens
+                            ValueLayout.JAVA_INT, // run_count
+                        ),
+                        critical,
+                    )
+                }
                 val hCopyStrided2d = lib.find("fuji_isp_copy_strided_2d").orElse(null)?.let { sym ->
                     linker.downcallHandle(
                         sym,
@@ -199,6 +216,44 @@ object NativeIspSimdBridge {
                             ValueLayout.JAVA_INT, // row_bytes
                             ValueLayout.JAVA_INT, // stride
                             ValueLayout.JAVA_INT, // height
+                        ),
+                        critical,
+                    )
+                }
+                val hCopyStrided2dEx = lib.find("fuji_isp_copy_strided_2d_ex").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,  // src
+                            ValueLayout.JAVA_INT, // src_stride
+                            ValueLayout.ADDRESS,  // dst
+                            ValueLayout.JAVA_INT, // dst_stride
+                            ValueLayout.JAVA_INT, // row_bytes
+                            ValueLayout.JAVA_INT, // height
+                            ValueLayout.JAVA_INT, // swizzle_mode
+                        ),
+                        critical,
+                    )
+                }
+                val hPackReccMovieStrip = lib.find("fuji_isp_pack_recc_movie_strip").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,  // src
+                            ValueLayout.ADDRESS,  // dst
+                            ValueLayout.JAVA_INT, // src_w
+                            ValueLayout.JAVA_INT, // src_h
+                            ValueLayout.JAVA_INT, // src_stride
+                            ValueLayout.JAVA_INT, // src_is_yyuv422
+                            ValueLayout.JAVA_INT, // width
+                            ValueLayout.JAVA_INT, // frame_height
+                            ValueLayout.JAVA_INT, // first_row
+                            ValueLayout.JAVA_INT, // rows
+                            ValueLayout.JAVA_INT, // output_rows
+                            ValueLayout.JAVA_INT, // dst_stride
+                            ValueLayout.JAVA_INT, // threads
                         ),
                         critical,
                     )
@@ -264,8 +319,11 @@ object NativeIspSimdBridge {
                 backendNameHandle = hBackend
                 mveSampleY0l2Handle = hMveSampleY0l2
                 mveEncodeH264Y0l2Handle = hMveEncodeH264Y0l2
+                mveWriteRunsHandle = hMveWriteRuns
                 mvePackDecodedY0l2Handle = hMvePackDecodedY0l2
                 copyStrided2dHandle = hCopyStrided2d
+                copyStrided2dExHandle = hCopyStrided2dEx
+                packReccMovieStripHandle = hPackReccMovieStrip
                 bayerAeCdafHistHandle = hBayerAeCdafHist
                 demosaicMtHandle = hDemosaic
                 return !forceDisabled
@@ -404,6 +462,31 @@ object NativeIspSimdBridge {
     val isMveH264Available: Boolean
         get() = !forceDisabled && mveSampleY0l2Handle != null && mveEncodeH264Y0l2Handle != null
 
+    val isMveWriteRunsAvailable: Boolean
+        get() = !forceDisabled && mveWriteRunsHandle != null
+
+    fun mveWriteRuns(
+        src: ByteArray,
+        length: Int,
+        runPtrs: LongArray,
+        runLens: IntArray,
+        runCount: Int,
+    ): Boolean {
+        val h = mveWriteRunsHandle
+        if (forceDisabled || h == null || length < 0 || length > src.size || runCount <= 0) return false
+        return try {
+            (h.invokeExact(
+                MemorySegment.ofArray(src),
+                length,
+                MemorySegment.ofArray(runPtrs),
+                MemorySegment.ofArray(runLens),
+                runCount,
+            ) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun mveSampleMacroblocksY0l2(
         pagePtrs: LongArray,
         pageCount: Int,
@@ -540,6 +623,78 @@ object NativeIspSimdBridge {
         if (src.size.toLong() < totalSpan || dst.byteSize() < totalSpan) return false
         return try {
             (h.invokeExact(MemorySegment.ofArray(src), dst, rowBytes, stride, height) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Generalized strided 2D copy between arbitrary [MemorySegment]s (native guest RAM or heap)
+     * with independent src/dst strides and optional 4:2:2 swizzle (`0`=raw, `1`=YYUV->UYVY, `2`=UYVY->YYUV).
+     */
+    fun copyStrided2dExDirect(
+        src: MemorySegment,
+        srcStride: Int,
+        dst: MemorySegment,
+        dstStride: Int,
+        rowBytes: Int,
+        height: Int,
+        swizzleMode: Int = 0,
+    ): Boolean {
+        val h = copyStrided2dExHandle
+        if (forceDisabled || h == null || height <= 0 || rowBytes <= 0 || srcStride < rowBytes || dstStride < rowBytes) return false
+        val srcSpan = (height - 1).toLong() * srcStride.toLong() + rowBytes.toLong()
+        val dstSpan = (height - 1).toLong() * dstStride.toLong() + rowBytes.toLong()
+        if (src.byteSize() < srcSpan || dst.byteSize() < dstSpan) return false
+        return try {
+            (h.invokeExact(src, srcStride, dst, dstStride, rowBytes, height, swizzleMode) as Int) == 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    val isPackReccMovieStripAvailable: Boolean
+        get() = !forceDisabled && packReccMovieStripHandle != null
+
+    /**
+     * Native AVX-512 / AVX2 / SSE2 RECC_S movie strip packer operating directly on heap or off-heap
+     * [MemorySegment] source and destination buffers with zero intermediate copy.
+     */
+    fun packReccMovieStrip(
+        src: MemorySegment,
+        dst: MemorySegment,
+        srcW: Int,
+        srcH: Int,
+        srcStride: Int,
+        srcIsYyuv422: Boolean,
+        width: Int,
+        frameHeight: Int,
+        firstRow: Int,
+        rows: Int,
+        outputRows: Int,
+        dstStride: Int,
+        threads: Int = 0,
+    ): Boolean {
+        val h = packReccMovieStripHandle
+        if (forceDisabled || h == null) return false
+        return try {
+            (
+                h.invokeExact(
+                    src,
+                    dst,
+                    srcW,
+                    srcH,
+                    srcStride,
+                    if (srcIsYyuv422) 1 else 0,
+                    width,
+                    frameHeight,
+                    firstRow,
+                    rows,
+                    outputRows,
+                    dstStride,
+                    threads,
+                ) as Int
+                ) == 0
         } catch (_: Throwable) {
             false
         }

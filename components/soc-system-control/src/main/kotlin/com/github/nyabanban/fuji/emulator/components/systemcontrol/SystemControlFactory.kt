@@ -79,9 +79,32 @@ class SystemControlFactory : ComponentFactory {
             batteryPort = null
         }
 
+        private fun pullDirtyBank(handle: MmioMirrorHandle?, arr: LongArray, masks: List<Long>, first: Int, count: Int) {
+            val h = handle ?: return
+            var rem = h.consumeDirtyMask()
+            if (rem == 0L) return
+            while (rem != 0L) {
+                val i = java.lang.Long.numberOfTrailingZeros(rem)
+                rem = rem and (rem - 1L)
+                if (i < count) {
+                    arr[first + i] = (h.readSlot(i).toLong() and 0xFFFF_FFFFL) and masks[first + i]
+                }
+            }
+        }
+
+        private fun pullAllDirtyBanks() {
+            pullDirtyBank(mirrorA, a, masksA, 0, 16)
+            pullDirtyBank(mirrorB, b, masksB, 0, 14)
+            pullDirtyBank(mirrorBExtra, b, masksB, 14, 1)
+        }
+
         private fun syncArrayMirror(handle: MmioMirrorHandle?, arr: LongArray, first: Int, count: Int) {
             val h = handle ?: return
+            h.consumeDirtyMask()
             for (i in 0 until count) h.writeSlotRaw(i, arr[first + i].toInt())
+            if (h.hasRwControl) {
+                h.setWritableMask(h.allSlotsMask)
+            }
             h.setValidMask(h.allSlotsMask)
         }
 
@@ -101,9 +124,9 @@ class SystemControlFactory : ComponentFactory {
         }
 
         override fun describeMmioMirrorWindows(): List<MmioMirrorWindowSpec> = buildList {
-            add(MmioMirrorWindowSpec("$id.a", 64L, List(16) { i -> MmioMirrorSlotSpec(i * 4L, 4) }))
-            add(MmioMirrorWindowSpec("$id.b", 56L, List(14) { i -> MmioMirrorSlotSpec(i * 4L, 4) }))
-            add(MmioMirrorWindowSpec("$id.b-extra", 4L, listOf(MmioMirrorSlotSpec(0L, 4))))
+            add(MmioMirrorWindowSpec("$id.a", 64L, List(16) { i -> MmioMirrorSlotSpec(i * 4L, 4) }, writableMask = 0xFFFFL))
+            add(MmioMirrorWindowSpec("$id.b", 56L, List(14) { i -> MmioMirrorSlotSpec(i * 4L, 4) }, writableMask = 0x3FFFL))
+            add(MmioMirrorWindowSpec("$id.b-extra", 4L, listOf(MmioMirrorSlotSpec(0L, 4)), writableMask = 1L))
             if (readWord != null) add(MmioMirrorWindowSpec(ReadWordInput.PORT, 4L, listOf(MmioMirrorSlotSpec(0L, 4))))
             if (bootStrap != null) add(MmioMirrorWindowSpec(BootStrapInput.PORT, 4L, listOf(MmioMirrorSlotSpec(0L, 4))))
             if (statusA200 != null) add(MmioMirrorWindowSpec(statusA200PortName, 4L, listOf(MmioMirrorSlotSpec(0L, 4))))
@@ -123,6 +146,7 @@ class SystemControlFactory : ComponentFactory {
         }
 
         override fun detachMmioMirrors() {
+            pullAllDirtyBanks()
             mirrorA?.invalidateAll(); mirrorA = null
             mirrorB?.invalidateAll(); mirrorB = null
             mirrorBExtra?.invalidateAll(); mirrorBExtra = null
@@ -192,8 +216,20 @@ class SystemControlFactory : ComponentFactory {
                         require(size==4 && offset>=0 && offset%4==0L && offset/4<count) { "unknown A/B control word or width" }
                         return first+(offset/4).toInt()
                     }
-                    override fun read(offset: Long,size: Int)=values[index(offset,size)]
+                    override fun read(offset: Long,size: Int): Long {
+                        when (name) {
+                            "$id.a" -> pullDirtyBank(mirrorA, a, masksA, 0, 16)
+                            "$id.b" -> pullDirtyBank(mirrorB, b, masksB, 0, 14)
+                            "$id.b-extra" -> pullDirtyBank(mirrorBExtra, b, masksB, 14, 1)
+                        }
+                        return values[index(offset,size)]
+                    }
                     override fun write(offset: Long,size: Int,value: Long) {
+                        when (name) {
+                            "$id.a" -> pullDirtyBank(mirrorA, a, masksA, 0, 16)
+                            "$id.b" -> pullDirtyBank(mirrorB, b, masksB, 0, 14)
+                            "$id.b-extra" -> pullDirtyBank(mirrorBExtra, b, masksB, 14, 1)
+                        }
                         val i=index(offset,size); require(value in 0..0xffffffffL && value and masks[i].inv()==0L) { "A/B control word exceeds DAT mask" }; values[i]=value
                         when (name) {
                             "$id.a" -> mirrorA?.writeSlot(i - first, value.toInt())
@@ -228,7 +264,9 @@ class SystemControlFactory : ComponentFactory {
             bootColdStart?.let { BootColdStartMailbox.BOOT_STATUS_MAILBOX_PORT },
         )
         // Preserve the complete historical diagnostic shape when these optional inputs are absent.
-        override fun state() = (super.state() - "readWordInputFile" - "bootStrapInputFile" - "statusA200InputFile" - "write49530" - "tail49500" - "usbVbusPresent") +
+        override fun state(): Map<String, Any?> {
+            pullAllDirtyBanks()
+            return (super.state() - "readWordInputFile" - "bootStrapInputFile" - "statusA200InputFile" - "write49530" - "tail49500" - "usbVbusPresent") +
             (readWord?.let { mapOf("readWordInputFile" to values.getValue("readWordInputFile"), "readWordFff48004" to it.state()) } ?: emptyMap()) +
             (bootStrap?.let { mapOf("bootStrapInputFile" to values.getValue("bootStrapInputFile"), "bootStrapFff4a000" to it.state()) } ?: emptyMap()) +
             (statusA200?.let { mapOf("statusA200InputFile" to values.getValue("statusA200InputFile"), "statusA200Fff4a200" to it.state()) } ?: emptyMap()) +
@@ -240,8 +278,11 @@ class SystemControlFactory : ComponentFactory {
             (bootColdStart?.let { mapOf("bootColdStartState" to it.state()) } ?: emptyMap()) +
             mapOf("masksA" to masksA,"masksB" to masksB,"wordsA" to a.toList(),"wordsB" to b.toList(),"booleanLastWrite" to booleanLast,"serialLastWrite" to serialLast,
                 "basis" to "DAT address/mask tables independently checked by consumer; retained words/zero reset HYPOTHESIS, physical clock/reset effects unknown")
+        }
 
-        override fun saveSnapshot(): Map<String, Any?> = linkedMapOf<String, Any?>(
+        override fun saveSnapshot(): Map<String, Any?> {
+            pullAllDirtyBanks()
+            return linkedMapOf<String, Any?>(
             "schema" to snapshotSchemaVersion,
             "componentId" to id,
             "scalars" to saveScalarValues(),
@@ -264,6 +305,7 @@ class SystemControlFactory : ComponentFactory {
             if (bootColdStart != null) {
                 put("bootColdStartState", bootColdStart.saveSnapshot())
             }
+        }
         }
 
         override fun restoreSnapshot(data: Map<String, Any?>) {

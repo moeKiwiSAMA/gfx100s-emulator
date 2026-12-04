@@ -342,4 +342,81 @@ class GicChooseCacheTest {
             }
         }
     }
+
+    @Test fun icactiverClearsCrossCoreSpiAndBankedSgiPpiActiveStateConsistently() {
+        Fixture(true).use { f ->
+            val cluster = assertIs<GicFactory.ClusterGic>(f.hardware)
+            f.configure()
+            // Enable SPI 100 (GICD_ISENABLER3 bit 4 -> offset 0x10c), route to Core 1, prio 0xA0 (same as SGI 0).
+            f.d.write(0x464, 1, 0xA0)
+            f.d.write(0x864, 1, 0x02)
+            f.d.write(0x10c, 4, 1L shl 4)
+            f.lines.setLine(100, true)
+            f.checkChoices(null, 100, null, null)
+
+            f.select(1)
+            assertEquals(100L, f.c.read(0xc, 4))
+            f.lines.setLine(100, false)
+            assertEquals(1L shl 4, f.d.read(0x38c, 4))
+
+            // Equal-priority SGI 0 sent from Core 0 to Core 1 is blocked while SPI 100 stays active on Core 1.
+            f.select(1)
+            f.d.write(0x400, 1, 0xA0)
+            f.select(0)
+            f.d.write(0xf00, 4, 0x00020000)
+            f.checkChoices(null, null, null, null)
+
+            // Core 0 writes GICD_ICACTIVER3 (0x38c) to clear SPI 100 active state on Core 1 (Linux gic_dist_config pattern).
+            f.d.write(0x38c, 4, 0xffffffffL)
+            assertEquals(0L, f.d.read(0x38c, 4))
+            f.checkChoices(null, 0, null, null)
+
+            // Core 0 also activates SGI 1 so we verify banked 0x380 writes on Core 1 do not clear Core 0's active SGI.
+            f.select(3)
+            f.d.write(0xf00, 4, 0x00010001)
+            f.select(0)
+            f.d.write(0x401, 1, 0xA0)
+            assertEquals((3L shl 10) or 1L, f.c.read(0xc, 4))
+
+            // Core 1 acks SGI 0, blocking equal-priority PPI 20; then Core 1 clears banked SGIs+PPIs via GICD_ICACTIVER0.
+            f.select(1)
+            assertEquals(0L, f.c.read(0xc, 4))
+            f.d.write(0x414, 1, 0xA0)
+            f.d.write(0x100, 4, 1L shl 20)
+            f.d.write(0x200, 4, 1L shl 20)
+            f.checkChoices(null, null, null, null)
+
+            f.select(1)
+            f.d.write(0x380, 4, 0xffffffffL)
+            assertEquals(0L, f.d.read(0x380, 4))
+            f.checkChoices(null, 20, null, null)
+            f.select(1)
+            assertEquals(20L, f.c.read(0xc, 4))
+            f.d.write(0x280, 4, 1L shl 20)
+            f.d.write(0x380, 4, 1L shl 20)
+            f.select(0)
+            assertEquals(1L shl 1, f.d.read(0x380, 4))
+
+            // Active stacks and shared/local active bitmasks must agree for snapshot round-trip.
+            val snap = cluster.saveSnapshot()
+            cluster.restoreSnapshot(snap)
+            f.checkChoices(null, null, null, null)
+            f.select(0)
+            f.c.write(0x10, 4, (3L shl 10) or 1L)
+        }
+        Fixture(false).use { f ->
+            val gic = assertIs<StatefulComponent>(f.hardware)
+            f.configure()
+            f.d.write(0x428, 1, 0x40)
+            f.d.write(0x104, 4, 1L shl 8)
+            f.lines.setLine(40, true)
+            assertEquals(40L, f.c.read(0xc, 4))
+            f.lines.setLine(40, false)
+            f.d.write(0x384, 4, 1L shl 8)
+            assertEquals(0L, f.d.read(0x384, 4))
+            f.checkChoices(null)
+            val snap = gic.saveSnapshot()
+            gic.restoreSnapshot(snap)
+        }
+    }
 }

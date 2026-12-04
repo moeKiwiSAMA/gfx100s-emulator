@@ -1248,4 +1248,42 @@ class SocIspMovieCaptureV3Test {
 
         comp.close()
     }
+
+    @Test
+    fun pooledAvcReferenceFrameMatchesUnpooledPFrameAcrossIdrAndStaticPFrames() {
+        val width = 64
+        val height = 32
+        val mbW = (width + 15) / 16
+        val mbH = (height + 15) / 16
+        val totalMbs = mbW * mbH
+        val y0 = ByteArray(totalMbs) { i -> (60 + i * 3).toByte() }
+        val cb0 = ByteArray(totalMbs) { i -> (110 + i).toByte() }
+        val cr0 = ByteArray(totalMbs) { i -> (140 - i).toByte() }
+        val detail0 = ByteArray(mbW * 4 * mbH * 4) { i -> (58 + (i and 7)).toByte() }
+
+        val unpooledRef0 = AvcReferenceFrame(width, height, y0, cb0, cr0, detail0, keepReference = true, trackChroma = true)
+        val pooled = AvcReferenceFrame(width, height, y0, cb0, cr0, detail0, keepReference = true, trackChroma = true)
+        val unpooledIdr = MaliV61BitstreamEncoder.buildH264Picture(
+            current = unpooledRef0, previous = null, idrPicId = 0, frameNum = 0,
+            pcm = null, targetBytes = 0, constantRate = false,
+        )
+        val pooledIdr = MaliV61BitstreamEncoder.buildH264Picture(
+            current = pooled, previous = null, idrPicId = 0, frameNum = 0,
+            pcm = null, targetBytes = 0, constantRate = false,
+        )
+        assertContentEquals(unpooledIdr, pooledIdr)
+
+        val unpooledRef1 = AvcReferenceFrame(width, height, y0, cb0, cr0, detail0, keepReference = true, trackChroma = true)
+        val unpooledP1 = MaliV61BitstreamEncoder.buildH264Picture(
+            current = unpooledRef1, previous = unpooledRef0, idrPicId = 1, frameNum = 1,
+            pcm = null, targetBytes = 0, constantRate = false,
+        )
+        val pooledSecond = AvcReferenceFrame(width, height, null, null, null, null, keepReference = true, trackChroma = false)
+        pooledSecond.rebind(y0, cb0, cr0, detail0, keepReference = true, trackChroma = true)
+        val pooledP1 = MaliV61BitstreamEncoder.buildH264Picture(
+            current = pooledSecond, previous = pooled, idrPicId = 1, frameNum = 1,
+            pcm = null, targetBytes = 0, constantRate = false,
+        )
+        assertContentEquals(unpooledP1, pooledP1)
+    }
 }
