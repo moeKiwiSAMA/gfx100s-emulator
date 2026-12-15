@@ -123244,6 +123244,7 @@
     "gfx100s-dram-functional-experimental-v1",
     "gfx100s-dram-command-functional-experimental-v2",
     "gfx100s-dram-snapshot-functional-experimental-v3",
-    "gfx100s-dram-factory-coldstart-v1"
+    "gfx100s-dram-factory-coldstart-v1",
+    "gfx100s-dram-burstmem-v1"
   ]
 }

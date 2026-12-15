@@ -56,7 +56,8 @@ internal class Frame32SpiPeer(
     private var exposureParamCh0: Int = 0
     private var exposureParamCh1: Int = 0
     private var sensorBankVal: Int = 0
-    private var pixelShiftAxisVal: Int = 0 // 0=X, 1=Y
+    private var pixelShiftAxisVal: Int = 0 // 0=X, 1=Y, 3=both (consecutive 0x187 X then Y)
+    private var pixelShiftSeqIndex: Int = 0
     private var pixelShiftTargetXVal: Int = IbisShiftPort.HALL_CENTER
     private var pixelShiftTargetYVal: Int = IbisShiftPort.HALL_CENTER
     private var commandCount: Long = 0L
@@ -232,8 +233,9 @@ internal class Frame32SpiPeer(
         txAcc = (txAcc shl 8) or (tx.toLong() and 0xffL)
         txBytes++
         if (txBytes == 4) {
-            val sentData = rxShift != 0L && (rxShift and 1L) == 0L && ((rxShift ushr 15) and 1L) == 0L
-            stepWord(txAcc, sentData, tick)
+            val clockedOut = rxShift
+            val sentData = clockedOut != 0L && (clockedOut and 1L) == 0L && ((clockedOut ushr 15) and 1L) == 0L
+            stepWord(txAcc, clockedOut, sentData, tick)
             txAcc = 0L
             txBytes = 0
             frameCount++
@@ -241,8 +243,19 @@ internal class Frame32SpiPeer(
         return outByte
     }
 
-    private fun stepWord(tx: Long, sentData: Boolean, tick: Long) {
-        if (tx == 0xA55A3CC3L || tx == 0xC33C5AA5L || (tx and 1L) != 0L) {
+    private fun stepWord(tx: Long, clockedOut: Long, sentData: Boolean, tick: Long) {
+        if (tx == 0xA55A3CC3L) {
+            // S12 sync resync (Stock FW 0x01233688 / real silicon):
+            // 1st 0xA55A3CC3 loads 0xC33CA55A; once 0xC33CA55A is clocked out,
+            // load 0xA55A3CC3 for the subsequent first S03 Frame32 command and reset slaveSeq.
+            rxShift = if (clockedOut == 0xC33CA55AL) 0xA55A3CC3L else 0xC33CA55AL
+            pendingCmdId = -1L
+            pendingTxPayload = 0L
+            pendingBulkCmd = -1L
+            slaveSeq = 0L
+            return
+        }
+        if (tx == 0xC33C5AA5L || tx == 0xC33CA55AL || (tx and 1L) != 0L) {
             rxShift = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; pendingBulkCmd = -1L; return
         }
         if (((tx ushr 1) and 0x1fL) != checksum(tx)) {
@@ -341,10 +354,15 @@ internal class Frame32SpiPeer(
             }
             0x0A8L -> {
                 // 5-Axis IBIS / OIS Stabilization State (1..5, DAT 0x01230d00)
+                // Real-silicon shutter/IBIS sequence: 0x0A8(5) locks stage, 0x0A8(1) unlocks stage.
                 stabilizationStateVal = b0 and 0x0f
+                when (stabilizationStateVal) {
+                    5 -> stageLockedState = true
+                    1 -> stageLockedState = false
+                }
                 if (!explicitModeCommanded && stabilizationStateVal > 0 && ibisModeState == IbisShiftPort.MODE_OFF) {
                     ibisModeState = IbisShiftPort.MODE_CONTINUOUS
-                    stageLockedState = false
+                    if (stabilizationStateVal != 5) stageLockedState = false
                 }
                 0x0000L
             }
@@ -412,18 +430,32 @@ internal class Frame32SpiPeer(
                 }
             }
             0x186L -> {
-                // Pixel Shift Multi-Shot axis select: b0[2:1] -> 0=X, 1=Y (DAT 0x01231f50)
+                // Pixel Shift Multi-Shot axis select: b0[2:1] -> 0=X, 1=Y, 3=both X+Y (DAT S4 0x01231f50, S5 0x0220fe50)
                 pixelShiftAxisVal = (b0 ushr 1) and 0x03
+                pixelShiftSeqIndex = 0
                 0x0000L
             }
             0x187L -> {
-                // Pixel Shift Multi-Shot 16-bit unsigned Hall target centered at 0x8000 (DAT 0x01232004)
+                // Pixel Shift Multi-Shot 16-bit unsigned Hall target centered at 0x8000 (DAT S4 0x01232004, S5 0x0220ffb0..0x02210028)
                 val target = (txPayload and 0xffffL).toInt()
-                if (pixelShiftAxisVal == 0) {
-                    pixelShiftTargetXVal = target
-                } else if (pixelShiftAxisVal == 1) {
-                    pixelShiftTargetYVal = target
+                when (pixelShiftAxisVal) {
+                    0 -> pixelShiftTargetXVal = target
+                    1 -> pixelShiftTargetYVal = target
+                    3 -> {
+                        if (pixelShiftSeqIndex == 0) {
+                            pixelShiftTargetXVal = target
+                            pixelShiftSeqIndex = 1
+                        } else {
+                            pixelShiftTargetYVal = target
+                            pixelShiftSeqIndex = 0
+                        }
+                    }
                 }
+                0x0000L
+            }
+            0x188L -> {
+                // Pixel Shift Multi-Shot step/mode command preceding consecutive X/Y 0x187 Hall targets (DAT S4 0x012320a0, S5 0x0220fef0)
+                pixelShiftSeqIndex = 0
                 0x0000L
             }
             else -> 0x0000L
@@ -573,7 +605,8 @@ internal class Frame32SpiPeer(
             txAcc = 0L; txBytes = 0; rxShift = 0L; frameCount = 0L; pendingCmdId = -1L; pendingTxPayload = 0L; slaveSeq = 0L
             ibisModeState = IbisShiftPort.MODE_OFF; explicitModeCommanded = false; stageLockedState = true
             stabilizationStateVal = 0; stabilizationGainVal = 0
-            pixelShiftAxisVal = 0; pixelShiftTargetXVal = IbisShiftPort.HALL_CENTER; pixelShiftTargetYVal = IbisShiftPort.HALL_CENTER
+            pixelShiftAxisVal = 0; pixelShiftSeqIndex = 0
+            pixelShiftTargetXVal = IbisShiftPort.HALL_CENTER; pixelShiftTargetYVal = IbisShiftPort.HALL_CENTER
             sensorBankVal = 0; commandCount = 0L
             resetBulkState()
         } else {
@@ -671,7 +704,8 @@ internal class Frame32SpiPeer(
                 ((word ushr 12) and 0x1fL) + ((word ushr 7) and 0x1fL) + ((word ushr 6) and 1L)) and 0x1fL
 
         fun stepFrame(tx: Long, pendingCmdId: Long, slaveSeq: Long = 0L, sentData: Boolean = false): Triple<Long, Long, Long> {
-            if (tx == 0xA55A3CC3L || tx == 0xC33C5AA5L || (tx and 1L) != 0L) return Triple(0L, -1L, slaveSeq)
+            if (tx == 0xA55A3CC3L) return Triple(0xC33CA55AL, -1L, 0L)
+            if (tx == 0xC33C5AA5L || tx == 0xC33CA55AL || (tx and 1L) != 0L) return Triple(0L, -1L, slaveSeq)
             if (((tx ushr 1) and 0x1fL) != checksum(tx)) return Triple(0L, -1L, slaveSeq)
             val cmdId = (tx ushr 6) and 0x1ffL
             val frameType = (tx ushr 15) and 1L

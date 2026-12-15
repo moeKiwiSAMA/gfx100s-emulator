@@ -12,8 +12,13 @@ import com.github.nyabanban.fuji.emulator.api.MmioMirrorWindowSpec
 import com.github.nyabanban.fuji.emulator.api.NativeMmioMirrorPort
 import com.github.nyabanban.fuji.emulator.api.SensorPort
 import org.slf4j.LoggerFactory
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
 import java.lang.foreign.MemorySegment
+import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.VarHandle
 import java.nio.ByteBuffer
@@ -297,21 +302,59 @@ internal class ImageScalerE000 private constructor(
         require(cropX in 0 until srcW && cropY in 0 until srcH && cropW >= 1 && cropH >= 1) {
             "Invalid RESZ crop ($cropX,$cropY,${cropW}x$cropH) for ${srcW}x$srcH"
         }
-        if (e008 == 0x133L) {
+        val srcUvAddr = ((registerValues[E0C8_SLOT] and 3L) shl 32) or (registerValues[E0CC_SLOT] and 0xffffffffL)
+        val dstUvAddr = ((registerValues[E0DC_SLOT] and 3L) shl 32) or (registerValues[E0E0_SLOT] and 0xffffffffL)
+        val effSrcFmt = when (srcFmt) {
+            FMT_Y0L2 -> FMT_Y0L2
+            FMT_NV12 -> FMT_NV12
+            1 -> if (srcUvAddr != 0L) FMT_NV12 else FMT_YYUV422
+            else -> FMT_YYUV422
+        }
+        val effDstFmt = when (dstFmt) {
+            FMT_Y0L2 -> FMT_Y0L2
+            FMT_NV12 -> FMT_NV12
+            1 -> if (dstUvAddr != 0L) FMT_NV12 else FMT_YYUV422
+            else -> FMT_YYUV422
+        }
+        if (effSrcFmt == FMT_Y0L2 && effDstFmt == FMT_Y0L2) {
             scaleMovieTiles(memory, srcAddr, srcStrideBytes, cropX, cropY, cropW, cropH,
                 dstAddr, dstStrideBytes, dstW, dstH, asyncAllowed)
             return
         }
-        if (e008 == 0x103L) {
+        if (effSrcFmt == FMT_Y0L2 && effDstFmt == FMT_YYUV422) {
             AsyncPipelineFences.awaitIsp()
             AsyncPipelineFences.awaitScaler()
             readMovieTiles(memory, srcAddr, srcStrideBytes, cropX, cropY, cropW, cropH,
                 dstAddr, dstStrideBytes, dstW, dstH)
             return
         }
-        if (e008 == 0x131L && dstAddr >= 0x1_0000_0000L) {
+        if (effSrcFmt == FMT_YYUV422 && effDstFmt == FMT_Y0L2) {
             writeMovieTiles(memory, srcAddr, srcStrideBytes, cropX, cropY, cropW, cropH,
                 dstAddr, dstStrideBytes, dstW, dstH, asyncAllowed)
+            return
+        }
+        if (effSrcFmt == FMT_NV12 || effDstFmt == FMT_NV12) {
+            AsyncPipelineFences.awaitIsp()
+            AsyncPipelineFences.awaitScaler()
+            performNv12OrCrossFormatDma(
+                memory = memory,
+                effSrcFmt = effSrcFmt,
+                effDstFmt = effDstFmt,
+                srcAddr = srcAddr,
+                srcUvAddr = srcUvAddr,
+                srcStrideBytes = srcStrideBytes,
+                srcW = srcW,
+                srcH = srcH,
+                cropX = cropX,
+                cropY = cropY,
+                cropW = cropW,
+                cropH = cropH,
+                dstAddr = dstAddr,
+                dstUvAddr = dstUvAddr,
+                dstStrideBytes = dstStrideBytes,
+                dstW = dstW,
+                dstH = dstH,
+            )
             return
         }
         AsyncPipelineFences.awaitIsp()
@@ -342,9 +385,9 @@ internal class ImageScalerE000 private constructor(
             memory.check(srcAddr, srcSpan, false)
             memory.check(dstAddr, dstSpan, true)
         }
-        val packedUyvy = srcFmt == 0 && dstFmt == 0
+        val packedUyvy = effSrcFmt == FMT_YYUV422 && effDstFmt == FMT_YYUV422
         if (highTransfer && (!packedUyvy || runCatching { checkPhysicalBuffers() }.isFailure)) {
-            if (srcAddr >= 0x1_0000_0000L && dstAddr < 0x1_0000_0000L && dstFmt == 0 && sensor != null) {
+            if (srcAddr >= 0x1_0000_0000L && dstAddr < 0x1_0000_0000L && effDstFmt == FMT_YYUV422 && sensor != null) {
                 synthesizeHighAxiSourceToUyvyDst(
                     tick = tick,
                     memory = memory,
@@ -366,9 +409,6 @@ internal class ImageScalerE000 private constructor(
             return
         }
         if (!highTransfer) {
-            require(packedUyvy) {
-                "Unsupported RESZ pixel format: E008=0x${e008.toString(16)} srcFmt=$srcFmt dstFmt=$dstFmt"
-            }
             checkPhysicalBuffers()
         }
 
@@ -770,6 +810,407 @@ internal class ImageScalerE000 private constructor(
     private var movieTileChromaOff = IntArray(0)
 
     private var playbackUyvy = ByteArray(0)
+
+    /**
+     * Real-silicon UniResz0 NV12 (`fmt=2`) and cross-format (`NV12 <-> NV12`, `Y0L2 -> NV12`,
+     * `NV12 -> YYUV422`, `YYUV422 -> NV12`, `NV12 -> Y0L2`) DMA resampler.
+     * Uses our hand-written x86-64 AVX2 ASM kernels (`fuji_isp_scale_nv12_mt` &
+     * `fuji_isp_y0l2_to_nv12_mt`) when available, with a bit-exact pure-Kotlin scalar fallback.
+     */
+    private fun performNv12OrCrossFormatDma(
+        memory: DmaMemory,
+        effSrcFmt: Int,
+        effDstFmt: Int,
+        srcAddr: Long,
+        srcUvAddr: Long,
+        srcStrideBytes: Int,
+        srcW: Int,
+        srcH: Int,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+        dstAddr: Long,
+        dstUvAddr: Long,
+        dstStrideBytes: Int,
+        dstW: Int,
+        dstH: Int,
+    ) {
+        val effSrcUvAddr = if (srcUvAddr != 0L) srcUvAddr else srcAddr + srcH.toLong() * srcStrideBytes
+        val effDstUvAddr = if (dstUvAddr != 0L) dstUvAddr else dstAddr + dstH.toLong() * dstStrideBytes
+
+        // Fast zero-copy direct-RAM paths for NV12 -> NV12 and 1:1 Y0L2 -> NV12
+        val direct = memory as? DirectGuestRamPort
+        if (effSrcFmt == FMT_NV12 && effDstFmt == FMT_NV12) {
+            require(srcStrideBytes >= cropX + cropW && dstStrideBytes >= dstW) {
+                "Invalid NV12 stride: srcStride=$srcStrideBytes dstStride=$dstStrideBytes"
+            }
+            val srcUvH = (cropH + 1) ushr 1
+            val dstUvH = (dstH + 1) ushr 1
+            val srcYBase = srcAddr + cropY.toLong() * srcStrideBytes + cropX.toLong()
+            val srcUvBase = effSrcUvAddr + (cropY ushr 1).toLong() * srcStrideBytes + (cropX and 1.inv()).toLong()
+            val srcYSpan = (cropH - 1L) * srcStrideBytes + cropW
+            val srcUvSpan = (srcUvH - 1L) * srcStrideBytes + ((cropW + 1) and 1.inv())
+            val dstYSpan = (dstH - 1L) * dstStrideBytes + dstW
+            val dstUvSpan = (dstUvH - 1L) * dstStrideBytes + ((dstW + 1) and 1.inv())
+            memory.check(srcYBase, srcYSpan, false)
+            memory.check(srcUvBase, srcUvSpan, false)
+            memory.check(dstAddr, dstYSpan, true)
+            memory.check(effDstUvAddr, dstUvSpan, true)
+            if (direct != null && Avx2NativeScaler.isAvailable) {
+                val sY = direct.sliceDirect(srcYBase, srcYSpan, write = false)
+                val sUv = direct.sliceDirect(srcUvBase, srcUvSpan, write = false)
+                val dY = direct.sliceDirect(dstAddr, dstYSpan, write = true)
+                val dUv = direct.sliceDirect(effDstUvAddr, dstUvSpan, write = true)
+                if (sY != null && sUv != null && dY != null && dUv != null &&
+                    Avx2NativeScaler.scaleNv12Direct(
+                        sY, sUv, cropW, cropH, srcStrideBytes, srcStrideBytes,
+                        dY, dUv, dstW, dstH, dstStrideBytes, dstStrideBytes,
+                    )
+                ) {
+                    direct.notifyDirectWrite(dstAddr, dstYSpan)
+                    direct.notifyDirectWrite(effDstUvAddr, dstUvSpan)
+                    return
+                }
+            }
+            val srcY = readDmaBytes(memory, srcYBase, srcYSpan.toInt())
+            val srcUv = readDmaBytes(memory, srcUvBase, srcUvSpan.toInt())
+            val dstY = ByteArray(dstYSpan.toInt())
+            val dstUv = ByteArray(dstUvSpan.toInt())
+            scaleNv12Buffers(
+                srcY, srcUv, cropW, cropH, srcStrideBytes, srcStrideBytes,
+                dstY, dstUv, dstW, dstH, dstStrideBytes, dstStrideBytes,
+            )
+            writeDmaBytes(memory, dstAddr, dstY)
+            writeDmaBytes(memory, effDstUvAddr, dstUv)
+            return
+        }
+
+        // Fast 1:1 Y0L2 -> NV12 unpack directly via AVX2 ASM
+        if (effSrcFmt == FMT_Y0L2 && effDstFmt == FMT_NV12 &&
+            cropX == 0 && cropY == 0 && cropW == dstW && cropH == dstH &&
+            (dstW and 1) == 0 && (dstH and 1) == 0
+        ) {
+            val tileRowBytes = (dstW ushr 1) * 8
+            val tileRows = dstH ushr 1
+            require(srcStrideBytes >= tileRowBytes && dstStrideBytes >= dstW) {
+                "Invalid Y0L2->NV12 stride: srcStride=$srcStrideBytes dstStride=$dstStrideBytes"
+            }
+            val srcSpan = (tileRows - 1L) * srcStrideBytes + tileRowBytes
+            val dstYSpan = (dstH - 1L) * dstStrideBytes + dstW
+            val dstUvSpan = (tileRows - 1L) * dstStrideBytes + dstW
+            memory.check(srcAddr, srcSpan, false)
+            memory.check(dstAddr, dstYSpan, true)
+            memory.check(effDstUvAddr, dstUvSpan, true)
+            if (direct != null && Avx2NativeScaler.isAvailable) {
+                val sSeg = direct.sliceDirect(srcAddr, srcSpan, write = false)
+                val dY = direct.sliceDirect(dstAddr, dstYSpan, write = true)
+                val dUv = direct.sliceDirect(effDstUvAddr, dstUvSpan, write = true)
+                if (sSeg != null && dY != null && dUv != null &&
+                    Avx2NativeScaler.y0l2ToNv12Direct(sSeg, srcStrideBytes, dY, dUv, dstStrideBytes, dstStrideBytes, dstW, dstH)
+                ) {
+                    direct.notifyDirectWrite(dstAddr, dstYSpan)
+                    direct.notifyDirectWrite(effDstUvAddr, dstUvSpan)
+                    return
+                }
+            }
+            val srcTiles = readDmaBytes(memory, srcAddr, srcSpan.toInt())
+            val dstY = ByteArray(dstYSpan.toInt())
+            val dstUv = ByteArray(dstUvSpan.toInt())
+            unpackY0l2ToNv12Buffers(srcTiles, srcStrideBytes, dstY, dstUv, dstStrideBytes, dstStrideBytes, dstW, dstH)
+            writeDmaBytes(memory, dstAddr, dstY)
+            writeDmaBytes(memory, effDstUvAddr, dstUv)
+            return
+        }
+
+        // General cross-format pipeline via canonical tightly-packed intermediate NV12 (cropW x cropH -> dstW x dstH)
+        val midYStride = cropW
+        val midUvStride = (cropW + 1) and 1.inv()
+        val midUvH = (cropH + 1) ushr 1
+        val midY = ByteArray(cropH * midYStride)
+        val midUv = ByteArray(midUvH * midUvStride)
+
+        when (effSrcFmt) {
+            FMT_NV12 -> {
+                val srcUvH = (cropH + 1) ushr 1
+                val srcYBase = srcAddr + cropY.toLong() * srcStrideBytes + cropX.toLong()
+                val srcUvBase = effSrcUvAddr + (cropY ushr 1).toLong() * srcStrideBytes + (cropX and 1.inv()).toLong()
+                val sY = readDmaBytes(memory, srcYBase, ((cropH - 1L) * srcStrideBytes + cropW).toInt())
+                val sUv = readDmaBytes(memory, srcUvBase, ((srcUvH - 1L) * srcStrideBytes + midUvStride).toInt())
+                for (r in 0 until cropH) System.arraycopy(sY, r * srcStrideBytes, midY, r * midYStride, cropW)
+                for (r in 0 until srcUvH) System.arraycopy(sUv, r * srcStrideBytes, midUv, r * midUvStride, midUvStride)
+            }
+            FMT_Y0L2 -> {
+                val firstTileY = cropY ushr 1
+                val lastTileY = (cropY + cropH - 1) ushr 1
+                val tileRowBytes = ((cropX + cropW + 1) ushr 1) * 8
+                val base = srcAddr + firstTileY.toLong() * srcStrideBytes
+                val raw = readDmaBytes(memory, base, ((lastTileY - firstTileY).toLong() * srcStrideBytes + tileRowBytes).toInt())
+                val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                for (y in 0 until cropH) {
+                    val sy = cropY + y
+                    val rowOff = (sy ushr 1 - firstTileY) * srcStrideBytes
+                    val field = (sy and 1) * 4
+                    for (x in 0 until cropW) {
+                        val sx = cropX + x
+                        val w = bb.getInt(rowOff + (sx ushr 1) * 8 + field)
+                        midY[y * midYStride + x] = ((w ushr (2 + (sx and 1) * 20)) and 0xff).toByte()
+                    }
+                    if ((y and 1) == 0) {
+                        val uvRow = (y ushr 1) * midUvStride
+                        for (x in 0 until cropW step 2) {
+                            val sx = cropX + x
+                            val tileOff = rowOff + (sx ushr 1) * 8
+                            midUv[uvRow + x] = ((bb.getInt(tileOff) ushr 12) and 0xff).toByte()
+                            midUv[uvRow + x + 1] = ((bb.getInt(tileOff + 4) ushr 12) and 0xff).toByte()
+                        }
+                    }
+                }
+            }
+            else -> { // FMT_YYUV422
+                val srcRowBytes = ((cropX + cropW + 1) and 1.inv()) * 2
+                val base = srcAddr + cropY.toLong() * srcStrideBytes
+                val raw = readDmaBytes(memory, base, ((cropH - 1L) * srcStrideBytes + srcRowBytes).toInt())
+                for (y in 0 until cropH) {
+                    val rowOff = y * srcStrideBytes
+                    for (x in 0 until cropW) {
+                        val sx = cropX + x
+                        val off = rowOff + (sx and 1.inv()) * 2 + (sx and 1)
+                        midY[y * midYStride + x] = raw[off]
+                    }
+                    if ((y and 1) == 0) {
+                        val nextRowOff = minOf(y + 1, cropH - 1) * srcStrideBytes
+                        val uvRow = (y ushr 1) * midUvStride
+                        for (x in 0 until cropW step 2) {
+                            val sx = (cropX + x) and 1.inv()
+                            val c0 = rowOff + sx * 2 + 2
+                            val c1 = nextRowOff + sx * 2 + 2
+                            val cb = ((raw[c0].toInt() and 0xff) + (raw[c1].toInt() and 0xff) + 1) ushr 1
+                            val cr = ((raw[c0 + 1].toInt() and 0xff) + (raw[c1 + 1].toInt() and 0xff) + 1) ushr 1
+                            midUv[uvRow + x] = cb.toByte()
+                            midUv[uvRow + x + 1] = cr.toByte()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scale canonical NV12 (cropW x cropH -> dstW x dstH) via AVX2 ASM when available
+        val scaledYStride = dstW
+        val scaledUvStride = (dstW + 1) and 1.inv()
+        val scaledUvH = (dstH + 1) ushr 1
+        val scaledY: ByteArray
+        val scaledUv: ByteArray
+        if (cropW == dstW && cropH == dstH) {
+            scaledY = midY
+            scaledUv = midUv
+        } else {
+            scaledY = ByteArray(dstH * scaledYStride)
+            scaledUv = ByteArray(scaledUvH * scaledUvStride)
+            scaleNv12Buffers(
+                midY, midUv, cropW, cropH, midYStride, midUvStride,
+                scaledY, scaledUv, dstW, dstH, scaledYStride, scaledUvStride,
+            )
+        }
+
+        when (effDstFmt) {
+            FMT_NV12 -> {
+                require(dstStrideBytes >= dstW) { "Invalid NV12 dstStride=$dstStrideBytes for dstW=$dstW" }
+                val dstYSpan = (dstH - 1L) * dstStrideBytes + dstW
+                val dstUvSpan = (scaledUvH - 1L) * dstStrideBytes + scaledUvStride
+                val outY = ByteArray(dstYSpan.toInt())
+                val outUv = ByteArray(dstUvSpan.toInt())
+                for (r in 0 until dstH) System.arraycopy(scaledY, r * scaledYStride, outY, r * dstStrideBytes, dstW)
+                for (r in 0 until scaledUvH) System.arraycopy(scaledUv, r * scaledUvStride, outUv, r * dstStrideBytes, scaledUvStride)
+                writeDmaBytes(memory, dstAddr, outY)
+                writeDmaBytes(memory, effDstUvAddr, outUv)
+            }
+            FMT_YYUV422 -> {
+                val rowBytes = ((dstW + 1) and 1.inv()) * 2
+                require(dstStrideBytes >= rowBytes) { "Invalid YYUV422 dstStride=$dstStrideBytes" }
+                val outSpan = (dstH - 1L) * dstStrideBytes + rowBytes
+                val out = ByteArray(outSpan.toInt())
+                for (y in 0 until dstH) {
+                    val yOff = y * scaledYStride
+                    val uvOff = (y ushr 1) * scaledUvStride
+                    val dOff = y * dstStrideBytes
+                    var x = 0
+                    while (x < dstW) {
+                        val y0 = scaledY[yOff + x]
+                        val y1 = scaledY[yOff + minOf(x + 1, dstW - 1)]
+                        val cb = scaledUv[uvOff + (x and 1.inv())]
+                        val cr = scaledUv[uvOff + (x and 1.inv()) + 1]
+                        val p = dOff + x * 2
+                        out[p] = y0
+                        out[p + 1] = y1
+                        out[p + 2] = cb
+                        out[p + 3] = cr
+                        x += 2
+                    }
+                }
+                writeDmaBytes(memory, dstAddr, out)
+            }
+            FMT_Y0L2 -> {
+                val tileCols = (dstW + 1) ushr 1
+                val tileRows = (dstH + 1) ushr 1
+                val tileRowBytes = tileCols * 8
+                require(dstStrideBytes >= tileRowBytes) { "Invalid Y0L2 dstStride=$dstStrideBytes" }
+                val outSpan = (tileRows - 1L) * dstStrideBytes + tileRowBytes
+                val out = ByteArray(outSpan.toInt())
+                val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+                for (tr in 0 until tileRows) {
+                    val y0Row = (tr * 2) * scaledYStride
+                    val y1Row = minOf(tr * 2 + 1, dstH - 1) * scaledYStride
+                    val uvRow = tr * scaledUvStride
+                    val dRow = tr * dstStrideBytes
+                    for (tc in 0 until tileCols) {
+                        val x0 = tc * 2
+                        val x1 = minOf(x0 + 1, dstW - 1)
+                        val y00 = scaledY[y0Row + x0].toInt() and 0xff
+                        val y01 = scaledY[y0Row + x1].toInt() and 0xff
+                        val y10 = scaledY[y1Row + x0].toInt() and 0xff
+                        val y11 = scaledY[y1Row + x1].toInt() and 0xff
+                        val cb = scaledUv[uvRow + tc * 2].toInt() and 0xff
+                        val cr = scaledUv[uvRow + tc * 2 + 1].toInt() and 0xff
+                        bb.putInt(dRow + tc * 8, (y00 shl 2) or (cb shl 12) or (y01 shl 22))
+                        bb.putInt(dRow + tc * 8 + 4, (y10 shl 2) or (cr shl 12) or (y11 shl 22))
+                    }
+                }
+                writeDmaBytes(memory, dstAddr, out)
+            }
+        }
+    }
+
+    private fun readDmaBytes(memory: DmaMemory, addr: Long, len: Int): ByteArray {
+        val buf = ByteArray(len)
+        var done = 0
+        while (done < len) {
+            val chunk = minOf(DMA_CHUNK_BYTES, len - done)
+            val slice = ByteBuffer.wrap(buf, done, chunk)
+            memory.read(addr + done.toLong(), slice)
+            require(slice.remaining() == 0) { "Incomplete RESZ DMA read" }
+            done += chunk
+        }
+        return buf
+    }
+
+    private fun writeDmaBytes(memory: DmaMemory, addr: Long, buf: ByteArray) {
+        var done = 0
+        while (done < buf.size) {
+            val chunk = minOf(DMA_CHUNK_BYTES, buf.size - done)
+            val slice = ByteBuffer.wrap(buf, done, chunk)
+            memory.write(addr + done.toLong(), slice)
+            require(slice.remaining() == 0) { "Incomplete RESZ DMA write" }
+            done += chunk
+        }
+    }
+
+    private fun scaleNv12Buffers(
+        srcY: ByteArray, srcUv: ByteArray, srcW: Int, srcH: Int, srcYStride: Int, srcUvStride: Int,
+        dstY: ByteArray, dstUv: ByteArray, dstW: Int, dstH: Int, dstYStride: Int, dstUvStride: Int,
+    ) {
+        if (Avx2NativeScaler.isAvailable &&
+            Avx2NativeScaler.scaleNv12Direct(
+                MemorySegment.ofArray(srcY), MemorySegment.ofArray(srcUv),
+                srcW, srcH, srcYStride, srcUvStride,
+                MemorySegment.ofArray(dstY), MemorySegment.ofArray(dstUv),
+                dstW, dstH, dstYStride, dstUvStride,
+            )
+        ) {
+            return
+        }
+        // Pure-Kotlin Q16.16/Q6/Q7 scalar fallback (bit-exact with fuji_isp_avx2_nv12_scale_{y,uv}_row)
+        val yStep = if (dstH > 1 && srcH > 1) ((srcH - 1).toLong() shl 16) / (dstH - 1).toLong() else 0L
+        val xStep = if (dstW > 1 && srcW > 1) ((srcW - 1).toLong() shl 16) / (dstW - 1).toLong() else 0L
+        for (dy in 0 until dstH) {
+            val yp = dy.toLong() * yStep
+            val sy0 = (yp ushr 16).toInt().coerceAtMost(srcH - 1)
+            val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
+            val wy = ((yp ushr 9) and 127L).toInt()
+            val cy = 128 - wy
+            val r0 = sy0 * srcYStride
+            val r1 = sy1 * srcYStride
+            val dRow = dy * dstYStride
+            var xp = 0L
+            for (dx in 0 until dstW) {
+                val x0 = (xp ushr 16).toInt().coerceAtMost(srcW - 1)
+                val x1 = (x0 + 1).coerceAtMost(srcW - 1)
+                val wx = ((xp ushr 10) and 63L).toInt()
+                val cx = 64 - wx
+                val h0 = ((srcY[r0 + x0].toInt() and 0xff) * cx + (srcY[r0 + x1].toInt() and 0xff) * wx + 32) ushr 6
+                val h1 = ((srcY[r1 + x0].toInt() and 0xff) * cx + (srcY[r1 + x1].toInt() and 0xff) * wx + 32) ushr 6
+                dstY[dRow + dx] = ((h0 * cy + h1 * wy + 64) ushr 7).toByte()
+                xp += xStep
+            }
+        }
+        val srcUvH = (srcH + 1) ushr 1
+        val dstUvH = (dstH + 1) ushr 1
+        val srcUvP = (srcW + 1) ushr 1
+        val dstUvP = (dstW + 1) ushr 1
+        val uvYStep = if (dstUvH > 1 && srcUvH > 1) ((srcUvH - 1).toLong() shl 16) / (dstUvH - 1).toLong() else 0L
+        val uvXStep = if (dstUvP > 1 && srcUvP > 1) ((srcUvP - 1).toLong() shl 16) / (dstUvP - 1).toLong() else 0L
+        for (dy in 0 until dstUvH) {
+            val yp = dy.toLong() * uvYStep
+            val sy0 = (yp ushr 16).toInt().coerceAtMost(srcUvH - 1)
+            val sy1 = (sy0 + 1).coerceAtMost(srcUvH - 1)
+            val wy = ((yp ushr 9) and 127L).toInt()
+            val cy = 128 - wy
+            val r0 = sy0 * srcUvStride
+            val r1 = sy1 * srcUvStride
+            val dRow = dy * dstUvStride
+            var xp = 0L
+            for (dx in 0 until dstUvP) {
+                val x0 = (xp ushr 16).toInt().coerceAtMost(srcUvP - 1)
+                val x1 = (x0 + 1).coerceAtMost(srcUvP - 1)
+                val wx = ((xp ushr 10) and 63L).toInt()
+                val cx = 64 - wx
+                val o0 = x0 shl 1
+                val o1 = x1 shl 1
+                val hu0 = ((srcUv[r0 + o0].toInt() and 0xff) * cx + (srcUv[r0 + o1].toInt() and 0xff) * wx + 32) ushr 6
+                val hu1 = ((srcUv[r1 + o0].toInt() and 0xff) * cx + (srcUv[r1 + o1].toInt() and 0xff) * wx + 32) ushr 6
+                val hv0 = ((srcUv[r0 + o0 + 1].toInt() and 0xff) * cx + (srcUv[r0 + o1 + 1].toInt() and 0xff) * wx + 32) ushr 6
+                val hv1 = ((srcUv[r1 + o0 + 1].toInt() and 0xff) * cx + (srcUv[r1 + o1 + 1].toInt() and 0xff) * wx + 32) ushr 6
+                dstUv[dRow + (dx shl 1)] = ((hu0 * cy + hu1 * wy + 64) ushr 7).toByte()
+                dstUv[dRow + (dx shl 1) + 1] = ((hv0 * cy + hv1 * wy + 64) ushr 7).toByte()
+                xp += uvXStep
+            }
+        }
+    }
+
+    private fun unpackY0l2ToNv12Buffers(
+        srcTiles: ByteArray, srcStride: Int,
+        dstY: ByteArray, dstUv: ByteArray, dstYStride: Int, dstUvStride: Int,
+        width: Int, height: Int,
+    ) {
+        if (Avx2NativeScaler.isAvailable &&
+            Avx2NativeScaler.y0l2ToNv12Direct(
+                MemorySegment.ofArray(srcTiles), srcStride,
+                MemorySegment.ofArray(dstY), MemorySegment.ofArray(dstUv),
+                dstYStride, dstUvStride, width, height,
+            )
+        ) {
+            return
+        }
+        val bb = ByteBuffer.wrap(srcTiles).order(ByteOrder.LITTLE_ENDIAN)
+        val tileCols = width ushr 1
+        val tileRows = height ushr 1
+        for (tr in 0 until tileRows) {
+            val sRow = tr * srcStride
+            val y0Row = (tr * 2) * dstYStride
+            val y1Row = (tr * 2 + 1) * dstYStride
+            val uvRow = tr * dstUvStride
+            for (tc in 0 until tileCols) {
+                val w0 = bb.getInt(sRow + tc * 8)
+                val w1 = bb.getInt(sRow + tc * 8 + 4)
+                dstY[y0Row + tc * 2] = ((w0 ushr 2) and 0xff).toByte()
+                dstY[y0Row + tc * 2 + 1] = ((w0 ushr 22) and 0xff).toByte()
+                dstY[y1Row + tc * 2] = ((w1 ushr 2) and 0xff).toByte()
+                dstY[y1Row + tc * 2 + 1] = ((w1 ushr 22) and 0xff).toByte()
+                dstUv[uvRow + tc * 2] = ((w0 ushr 12) and 0xff).toByte()
+                dstUv[uvRow + tc * 2 + 1] = ((w1 ushr 12) and 0xff).toByte()
+            }
+        }
+    }
 
     /** Movie RECC_S feeds RESZ a 10-bit Y0L2 surface. Each pixel quad occupies two LE words. */
     private fun scaleMovieTiles(
@@ -1283,7 +1724,9 @@ internal class ImageScalerE000 private constructor(
 
     private fun statusWithIdleBits(stored: Long): Long {
         val e100Idle = (registerValues[E100_SLOT] and E100_ENABLE_BIT_28) == 0L
-        val e104Idle = (registerValues[E104_SLOT] and E104_ENABLE_BITS_31_28) == 0L
+        // Real GFX100S silicon (fuji-spx4-still.c:4393): UniResz0 0xE104 uses BIT(28) (0x10000000),
+        // NOT 0xF0000000 (which belongs to UniResz1 0x0E0).
+        val e104Idle = (registerValues[E104_SLOT] and E104_ENABLE_BIT_28) == 0L
         var value = stored and (IDLE_BIT_8 or IDLE_BIT_24).inv()
         if (e100Idle) value = value or IDLE_BIT_8
         if (e104Idle) value = value or IDLE_BIT_24
@@ -1352,9 +1795,13 @@ internal class ImageScalerE000 private constructor(
         private val DEFAULT_LENS = LensParameters("GF63mmF2.8", 63.0, 2.8, 10.0, 0.9, 0.0)
 
         private const val E100_ENABLE_BIT_28 = 0x10000000L
-        private const val E104_ENABLE_BITS_31_28 = 0xf0000000L
+        private const val E104_ENABLE_BIT_28 = 0x10000000L
         private const val IDLE_BIT_8 = 0x00000100L
         private const val IDLE_BIT_24 = 0x01000000L
+
+        internal const val FMT_YYUV422 = 0
+        internal const val FMT_NV12 = 2
+        internal const val FMT_Y0L2 = 3
 
         private val REGISTER_ADDRESSES: LongArray = buildList {
             for (offset in 0x00..0x118 step 4) add(BASE + offset)
@@ -1370,14 +1817,134 @@ internal class ImageScalerE000 private constructor(
         private val E020_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e020L)
         private val E0C0_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0c0L)
         private val E0C4_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0c4L)
+        private val E0C8_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0c8L)
+        private val E0CC_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0ccL)
         private val E0D0_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0d0L)
         private val E0D4_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0d4L)
         private val E0D8_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0d8L)
+        private val E0DC_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0dcL)
+        private val E0E0_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0e0L)
         private val E0E4_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0e4L)
         private val E0EC_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e0ecL)
         private val E100_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e100L)
         private val E104_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e104L)
         private val E10C_SLOT = Arrays.binarySearch(REGISTER_ADDRESSES, 0xfff7e10cL)
+
+        /**
+         * Self-contained Panama FFM binding to our hand-written x86-64 AVX2 ASM UniResz0 kernels
+         * (`fuji_isp_scale_nv12_mt`, `fuji_isp_y0l2_to_nv12_mt`, `fuji_isp_downscale_yyuv422_asm_mt`)
+         * in `libfuji_isp_simd.so`, with automatic scalar fallback when unavailable/disabled.
+         */
+        internal object Avx2NativeScaler {
+            private val arena = Arena.global()
+            private val lock = Any()
+            @Volatile private var attempted = false
+            @Volatile private var scaleNv12Handle: MethodHandle? = null
+            @Volatile private var y0l2ToNv12Handle: MethodHandle? = null
+
+            val isAvailable: Boolean
+                get() {
+                    if (NativeRuntimeSimdBridge.forceDisabled) return false
+                    ensureLoaded()
+                    return scaleNv12Handle != null || y0l2ToNv12Handle != null
+                }
+
+            private fun ensureLoaded() {
+                if (attempted) return
+                synchronized(lock) {
+                    if (attempted) return
+                    attempted = true
+                    if (!NativeRuntimeSimdBridge.ensureLoaded()) return
+                    val path = NativeRuntimeSimdBridge.discoverLibraryPath() ?: return
+                    try {
+                        val lib = SymbolLookup.libraryLookup(path, arena)
+                        val linker = Linker.nativeLinker()
+                        val critical = Linker.Option.critical(true)
+                        scaleNv12Handle = lib.find("fuji_isp_scale_nv12_mt").orElse(null)?.let { sym ->
+                            linker.downcallHandle(
+                                sym,
+                                FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // src_y
+                                    ValueLayout.ADDRESS, // src_uv
+                                    ValueLayout.JAVA_INT, // src_w
+                                    ValueLayout.JAVA_INT, // src_h
+                                    ValueLayout.JAVA_INT, // src_y_stride
+                                    ValueLayout.JAVA_INT, // src_uv_stride
+                                    ValueLayout.ADDRESS, // dst_y
+                                    ValueLayout.ADDRESS, // dst_uv
+                                    ValueLayout.JAVA_INT, // dst_w
+                                    ValueLayout.JAVA_INT, // dst_h
+                                    ValueLayout.JAVA_INT, // dst_y_stride
+                                    ValueLayout.JAVA_INT, // dst_uv_stride
+                                    ValueLayout.JAVA_INT, // threads
+                                ),
+                                critical,
+                            )
+                        }
+                        y0l2ToNv12Handle = lib.find("fuji_isp_y0l2_to_nv12_mt").orElse(null)?.let { sym ->
+                            linker.downcallHandle(
+                                sym,
+                                FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS, // src_y0l2
+                                    ValueLayout.JAVA_INT, // src_stride
+                                    ValueLayout.ADDRESS, // dst_y
+                                    ValueLayout.ADDRESS, // dst_uv
+                                    ValueLayout.JAVA_INT, // dst_y_stride
+                                    ValueLayout.JAVA_INT, // dst_uv_stride
+                                    ValueLayout.JAVA_INT, // width
+                                    ValueLayout.JAVA_INT, // height
+                                    ValueLayout.JAVA_INT, // threads
+                                ),
+                                critical,
+                            )
+                        }
+                    } catch (_: Throwable) {
+                        scaleNv12Handle = null
+                        y0l2ToNv12Handle = null
+                    }
+                }
+            }
+
+            fun scaleNv12Direct(
+                srcY: MemorySegment, srcUv: MemorySegment,
+                srcW: Int, srcH: Int, srcYStride: Int, srcUvStride: Int,
+                dstY: MemorySegment, dstUv: MemorySegment,
+                dstW: Int, dstH: Int, dstYStride: Int, dstUvStride: Int,
+                threads: Int = 0,
+            ): Boolean {
+                if (NativeRuntimeSimdBridge.forceDisabled) return false
+                ensureLoaded()
+                val h = scaleNv12Handle ?: return false
+                return try {
+                    (h.invokeExact(
+                        srcY, srcUv, srcW, srcH, srcYStride, srcUvStride,
+                        dstY, dstUv, dstW, dstH, dstYStride, dstUvStride, threads,
+                    ) as Int) == 0
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+
+            fun y0l2ToNv12Direct(
+                srcY0l2: MemorySegment, srcStride: Int,
+                dstY: MemorySegment, dstUv: MemorySegment,
+                dstYStride: Int, dstUvStride: Int,
+                width: Int, height: Int, threads: Int = 0,
+            ): Boolean {
+                if (NativeRuntimeSimdBridge.forceDisabled) return false
+                ensureLoaded()
+                val h = y0l2ToNv12Handle ?: return false
+                return try {
+                    (h.invokeExact(
+                        srcY0l2, srcStride, dstY, dstUv, dstYStride, dstUvStride, width, height, threads,
+                    ) as Int) == 0
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
 
         private const val MIRROR_WINDOW_COUNT = 2
         private const val MIRROR_PORT_PREFIX = "discovery.image-scaler.fff7e000.w"

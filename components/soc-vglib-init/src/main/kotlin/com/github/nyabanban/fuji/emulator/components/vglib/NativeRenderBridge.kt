@@ -40,6 +40,7 @@ internal object NativeRenderBridge {
         val strokePathRgba: MethodHandle?,
         val compositePlanesMatrix: MethodHandle?,
         val compositeLcdcToArgbPre: MethodHandle?,
+        val compositeLcdcExt: MethodHandle?,
     )
 
     @Volatile
@@ -62,6 +63,9 @@ internal object NativeRenderBridge {
 
     val hasDirectArgbPreComposite: Boolean
         get() = handles?.compositeLcdcToArgbPre != null
+
+    val hasLcdcExtComposite: Boolean
+        get() = handles?.compositeLcdcExt != null
 
     val hasFilteredMorton: Boolean
         get() = handles?.blitFilteredMorton != null
@@ -389,6 +393,28 @@ internal object NativeRenderBridge {
                 )
             }.orElse(null)
 
+            val compositeLcdcExtHandle = lookup.find("fuji_render_composite_lcdc_ext").map { s ->
+                linker.downcallHandle(
+                    s,
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, // osd_bytes
+                        ValueLayout.ADDRESS, // pic0_bytes
+                        ValueLayout.ADDRESS, // pic1_bytes
+                        ValueLayout.ADDRESS, // source_rows
+                        ValueLayout.ADDRESS, // source_cols
+                        ValueLayout.ADDRESS, // color_matrix_q10
+                        ValueLayout.ADDRESS, // cfg
+                        ValueLayout.ADDRESS, // ext_cfg
+                        ValueLayout.ADDRESS, // va_degamma256
+                        ValueLayout.ADDRESS, // va_matrix_q10
+                        ValueLayout.ADDRESS, // va_gamma1024
+                        ValueLayout.ADDRESS, // output_argb
+                    ),
+                    critical,
+                )
+            }.orElse(null)
+
             val strokePathRgbaHandle = lookup.find("fuji_render_stroke_path_rgba").map { s ->
                 linker.downcallHandle(
                     s,
@@ -430,6 +456,7 @@ internal object NativeRenderBridge {
                 strokePathRgba = strokePathRgbaHandle,
                 compositePlanesMatrix = compositePlanesMatrixHandle,
                 compositeLcdcToArgbPre = compositeLcdcToArgbPreHandle,
+                compositeLcdcExt = compositeLcdcExtHandle,
             )
         } catch (t: Throwable) {
             lastLoadError = "${t.javaClass.simpleName}: ${t.message} (path=$path)"
@@ -991,6 +1018,76 @@ internal object NativeRenderBridge {
             outputSegment,
         ) as Int
     }
+
+    /**
+     * Extended multi-threaded fused LCDC compositor handling OSD H/V flip, PIC1 Q12 scaling,
+     * F-Log View Assist (De-Gamma -> 3x3 Matrix -> Gamma), and per-plane Zebra overlays
+     * directly over off-heap [MemorySegment] planes with zero staging copies.
+     */
+    fun compositeLcdcExtDirect(
+        osdSegment: MemorySegment,
+        pic0Segment: MemorySegment,
+        pic1Segment: MemorySegment,
+        sourceRows: IntArray,
+        sourceCols: IntArray,
+        colorMatrixQ10: IntArray?,
+        cfg: IntArray,
+        extCfg: IntArray,
+        vaDegamma256: IntArray?,
+        vaMatrixQ10: IntArray?,
+        vaGamma1024: IntArray?,
+        outputSegment: MemorySegment,
+    ): Int {
+        val fn = handles?.compositeLcdcExt ?: return -1
+        val rowsSeg = if (sourceRows.isNotEmpty()) MemorySegment.ofArray(sourceRows) else MemorySegment.NULL
+        val colsSeg = if (sourceCols.isNotEmpty()) MemorySegment.ofArray(sourceCols) else MemorySegment.NULL
+        val matSeg = if (colorMatrixQ10 != null && colorMatrixQ10.size >= 9) MemorySegment.ofArray(colorMatrixQ10) else MemorySegment.NULL
+        val dgSeg = if (vaDegamma256 != null && vaDegamma256.size >= 256) MemorySegment.ofArray(vaDegamma256) else MemorySegment.NULL
+        val vmSeg = if (vaMatrixQ10 != null && vaMatrixQ10.size >= 9) MemorySegment.ofArray(vaMatrixQ10) else MemorySegment.NULL
+        val gmSeg = if (vaGamma1024 != null && vaGamma1024.size >= 1024) MemorySegment.ofArray(vaGamma1024) else MemorySegment.NULL
+        return fn.invokeExact(
+            osdSegment,
+            pic0Segment,
+            pic1Segment,
+            rowsSeg,
+            colsSeg,
+            matSeg,
+            MemorySegment.ofArray(cfg),
+            MemorySegment.ofArray(extCfg),
+            dgSeg,
+            vmSeg,
+            gmSeg,
+            outputSegment,
+        ) as Int
+    }
+
+    fun compositeLcdcExtDirect(
+        osdSegment: MemorySegment,
+        pic0Segment: MemorySegment,
+        pic1Segment: MemorySegment,
+        sourceRows: IntArray,
+        sourceCols: IntArray,
+        colorMatrixQ10: IntArray?,
+        cfg: IntArray,
+        extCfg: IntArray,
+        vaDegamma256: IntArray?,
+        vaMatrixQ10: IntArray?,
+        vaGamma1024: IntArray?,
+        output: IntArray,
+    ): Int = compositeLcdcExtDirect(
+        osdSegment = osdSegment,
+        pic0Segment = pic0Segment,
+        pic1Segment = pic1Segment,
+        sourceRows = sourceRows,
+        sourceCols = sourceCols,
+        colorMatrixQ10 = colorMatrixQ10,
+        cfg = cfg,
+        extCfg = extCfg,
+        vaDegamma256 = vaDegamma256,
+        vaMatrixQ10 = vaMatrixQ10,
+        vaGamma1024 = vaGamma1024,
+        outputSegment = MemorySegment.ofArray(output),
+    )
 
     /**
      * Heap `IntArray` overload of [compositeLcdcToArgbPre].

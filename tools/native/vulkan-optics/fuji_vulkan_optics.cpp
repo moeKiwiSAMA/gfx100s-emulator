@@ -2063,6 +2063,17 @@ static void normalize_isp_params(FujiVkIspDemosaicParams& p) {
         p.gainR1024 = 1024u; p.gainG1024 = 1024u; p.gainB1024 = 1024u;
     }
     if (p.yuvShift == 0) p.yuvShift = 10u;
+    if (!p.is16Bit) {
+        p.blackLevel12 = 0u;
+    } else if (p.blackLevel12 > 4094u) {
+        p.blackLevel12 = 4094u;
+    }
+    if (p.blackLevel12 > 0u) {
+        const uint32_t usable = 4095u - p.blackLevel12;
+        p.blackScaleQ16 = static_cast<uint32_t>((4095ULL * 65536ULL + (usable >> 1u)) / usable);
+    } else {
+        p.blackScaleQ16 = 65536u;
+    }
 }
 
 static void pack_isp_pairs_to_yuv(

@@ -4,7 +4,7 @@ import com.github.nyabanban.fuji.emulator.api.*
 
 internal class LcdcIrq118(
     private val context: ComponentContext,
-    bank: LcdcFunctional,
+    private val bank: LcdcFunctional,
     val deadline: Long,
     val syncStart: Long = 0,
     val resumeTick: Long = 0,
@@ -103,6 +103,13 @@ internal class LcdcIrq118(
     override fun beforeInstruction(tick: Long) {
         val due = nextDeadline() ?: return
         if (tick < due) return
+        if (bank.isVsyncStalled()) {
+            // Real-silicon GFX100S quirk: PLL0 CLK9 (0xFF701448) == 0x101 (600 MHz) stalls LCDC1 VSYNC!
+            if (continuous) {
+                nextAutoTick = tick + periodTicks
+            }
+            return
+        }
         if (continuous) {
             val line = target.edgeState(LINE)
             val enabled = (target as? EnabledEdgeInterruptSink)?.lineEnabled(LINE) != false

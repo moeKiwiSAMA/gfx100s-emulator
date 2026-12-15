@@ -163,6 +163,12 @@ internal class DualI2sAudioEngine(
     private val monitorTags = ByteArray(capacityFrames)
     private val codecRoutes = arrayOfNulls<AudioOutputRoute>(capacityFrames)
     private var outputCodec: AudioCodecControlPort? = null
+    // Zero-allocation scalar DSP state for WM8962 ADC HPF + ALC in pullRxSamples
+    private var rxHpfPrevInL = 0.0f
+    private var rxHpfPrevOutL = 0.0f
+    private var rxHpfPrevInR = 0.0f
+    private var rxHpfPrevOutR = 0.0f
+    private var rxAlcGain = 1.0f
 
     @Synchronized
     override fun bindOutputCodec(codec: AudioCodecControlPort?) {
@@ -501,6 +507,52 @@ internal class DualI2sAudioEngine(
         return frames
     }
 
+    private fun applyCodecInputDspInPlace(pcm: ShortArray, frames: Int) {
+        val route = outputCodec?.inputRoute() ?: return
+        if (!route.configured) return
+        val gL = route.effectiveLeftGain
+        val gR = route.effectiveRightGain
+        if (gL <= 0.0f && gR <= 0.0f) {
+            pcm.fill(0, 0, frames * 2)
+            return
+        }
+        val doHpf = route.hpfEnabled
+        val doAlc = route.alcEnabled
+        var pInL = rxHpfPrevInL
+        var pOutL = rxHpfPrevOutL
+        var pInR = rxHpfPrevInR
+        var pOutR = rxHpfPrevOutR
+        var alc = rxAlcGain
+        for (i in 0 until frames) {
+            val idx = i shl 1
+            var l = pcm[idx].toFloat() * gL
+            var r = pcm[idx + 1].toFloat() * gR
+            if (doHpf) {
+                val outL = l - pInL + 0.995f * pOutL
+                val outR = r - pInR + 0.995f * pOutR
+                pInL = l; pOutL = outL; l = outL
+                pInR = r; pOutR = outR; r = outR
+            }
+            if (doAlc) {
+                val peak = maxOf(kotlin.math.abs(l), kotlin.math.abs(r)) * alc
+                alc = if (peak > 20000.0f) {
+                    (alc * 0.98f).coerceAtLeast(0.15f)
+                } else {
+                    (alc + 0.0005f).coerceAtMost(2.0f)
+                }
+                l *= alc
+                r *= alc
+            }
+            val il = l.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val ir = r.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            pcm[idx] = il.toShort()
+            pcm[idx + 1] = ir.toShort()
+        }
+        rxHpfPrevInL = pInL; rxHpfPrevOutL = pOutL
+        rxHpfPrevInR = pInR; rxHpfPrevOutR = pOutR
+        rxAlcGain = alc
+    }
+
     override fun pullRxSamples(
         channel: Int,
         pcmStereoInterleaved: ShortArray,
@@ -515,6 +567,7 @@ internal class DualI2sAudioEngine(
         if (frames == 0) return 0
 
         if (timedSource?.invoke(pcmStereoInterleaved, frames, tick) == true) {
+            applyCodecInputDspInPlace(pcmStereoInterleaved, frames)
             synchronized(rxLock) { totalRxFrames += frames.toLong() }
             return frames
         }
@@ -533,7 +586,10 @@ internal class DualI2sAudioEngine(
                 rxRingQueuedFrames -= fromRing
             }
         }
-        if (fromRing == frames) return frames
+        if (fromRing == frames) {
+            applyCodecInputDspInPlace(pcmStereoInterleaved, frames)
+            return frames
+        }
 
         val remaining = frames - fromRing
         val custom = rxProvider
@@ -544,6 +600,7 @@ internal class DualI2sAudioEngine(
                     pcmStereoInterleaved.fill(0, provided * 2, frames * 2)
                     synchronized(rxLock) { rxUnderruns += (frames - provided).toLong() }
                 }
+                applyCodecInputDspInPlace(pcmStereoInterleaved, frames)
                 return frames
             }
             val tail = ShortArray(remaining * 2)
@@ -555,6 +612,7 @@ internal class DualI2sAudioEngine(
                 pcmStereoInterleaved.fill(0, (fromRing + provided) * 2, frames * 2)
                 synchronized(rxLock) { rxUnderruns += (remaining - provided).toLong() }
             }
+            applyCodecInputDspInPlace(pcmStereoInterleaved, frames)
             return frames
         }
 
@@ -564,6 +622,7 @@ internal class DualI2sAudioEngine(
                 if (rxCaptureActive) rxUnderruns += remaining.toLong()
             }
         }
+        applyCodecInputDspInPlace(pcmStereoInterleaved, frames)
         return frames
     }
 
@@ -753,7 +812,7 @@ internal class DualI2sAudioEngine(
                 }
                 if (hasPendingRight) {
                     return if (bitDepth == 24) {
-                        (pendingRight.toInt() shl 8).toLong() and 0x00FF_FFFFL
+                        (pendingRight.toInt() shl 8).toLong() and 0xFFFF_FFFFL
                     } else {
                         (pendingRight.toInt() shl 16).toLong() and 0xFFFF_FFFFL
                     }
@@ -774,7 +833,7 @@ internal class DualI2sAudioEngine(
                             ch.pendingRxRightSample = pioStereo[1]
                             ch.hasPendingRxRightSample = true
                         }
-                        (pioStereo[0].toInt() shl 8).toLong() and 0x00FF_FFFFL
+                        (pioStereo[0].toInt() shl 8).toLong() and 0xFFFF_FFFFL
                     }
                     else -> {
                         synchronized(this@DualI2sAudioEngine) {
@@ -906,7 +965,7 @@ internal class DualI2sAudioEngine(
                         packed[outOff] = 0
                         packed[outOff + 1] = s.toByte()
                         packed[outOff + 2] = (s ushr 8).toByte()
-                        packed[outOff + 3] = 0
+                        packed[outOff + 3] = if (s < 0) -1 else 0
                         outOff += 4
                     }
                 }

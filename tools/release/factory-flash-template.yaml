@@ -112,6 +112,18 @@ writableRegions:
 
 # 已研究定界且在出厂模板中生效的合成字段补丁（须与 catalog/flash/gfx100s-213.yaml 逐项一致）：
 fields:
+  - id: bank14.internal_serial_prefix
+    regionId: blank-ff-experiment
+    relativeOffset: 0x00000040
+    hex: "454d5520313030303030303120202020"
+    confidence: HYPOTHESIS
+    note: "合成确定性 MakerNote 0x0010 内部序列号前缀（'EMU 10000001    '，S4 0x011A4BCC..0x011A4C54），不含真实个人机身数据。"
+  - id: bank14.body_serial_number
+    regionId: blank-ff-experiment
+    relativeOffset: 0x00000180
+    hex: "31413030303030310000"
+    confidence: HYPOTHESIS
+    note: "合成确定性 EXIF 0xA431 机身序列号（'1A000001'，S5 0x023149E8..0x02314A04），不含真实个人机身数据。"
   - id: bank14.battery_end_adc_threshold
     regionId: blank-ff-experiment
     relativeOffset: 0x000003e7

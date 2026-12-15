@@ -2,7 +2,7 @@
 
 Generated from catalog/catalog.yaml by :address-catalog:compileCatalog. Do not edit.
 
-Dictionary gfx100s-213-discovery-v1 / SHA256 5d6ecd83e7b04b96b06f47d66327b917e6ae5e87775176bdcc4e2e7b60971213. Firmware gfx100s-213 / ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12.
+Dictionary gfx100s-213-discovery-v1 / SHA256 9736f2968440cdf2ceb38fb358b8fc5d3f9df468ce744edb41b01178d6615e70. Firmware gfx100s-213 / ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12.
 
 All intervals are half open. Candidate envelope lengths and fill values are HYPOTHESIS, not measured hardware spans or reset values. Component behavior and lifecycle checks remain active.
 

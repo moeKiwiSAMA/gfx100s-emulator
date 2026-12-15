@@ -1784,6 +1784,8 @@ def build_isp_demosaic_spirv() -> list[int]:
 
     ccm = [b.load_ubo_i32(ubo, 16 + i) for i in range(9)]
     ym = [b.load_ubo_i32(ubo, 25 + i) for i in range(9)]
+    black_level_12 = b.load_ubo(ubo, 38, False)
+    black_scale_q16 = b.load_ubo(ubo, 39, False)
     use_spec_mode = b.op(OP_INOT_EQUAL, b.t_bool, spec_mode_mask, b.u32(0xFFFFFFFF))
     eff_flags = b.op(OP_SELECT, b.t_u32, use_spec_mode, spec_mode_mask, flags)
     # Keep spec_out_fmt, spec_peaking, spec_is_16bit live for driver specialization folding
@@ -1890,6 +1892,20 @@ def build_isp_demosaic_spirv() -> list[int]:
         r_lin = b.op(OP_SELECT, b.t_u32, sy_odd, r_odd, r_even)
         g_lin = b.op(OP_SELECT, b.t_u32, sy_odd, g_odd, g_even)
         b_lin = b.op(OP_SELECT, b.t_u32, sy_odd, b_odd, b_even)
+
+        def sub_black(ch):
+            sub = b.op(OP_ISUB, b.t_u32, b.glsl_op(GLSL_UMAX, b.t_u32, ch, black_level_12), black_level_12)
+            scaled = b.op(
+                OP_SHIFT_RIGHT_LOGICAL,
+                b.t_u32,
+                b.op(OP_IADD, b.t_u32, b.op(OP_IMUL, b.t_u32, sub, black_scale_q16), b.u32(32768)),
+                b.u32(16),
+            )
+            return b.glsl_op(GLSL_UMIN, b.t_u32, scaled, b.u32(4095))
+
+        r_lin = sub_black(r_lin)
+        g_lin = sub_black(g_lin)
+        b_lin = sub_black(b_lin)
 
         rg = b.op(OP_BITCAST, b.t_i32, b.glsl_op(GLSL_UMIN, b.t_u32, b.op(OP_SHIFT_RIGHT_LOGICAL, b.t_u32, b.op(OP_IMUL, b.t_u32, r_lin, gain_r), b.u32(10)), b.u32(4095)))
         gg = b.op(OP_BITCAST, b.t_i32, b.glsl_op(GLSL_UMIN, b.t_u32, b.op(OP_SHIFT_RIGHT_LOGICAL, b.t_u32, b.op(OP_IMUL, b.t_u32, g_lin, gain_g), b.u32(10)), b.u32(4095)))

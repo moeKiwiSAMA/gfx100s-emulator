@@ -492,6 +492,16 @@ fields:
     applyInFactoryTemplate: false
     evidence: "section4 @ 0x012266D4..0x01226700 checks u32le == 0xABC123F9; mismatch safely resets directory in RAM"
     description: "Little-endian 0xABC123F9 magic validating part-13 registered-lens directory."
+  - id: bank14.internal_serial_prefix
+    domainId: blank-ff-experiment
+    relativeOffset: 0x00000040
+    length: 16
+    type: ascii
+    confidence: HYPOTHESIS
+    factoryDefaultHex: "454d5520313030303030303120202020"
+    applyInFactoryTemplate: true
+    evidence: "section4 @ 0x011A4BCC..0x011A4C54 reads bank14[0x40..0x43] (4B) + bank14[0x44..0x4F] (12B) into MakerNote 0x0010 InternalSerialNumber prefix"
+    description: "Synthetic deterministic MakerNote 0x0010 internal serial prefix ('EMU 10000001    '; zero personal camera data)."
   - id: bank14.loader_flags_d8
     domainId: blank-ff-experiment
     relativeOffset: 0x000000d8
@@ -552,6 +562,16 @@ fields:
     applyInFactoryTemplate: false
     evidence: "GXUP0004.DAT section4 @ 0x0174717C & 0x000C0274+0x16F (ASCII 'FUJIFILM')"
     description: "EXIF camera manufacturer string ('FUJIFILM')."
+  - id: bank14.body_serial_number
+    domainId: blank-ff-experiment
+    relativeOffset: 0x00000180
+    length: 10
+    type: ascii
+    confidence: HYPOTHESIS
+    factoryDefaultHex: "31413030303030310000"
+    applyInFactoryTemplate: true
+    evidence: "section5 @ 0x023149E8..0x02314A04 reads bank14[0x180..0x189] (10B) into EXIF 0xA431 BodySerialNumber"
+    description: "Synthetic deterministic EXIF 0xA431 BodySerialNumber ('1A000001'; zero personal camera data)."
   - id: bank14.platform_tag_spx4
     domainId: blank-ff-experiment
     relativeOffset: 0x000001c7

@@ -74,6 +74,8 @@ class SocIspFactory : ComponentFactory {
         private val AUTO_EDGE_IRQS = intArrayOf(IRQ_100, IRQ_102, IRQ_107, IRQ_108, IRQ_109)
         private val AUTO_EDGE_IRQS_V3 = intArrayOf(IRQ_100, IRQ_101, IRQ_102, IRQ_107, IRQ_108, IRQ_109)
 
+        private val IDX_68000_100 = IspCoreOffsets.BANK_68000_INDEX.getValue(0x100)
+        private val IDX_68000_104 = IspCoreOffsets.BANK_68000_INDEX.getValue(0x104)
         private val IDX_68000_108 = IspCoreOffsets.BANK_68000_INDEX.getValue(0x108)
         private val IDX_68000_10C = IspCoreOffsets.BANK_68000_INDEX.getValue(0x10c)
         private val IDX_50000_034 = IspCoreOffsets.BANK_50000_INDEX.getValue(0x034)
@@ -1062,6 +1064,8 @@ class SocIspFactory : ComponentFactory {
         private val lut55000 = if (active) ByteArray(LUT_55000_SIZE) else null
         private val lut59000 = if (active) ByteArray(LUT_59000_SIZE) else null
         private val lut60000 = if (movieCaptureV3) ByteArray(LUT_60000_SIZE) else null
+        private var bank68000LiveResetHazardCount = 0L
+        private var lut60000ReadHazardCount = 0L
         private val bank68000Words = if (active) LongArray(IspCoreOffsets.BANK_68000_OFFSETS.size) else LongArray(0)
         private val config69000Words = if (active) LongArray(IspCoreOffsets.CONFIG_69000_OFFSETS.size) else LongArray(0)
         private val config69100Words = if (active) LongArray(IspCoreOffsets.CONFIG_69100_OFFSETS.size) else LongArray(0)
@@ -1341,6 +1345,10 @@ class SocIspFactory : ComponentFactory {
                     val off = offset.toInt()
                     val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.BANK_68000_WORD_LUT, off)
                     if (idx < 0) error("$PORT_BANK_68000 unmodeled offset 0x${off.toString(16)}")
+                    if (off == 0x000 && (value and 1L) != 0L) {
+                        val lvActive = ((liveView0Words[IDX_LV_0D4] or liveView1Words[IDX_LV_0D4]) and LiveViewDmaEngine.ENABLE_BIT_28) != 0L
+                        if (lvActive) bank68000LiveResetHazardCount++
+                    }
                     bank68000Words[idx] = value
                 }
             })
@@ -1415,6 +1423,8 @@ class SocIspFactory : ComponentFactory {
                     override val clockOrder = 80
                     override fun read(offset: Long, size: Int): Long {
                         requireWordAccess(PORT_LUT_60000, offset, size, LUT_60000_SIZE.toLong())
+                        // Real GFX100S silicon 0xFFF60000..0xFFF67FFF is strictly write-only; record diagnostic hazard.
+                        lut60000ReadHazardCount++
                         return readLittleWord(checkNotNull(lut60000), offset.toInt())
                     }
 
@@ -1828,7 +1838,8 @@ class SocIspFactory : ComponentFactory {
                     val idx = IspCoreOffsets.lookupWord(IspCoreOffsets.LIVE_VIEW_CH_WORD_LUT, off)
                     if (idx < 0) error("$portId unmodeled offset 0x${off.toString(16)}")
                     pullDirtyChunkArray(mirrors, LIVE_VIEW_CH_MIRROR_CHUNKS, words)
-                    words[idx] = value
+                    // Real GFX100S silicon LV0/LV1 +0x18 (outDims) is an 11-bit hardware field per axis (max 2048x2048).
+                    words[idx] = if (off == 0x018) (value and 0x07FF_07FFL) else value
                     syncLiveViewChMirrorSlot(mirrors, words, off)
                     if (off == 0x0d4) {
                         syncLiveViewChMirrorSlot(mirrors, words, 0x0dc)
@@ -2047,7 +2058,11 @@ class SocIspFactory : ComponentFactory {
                 // so stale LiveView SHR/PGC registers do not belong to the stored .RAF frame; use
                 // calibrated nominal optical exposure and 1.0x full-frame geometry instead.
                 val exposure = if (offlinePlaybackRawDev) {
-                    LiveViewDmaEngine.DEFAULT_EXPOSURE_PARAMS
+                    val obActive = bank68000Words.isNotEmpty() &&
+                        (bank68000Words[IDX_68000_100] != 0L || bank68000Words[IDX_68000_104] != 0L)
+                    LiveViewDmaEngine.DEFAULT_EXPOSURE_PARAMS.copy(
+                        blackLevel12 = if (obActive) 0 else activeSensorBlackLevel12(),
+                    )
                 } else {
                     computeLiveExposureParams()
                 }
@@ -2167,12 +2182,17 @@ class SocIspFactory : ComponentFactory {
             // since synthetic CMOS already outputs white-balanced linear RGB, divide out the CFA baseline
             // so neutral daylight WB renders color-neutral while WB shifts and exposure-sim scaling apply cleanly.
             pullDirtyBank68000FromMirrors()
+            val ob0 = bank68000Words[IDX_68000_100]
+            val ob1 = bank68000Words[IDX_68000_104]
             val lvGain0 = bank68000Words[IDX_68000_108]
             val lvGain1 = bank68000Words[IDX_68000_10C]
             val rawR = (lvGain0 and 0x7FFFL).toInt()
             val rawG = ((lvGain0 ushr 16) and 0x7FFFL).toInt()
             val rawB = (lvGain1 and 0x7FFFL).toInt()
-            val (gainR1024, gainG1024, gainB1024) = if (rawR > 0 && rawG > 0 && rawB > 0) {
+            val (gainR1024, gainG1024, gainB1024) = if (ob0 != 0L || ob1 != 0L) {
+                // Real-silicon OB + +1024 WB pivot is pre-baked in IspColorPipeline.preCcmLutR/G/B.
+                Triple(LiveViewDmaEngine.UNITY_GAIN_1024, LiveViewDmaEngine.UNITY_GAIN_1024, LiveViewDmaEngine.UNITY_GAIN_1024)
+            } else if (rawR > 0 && rawG > 0 && rawB > 0) {
                 val r1024 = ((rawR.toLong() * LiveViewDmaEngine.UNITY_GAIN_1024) / 919L).toInt().coerceIn(64, 8192)
                 val g1024 = ((rawG.toLong() * LiveViewDmaEngine.UNITY_GAIN_1024) / 512L).toInt().coerceIn(64, 8192)
                 val b1024 = ((rawB.toLong() * LiveViewDmaEngine.UNITY_GAIN_1024) / 972L).toInt().coerceIn(64, 8192)
@@ -2180,13 +2200,29 @@ class SocIspFactory : ComponentFactory {
             } else {
                 Triple(LiveViewDmaEngine.UNITY_GAIN_1024, LiveViewDmaEngine.UNITY_GAIN_1024, LiveViewDmaEngine.UNITY_GAIN_1024)
             }
+            val obActive = ob0 != 0L || ob1 != 0L
+            val blackLevel12 = if (obActive) 0 else activeSensorBlackLevel12()
             return LiveViewDmaEngine.ExposureParams(
                 durationNanos = durationNanos,
                 iso = iso,
                 gainR1024 = gainR1024,
                 gainG1024 = gainG1024,
                 gainB1024 = gainB1024,
+                blackLevel12 = blackLevel12,
             ).also { if (recordLast) lastExposureParams = it }
+        }
+
+        private fun activeSensorBlackLevel12(): Int {
+            val optics = context.ports.find("lens", LensPort::class.java) as? OpticalSceneFilter ?: return 0
+            return (optics.sensorBlackLevelAdu(16) ushr 4).coerceIn(0, 4094)
+        }
+
+        private fun updateBlackReferenceWindows(engine: IspStatsSramEngine, blackLevelAdu: Int) {
+            for (window in 0 until IspStatsSramEngine.BLACK_REFERENCE_WINDOWS) {
+                val x = coreWords[IDX_70000_BLACK_X[window]]
+                val y = coreWords[IDX_70000_BLACK_Y[window]]
+                engine.updateBlackReferenceWindow(window, x, y, blackLevelAdu)
+            }
         }
 
         private fun buildStatsConfig(): LiveViewDmaEngine.StatsConfig? {
@@ -2196,11 +2232,10 @@ class SocIspFactory : ComponentFactory {
             pullDirtyBank6e000FromMirrors()
             val optics = context.ports.find("lens", LensPort::class.java) as? OpticalSceneFilter
             val blackLevel16 = optics?.sensorBlackLevelAdu(16) ?: 0
-            for (window in 0 until IspStatsSramEngine.BLACK_REFERENCE_WINDOWS) {
-                val x = coreWords[IDX_70000_BLACK_X[window]]
-                val y = coreWords[IDX_70000_BLACK_Y[window]]
-                engine.updateBlackReferenceWindow(window, x, y, blackLevel16)
-            }
+            // LiveView readout feeds 12-bit sensor codes (bits 15:4) into sel 16..18 so FW S5 0x0237196C +
+            // 0x021D4F04 computes aeOb = blackLevel16 >> 4 (256 for 4096) and 0x024B9364 subtracts
+            // aeOb / 4 = blackLevel16 >> 6 (64), matching 10-bit sel 6..9 (raw16 >> 6) with zero residual.
+            updateBlackReferenceWindows(engine, blackLevel16 ushr 4)
             val reg5c = coreWords[IDX_70000_05C]
             val reg60 = coreWords[IDX_70000_060]
             val reg68 = coreWords[IDX_70000_068]
@@ -2289,8 +2324,8 @@ class SocIspFactory : ComponentFactory {
             val plane0Addr = ((words[IDX_LV_0C0] and 0x3L) shl 32) or (words[IDX_LV_0C4] and 0xFFFF_FFFFL)
             if (plane0Addr == 0L) return null
             val sizeWord = words[IDX_LV_018]
-            val width = ((sizeWord and 0xffffL) + 1L).toInt()
-            val height = (((sizeWord ushr 16) and 0xffffL) + 1L).toInt()
+            val width = ((sizeWord and 0x07FFL) + 1L).toInt()
+            val height = (((sizeWord ushr 16) and 0x07FFL) + 1L).toInt()
             if (width !in 2..2048 || width % 2 != 0 || height !in 1..2048) return null
             if (lastTick == Long.MIN_VALUE || sizeWord != lastSize) {
                 return Long.MIN_VALUE
@@ -2643,6 +2678,14 @@ class SocIspFactory : ComponentFactory {
             // Both the hardware DMA and its completion interrupt follow the frame boundary.
             // Masking the GIC interrupt leaves the programmed statistics destination active.
             pullDirtyCoreFromMirrors()
+            if (framePeriod == STILL_FRAME_IRQ_PERIOD) {
+                liveStatsEngine?.let { engine ->
+                    val optics = context.ports.find("lens", LensPort::class.java) as? OpticalSceneFilter
+                    val blackLevel16 = optics?.sensorBlackLevelAdu(16) ?: 0
+                    // Still readout feeds full 16-bit sensor ADU into sel 16..18 for FujiIFD 0xF00A (4096).
+                    updateBlackReferenceWindows(engine, blackLevel16)
+                }
+            }
             if (extendedResultSurface) liveStatsEngine?.publishCompletedFrame(coreWords)
             // 3. Core ISP frame-completion IRQ 106 (W1C 0xfff7000c, armed one frame after enable)
             if (!enabledSink.lineEnabled(IRQ_106)) {
@@ -2892,6 +2935,7 @@ class SocIspFactory : ComponentFactory {
                     "gainR1024" to lastExposureParams.gainR1024,
                     "gainG1024" to lastExposureParams.gainG1024,
                     "gainB1024" to lastExposureParams.gainB1024,
+                    "blackLevel12" to lastExposureParams.blackLevel12,
                     "reg5c" to "0x${coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x05c)].toString(16)}",
                     "reg60" to "0x${coreWords[IspCoreOffsets.CORE_70000_INDEX.getValue(0x060)].toString(16)}",
                     "feOb0" to "0x${bank50000Words[IspCoreOffsets.BANK_50000_INDEX.getValue(0x034)].toString(16)}",
@@ -2900,6 +2944,12 @@ class SocIspFactory : ComponentFactory {
                     "feGain1" to "0x${bank50000Words[IspCoreOffsets.BANK_50000_INDEX.getValue(0x048)].toString(16)}",
                     "lvGain0" to "0x${bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x108)].toString(16)}",
                     "lvGain1" to "0x${bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x10c)].toString(16)}",
+                    "lvOb0" to "0x${bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x100)].toString(16)}",
+                    "lvOb1" to "0x${bank68000Words[IspCoreOffsets.BANK_68000_INDEX.getValue(0x104)].toString(16)}",
+                ),
+                "siliconHazards" to mapOf(
+                    "bank68000LiveResetHazardCount" to bank68000LiveResetHazardCount,
+                    "lut60000ReadHazardCount" to lut60000ReadHazardCount,
                 ),
             )
         } else {
@@ -2983,13 +3033,31 @@ class SocIspFactory : ComponentFactory {
             }
         }
 
-        private fun decodeBank68000Words(raw: Any?): LongArray = decodeOffsetMappedU32Array(
-            raw = raw,
-            field = "bank68000Words",
-            currentOffsets = IspCoreOffsets.BANK_68000_OFFSETS,
-            currentIndex = IspCoreOffsets.BANK_68000_INDEX,
-            legacyOffsets = IspCoreOffsets.LEGACY_BANK_68000_OFFSETS,
-        )
+        private fun decodeBank68000Words(raw: Any?): LongArray {
+            val list = snapshotList(raw, "bank68000Words")
+            val currentOffsets = IspCoreOffsets.BANK_68000_OFFSETS
+            val currentIndex = IspCoreOffsets.BANK_68000_INDEX
+            return when (list.size) {
+                currentOffsets.size -> LongArray(currentOffsets.size) { i ->
+                    snapshotLong(list[i], "bank68000Words[$i]", 0L, 0xffffffffL)
+                }
+                IspCoreOffsets.LEGACY_BANK_68000_V2_OFFSETS.size -> LongArray(currentOffsets.size).also { out ->
+                    val legacy = IspCoreOffsets.LEGACY_BANK_68000_V2_OFFSETS
+                    for (i in legacy.indices) {
+                        out[currentIndex.getValue(legacy[i])] = snapshotLong(list[i], "bank68000Words[$i]", 0L, 0xffffffffL)
+                    }
+                }
+                IspCoreOffsets.LEGACY_BANK_68000_OFFSETS.size -> LongArray(currentOffsets.size).also { out ->
+                    val legacy = IspCoreOffsets.LEGACY_BANK_68000_OFFSETS
+                    for (i in legacy.indices) {
+                        out[currentIndex.getValue(legacy[i])] = snapshotLong(list[i], "bank68000Words[$i]", 0L, 0xffffffffL)
+                    }
+                }
+                else -> throw IllegalArgumentException(
+                    "Snapshot bank68000Words size mismatch: ${list.size} != ${currentOffsets.size}",
+                )
+            }
+        }
 
         override fun restoreSnapshot(data: Map<String, Any?>) {
             com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitAll()

@@ -952,4 +952,38 @@ class EmulatorConsoleTest {
         profiler.close()
         pacer.close()
     }
+
+    @Test
+    fun cmosDefectsConsoleCommandsGenerateSaveLoadAndToggle(@TempDir dir: Path) {
+        val backend = FakeConsoleBackend(dir)
+        val out = ByteArrayOutputStream()
+        val console = newConsole(backend, out)
+        val configFile = dir.resolve("cli-defects.json")
+
+        assertTrue(console.executeLine("/cmos defects generate 12345 10 5 3 ${configFile}"))
+        assertTrue(Files.isRegularFile(configFile))
+        val loaded = com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectConfigCodec.load(configFile)
+        assertEquals(18, loaded.defects.size)
+        assertEquals(12345L, loaded.seed)
+
+        assertTrue(console.executeLine("/cmos defects status"))
+        assertTrue(console.executeLine("/cmos defects off"))
+        assertTrue(console.executeLine("/cmos defects on"))
+        assertTrue(console.executeLine("/cmos defects load ${configFile}"))
+        val copyFile = dir.resolve("cli-defects-copy.json")
+        assertTrue(console.executeLine("/cmos defects save ${copyFile}"))
+        assertEquals(loaded, com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectConfigCodec.load(copyFile))
+        assertTrue(console.executeLine("/cmos scene dark"))
+        assertTrue(console.executeLine("/cmos scene flat"))
+        assertTrue(console.executeLine("/cmos defects clear"))
+
+        val cmosPatches = backend.patchHistory.filter { it.first == "cmos" }.map { it.second }
+        assertTrue(cmosPatches.any { it["sourceKind"] == "optical-scene" && it["sourceFile"] == "scene://dark-field" })
+        assertTrue(cmosPatches.any { it["sourceKind"] == "optical-scene" && it["sourceFile"] == "scene://flat-field" })
+        assertTrue(cmosPatches.any { it["cmosDefectEnabled"] == true && it["cmosDefectConfigPath"] == configFile.toAbsolutePath().normalize().toString() })
+        assertTrue(cmosPatches.any { it["cmosDefectEnabled"] == false })
+        assertTrue(cmosPatches.last()["cmosDefectEnabled"] == false && cmosPatches.last()["cmosDefectConfigPath"] == "")
+
+        console.close()
+    }
 }

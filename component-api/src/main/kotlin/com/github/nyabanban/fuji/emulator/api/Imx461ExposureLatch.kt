@@ -18,6 +18,8 @@ data class Imx461ExposureState(
     val movieShr15: Int = 0,
     /** CCDTG frame length in SHR2 units, or zero before the timing generator is configured. */
     val movieFrameRows: Int = 0,
+    /** Real-silicon IMX461 dual-channel digital gain shift (`0x003A`/`0x003C`, `0..3` -> `1x..8x`). */
+    val dgainShift: Int = 0,
 ) {
     fun toShutterTiming(): Imx461ShutterTiming = Imx461ShutterTiming(shr15, svr12, vmax12)
 }
@@ -94,6 +96,7 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
         modeFlags04: Int = 0,
         movieShr15: Int = 0,
         movieFrameRows: Int = 0,
+        dgainShift: Int = 0,
     ) {
         if (regholdActive) return
         if (latchedState != null && isModeTableTemplateReset(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8)) {
@@ -101,7 +104,7 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
             return
         }
         if (Imx461ExposurePort.isShutterWithinFrame(shr15, svr12, vmax12, mdsel8, modeFlags04, movieShr15, movieFrameRows)) {
-            val next = Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows)
+            val next = Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows, dgainShift.coerceIn(0, 3))
             if (next == latchedState) return
             val now = clock?.ticks()
             if (now != null) scheduleReadout(next, now)
@@ -172,7 +175,9 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
         modeFlags04: Int = 0,
         movieShr15: Int = 0,
         movieFrameRows: Int = 0,
+        dgainShift: Int = 0,
     ): Imx461ExposureState {
+        val shift = dgainShift.coerceIn(0, 3)
         val prior = clock?.let { unfinishedReadout(it.ticks()) }
         if (prior != null) return prior
         if (latchedState != null && isModeTableTemplateReset(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8)) {
@@ -181,9 +186,9 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
         if (!regholdActive &&
             Imx461ExposurePort.isShutterWithinFrame(shr15, svr12, vmax12, mdsel8, modeFlags04, movieShr15, movieFrameRows)
         ) {
-            return Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows)
+            return Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows, shift)
         }
-        return latchedState ?: Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows)
+        return latchedState ?: Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, movieFrameRows, shift)
     }
 
     /** Returns the shutter timing the sensor integrates with for the given register values. */
@@ -228,6 +233,7 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
             out["movieShr15"] = s.movieShr15.toLong()
         }
         if (s.movieFrameRows > 0) out["movieFrameRows"] = s.movieFrameRows.toLong()
+        if (s.dgainShift > 0) out["dgainShift"] = s.dgainShift.toLong()
         return out
     }
 
@@ -258,7 +264,7 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
     }
 
     private fun restoreState(raw: Map<*, *>): Imx461ExposureState {
-        val keys = raw.keys - "movieFrameRows"
+        val keys = raw.keys - "movieFrameRows" - "dgainShift"
         require(keys == MOVIE_SNAPSHOT_KEYS || keys == SNAPSHOT_KEYS || keys == LEGACY_SNAPSHOT_KEYS) {
             "Unexpected IMX461 exposure latch snapshot keys: ${raw.keys}"
         }
@@ -275,10 +281,11 @@ class Imx461ExposureLatch(private val clock: EmulationClock? = null) {
         val flags04 = if ("modeFlags04" in raw) field(raw["modeFlags04"], "modeFlags04", 0xFF) else 0
         val movieShr = if ("movieShr15" in raw) field(raw["movieShr15"], "movieShr15", 0x7FFF) else 0
         val rows = if ("movieFrameRows" in raw) field(raw["movieFrameRows"], "movieFrameRows", 0x7FFF) else 0
+        val dgainShift = if ("dgainShift" in raw) field(raw["dgainShift"], "dgainShift", 3) else 0
         require(Imx461ExposurePort.isShutterWithinFrame(shr, svr, vmax, mdsel, flags04, movieShr, rows)) {
             "IMX461 exposure latch snapshot holds an out-of-frame shutter timing"
         }
-        return Imx461ExposureState(shr, svr, vmax, pgc, hcg, mdsel, flags04, movieShr, rows)
+        return Imx461ExposureState(shr, svr, vmax, pgc, hcg, mdsel, flags04, movieShr, rows, dgainShift)
     }
 
     private companion object {

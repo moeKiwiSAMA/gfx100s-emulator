@@ -465,4 +465,42 @@ class ImageFace7c000Test {
         }
         return Triple(yy, cb, cr)
     }
+
+    @Test
+    fun wave3FusedNativeFaceDetectMatchesKotlinAndBenchmarksSpeedup() {
+        val width = 640
+        val height = 480
+        val stride = width * 2
+        val frame = synthesizeYyuvPortraitFrame(width, height, faceCx = 320f, faceCy = 220f, faceHalf = 64f)
+
+        val ktFaces: List<PixelFaceDetector.DetectedFace>
+        val ktMs: Double
+        NativeRuntimeSimdBridge.forceDisabled = true
+        try {
+            ktFaces = PixelFaceDetector.detectYyuv422(frame, width, height, stride)
+            val t0 = System.nanoTime()
+            repeat(20) { PixelFaceDetector.detectYyuv422(frame, width, height, stride) }
+            ktMs = (System.nanoTime() - t0) / 1e6 / 20.0
+        } finally {
+            NativeRuntimeSimdBridge.forceDisabled = false
+        }
+
+        if (NativeRuntimeSimdBridge.isFaceDetectCandidatesAvailable) {
+            val natFaces = PixelFaceDetector.detectYyuv422(frame, width, height, stride)
+            val t1 = System.nanoTime()
+            repeat(50) { PixelFaceDetector.detectYyuv422(frame, width, height, stride) }
+            val natMs = (System.nanoTime() - t1) / 1e6 / 50.0
+            assertEquals(ktFaces.size, natFaces.size, "Fused native face count must match Kotlin")
+            for (i in ktFaces.indices) {
+                assertEquals(ktFaces[i].rollIdx, natFaces[i].rollIdx)
+                assertEquals(ktFaces[i].scaleIdx, natFaces[i].scaleIdx)
+                assertTrue(abs(ktFaces[i].centerX - natFaces[i].centerX) <= 1.0f)
+                assertTrue(abs(ktFaces[i].centerY - natFaces[i].centerY) <= 1.0f)
+            }
+            println(
+                "[WAVE3-BENCH][PixelFaceDetector 640x480 Fused Steps 1-3] Kotlin=%.3f ms | Native=%.3f ms | Speedup=%.2fx"
+                    .format(ktMs, natMs, ktMs / natMs),
+            )
+        }
+    }
 }

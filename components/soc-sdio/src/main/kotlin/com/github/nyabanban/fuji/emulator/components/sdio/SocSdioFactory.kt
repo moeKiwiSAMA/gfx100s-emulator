@@ -39,8 +39,8 @@ class SocSdioFactory : ComponentFactory {
         // Error Interrupt Status bits
         const val ERR_CMD_TIMEOUT = 0x0001
 
-        // Capabilities: SDMA (bit 22), High Speed (bit 21), ADMA2 (bit 19), 512B/2048B blk, 3.3V/3.0V/1.8V, 50MHz
-        const val CAPABILITIES_0 = 0x25E832B2L
+        // Real GFX100S silicon 0xFFFCC040: ADMA2 (bit 19), HS (bit 21), SDMA (bit 22), 3.3V/3.0V/1.8V
+        const val CAPABILITIES_0 = 0x65E8C3B0L
         const val CAPABILITIES_1 = 0x00000007L
         const val HOST_VERSION = 0x1002 // SDHCI Spec v3.00
 

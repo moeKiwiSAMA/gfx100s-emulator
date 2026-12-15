@@ -106,11 +106,12 @@ class UsbDwc3ControllerTest {
         phy.write(UsbDwc3Controller.PHY_OFF_MISC, 4, 0xCAFEBABEL)
         assertEquals(0xCAFEBABEL, phy.read(UsbDwc3Controller.PHY_OFF_MISC, 4))
 
-        // Unmodeled holes and non-32-bit widths refuse
-        assertFails { dwc3.read(0x000L, 4) }
+        // Unmodeled holes, RO registers, and non-32-bit widths refuse
+        assertFails { dwc3.read(0x03CL, 4) }
         assertFails { dwc3.read(UsbDwc3Controller.OFF_DCTL, 2) }
         assertFails { phy.read(0x008L, 4) }
         assertFails { phy.write(0x000L, 1, 0L) }
+        assertFails { phy.write(UsbDwc3Controller.PHY_OFF_READBACK, 4, 0x55L) }
     }
 
     @Test

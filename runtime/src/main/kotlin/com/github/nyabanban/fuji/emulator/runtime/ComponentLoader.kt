@@ -12,7 +12,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class RevisionConflict : IllegalArgumentException("configuration revision changed")
 data class LoadedComponent(
@@ -48,6 +50,18 @@ class ComponentHost @JvmOverloads constructor(
     }
 
     private data class ScannedComponentJar(val jar: ComponentJar, val sha256: String)
+    private data class PreparedComponent(
+        val scanned: ScannedComponentJar,
+        val loader: URLClassLoader,
+        val factoryType: Class<out ComponentFactory>,
+        val prebuiltFactory: ComponentFactory?,
+        val prebuiltDescriptor: ComponentDescriptor?,
+        val runtimeDir: Path,
+        val cfgDir: Path,
+        val configFile: Path,
+        val configExists: Boolean,
+        val baseSupplied: Map<String, Any>,
+    )
 
     fun load() {
         owner.requireOwner(); check(loaded.isEmpty())
@@ -59,6 +73,8 @@ class ComponentHost @JvmOverloads constructor(
         val byId = scanned.associateBy { it.jar.id }
         require(byId.size == scanned.size) { "Duplicate component id: ${scanned.groupBy { it.jar.id }.filterValues { it.size > 1 }.keys}" }
         val order = componentLoadOrder(byId.mapValues { it.value.jar.depends })
+        val prepared = prepareComponentsInParallel(order.map { byId.getValue(it) })
+        val remainingLoaders = prepared.mapTo(ArrayList(prepared.size)) { it.loader }
         try {
             norFlashPath?.let { backing ->
                 ports.removeOwner("host")
@@ -71,11 +87,111 @@ class ComponentHost @JvmOverloads constructor(
                     },
                 )
             }
-            order.forEach { load(byId.getValue(it)) }
+            for (prep in prepared) {
+                remainingLoaders.remove(prep.loader)
+                loadPrepared(prep)
+            }
             loaded.values.forEach { it.component.start() }
             configRevision++
         } catch (error: Throwable) {
+            for (unusedLoader in remainingLoaders) {
+                runCatching { unusedLoader.close() }.onFailure(error::addSuppressed)
+            }
             close()
+            throw error
+        }
+    }
+
+    private fun prepareOneComponent(scanned: ScannedComponentJar): PreparedComponent {
+        val jar = scanned.jar
+        val loader = URLClassLoader(arrayOf(jar.path.toUri().toURL()), componentParent)
+        try {
+            val runtimeDir = containedPath(root, jar.id)
+            val cfgDir = configRoot?.let { containedPath(it, jar.id) } ?: runtimeDir
+            Files.createDirectories(runtimeDir)
+            if (configRoot != null) Files.createDirectories(cfgDir)
+            val type = loader.loadClass(jar.provider).asSubclass(ComponentFactory::class.java)
+            require(type.classLoader === loader) { "Component factory must be loaded from ${jar.path}" }
+            var prebuiltFactory: ComponentFactory? = null
+            var prebuiltDescriptor: ComponentDescriptor? = null
+            if (!requiresGuiceInjection(type)) {
+                val noArgCtor = try {
+                    type.getConstructor()
+                } catch (_: NoSuchMethodException) {
+                    null
+                }
+                if (noArgCtor != null) {
+                    val f = try {
+                        noArgCtor.newInstance()
+                    } catch (e: InvocationTargetException) {
+                        throw e.targetException ?: e
+                    }
+                    val d = f.descriptor
+                    require(d.abi == COMPONENT_ABI && d.id == jar.id) { "Component ABI or id invalid: ${jar.id}" }
+                    require(d.settings.distinctBy { it.key }.size == d.settings.size) { "Duplicate setting: ${jar.id}" }
+                    jar.checkProfiles(d)
+                    prebuiltFactory = f
+                    prebuiltDescriptor = d
+                }
+            }
+            val configFile = containedPath(cfgDir, "${jar.id}.yaml")
+            val fallbackConfigFile = if (configRoot != null) containedPath(runtimeDir, "${jar.id}.yaml") else null
+            val configExists = Files.exists(configFile)
+            val baseSupplied = when {
+                configExists -> Formats.read(configFile)
+                fallbackConfigFile != null && Files.exists(fallbackConfigFile) -> Formats.read(fallbackConfigFile)
+                else -> emptyMap()
+            }
+            return PreparedComponent(
+                scanned = scanned,
+                loader = loader,
+                factoryType = type,
+                prebuiltFactory = prebuiltFactory,
+                prebuiltDescriptor = prebuiltDescriptor,
+                runtimeDir = runtimeDir,
+                cfgDir = cfgDir,
+                configFile = configFile,
+                configExists = configExists,
+                baseSupplied = baseSupplied,
+            )
+        } catch (error: Throwable) {
+            runCatching { loader.close() }.onFailure(error::addSuppressed)
+            throw error
+        }
+    }
+
+    private fun prepareComponentsInParallel(ordered: List<ScannedComponentJar>): List<PreparedComponent> {
+        if (ordered.size < 4) {
+            val out = ArrayList<PreparedComponent>(ordered.size)
+            try {
+                for (item in ordered) out.add(prepareOneComponent(item))
+                return out
+            } catch (error: Throwable) {
+                for (p in out) runCatching { p.loader.close() }.onFailure(error::addSuppressed)
+                throw error
+            }
+        }
+        val pool = sharedLoaderPool
+        val futures = ordered.map { item -> pool.submit<PreparedComponent> { prepareOneComponent(item) } }
+        val out = ArrayList<PreparedComponent>(ordered.size)
+        try {
+            for (future in futures) {
+                out.add(
+                    try {
+                        future.get()
+                    } catch (e: ExecutionException) {
+                        throw e.cause ?: e
+                    },
+                )
+            }
+            return out
+        } catch (error: Throwable) {
+            for (p in out) runCatching { p.loader.close() }.onFailure(error::addSuppressed)
+            for (future in futures) {
+                if (future.isDone && !future.isCancelled) {
+                    runCatching { future.get().loader.close() }
+                }
+            }
             throw error
         }
     }
@@ -87,38 +203,30 @@ class ComponentHost @JvmOverloads constructor(
                 ScannedComponentJar(ComponentJar.read(path, catalog, jarSha), jarSha)
             }
         }
-        val threads = minOf(jarPaths.size, Runtime.getRuntime().availableProcessors().coerceIn(2, 8))
-        val pool = Executors.newFixedThreadPool(threads) { runnable ->
-            Thread(runnable, "fuji-component-scan").apply { isDaemon = true }
+        val pool = sharedLoaderPool
+        val futures = jarPaths.map { path ->
+            pool.submit<ScannedComponentJar> {
+                val jarSha = cachedRegularFileSha256(path)
+                ScannedComponentJar(ComponentJar.read(path, catalog, jarSha), jarSha)
+            }
         }
-        return try {
-            val futures = jarPaths.map { path ->
-                pool.submit<ScannedComponentJar> {
-                    val jarSha = cachedRegularFileSha256(path)
-                    ScannedComponentJar(ComponentJar.read(path, catalog, jarSha), jarSha)
-                }
+        return futures.map { future ->
+            try {
+                future.get()
+            } catch (e: ExecutionException) {
+                throw e.cause ?: e
             }
-            futures.map { future ->
-                try {
-                    future.get()
-                } catch (e: ExecutionException) {
-                    throw e.cause ?: e
-                }
-            }
-        } finally {
-            pool.shutdownNow()
         }
     }
 
-    private fun load(scanned: ScannedComponentJar) {
+    private fun loadPrepared(prep: PreparedComponent) {
+        val scanned = prep.scanned
         val jar = scanned.jar
-        val loader = URLClassLoader(arrayOf(jar.path.toUri().toURL()), componentParent)
+        val loader = prep.loader
         var component: HardwareComponent? = null
         try {
-            val runtimeDir = containedPath(root, jar.id)
-            val cfgDir = configRoot?.let { containedPath(it, jar.id) } ?: runtimeDir
-            Files.createDirectories(runtimeDir)
-            if (configRoot != null) Files.createDirectories(cfgDir)
+            val runtimeDir = prep.runtimeDir
+            val cfgDir = prep.cfgDir
             val context = object : ComponentContext {
                 override val directory = runtimeDir
                 override val ports = this@ComponentHost.ports
@@ -136,26 +244,20 @@ class ComponentHost @JvmOverloads constructor(
                     return Formats.readData(dataPath(relative))
                 }
             }
-            val type = loader.loadClass(jar.provider).asSubclass(ComponentFactory::class.java)
-            require(type.classLoader === loader) { "Component factory must be loaded from ${jar.path}" }
-            val factory = instantiateFactory(type, jar, context)
-            val descriptor = factory.descriptor
-            require(descriptor.abi == COMPONENT_ABI && descriptor.id == jar.id) { "Component ABI or id invalid: ${jar.id}" }
-            require(descriptor.settings.distinctBy { it.key }.size == descriptor.settings.size) { "Duplicate setting: ${jar.id}" }
-            jar.checkProfiles(descriptor)
-            val configFile = containedPath(cfgDir, "${jar.id}.yaml")
-            val fallbackConfigFile = if (configRoot != null) containedPath(runtimeDir, "${jar.id}.yaml") else null
-            val baseSupplied = when {
-                Files.exists(configFile) -> Formats.read(configFile)
-                fallbackConfigFile != null && Files.exists(fallbackConfigFile) -> Formats.read(fallbackConfigFile)
-                else -> emptyMap()
+            val factory = prep.prebuiltFactory ?: instantiateFactory(prep.factoryType, jar, context)
+            val descriptor = prep.prebuiltDescriptor ?: factory.descriptor.also { d ->
+                require(d.abi == COMPONENT_ABI && d.id == jar.id) { "Component ABI or id invalid: ${jar.id}" }
+                require(d.settings.distinctBy { it.key }.size == d.settings.size) { "Duplicate setting: ${jar.id}" }
+                jar.checkProfiles(d)
             }
+            val configFile = prep.configFile
+            val baseSupplied = prep.baseSupplied
             val overrides = configOverrides[jar.id]
             val supplied = if (overrides.isNullOrEmpty()) baseSupplied else baseSupplied + overrides
             val config = validate(descriptor, supplied, false)
             component = factory.create(context, config)
             require(component.id == jar.id) { "Component id differs from factory: ${jar.id}" }
-            if (!Files.exists(configFile)) {
+            if (!prep.configExists) {
                 val diskConfig = if (overrides.isNullOrEmpty()) config else validate(descriptor, baseSupplied, false)
                 Formats.atomicYaml(configFile, diskConfig)
             }
@@ -406,6 +508,14 @@ class ComponentHost @JvmOverloads constructor(
             runCatching { it.component.close() }; ports.removeOwner(it.descriptor.id); runCatching { it.loader.close() }
         }
         loaded.clear()
+    }
+}
+
+private val loaderPoolCounter = AtomicInteger(1)
+private val sharedLoaderPool: ExecutorService by lazy {
+    val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 12)
+    Executors.newFixedThreadPool(threads) { runnable ->
+        Thread(runnable, "fuji-component-loader-${loaderPoolCounter.getAndIncrement()}").apply { isDaemon = true }
     }
 }
 

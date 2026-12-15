@@ -23,6 +23,23 @@ data class AudioOutputRoute(
     val activeSink: AudioSinkKind,
 )
 
+/** Snapshot of codec analog/digital input (ADC/PGA/HPF/ALC) routing and normalized linear gains. */
+data class AudioInputRoute(
+    val adcLeftEnabled: Boolean,
+    val adcRightEnabled: Boolean,
+    val inLeftEnabled: Boolean,
+    val inRightEnabled: Boolean,
+    val adcVolumeLeft: Int,
+    val adcVolumeRight: Int,
+    val pgaMutedLeft: Boolean,
+    val pgaMutedRight: Boolean,
+    val hpfEnabled: Boolean,
+    val alcEnabled: Boolean,
+    val effectiveLeftGain: Float,
+    val effectiveRightGain: Float,
+    val configured: Boolean,
+)
+
 /**
  * Hardware control-plane contract for an external audio codec (e.g., WM8962 on SPI4).
  * Pure component-api contract with zero host audio library dependencies.
@@ -36,6 +53,9 @@ interface AudioCodecControlPort {
 
     /** Derive the current hardware output route and gain state from codec registers. */
     fun outputRoute(): AudioOutputRoute
+
+    /** Derive the current hardware ADC/mic input route, gain, HPF, and ALC state (null if unmodeled). */
+    fun inputRoute(): AudioInputRoute? = null
 
     /** Number of completed software resets (e.g., R15 writes). */
     fun resetCount(): Long

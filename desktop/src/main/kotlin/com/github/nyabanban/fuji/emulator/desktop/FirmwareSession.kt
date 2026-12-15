@@ -1721,6 +1721,10 @@ class FirmwareSession(
                 relaxedMode,
                 extraMirrorPorts = if (relaxedMode) discoveryBus?.nativeMmioMirrorPorts().orEmpty() else emptyList(),
             )
+            if (relaxedMode && dyn.supportsNativeMmioShadows()) {
+                val activePages = activeWindows.map { it.address and -4096L }.distinct().toLongArray()
+                dyn.registerDefaultHotPeripheralShadows(activePages, 0)
+            }
             syncedTimerPullSeq = dynShadow.timerPullSeq
             dynCluster?.setFastPendingIrqMaskProvider(
                 if (dynShadow.gicShadowEnabled) dynShadow::allCoresPendingIrqMaskFast else null,
@@ -1921,10 +1925,16 @@ class FirmwareSession(
         }
     }
     fun step(): Boolean = stepAtMost(4096)
-    fun stepFast(): Boolean = stepAtMost(if (dynarmic != null) 65536L else 4096L)
+    fun stepFast(): Boolean = stepAtMost(
+        when {
+            dynarmic != null && relaxedMode -> 1_048_576L
+            dynarmic != null -> 65536L
+            else -> 4096L
+        },
+    )
     internal fun stepAtMost(maximumAttempts: Long): Boolean {
         host.owner.requireOwner()
-        require(maximumAttempts in 1..65536)
+        require(maximumAttempts in 1..4_194_304L)
         check(!stepInProgress) {"Recursive owner step"}
         if (socPoweredOff) {
             return stepWhileSocPoweredOff().also { publishTelemetry() }
@@ -2189,6 +2199,31 @@ class FirmwareSession(
                             throw error
                         }
                         dynShadow.onScheduledDevicesTicked(dyn)
+                    } else if (dc != null && dc.needsSwitch() && !dc.switch()) {
+                        // Batch-skip directly into the next scheduled deadline on ALL_WAITING instead of
+                        // bouncing back through OwnerLoop for an extra empty stepDynarmic() round-trip.
+                        val wfiStart = if (profiling) System.nanoTime() else 0L
+                        val beforeIdleTick = virtualTick
+                        if (profiling) telemetry.currentPhase = FirmwareTelemetry.PHASE_WFI_JUMP
+                        try {
+                            if (idleClock?.advance(virtualTick, attempts, router) { next -> host.advanceTick(next); virtualTick = next } == true) {
+                                dynShadow.onIdleClockAdvanced(dyn)
+                                lastStepAllCoresWfi = true
+                                if (profiling) {
+                                    telemetry.wfiJumpNanos += (System.nanoTime() - wfiStart).coerceAtLeast(0L)
+                                    telemetry.wfiJumpCount += 1L
+                                    telemetry.wfiSkippedTicks += (virtualTick - beforeIdleTick).coerceAtLeast(0L)
+                                    telemetry.currentPhase = FirmwareTelemetry.PHASE_HOST_OTHER
+                                }
+                            } else {
+                                if (profiling) telemetry.currentPhase = FirmwareTelemetry.PHASE_HOST_OTHER
+                                lastStepAllCoresWfi = true
+                            }
+                        } catch (error: Throwable) {
+                            if (profiling) telemetry.currentPhase = FirmwareTelemetry.PHASE_HOST_OTHER
+                            fail(error.message ?: "idle device refusal", mapOf("pcVirtual" to dyn.getReg(dc.current, 15), "tick" to virtualTick, "instructionAttempts" to attempts))
+                            return false
+                        }
                     } else {
                         lastStepAllCoresWfi = true
                     }

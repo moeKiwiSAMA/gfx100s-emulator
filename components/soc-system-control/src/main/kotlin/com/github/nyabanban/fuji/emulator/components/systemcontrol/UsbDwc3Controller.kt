@@ -23,7 +23,15 @@ import com.github.nyabanban.fuji.emulator.api.MmioDevice
  * PHY registers are explicit functional `HYPOTHESIS` laws; physical USB wire packets remain unmodeled.
  */
 internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean) {
+    private var gsbuscfg0 = 0L
+    private var gsbuscfg1 = 0L
+    private var gtxthrcfg = 0L
+    private var grxthrcfg = 0L
     private var gctl = 0L
+    private var gsts = 0L
+    private var guctl1 = 0L
+    private var guctl = 0L
+    private var gfladj = 0L
     private var gusb2PhyCfg = 0L
     private var gusb3PipeCtl = 0L
     private var gevntAdrLo0 = 0L
@@ -85,15 +93,31 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         override fun read(offset: Long, size: Int): Long {
             checkAccess(offset, size)
             val result = when (offset) {
+                OFF_GSBUSCFG0 -> gsbuscfg0
+                OFF_GSBUSCFG1 -> gsbuscfg1
+                OFF_GTXTHRCFG -> gtxthrcfg
+                OFF_GRXTHRCFG -> grxthrcfg
                 OFF_GCTL -> gctl
+                OFF_GSTS -> (gsts and 3L.inv()) or (if (isHostMode()) 1L else 0L)
+                OFF_GUCTL1 -> guctl1
                 OFF_GSNPSID -> GSNPSID_VALUE
+                OFF_GUCTL -> guctl
                 OFF_GHWPARAMS0 -> GHWPARAMS0_VALUE
+                OFF_GHWPARAMS1 -> GHWPARAMS1_VALUE
+                OFF_GHWPARAMS2 -> GHWPARAMS2_VALUE
+                OFF_GHWPARAMS3 -> GHWPARAMS3_VALUE
+                OFF_GHWPARAMS4 -> GHWPARAMS4_VALUE
+                OFF_GHWPARAMS5 -> GHWPARAMS5_VALUE
+                OFF_GHWPARAMS6 -> GHWPARAMS6_VALUE
+                OFF_GHWPARAMS7 -> GHWPARAMS7_VALUE
                 OFF_GUSB2PHYCFG -> gusb2PhyCfg
                 OFF_GUSB3PIPECTL -> gusb3PipeCtl
                 OFF_GEVNTADRLO0 -> gevntAdrLo0
                 OFF_GEVNTADRHI0 -> gevntAdrHi0
                 OFF_GEVNTSIZ0 -> gevntSiz0
                 OFF_GEVNTCOUNT0 -> gevntCount0
+                OFF_GHWPARAMS8 -> GHWPARAMS8_VALUE
+                OFF_GFLADJ -> gfladj
                 OFF_DCFG -> dcfg
                 OFF_DCTL -> dctl
                 OFF_DEVTEN -> devten
@@ -122,9 +146,26 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
             checkAccess(offset, size)
             require(value in 0L..0xffffffffL) { "soc-system-control.usb-dwc3 write value outside u32" }
             when (offset) {
-                OFF_GCTL -> gctl = value
+                OFF_GSBUSCFG0 -> gsbuscfg0 = value
+                OFF_GSBUSCFG1 -> gsbuscfg1 = value
+                OFF_GTXTHRCFG -> gtxthrcfg = value
+                OFF_GRXTHRCFG -> grxthrcfg = value
+                OFF_GCTL -> {
+                    if ((value and GCTL_CORESOFTRESET) != 0L) {
+                        resetDeviceRegisters()
+                        dctl = dctl and DCTL_CSFTRST.inv() and DCTL_RUN_STOP.inv()
+                        gctl = value and GCTL_CORESOFTRESET.inv()
+                    } else {
+                        gctl = value
+                    }
+                }
+                OFF_GSTS -> gsts = value
+                OFF_GUCTL1 -> guctl1 = value
                 OFF_GSNPSID -> error("soc-system-control.usb-dwc3 GSNPSID (+0x20) is read-only")
-                OFF_GHWPARAMS0 -> error("soc-system-control.usb-dwc3 GHWPARAMS0 (+0x40) is read-only")
+                OFF_GUCTL -> guctl = value
+                OFF_GHWPARAMS0, OFF_GHWPARAMS1, OFF_GHWPARAMS2, OFF_GHWPARAMS3,
+                OFF_GHWPARAMS4, OFF_GHWPARAMS5, OFF_GHWPARAMS6, OFF_GHWPARAMS7, OFF_GHWPARAMS8 ->
+                    error("soc-system-control.usb-dwc3 GHWPARAMS (+0x${offset.toString(16)}) is read-only")
                 OFF_GUSB2PHYCFG -> gusb2PhyCfg = value
                 OFF_GUSB3PIPECTL -> gusb3PipeCtl = value
                 OFF_GEVNTADRLO0 -> gevntAdrLo0 = value
@@ -134,6 +175,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
                     val ackBytes = value and 0xFFFFL
                     gevntCount0 = (gevntCount0 - ackBytes).coerceAtLeast(0L)
                 }
+                OFF_GFLADJ -> gfladj = value
                 OFF_DCFG -> dcfg = value
                 OFF_DCTL -> {
                     if ((value and DCTL_CSFTRST) != 0L) {
@@ -217,10 +259,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
                     }
                 }
                 PHY_OFF_MISC -> phyMisc3804 = value
-                PHY_OFF_READBACK -> {
-                    val regIdx = ((phyCtrl3800 ushr 8) and 0x1FL).toInt()
-                    phyRegs[regIdx] = value and 0xFFL
-                }
+                PHY_OFF_READBACK -> error("soc-system-control.usb3-phy READBACK (+0x400) is read-only")
                 else -> error("soc-system-control.usb3-phy refused unmodeled write at +0x${offset.toString(16)}")
             }
             if (phyWriteCount < Long.MAX_VALUE) phyWriteCount++
@@ -229,7 +268,15 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
 
     fun state(): Map<String, Any> = linkedMapOf(
         "profile" to PROFILE,
+        "gsbuscfg0" to gsbuscfg0,
+        "gsbuscfg1" to gsbuscfg1,
+        "gtxthrcfg" to gtxthrcfg,
+        "grxthrcfg" to grxthrcfg,
         "gctl" to gctl,
+        "gsts" to ((gsts and 3L.inv()) or (if (isHostMode()) 1L else 0L)),
+        "guctl1" to guctl1,
+        "guctl" to guctl,
+        "gfladj" to gfladj,
         "gusb2PhyCfg" to gusb2PhyCfg,
         "gusb3PipeCtl" to gusb3PipeCtl,
         "gevntAdrLo0" to gevntAdrLo0,
@@ -254,7 +301,7 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         "basis" to "DAT Synopsys DWC3 (0xFFB0C100..0xFFB0C9FF) and USB3 PHY (0xFFB23800..0xFFB23C03) register offsets & polling loops in section5 0x021A8E00..0x021AD000; immediate CSFTRST/CMDACT self-clear and GSNPSID are HYPOTHESIS",
     )
 
-    fun saveSnapshot(): Map<String, Any> = linkedMapOf(
+    fun saveSnapshot(): Map<String, Any> = linkedMapOf<String, Any>(
         "profile" to PROFILE,
         "gctl" to gctl,
         "gusb2PhyCfg" to gusb2PhyCfg,
@@ -280,10 +327,31 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         "dwc3WriteCount" to dwc3WriteCount,
         "phyReadCount" to phyReadCount,
         "phyWriteCount" to phyWriteCount,
-    )
+    ).apply {
+        if (gsbuscfg0 != 0L || gsbuscfg1 != 0L || gtxthrcfg != 0L || grxthrcfg != 0L ||
+            gsts != 0L || guctl1 != 0L || guctl != 0L || gfladj != 0L
+        ) {
+            put("gsbuscfg0", gsbuscfg0)
+            put("gsbuscfg1", gsbuscfg1)
+            put("gtxthrcfg", gtxthrcfg)
+            put("grxthrcfg", grxthrcfg)
+            put("gsts", gsts)
+            put("guctl1", guctl1)
+            put("guctl", guctl)
+            put("gfladj", gfladj)
+        }
+    }
 
     internal class ValidatedSnapshot(
+        val gsbuscfg0: Long,
+        val gsbuscfg1: Long,
+        val gtxthrcfg: Long,
+        val grxthrcfg: Long,
         val gctl: Long,
+        val gsts: Long,
+        val guctl1: Long,
+        val guctl: Long,
+        val gfladj: Long,
         val gusb2PhyCfg: Long,
         val gusb3PipeCtl: Long,
         val gevntAdrLo0: Long,
@@ -311,7 +379,8 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
 
     fun validateSnapshot(raw: Any?): ValidatedSnapshot {
         val m = raw as? Map<*, *> ?: throw IllegalArgumentException("Snapshot usbDwc3State requires map")
-        require(m.keys == SNAPSHOT_KEYS) { "Unexpected usbDwc3State snapshot keys" }
+        val hasExtended = m.keys == EXTENDED_SNAPSHOT_KEYS
+        require(m.keys == SNAPSHOT_KEYS || hasExtended) { "Unexpected usbDwc3State snapshot keys" }
         require(m["profile"] == PROFILE) { "Unsupported usbDwc3State snapshot profile" }
         fun u32(key: String): Long {
             val v = m[key]
@@ -347,7 +416,15 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
             require((nextDepCmd[ep] and CMDACT_BIT) == 0L) { "Snapshot usbDwc3State.depCmd[$ep] cannot retain pending CMDACT" }
         }
         return ValidatedSnapshot(
+            gsbuscfg0 = if (hasExtended) u32("gsbuscfg0") else 0L,
+            gsbuscfg1 = if (hasExtended) u32("gsbuscfg1") else 0L,
+            gtxthrcfg = if (hasExtended) u32("gtxthrcfg") else 0L,
+            grxthrcfg = if (hasExtended) u32("grxthrcfg") else 0L,
             gctl = u32("gctl"),
+            gsts = if (hasExtended) u32("gsts") else 0L,
+            guctl1 = if (hasExtended) u32("guctl1") else 0L,
+            guctl = if (hasExtended) u32("guctl") else 0L,
+            gfladj = if (hasExtended) u32("gfladj") else 0L,
             gusb2PhyCfg = u32("gusb2PhyCfg"),
             gusb3PipeCtl = u32("gusb3PipeCtl"),
             gevntAdrLo0 = u32("gevntAdrLo0"),
@@ -375,7 +452,15 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
     }
 
     fun applySnapshot(s: ValidatedSnapshot) {
+        gsbuscfg0 = s.gsbuscfg0
+        gsbuscfg1 = s.gsbuscfg1
+        gtxthrcfg = s.gtxthrcfg
+        grxthrcfg = s.grxthrcfg
         gctl = s.gctl
+        gsts = s.gsts
+        guctl1 = s.guctl1
+        guctl = s.guctl
+        gfladj = s.gfladj
         gusb2PhyCfg = s.gusb2PhyCfg
         gusb3PipeCtl = s.gusb3PipeCtl
         gevntAdrLo0 = s.gevntAdrLo0
@@ -402,7 +487,15 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
     }
 
     fun resetToDefault() {
+        gsbuscfg0 = 0L
+        gsbuscfg1 = 0L
+        gtxthrcfg = 0L
+        grxthrcfg = 0L
         gctl = 0L
+        gsts = 0L
+        guctl1 = 0L
+        guctl = 0L
+        gfladj = 0L
         gusb2PhyCfg = 0L
         gusb3PipeCtl = 0L
         gevntAdrLo0 = 0L
@@ -432,15 +525,31 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         const val EP_COUNT = 32
         const val PHY_REG_COUNT = 32
 
+        const val OFF_GSBUSCFG0 = 0x000L
+        const val OFF_GSBUSCFG1 = 0x004L
+        const val OFF_GTXTHRCFG = 0x008L
+        const val OFF_GRXTHRCFG = 0x00CL
         const val OFF_GCTL = 0x010L
+        const val OFF_GSTS = 0x018L
+        const val OFF_GUCTL1 = 0x01CL
         const val OFF_GSNPSID = 0x020L
+        const val OFF_GUCTL = 0x02CL
         const val OFF_GHWPARAMS0 = 0x040L
+        const val OFF_GHWPARAMS1 = 0x044L
+        const val OFF_GHWPARAMS2 = 0x048L
+        const val OFF_GHWPARAMS3 = 0x04CL
+        const val OFF_GHWPARAMS4 = 0x050L
+        const val OFF_GHWPARAMS5 = 0x054L
+        const val OFF_GHWPARAMS6 = 0x058L
+        const val OFF_GHWPARAMS7 = 0x05CL
         const val OFF_GUSB2PHYCFG = 0x100L
         const val OFF_GUSB3PIPECTL = 0x1C0L
         const val OFF_GEVNTADRLO0 = 0x300L
         const val OFF_GEVNTADRHI0 = 0x304L
         const val OFF_GEVNTSIZ0 = 0x308L
         const val OFF_GEVNTCOUNT0 = 0x30CL
+        const val OFF_GHWPARAMS8 = 0x500L
+        const val OFF_GFLADJ = 0x530L
         const val OFF_DCFG = 0x600L
         const val OFF_DCTL = 0x604L
         const val OFF_DEVTEN = 0x608L
@@ -455,8 +564,17 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
         const val PHY_OFF_MISC = 0x004L
         const val PHY_OFF_READBACK = 0x400L
 
-        const val GSNPSID_VALUE = 0x5533300AL
+        const val GSNPSID_VALUE = 0x5533320AL // Real GFX100S silicon: Synopsys DWC3 v3.20a
         const val GHWPARAMS0_VALUE = 0x00000000L // DWC3_MODE=0 (Device-only stock hardware profile)
+        const val GHWPARAMS1_VALUE = 0x01008000L // EN_PWROPT=1, NUM_INT=1
+        const val GHWPARAMS2_VALUE = 0x00000000L
+        const val GHWPARAMS3_VALUE = 0x10420085L // SS+HS+UTMI, 32 EPs
+        const val GHWPARAMS4_VALUE = 0x00000000L
+        const val GHWPARAMS5_VALUE = 0x00000000L
+        const val GHWPARAMS6_VALUE = 0x00000000L
+        const val GHWPARAMS7_VALUE = 0x10001000L // RAM1_DEPTH=4096, RAM2_DEPTH=4096 (>= 4 KiB FIFO)
+        const val GHWPARAMS8_VALUE = 0x00001000L // RAM0_DEPTH=4096
+        const val GCTL_CORESOFTRESET = 1L shl 11
         const val DCTL_CSFTRST = 1L shl 30
         const val DCTL_RUN_STOP = 1L shl 31
         const val DSTS_DEVCTRLHLT = 1L shl 22
@@ -473,6 +591,11 @@ internal class UsbDwc3Controller(private val vbusPresentProvider: () -> Boolean)
             "depPar2", "depPar1", "depPar0", "depCmd",
             "phyCtrl3800", "phyMisc3804", "phyRegs",
             "dwc3ReadCount", "dwc3WriteCount", "phyReadCount", "phyWriteCount",
+        )
+
+        private val EXTENDED_SNAPSHOT_KEYS = SNAPSHOT_KEYS + setOf(
+            "gsbuscfg0", "gsbuscfg1", "gtxthrcfg", "grxthrcfg",
+            "gsts", "guctl1", "guctl", "gfladj",
         )
     }
 }

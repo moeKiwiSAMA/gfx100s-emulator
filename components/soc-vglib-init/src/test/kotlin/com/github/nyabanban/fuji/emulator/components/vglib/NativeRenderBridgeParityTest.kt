@@ -998,4 +998,161 @@ class NativeRenderBridgeParityTest {
                 "directZeroCopyMs=${"%.3f".format(directMs)} speedup=${"%.2fx".format(copyMs / directMs)}",
         )
     }
+
+    @Test
+    fun fusedLcdcExtViewAssistZebraPic1Q12AndOsdFlipMatchesKotlinBitForBitAndBenchmarks() {
+        assertTrue(NativeRenderBridge.hasLcdcExtComposite, "Expected fuji_render_composite_lcdc_ext")
+        val canvasW = 1024
+        val canvasH = 768
+        val osdStride = canvasW * 4
+        val osdSrc = ByteArray(osdStride * canvasH)
+        for (y in 0 until canvasH) {
+            for (x in 0 until canvasW) {
+                val off = (y * canvasW + x) * 4
+                val a = when {
+                    x < 64 -> 0xFF
+                    x < 128 -> 0x00
+                    else -> ((x * 13 + y * 7) and 0x7F)
+                }
+                osdSrc[off] = a.toByte()
+                osdSrc[off + 1] = ((x xor y) and 0xFF).toByte()
+                osdSrc[off + 2] = ((y * 3) and 0xFF).toByte()
+                osdSrc[off + 3] = ((x * 5) and 0xFF).toByte()
+            }
+        }
+        val p0W = 1024; val p0H = 576; val p0Stride = p0W * 2
+        val p0Src = ByteArray(p0H * p0Stride)
+        for (y in 0 until p0H) for (x in 0 until p0W step 2) {
+            val off = y * p0Stride + x * 2
+            p0Src[off] = ((x * 3 + y) and 0xFF).toByte()
+            p0Src[off + 1] = ((x * 3 + y + 17) and 0xFF).toByte()
+            p0Src[off + 2] = (96 + ((x + y) and 0x3F)).toByte()
+            p0Src[off + 3] = (96 + ((x * 2 - y) and 0x3F)).toByte()
+        }
+        val p1SrcW = 1028; val p1SrcH = 720; val p1Stride = p1SrcW * 2
+        val p1DstW = 1024; val p1DstH = 768
+        val p1ScaleX = 0x0F0F; val p1ScaleY = 0x0F00
+        val p1Src = ByteArray(p1SrcH * p1Stride)
+        for (y in 0 until p1SrcH) for (x in 0 until p1SrcW step 2) {
+            val off = y * p1Stride + x * 2
+            p1Src[off] = ((x + y * 2) and 0xFF).toByte()
+            p1Src[off + 1] = ((x + y * 2 + 11) and 0xFF).toByte()
+            p1Src[off + 2] = (110 + (x and 0x2F)).toByte()
+            p1Src[off + 3] = (110 + (y and 0x2F)).toByte()
+        }
+
+        // Program non-identity F-Log View Assist + Zebra RIGHT + full 3x3 color matrix
+        val vaWords = LongArray(0x500 / 4)
+        val vaCounts = LongArray(0x500 / 4)
+        // BT.2020 -> BT.709 matrix Q10: [1700, -602, -75; -128, 1160, -9; -19, -103, 1146]
+        fun pack12(a: Int, b: Int): Long = ((a and 0xFFF).toLong()) or (((b and 0xFFF).toLong()) shl 16)
+        vaWords[0x418 / 4] = pack12(1700, -602); vaWords[0x41C / 4] = pack12(-75, 0)
+        vaWords[0x420 / 4] = pack12(-128, 1160); vaWords[0x424 / 4] = pack12(-9, 0)
+        vaWords[0x428 / 4] = pack12(-19, -103); vaWords[0x42C / 4] = pack12(1146, 0)
+        vaCounts[0x418 / 4] = 1L; vaCounts[0x448 / 4] = 1L; vaCounts[0x490 / 4] = 1L
+        for (k in 0 until 15) {
+            val d0 = ((k * 2) * (k * 2) * 1023) / 900
+            val d1 = ((k * 2 + 1) * (k * 2 + 1) * 1023) / 900
+            vaWords[0x450 / 4 + k] = (d0.toLong() and 0x3FFL) or ((d1.toLong() and 0x3FFL) shl 16)
+            val g0 = (Math.sqrt((k * 2) / 30.0) * 1023.0).toInt().coerceIn(0, 1023)
+            val g1 = (Math.sqrt((k * 2 + 1) / 30.0) * 1023.0).toInt().coerceIn(0, 1023)
+            vaWords[0x498 / 4 + k] = (g0.toLong() and 0x3FFL) or ((g1.toLong() and 0x3FFL) shl 16)
+        }
+        vaWords[0x450 / 4 + 15] = 1023L
+        vaWords[0x498 / 4 + 15] = 1023L
+
+        val pp = LcdcPicturePostProcessor()
+        assertTrue(pp.updateDisplayLut(vaWords, vaCounts))
+        val vaSnap = pp.activeViewAssistSnapshot()!!
+        val z0 = LcdcPicturePostProcessor.ZebraConfig(mode = 1, paramA = 1, paramB = 10, threshold8 = 180, stripeY = 0, stripeU = 128, stripeV = 128)
+        val z1 = LcdcPicturePostProcessor.ZebraConfig(mode = 2, paramA = 2, paramB = 12, threshold8 = 160, stripeY = 240, stripeU = 128, stripeV = 128)
+        val cmat = intArrayOf(1190, -110, 32, -55, 1130, -45, 22, -135, 1210)
+        val frameIndex = 9
+
+        // Kotlin reference path: OSD H+V flip + PIC1 Q12 scale + ViewAssist + Zebra + 3-plane composite
+        fun runKotlinRef(outArgb: IntArray) {
+            val p0Work = p0Src.copyOf()
+            pp.processUyvyPlaneInPlace(p0Work, p0W, p0H, p0Stride, true, z0, frameIndex, yyuv422 = true)
+            val p1Scaled = ByteArray(p1DstW * 2 * p1DstH)
+            LcdcFirstScanout.resampleUyvyQ12(p1Src, p1SrcW, p1SrcH, p1Stride, p1ScaleX, p1ScaleY, p1Scaled, p1DstW, p1DstH, yyuv422 = true)
+            pp.processUyvyPlaneInPlace(p1Scaled, p1DstW, p1DstH, p1DstW * 2, true, z1, frameIndex, yyuv422 = true)
+            val osdFlip = ByteArray(osdSrc.size)
+            for (dy in 0 until canvasH) {
+                val sy = canvasH - 1 - dy
+                for (dx in 0 until canvasW) {
+                    val sx = canvasW - 1 - dx
+                    System.arraycopy(osdSrc, sy * osdStride + sx * 4, osdFlip, dy * osdStride + dx * 4, 4)
+                }
+            }
+            val cfgRef = intArrayOf(
+                0, osdStride, 0, 96, p0W, p0H, p0Stride,
+                0, 0, p1DstW, p1DstH, p1DstW * 2, 180, 0, 0xFF102030.toInt(),
+                canvasW, canvasH, canvasW, canvasH, 2 or (1 shl 8),
+            )
+            NativeRenderBridge.compositePlanesWithMatrix(
+                osdBytes = osdFlip, pic0Bytes = p0Work, pic1Bytes = p1Scaled,
+                sourceRows = IntArray(0), sourceCols = IntArray(0),
+                colorMatrixQ10 = cmat, cfg = cfgRef, output = outArgb,
+            )
+        }
+
+        val cfgNative = intArrayOf(
+            0, osdStride, 0, 96, p0W, p0H, p0Stride,
+            0, 0, p1DstW, p1DstH, p1Stride, 180, 0, 0xFF102030.toInt(),
+            canvasW, canvasH, canvasW, canvasH, 2 or (1 shl 8),
+        )
+        val extCfg = intArrayOf(
+            3, canvasW, canvasH,
+            p1SrcW, p1SrcH, p1ScaleX, p1ScaleY,
+            1,
+            z0.mode, z0.paramA, z0.paramB, z0.threshold8, z0.stripeY, z0.stripeU, z0.stripeV,
+            z1.mode, z1.paramA, z1.paramB, z1.threshold8, z1.stripeY, z1.stripeU, z1.stripeV,
+            frameIndex, 0,
+        )
+
+        val refOut = IntArray(canvasW * canvasH)
+        val natOut = IntArray(canvasW * canvasH)
+        runKotlinRef(refOut)
+        val rc = NativeRenderBridge.compositeLcdcExtDirect(
+            osdSegment = MemorySegment.ofArray(osdSrc),
+            pic0Segment = MemorySegment.ofArray(p0Src),
+            pic1Segment = MemorySegment.ofArray(p1Src),
+            sourceRows = IntArray(0),
+            sourceCols = IntArray(0),
+            colorMatrixQ10 = cmat,
+            cfg = cfgNative,
+            extCfg = extCfg,
+            vaDegamma256 = vaSnap.degamma256,
+            vaMatrixQ10 = vaSnap.matrixQ10,
+            vaGamma1024 = vaSnap.gamma1024,
+            output = natOut,
+        )
+        assertEquals(1, rc)
+        assertContentEquals(refOut, natOut, "M3+P3 fused native LCDC ext output must match Kotlin bit-for-bit!")
+
+        fun medMs(block: () -> Unit): Double = List(11) {
+            val s = System.nanoTime(); block(); System.nanoTime() - s
+        }.sorted()[5] / 1e6
+        repeat(3) {
+            runKotlinRef(refOut)
+            NativeRenderBridge.compositeLcdcExtDirect(
+                MemorySegment.ofArray(osdSrc), MemorySegment.ofArray(p0Src), MemorySegment.ofArray(p1Src),
+                IntArray(0), IntArray(0), cmat, cfgNative, extCfg,
+                vaSnap.degamma256, vaSnap.matrixQ10, vaSnap.gamma1024, natOut,
+            )
+        }
+        val kMs = medMs { runKotlinRef(refOut) }
+        val nMs = medMs {
+            NativeRenderBridge.compositeLcdcExtDirect(
+                MemorySegment.ofArray(osdSrc), MemorySegment.ofArray(p0Src), MemorySegment.ofArray(p1Src),
+                IntArray(0), IntArray(0), cmat, cfgNative, extCfg,
+                vaSnap.degamma256, vaSnap.matrixQ10, vaSnap.gamma1024, natOut,
+            )
+        }
+        println(
+            "[BENCH-M3-P3-LCDC-EXT 1024x768 F-Log+Zebra+PIC1_Q12+OSD_Flip] 0-LSB EXACT | " +
+                "Kotlin=${"%.2f".format(kMs)} ms -> Native_MT=${"%.2f".format(nMs)} ms (${"%.2fx".format(kMs / nMs)})"
+        )
+        assertTrue(nMs < kMs, "Expected native fused LCDC ext ($nMs ms) < Kotlin ($kMs ms)")
+    }
 }

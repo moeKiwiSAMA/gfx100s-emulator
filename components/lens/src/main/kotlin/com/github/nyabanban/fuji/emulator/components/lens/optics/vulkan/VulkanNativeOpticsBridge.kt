@@ -1251,6 +1251,7 @@ class VulkanNativeOpticsBridge private constructor(
         val peakingHiY: Int = 250,
         val peakingHiCb: Int = 0x80,
         val peakingHiCr: Int = 0x80,
+        val blackLevel12: Int = 0,
     )
 
     data class FilterStackParamsStruct(
@@ -2010,7 +2011,7 @@ class VulkanNativeOpticsBridge private constructor(
             seg.set(ValueLayout.JAVA_INT, 140L, p.peakingHiY)
             seg.set(ValueLayout.JAVA_INT, 144L, p.peakingHiCb)
             seg.set(ValueLayout.JAVA_INT, 148L, p.peakingHiCr)
-            seg.set(ValueLayout.JAVA_INT, 152L, 0)
+            seg.set(ValueLayout.JAVA_INT, 152L, p.blackLevel12.coerceIn(0, 4094))
             seg.set(ValueLayout.JAVA_INT, 156L, 0)
         }
 

@@ -46,6 +46,31 @@ internal object RetchResampler {
             return false
         }
 
+        val direct = memory as? DirectGuestRamPort
+        val mappedSrcSeg = direct?.sliceDirect(src, srcSpan, false)
+        val mappedDstSeg = direct?.sliceDirect(dst, dstSpan, true)
+
+        if (mappedSrcSeg != null && mappedDstSeg != null &&
+            NativeIspSimdBridge.retchResampleMt(
+                src = mappedSrcSeg,
+                dst = mappedDstSeg,
+                tiled = tiled,
+                srcW = srcW,
+                srcH = srcH,
+                srcStride = srcStride,
+                dstW = dstW,
+                dstH = dstH,
+                dstStride = dstStride,
+                originX = originX,
+                originY = originY,
+                stepX = stepX,
+                stepY = stepY,
+            )
+        ) {
+            direct.notifyDirectWrite(dst, dstSpan)
+            return true
+        }
+
         // Geometry registers hold counts. Origins are Q16 pixel centres, including the
         // half-pixel phase on the cascaded 2:1 passes and quarter-pixel phase on the 3:2 pass.
         val lastX = srcW - 1
@@ -62,10 +87,6 @@ internal object RetchResampler {
             xRight[x] = minOf(l + 1, lastX)
             xFx[x] = ((sx ushr 8) and 255L).toInt()
         }
-
-        val direct = memory as? DirectGuestRamPort
-        val mappedSrcSeg = direct?.sliceDirect(src, srcSpan, false)
-        val mappedDstSeg = direct?.sliceDirect(dst, dstSpan, true)
 
         val pixels = dstW.toLong() * dstH.toLong()
         val parallelThreads = if (pixels >= PARALLEL_PIXEL_THRESHOLD && dstH >= 16) {
@@ -86,6 +107,8 @@ internal object RetchResampler {
                 dst = dst,
                 mappedSrcSeg = mappedSrcSeg,
                 mappedDstSeg = mappedDstSeg,
+                srcW = srcW,
+                srcH = srcH,
                 srcStride = srcStride,
                 dstStride = dstStride,
                 srcRowBytes = srcRowBytes,
@@ -93,7 +116,9 @@ internal object RetchResampler {
                 dstW = dstW,
                 dstH = dstH,
                 lastY = lastY,
+                originX = originX,
                 originY = originY,
+                stepX = stepX,
                 stepY = stepY,
                 maxYQ16 = maxYQ16,
                 xLeft = xLeft,
@@ -203,6 +228,8 @@ internal object RetchResampler {
         dst: Long,
         mappedSrcSeg: MemorySegment?,
         mappedDstSeg: MemorySegment?,
+        srcW: Int,
+        srcH: Int,
         srcStride: Int,
         dstStride: Int,
         srcRowBytes: Int,
@@ -210,7 +237,9 @@ internal object RetchResampler {
         dstW: Int,
         dstH: Int,
         lastY: Int,
+        originX: Long,
         originY: Long,
+        stepX: Long,
         stepY: Long,
         maxYQ16: Long,
         xLeft: IntArray,
@@ -219,6 +248,104 @@ internal object RetchResampler {
         threads: Int,
     ) {
         val stripOut = ByteArray(PARALLEL_STRIP_ROWS * dstRowBytes)
+        // Wave 4: When only one side (src or dst) is direct guest RAM (e.g. 102MP ImageDmaMemory
+        // split banks), still run the native AVX2/AVX-512 C RETCH kernel on 64-row strips!
+        if (mappedSrcSeg != null && mappedDstSeg == null && NativeIspSimdBridge.isAvailable) {
+            val stripOutSeg = MemorySegment.ofArray(stripOut)
+            var yBase = 0
+            var allNativeOk = true
+            while (yBase < dstH) {
+                val stripCount = minOf(PARALLEL_STRIP_ROWS, dstH - yBase)
+                if (!NativeIspSimdBridge.retchResampleMt(
+                        src = mappedSrcSeg,
+                        dst = stripOutSeg,
+                        tiled = tiled,
+                        srcW = srcW,
+                        srcH = srcH,
+                        srcStride = srcStride,
+                        dstW = dstW,
+                        dstH = stripCount,
+                        dstStride = dstRowBytes,
+                        originX = originX,
+                        originY = originY + yBase.toLong() * stepY,
+                        stepX = stepX,
+                        stepY = stepY,
+                    )
+                ) {
+                    allNativeOk = false
+                    break
+                }
+                for (r in 0 until stripCount) {
+                    val slice = ByteBuffer.wrap(stripOut, r * dstRowBytes, dstRowBytes)
+                    memory.write(dst + (yBase + r).toLong() * dstStride.toLong(), slice)
+                }
+                yBase += stripCount
+            }
+            if (allNativeOk) return
+        } else if (mappedSrcSeg == null && NativeIspSimdBridge.isAvailable) {
+            // Case B: source is non-direct (e.g. split-bank ImageDmaMemory); stage the contiguous
+            // physical row range needed by each 64-row output strip and execute native SIMD RETCH.
+            val stripOutSeg = MemorySegment.ofArray(stripOut)
+            var stripSrc = ByteArray(0)
+            var yBase = 0
+            var allNativeOk = true
+            while (yBase < dstH) {
+                val stripCount = minOf(PARALLEL_STRIP_ROWS, dstH - yBase)
+                val syFirst = minOf(originY + yBase.toLong() * stepY, maxYQ16)
+                val syLast = minOf(originY + (yBase + stripCount - 1).toLong() * stepY, maxYQ16)
+                val topMin = (syFirst ushr 16).toInt()
+                val botMax = minOf((syLast ushr 16).toInt() + 1, lastY)
+                val physMin = if (tiled) (topMin ushr 1) else topMin
+                val physMax = if (tiled) (botMax ushr 1) else botMax
+                val physRows = physMax - physMin + 1
+                val neededBytes = physRows.toLong() * srcRowBytes.toLong()
+                if (physRows <= 0 || neededBytes > 16L * 1024L * 1024L) {
+                    allNativeOk = false
+                    break
+                }
+                if (stripSrc.size < neededBytes.toInt()) stripSrc = ByteArray(neededBytes.toInt())
+                for (pr in 0 until physRows) {
+                    val b = ByteBuffer.wrap(stripSrc, pr * srcRowBytes, srcRowBytes)
+                    memory.read(src + (physMin + pr).toLong() * srcStride.toLong(), b)
+                }
+                val baseSrcY = if (tiled) (physMin shl 1) else physMin
+                val localSrcH = if (tiled) minOf(srcH - baseSrcY, physRows shl 1) else physRows
+                val localOriginY = originY + yBase.toLong() * stepY - (baseSrcY.toLong() shl 16)
+                val dstSegForStrip = if (mappedDstSeg != null) {
+                    mappedDstSeg.asSlice(yBase.toLong() * dstStride.toLong(), ((stripCount - 1).toLong() * dstStride + dstRowBytes))
+                } else {
+                    stripOutSeg
+                }
+                val dstStrideForStrip = if (mappedDstSeg != null) dstStride else dstRowBytes
+                if (!NativeIspSimdBridge.retchResampleMt(
+                        src = MemorySegment.ofArray(stripSrc),
+                        dst = dstSegForStrip,
+                        tiled = tiled,
+                        srcW = srcW,
+                        srcH = localSrcH,
+                        srcStride = srcRowBytes,
+                        dstW = dstW,
+                        dstH = stripCount,
+                        dstStride = dstStrideForStrip,
+                        originX = originX,
+                        originY = localOriginY,
+                        stepX = stepX,
+                        stepY = stepY,
+                    )
+                ) {
+                    allNativeOk = false
+                    break
+                }
+                if (mappedDstSeg == null) {
+                    for (r in 0 until stripCount) {
+                        val slice = ByteBuffer.wrap(stripOut, r * dstRowBytes, dstRowBytes)
+                        memory.write(dst + (yBase + r).toLong() * dstStride.toLong(), slice)
+                    }
+                }
+                yBase += stripCount
+            }
+            if (allNativeOk) return
+        }
         val yTops = IntArray(PARALLEL_STRIP_ROWS)
         val yBots = IntArray(PARALLEL_STRIP_ROWS)
         val yFys = IntArray(PARALLEL_STRIP_ROWS)

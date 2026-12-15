@@ -168,4 +168,36 @@ class ShutterFactoryTest {
         comp.close()
         restored.close()
     }
+
+    @Test
+    fun defaultCurtainTravelMatchesRealSilicon5430Us() {
+        val ctx = TestContext()
+        val comp = createShutter(ctx, mapOf("enabled" to true))
+        val port = assertNotNull(ctx.ports.find(ShutterPort.PORT_NAME, ShutterPort::class.java))
+        assertEquals(5_430L, ShutterMechanism.DEFAULT_CURTAIN_TRAVEL_US)
+        assertEquals(5_430L, port.telemetry().curtainTravelUs)
+        assertEquals(5_430L, comp.state()["curtainTravelUs"])
+        assertEquals(3_728_270L, ShutterMechanism.CCDTG_MAX_DELAY_US)
+        assertEquals(3_728_270L, comp.state()["ccdtgMaxDelayUs"])
+        assertFalse(ShutterMechanism.requiresSwTimedLongExposure(3_728_270L))
+        assertTrue(ShutterMechanism.requiresSwTimedLongExposure(3_728_271L))
+        assertTrue(ShutterMechanism.requiresSwTimedLongExposure(5_000_000L))
+        assertEquals(142_000L, ShutterMechanism.DEFAULT_BURST_RECOCK_US)
+        assertEquals(37_000L, ShutterMechanism.DEFAULT_M2_CONTINUOUS_US)
+        assertEquals(8L, ShutterMechanism.DEFAULT_BURST_BRAKE_MS)
+        assertEquals(35L, ShutterMechanism.DEFAULT_SINGLE_BRAKE_MS)
+        // H-bridge active brake (1,1) sets motor2Braking without running motor and round-trips through snapshots
+        port.onMotor2HBridgeChanged(pin7High = true, pin8High = true, tick = 1_000L)
+        assertEquals(true, comp.state()["motor2Braking"])
+        assertFalse(port.telemetry().motor2Running)
+        val brakingSnap = comp.saveSnapshot()
+        port.onMotor2HBridgeChanged(pin7High = false, pin8High = false, tick = 2_000L)
+        assertEquals(false, comp.state()["motor2Braking"])
+        val idleSnap = comp.saveSnapshot()
+        comp.restoreSnapshot(brakingSnap)
+        assertEquals(true, comp.state()["motor2Braking"], "Restoring braking snapshot must restore motor2Braking=true")
+        comp.restoreSnapshot(idleSnap)
+        assertEquals(false, comp.state()["motor2Braking"], "Restoring idle snapshot must clear stale motor2Braking")
+        comp.close()
+    }
 }

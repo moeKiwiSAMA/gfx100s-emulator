@@ -24,15 +24,60 @@ object Formats {
         factory.setStreamReadConstraints(limits)
         enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     }
+    private data class CachedYamlEntry(
+        val size: Long,
+        val mtimeEpochSec: Long,
+        val mtimeNano: Int,
+        val fileKey: Any?,
+        val data: Map<String, Any?>,
+    )
+
+    private val yamlCache = java.util.concurrent.ConcurrentHashMap<Path, CachedYamlEntry>()
+
+    private fun deepCopyValue(value: Any?): Any? = when (value) {
+        is Map<*, *> -> {
+            val copy = LinkedHashMap<Any?, Any?>(value.size * 2)
+            for ((k, v) in value) copy[k] = deepCopyValue(v)
+            copy
+        }
+        is List<*> -> {
+            val copy = ArrayList<Any?>(value.size)
+            for (item in value) copy.add(deepCopyValue(item))
+            copy
+        }
+        else -> value
+    }
+
     fun read(path: Path): Map<String, Any> {
         return map(readData(path))
     }
     /** Component input schemas may explicitly represent an absent optional sample as null. Root settings remain non-null. */
     fun readData(path: Path): Map<String, Any?> {
-        require(Files.size(path) <= 65536) { "YAML exceeds 64 KiB" }
-        val value=yaml.readValue(Files.readAllBytes(path),Map::class.java)
+        val abs = path.toAbsolutePath().normalize()
+        val attrs = Files.readAttributes(abs, java.nio.file.attribute.BasicFileAttributes::class.java)
+        val size = attrs.size()
+        require(size <= 65536) { "YAML exceeds 64 KiB" }
+        val mtime = attrs.lastModifiedTime().toInstant()
+        val fileKey = attrs.fileKey()
+        val cached = yamlCache[abs]
+        if (
+            cached != null &&
+            cached.size == size &&
+            cached.mtimeEpochSec == mtime.epochSecond &&
+            cached.mtimeNano == mtime.nano &&
+            cached.fileKey == fileKey
+        ) {
+            @Suppress("UNCHECKED_CAST")
+            return deepCopyValue(cached.data) as Map<String, Any?>
+        }
+        val value=yaml.readValue(Files.readAllBytes(abs),Map::class.java)
         require(value is Map<*,*> && value.keys.all { it is String }) { "expected string-keyed data object" }
-        @Suppress("UNCHECKED_CAST") return value as Map<String,Any?>
+        @Suppress("UNCHECKED_CAST")
+        val typed = value as Map<String, Any?>
+        if (yamlCache.size >= 512) yamlCache.clear()
+        yamlCache[abs] = CachedYamlEntry(size, mtime.epochSecond, mtime.nano, fileKey, typed)
+        @Suppress("UNCHECKED_CAST")
+        return deepCopyValue(typed) as Map<String, Any?>
     }
     fun map(value: Any?): Map<String, Any> {
         require(value is Map<*, *> && value.keys.all { it is String } && value.values.none { it == null }) { "expected string-keyed object without nulls" }
@@ -78,8 +123,12 @@ object Formats {
             return writtenBytes to java.util.HexFormat.of().formatHex(digest.digest())
         } finally { Files.deleteIfExists(temporary) }
     }
-    fun writeLf(path: Path, text: String) { Files.writeString(path, lf(text), Charsets.UTF_8) }
+    fun writeLf(path: Path, text: String) {
+        Files.writeString(path, lf(text), Charsets.UTF_8)
+        yamlCache.remove(path.toAbsolutePath().normalize())
+    }
     fun atomicYaml(path: Path, value: Any) {
+        val abs = path.toAbsolutePath().normalize()
         Files.createDirectories(path.parent)
         val temporary = Files.createTempFile(path.parent, ".config-", ".yaml")
         try {
@@ -88,9 +137,11 @@ object Formats {
             for (attempt in 0 until 4) {
                 try {
                     Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    yamlCache.remove(abs)
                     return
                 } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
                     Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING)
+                    yamlCache.remove(abs)
                     return
                 } catch (e: java.nio.file.AccessDeniedException) {
                     // Windows NTFS / Defender transient lock on rapid button YAML updates.
@@ -105,10 +156,14 @@ object Formats {
             }
             try {
                 Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING)
+                yamlCache.remove(abs)
             } catch (_: java.nio.file.AccessDeniedException) {
                 throw lastFailure ?: java.nio.file.AccessDeniedException(path.toString())
             }
-        } finally { Files.deleteIfExists(temporary) }
+        } finally {
+            yamlCache.remove(abs)
+            Files.deleteIfExists(temporary)
+        }
     }
 }
 

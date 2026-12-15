@@ -75,4 +75,114 @@ class DramFactoryTest {
  @Test fun disabledProfileCannotSelectInputAndDataPathEscapeRefusesBeforePublication() {
   val c=Context(document());assertFails{DramFactory().create(c,mapOf("profile" to "disabled","inputFile" to "input.yaml"))};assertFails{DramFactory().create(c,mapOf("profile" to DramFactory.PROFILE,"inputFile" to "../input.yaml"))};assertTrue(c.ports.ports.isEmpty())
  }
+
+ @Test fun burstMemProfileExposesUmc1To3Phy1To3GatesPll6AndRoundTripsSnapshot() {
+  val c = Context(emptyMap())
+  val factory = DramFactory()
+  val cfg = mapOf<String, Any>("profile" to DramFactory.BURSTMEM_PROFILE, "inputFile" to "")
+  val comp = factory.create(c, cfg) as StatefulComponent
+  comp.start()
+  assertEquals(true, comp.state()["enabled"])
+  assertEquals(DramFactory.BURSTMEM_ALL_PORTS, comp.additionalMmioPorts())
+
+  // Verify UMC1..3 CS0/CS1 geometry and full SR-enter -> SR-exit -> DFI -> QoS handshakes (fuji-spx4-burstmem.c)
+  val ckeRet = c.ports.find(DramFactory.BURSTMEM_CKE_RET_PORT, MmioDevice::class.java)!!
+  for (ch in 1..3) {
+   val umc = c.ports.find(DramFactory.burstMemUmcPort(ch), MmioDevice::class.java)!!
+   val phy = c.ports.find(DramFactory.burstMemPhyPort(ch), MmioDevice::class.java)!!
+   val ckeOff = ch * 0x10L
+   assertEquals(DramFactory.UMC_CS0_VAL, umc.read(0x7200L, 4))
+   assertEquals(DramFactory.UMC_CS1_VAL, umc.read(0x7210L, 4))
+   assertTrue(phy.read(0x4660L, 4) != 0L)
+   // SR-enter + CKE retention latch clears PHY ready/lock/post-SR health until warm SR-exit completes
+   umc.write(0x7080L, 4, 0x100L)
+   assertEquals(1L, umc.read(0x7090L, 4))
+   assertEquals(0L, phy.read(0x2110L, 4))
+   assertEquals(0L, phy.read(0x40DCL, 4))
+   assertEquals(0L, phy.read(0x4670L, 4))
+   ckeRet.write(ckeOff, 4, 1L)
+   assertEquals(1L, ckeRet.read(ckeOff, 4))
+   // Attempting PHY lock while CKE retention is still asserted must NOT lock PHY
+   umc.write(0x7C18L, 4, 0x4000_0000L)
+   assertEquals(0L, phy.read(0x4670L, 4))
+   // Warm init + CKE release + PHY DLL/PLL locks
+   umc.write(0x7040L, 4, 0x100L)
+   assertEquals(0L, umc.read(0x7044L, 4))
+   ckeRet.write(ckeOff, 4, 0L)
+   assertEquals(0L, ckeRet.read(ckeOff, 4))
+   umc.write(0x7C18L, 4, 0x4000_0000L)
+   assertEquals(0x0003_0000L, phy.read(0x4670L, 4) and 0x0003_0000L)
+   assertEquals(0x0003_0003L, phy.read(0x4674L, 4) and 0x0003_0003L)
+   assertEquals(0x0003_0003L, phy.read(0x4678L, 4) and 0x0003_0003L)
+   // SR-exit ack + SR exit + post-SR PHY health check
+   umc.write(0x7C50L, 4, 1L)
+   assertEquals(1L, umc.read(0x7C18L, 4) and 0x4000_0001L)
+   umc.write(0x7080L, 4, 0x200L)
+   assertEquals(0L, umc.read(0x7090L, 4) and 1L)
+   assertEquals(1L, phy.read(0x2110L, 4) and 1L)
+   assertEquals(0x0300L, phy.read(0x40DCL, 4) and 0x1300L)
+   assertEquals(0x0300L, phy.read(0x42DCL, 4) and 0x1300L)
+   assertEquals(0L, phy.read(0x40ECL, 4) and 0x0180L)
+   assertEquals(0L, phy.read(0x42ECL, 4) and 0x0180L)
+   assertEquals(0L, phy.read(0x40F8L, 4) and 0x00FF_0000L)
+   assertEquals(0L, phy.read(0x42F8L, 4) and 0x00FF_0000L)
+   // DFI init + W1C + AXI QoS commit auto-clear
+   umc.write(0x7360L, 4, 0xFF00_C00DL)
+   assertEquals(1L, umc.read(0x7364L, 4) and 1L)
+   umc.write(0x7364L, 4, 1L)
+   assertEquals(0L, umc.read(0x7364L, 4) and 1L)
+   umc.write(0x5384L, 4, 1L)
+   assertEquals(0L, umc.read(0x5384L, 4))
+  }
+  @Suppress("UNCHECKED_CAST")
+  val bmCounters = comp.state()["burstMem"] as Map<String, Any?>
+  assertEquals(listOf(1L, 1L, 1L), bmCounters["srEnterCount"])
+  assertEquals(listOf(1L, 1L, 1L), bmCounters["srExitCount"])
+  assertEquals(listOf(1L, 1L, 1L), bmCounters["qosCommitCount"])
+  assertEquals(0x1_7000_0000L, DramHardwareGeometry.BURSTMEM_USABLE_CAPACITY_BYTES)
+
+  // Verify 0xFF70F038 retention bits (0x40 / 0x800 / 0x10000), 0xFFF48334 reset gate, and PLL6 commit
+  val pwr = c.ports.find(DramFactory.BURSTMEM_PWR_GATE_PORT, MmioDevice::class.java)!!
+  val rst = c.ports.find(DramFactory.BURSTMEM_RST_GATE_PORT, MmioDevice::class.java)!!
+  val pll6 = c.ports.find(DramFactory.BURSTMEM_PLL6_PORT, MmioDevice::class.java)!!
+  assertEquals(DramFactory.PWR_GATE_ALL_ACTIVE, pwr.read(0L, 4))
+  assertEquals(DramFactory.RST_GATE_ALL_ACTIVE, rst.read(0L, 4))
+  // Park UMC1 preserving retention bit 0x40 (pwr_off = 0x3A0 cleared, keeping 0x40) -> 0 violations
+  pwr.write(0L, 4, DramFactory.PWR_GATE_ALL_ACTIVE and 0x000003A0L.inv())
+  @Suppress("UNCHECKED_CAST")
+  val bmState1 = comp.state()["burstMem"] as Map<String, Any?>
+  assertEquals(listOf(0L, 0L, 0L), bmState1["retentionViolations"])
+  // Clearing UMC2 retention bit 0x800 increments violation counter
+  pwr.write(0L, 4, DramFactory.PWR_GATE_ALL_ACTIVE and DramFactory.PWR_GATE_RET_UMC2.inv())
+  @Suppress("UNCHECKED_CAST")
+  val bmState2 = comp.state()["burstMem"] as Map<String, Any?>
+  assertEquals(listOf(0L, 1L, 0L), bmState2["retentionViolations"])
+  // PLL6 clk[38] write + commit (+0x80 = 2 -> polls back 0)
+  pll6.write(0x44L, 4, 0x000L)
+  pll6.write(0x80L, 4, 2L)
+  assertEquals(0L, pll6.read(0x80L, 4))
+  assertEquals(0L, pll6.read(0x44L, 4))
+
+  // Snapshot round-trip & legacy BurstMem snapshot compatibility (without ckeRetWords/srExitCount/qosCommitCount)
+  val snap = comp.saveSnapshot()
+  val c2 = Context(emptyMap())
+  val restored = factory.create(c2, cfg) as StatefulComponent
+  restored.start()
+  restored.restoreSnapshot(snap)
+  assertEquals(comp.state(), restored.state())
+  @Suppress("UNCHECKED_CAST")
+  val legacySnap = snap.toMutableMap().apply {
+   put("burstMem", (snap["burstMem"] as Map<String, Any?>).filterKeys {
+    it !in setOf("ckeRetWords", "srExitCount", "qosCommitCount")
+   })
+  }
+  val restoredLegacy = factory.create(Context(emptyMap()), cfg) as StatefulComponent
+  restoredLegacy.start()
+  restoredLegacy.restoreSnapshot(legacySnap)
+  @Suppress("UNCHECKED_CAST")
+  assertEquals(listOf(0L, 0L, 0L), (restoredLegacy.state()["burstMem"] as Map<String, Any?>)["srExitCount"])
+  comp.close()
+  restored.close()
+  restoredLegacy.close()
+ }
 }

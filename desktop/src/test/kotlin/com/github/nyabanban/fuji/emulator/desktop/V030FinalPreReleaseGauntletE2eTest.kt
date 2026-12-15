@@ -92,8 +92,8 @@ class V030FinalPreReleaseGauntletE2eTest {
     }
 
     private fun overlayWorktreeStage(repo: Path, workRoot: Path) {
-        val compDir = repo.resolve("build/emulator/compoments")
         val dstCompDir = workRoot.resolve("runtime/compoments")
+        val compDir = repo.resolve("build/emulator/compoments")
         if (Files.isDirectory(compDir)) {
             Files.list(compDir).use { stream ->
                 stream.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".jar") }
@@ -102,6 +102,46 @@ class V030FinalPreReleaseGauntletE2eTest {
                         Files.createDirectories(dst.parent)
                         Files.copy(jar, dst, StandardCopyOption.REPLACE_EXISTING)
                     }
+            }
+        }
+        if (Files.isDirectory(dstCompDir)) {
+            val compDirs = listOf("components", "lenses").map { repo.resolve(it) }.filter { Files.isDirectory(it) }
+            for (parent in compDirs) {
+                Files.list(parent).use { mods ->
+                    mods.forEach { mod ->
+                        val libs = mod.resolve("build/libs")
+                        if (Files.isDirectory(libs)) {
+                            Files.list(libs).use { jars ->
+                                jars.filter {
+                                    val name = it.fileName.toString()
+                                    name.endsWith(".jar") && !name.contains("-sources") && !name.contains("-javadoc")
+                                }.forEach { jar ->
+                                    val dstJar = dstCompDir.resolve(jar.fileName)
+                                    if (Files.isRegularFile(dstJar)) {
+                                        Files.copy(jar, dstJar, StandardCopyOption.REPLACE_EXISTING)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val nativeDst = workRoot.resolve("runtime/native")
+        val nativeLibs = listOf(
+            repo.resolve(".tools/dynarmic-v1/build-linux/libfuji_dynarmic.so"),
+            repo.resolve(".tools/audio-bridge/build-linux/libfuji_audio.so"),
+            repo.resolve(".tools/render-bridge/build-linux/libfuji_render.so"),
+            repo.resolve(".tools/vulkan-optics/build-linux/libfuji_vulkan_optics.so"),
+            repo.resolve(".tools/isp-simd/build-linux/libfuji_isp_simd.so"),
+            repo.resolve(".tools/codec-bridge/build-linux/libfuji_codec.so"),
+            repo.resolve(".tools/gamepad-bridge/build-linux/libfuji_gamepad.so"),
+        )
+        if (Files.isDirectory(nativeDst)) {
+            for (lib in nativeLibs) {
+                if (Files.isRegularFile(lib)) {
+                    Files.copy(lib, nativeDst.resolve(lib.fileName), StandardCopyOption.REPLACE_EXISTING)
+                }
             }
         }
     }

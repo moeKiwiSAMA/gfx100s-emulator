@@ -214,4 +214,73 @@ class RetchResamplerTest {
             assertEquals(160, seg.get(java.lang.foreign.ValueLayout.JAVA_BYTE, dstAddr + 3L).toInt() and 255)
         }
     }
+
+    @Test
+    fun wave3NativeRetchMatchesKotlinBitExactlyAndBenchmarksSpeedup() {
+        val srcW = 1920
+        val srcH = 1080
+        val dstW = 960
+        val dstH = 540
+        val tiledSrcStride = ((srcW + 1) / 2) * 8
+        val dstStride = dstW * 2
+        val srcSpan = ((srcH + 1) / 2).toLong() * tiledSrcStride
+        val dstSpan = dstH.toLong() * dstStride
+        val srcAddr = 0x1000L
+        val dstAddr = 0x80_0000L
+
+        java.lang.foreign.Arena.ofConfined().use { arena ->
+            val seg = arena.allocate(dstAddr + dstSpan + 4096L)
+            for (i in 0L until srcSpan) {
+                seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, srcAddr + i, ((i * 37L + 13L) and 0xFFL).toByte())
+            }
+            val memory = object : DirectGuestRamPort, DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    require(address >= 0 && address + size <= seg.byteSize())
+                }
+                override fun read(address: Long, destination: ByteBuffer) = error("expected direct slice")
+                override fun write(address: Long, source: ByteBuffer) = error("expected direct slice")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): MemorySegment = seg.asSlice(address, size)
+                override fun notifyDirectWrite(address: Long, size: Long) {}
+            }
+            val words = LongArray(0xac / 4)
+            words[0x08 / 4] = 0x30000L
+            words[0x10 / 4] = srcAddr
+            words[0x20 / 4] = tiledSrcStride.toLong()
+            words[0x24 / 4] = (srcH.toLong() shl 16) or srcW.toLong()
+            words[0x30 / 4] = dstAddr
+            words[0x40 / 4] = dstStride.toLong()
+            words[0x44 / 4] = (dstH.toLong() shl 16) or dstW.toLong()
+            words[0x5c / 4] = 0x20000L
+            words[0x70 / 4] = 0x20000L
+            words[0x68 / 4] = 0x8000L
+            words[0x78 / 4] = 0x8000L
+
+            NativeIspSimdBridge.forceDisabled = true
+            val ktOut = ByteArray(dstSpan.toInt())
+            val ktMs: Double
+            try {
+                RetchResampler.execute(words, memory)
+                val t0 = System.nanoTime()
+                repeat(10) { RetchResampler.execute(words, memory) }
+                ktMs = (System.nanoTime() - t0) / 1e6 / 10.0
+                MemorySegment.copy(seg, java.lang.foreign.ValueLayout.JAVA_BYTE, dstAddr, ktOut, 0, ktOut.size)
+            } finally {
+                NativeIspSimdBridge.forceDisabled = false
+            }
+
+            if (NativeIspSimdBridge.isAvailable) {
+                val natOut = ByteArray(dstSpan.toInt())
+                RetchResampler.execute(words, memory)
+                val t1 = System.nanoTime()
+                repeat(20) { RetchResampler.execute(words, memory) }
+                val natMs = (System.nanoTime() - t1) / 1e6 / 20.0
+                MemorySegment.copy(seg, java.lang.foreign.ValueLayout.JAVA_BYTE, dstAddr, natOut, 0, natOut.size)
+                assertContentEquals(ktOut, natOut, "Native RETCH tiled Y0L2 must be 0-LSB bit-exact with Kotlin")
+                println(
+                    "[WAVE3-BENCH][RETCH 1920x1080->960x540 Y0L2] Kotlin=%.3f ms | Native(%s)=%.3f ms | Speedup=%.2fx"
+                        .format(ktMs, NativeIspSimdBridge.backendName, natMs, ktMs / natMs),
+                )
+            }
+        }
+    }
 }

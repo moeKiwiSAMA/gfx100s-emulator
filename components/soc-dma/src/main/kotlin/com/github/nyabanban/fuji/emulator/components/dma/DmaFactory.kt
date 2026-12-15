@@ -1374,9 +1374,10 @@ class DmaFactory : ComponentFactory {
                     else -> error("unsupported standalone DMA control transition")
                 }
                 0x30 -> {
-                    r[index] = 0
+                    val nextStatus = if (channel.submittedAt != null && channel.chainedRing) 0x10000L else 0L
+                    r[index] = nextStatus
                     setChannelPending(channel, false)
-                    syncChannelRegMirror(channelIndex, 0x30, 0L)
+                    syncChannelRegMirror(channelIndex, 0x30, nextStatus)
                     syncChannelWritableMask(channelIndex)
                     if (registersMirrors[0] != null) sync()
                 }
@@ -1730,6 +1731,13 @@ class DmaFactory : ComponentFactory {
                                 val nextStep = minOf(AUDIO_RING_STEP_BYTES, maxOf(4L, chunkLen))
                                 val nextTxPeer = nextBinding.peer
                                 channel.deadline = nextPhaseLockedDeadline(deadline, tick, transferDuration(nextStep, route, maxOf(8, nextTxPeer.pacedBytesPerFrame())))
+                                // SPX4 HDMAC +0x28 BIT(12) is the peripheral DREQ handshake flag (always set by
+                                // stock FW 2.13 S4 0x011E5B30 as 0x10201011 while explicitly clearing BIT(1) via
+                                // `bfc r4, #1, #1` at 0x011E5B0C). Intermediate LLI-wrap period IRQs require BIT(1).
+                                if ((r[10] and 0x2L) != 0L) {
+                                    r[12] = r[12] or 0x20001L
+                                    setChannelPending(channel, true)
+                                }
                             }
                         }
                         return
@@ -1761,6 +1769,7 @@ class DmaFactory : ComponentFactory {
                                 channel.chainedRing = false
                                 channel.ringEnd = 0L
                                 channel.ringChunkBytes = 0L
+                                rxPeer.release(index)
                                 channel.audioRxPeer = null
                                 channel.audioRxPeerName = null
                                 finishChannel(channel)
@@ -1768,6 +1777,20 @@ class DmaFactory : ComponentFactory {
                                 val nextDescAddr = linkWord and 0xFFFF_FFF0L
                                 val descBytes = ByteArray(24)
                                 read(memory(), nextDescAddr, descBytes, 24)
+                                // Capture teardown can clear a linked descriptor before its predecessor completes.
+                                // A cleared node has no source FIFO or destination buffer, even when the old ring had a length.
+                                if (descBytes.all { it == 0.toByte() }) {
+                                    r[6] = channel.ringEnd
+                                    r[9] = 0L
+                                    channel.chainedRing = false
+                                    channel.ringEnd = 0L
+                                    channel.ringChunkBytes = 0L
+                                    rxPeer.release(index)
+                                    channel.audioRxPeer = null
+                                    channel.audioRxPeerName = null
+                                    finishChannel(channel)
+                                    return
+                                }
                                 val bb = ByteBuffer.wrap(descBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                                 val w0 = bb.int.toLong() and 0xffffffffL
                                 val w1 = bb.int.toLong() and 0xffffffffL
@@ -1776,11 +1799,31 @@ class DmaFactory : ComponentFactory {
                                 val w4 = bb.int.toLong() and 0xffffffffL
                                 val w5 = bb.int.toLong() and 0xffffffffL
                                 val chunkLen = if (w0 > 0L) w0 + 1L else channel.ringChunkBytes
+                                val nextRxPair = audioRxPeerFor(w1, chunkLen)
+                                if (nextRxPair == null) {
+                                    rxPeer.release(index)
+                                    throw IllegalArgumentException(
+                                        "Unmapped audio RX descriptor at 0x${nextDescAddr.toString(16)}: " +
+                                            listOf(w0, w1, w2, w3, w4, w5).joinToString { it.toString(16) },
+                                    )
+                                }
                                 r[4] = w0; r[5] = w1; r[6] = w2; r[7] = w3; r[8] = w4; r[9] = w5
                                 channel.ringChunkBytes = chunkLen
                                 channel.ringEnd = w2 + chunkLen
+                                if (nextRxPair.second !== rxPeer) {
+                                    rxPeer.release(index)
+                                    channel.audioRxPeerName = nextRxPair.first
+                                    channel.audioRxPeer = nextRxPair.second
+                                }
+                                val nextRxPeer = nextRxPair.second
                                 val nextStep = minOf(AUDIO_RING_STEP_BYTES, maxOf(4L, chunkLen))
-                                channel.deadline = nextPhaseLockedDeadline(deadline, tick, transferDuration(nextStep, route, maxOf(8, rxPeer.pacedBytesPerFrame())))
+                                channel.deadline = nextPhaseLockedDeadline(deadline, tick, transferDuration(nextStep, route, maxOf(8, nextRxPeer.pacedBytesPerFrame())))
+                                // SPX4 HDMAC +0x28 BIT(1) enables per-LLI-node period IRQs; stock FW 2.13 clears
+                                // BIT(1) (0x10201011) and polls DAR while its GIC 211 ISR tears down the channel.
+                                if ((r[10] and 0x2L) != 0L) {
+                                    r[12] = r[12] or 0x20001L
+                                    setChannelPending(channel, true)
+                                }
                             }
                         }
                         return

@@ -383,4 +383,32 @@ class AsyncBufferedBlockStoreTest {
         assertTrue(Files.isRegularFile(materialized), "Async directory backend must materialize file durably on close()")
         assertContentEquals(payload, Files.readAllBytes(materialized))
     }
+
+    @Test
+    fun multiStreamPlaybackLruReadCacheEliminatesInterleavedThrashing() {
+        val img = tempRoot.resolve("playback-lru.img")
+        val sizeBytes = 4 * 1024 * 1024 // 4 MiB
+        val data = ByteArray(sizeBytes) { ((it * 29 + 7) and 0xFF).toByte() }
+        Files.write(img, data)
+
+        // Interleave reads across 6 distinct regions (FAT + Dir + 4 JPEG/MP4 cluster streams)
+        val regionOffsets = longArrayOf(0L, 512L * 1024L, 1024L * 1024L, 1536L * 1024L, 2048L * 1024L, 3072L * 1024L)
+        AsyncBufferedBlockStore(RawBlockStore(img, readOnly = true), slot = 1).use { store ->
+            val buf = ByteArray(4096)
+            repeat(64) { step ->
+                for (r in regionOffsets.indices) {
+                    val off = regionOffsets[r] + step * 4096L
+                    assertEquals(4096, store.read(off, ByteBuffer.wrap(buf)))
+                    assertContentEquals(data.copyOfRange(off.toInt(), off.toInt() + 4096), buf)
+                }
+            }
+            val diag = store.diagnostics()
+            val hits = diag["cacheReadHits"] as Long
+            val misses = diag["cacheReadMisses"] as Long
+            println("[BENCH-P4-SD-LRU] 6-stream interleaved 4KiB reads (384 total) | hits=$hits misses=$misses hitRate=${"%.1f".format(100.0 * hits / (hits + misses))}%")
+            // With 12x256 KiB LRU slots, 6 streams x 256 KiB = 6 misses total (vs 384 misses with 1 slot!)
+            assertTrue(misses <= 12L, "Expected <= 12 misses across 6 interleaved streams, got $misses")
+            assertTrue(hits >= 370L, "Expected >= 370 hits across 6 interleaved streams, got $hits")
+        }
+    }
 }

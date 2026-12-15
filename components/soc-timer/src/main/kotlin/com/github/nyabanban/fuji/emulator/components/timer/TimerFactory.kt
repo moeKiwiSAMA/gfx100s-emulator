@@ -340,7 +340,9 @@ class TimerFactory : ComponentFactory {
             if(tick<at){if(routed)lastTick=tick;return}
             check(routed){ "timer expiry: JVM IRQ route not qualified" }
             var planned=0
+            var plannedIrqEvents=0L
             val target=sink
+            val enabledTarget=target as? EnabledEdgeInterruptSink
             var total=elapsedPeriods
             // Preflight ALL due counters before phase, pending, logs or lastTick changes.
             for(i in counters.indices) {
@@ -348,18 +350,27 @@ class TimerFactory : ComponentFactory {
                 if(!c.hasDeadline)continue
                 val due=c.deadlineValue
                 if(tick<due)continue
-                val irq=routes[i];require(irq>=0&&target!=null){ "unmodeled-interval-timer-route channel=$i" }
-                val stateBits=target.edgeStateBits(irq)
-                require((stateBits and 1)!=0&&(stateBits and 2)==0){ "unqualified-interval-timer-edge line=$irq" }
                 val period=c.reload+1
                 val count=Math.addExact((tick-due)/period,1)
                 val next=Math.addExact(due,Math.multiplyExact(count,period))
+                val irq=routes[i]
+                // Real SPX4 silicon: unrouted channels or channels whose GIC SPI line is masked
+                // (e.g. Linux 6.6 ch3 lockless 32-bit sched_clock on GIC 60) wrap silently without faulting.
+                val silentWrap = irq < 0 || target == null || (enabledTarget != null && !enabledTarget.lineEnabled(irq))
+                val pendingBefore = if (silentWrap) {
+                    false
+                } else {
+                    val stateBits=target.edgeStateBits(irq)
+                    require((stateBits and 1)!=0&&(stateBits and 2)==0){ "unqualified-interval-timer-edge line=$irq" }
+                    plannedIrqEvents++
+                    (stateBits and 4)!=0
+                }
                 total=Math.addExact(total,count)
-                planChannel[planned]=i; planIrq[planned]=irq; planScheduled[planned]=due
+                planChannel[planned]=i; planIrq[planned]=if (silentWrap) -1 else irq; planScheduled[planned]=due
                 planPeriod[planned]=period; planCount[planned]=count; planNext[planned]=next
-                planPending[planned]=(stateBits and 4)!=0; planned++
+                planPending[planned]=pendingBefore; planned++
             }
-            val nextEvents=Math.addExact(eventCount,planned.toLong())
+            val nextEvents=Math.addExact(eventCount,plannedIrqEvents)
             val loc=location
             val hasLoc=loc!=null
             val coreId=if(hasLoc) loc.currentCore() else 0
@@ -374,8 +385,10 @@ class TimerFactory : ComponentFactory {
                 bumpShadowVersion()
                 // Publish derived state before calling an external sink, which can throw.
                 refreshDeadline()
-                checkNotNull(target).setLine(irq,true);target.setLine(irq,false)
-                events.add(ch,irq,planScheduled[p],tick,planPeriod[p],planCount[p],planNext[p],planPending[p],hasLoc,coreId,pcVirt)
+                if (irq >= 0) {
+                    checkNotNull(target).setLine(irq,true);target.setLine(irq,false)
+                    events.add(ch,irq,planScheduled[p],tick,planPeriod[p],planCount[p],planNext[p],planPending[p],hasLoc,coreId,pcVirt)
+                }
             }
             eventCount=nextEvents;elapsedPeriods=total
         }

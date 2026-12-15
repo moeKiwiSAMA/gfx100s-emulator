@@ -4,6 +4,7 @@ import java.lang.invoke.MethodHandles
 import java.nio.BufferOverflowException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.ReadOnlyBufferException
 
 /** Immediate, black-level-relative exposure adjustment for the owner thread's published Bayer frame. */
 internal class ExposureBayerScaler {
@@ -26,6 +27,7 @@ internal class ExposureBayerScaler {
         bitDepth: Int,
         sourceGeneration: Long = -1L,
     ) {
+        if (dst.isReadOnly) throw ReadOnlyBufferException()
         if (dst.remaining() < src.size) throw BufferOverflowException()
         val depth = bitDepth.coerceIn(8, 16)
         val maxAdu = (1 shl depth) - 1
@@ -43,6 +45,29 @@ internal class ExposureBayerScaler {
         ) {
             dst.put(cachedScaled, 0, src.size)
             return
+        }
+        // Single-pass AVX-512/AVX2 EV scaling for 16-bit Bayer samples: zero 128 KB LUT rebuild
+        if (depth > 8 && ratio in 0.0..256.0 && (src.size and 1) == 0 && NativeBayerScalerBridge.isAvailable) {
+            val sampleCount = src.size ushr 1
+            val scaleQ16 = (ratio * 65536.0 + 0.5).toLong().toInt()
+            if (sourceGeneration >= 0L) {
+                if (cachedScaled.size < src.size) cachedScaled = ByteArray(src.size)
+                if (NativeBayerScalerBridge.scaleBayerU16Ev(src, cachedScaled, sampleCount, scaleQ16, black, maxAdu)) {
+                    cachedGen = sourceGeneration
+                    cachedSize = src.size
+                    cachedRatio = ratio
+                    cachedBlack = black
+                    cachedDepth = depth
+                    dst.put(cachedScaled, 0, src.size)
+                    return
+                }
+            } else {
+                val start = dst.position()
+                if (NativeBayerScalerBridge.scaleBayerU16EvToBuffer(src, dst, sampleCount, scaleQ16, black, maxAdu)) {
+                    dst.position(start + src.size)
+                    return
+                }
+            }
         }
         if (ratio != lastRatio || black != lastBlack || depth != lastDepth) {
             val sampleCount = if (depth == 8) 256 else table.size

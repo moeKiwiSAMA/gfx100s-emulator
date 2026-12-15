@@ -41,22 +41,22 @@ class IspAeHistogramExposureTest {
             for (channel in 0 until 4) assertEquals(sum, readChannel(window, channel))
         }
 
-        stats.updateBlackReferenceWindow(0, 0x000A0003, 0x000B0509, 256)
-        stats.updateBlackReferenceWindow(1, 0x00050003, 0x00210F1D, 256)
-        stats.updateBlackReferenceWindow(2, 0x00010000, 0x00010001, 256)
-        expect(0, 1_290L * 16)
-        expect(1, 3_870L * 16)
+        stats.updateBlackReferenceWindow(0, 0x000A0003, 0x000B0509, 4096)
+        stats.updateBlackReferenceWindow(1, 0x00050003, 0x00210F1D, 4096)
+        stats.updateBlackReferenceWindow(2, 0x00010000, 0x00010001, 4096)
+        expect(0, 1_290L * 4096)
+        expect(1, 3_870L * 4096)
         expect(2, 0L)
         stats.updateBlackReferenceWindow(0, 0x000A0003, 0x000B0509, 64)
-        expect(0, 1_290L * 4)
-        expect(1, 3_870L * 16)
+        expect(0, 1_290L * 64)
+        expect(1, 3_870L * 4096)
         stats.updateBlackReferenceWindow(2, 0xFFFF_FFFF, 0xFFFF_FFFF, 65535)
-        expect(2, (64L * 4_096L / 4L) * 4_095L)
+        expect(2, (64L * 4_096L / 4L) * 65_535L)
         stats.clear()
         expect(0, 0L)
         expect(2, 0L)
         stats.updateBlackReferenceWindow(0, 0x000A0003, 0x000B0509, 64)
-        expect(0, 1_290L * 4)
+        expect(0, 1_290L * 64)
         stats.updateBlackReferenceWindow(0, 0x000A0003, 0x000B0509, 0)
         expect(0, 0L)
     }
@@ -625,5 +625,302 @@ class IspAeHistogramExposureTest {
             val rSum = engine.readHead(IspStatsSramEngine.SEL6_R_OFF + cell * 4, 4)
             assertEquals(expectedCellSum, rSum, "Primary AE sel6 cell $cell must be populated in Movie mode")
         }
+    }
+
+    @Test
+    fun liveViewUses12BitBlackReferenceAndStillReadoutUses16BitBlackReference(@TempDir tempDir: Path) {
+        val claims = linkedMapOf<String, Any>()
+        val ports = object : Ports {
+            override fun <T : Any> register(owner: String, name: String, type: Class<T>, port: T) {
+                check(claims.putIfAbsent(name, port) == null)
+            }
+            override fun <T : Any> find(name: String, type: Class<T>): T? = claims[name]?.let(type::cast)
+            override fun removeOwner(owner: String) {}
+        }
+        var nowTick = 10_000L
+        val ctx = object : ComponentContext {
+            override val directory: Path = tempDir
+            override val clock = EmulationClock { nowTick }
+            override fun readData(relative: String): Map<String, Any?> = emptyMap()
+            override val ports: Ports = ports
+            override val events = object : EventChannel {
+                override fun publish(event: ComponentEvent) {}
+                override fun subscribe(listener: (ComponentEvent) -> Unit) = AutoCloseable {}
+            }
+            override fun dataPath(relative: String): Path = tempDir.resolve(relative)
+        }
+        ports.register("soc-gic", "soc-gic.lines", InterruptSink::class.java, object : CoupledEdgeInterruptSink {
+            override fun lineEnabled(irq: Int) = irq == SocIspFactory.IRQ_106 || irq == SocIspFactory.IRQ_107
+            override fun edgeState(irq: Int) = EdgeInterruptState(edge = true, high = false, pending = false)
+            override fun pulseWithDevice(irq: Int, targetMask: Int, latchDevice: () -> Unit) = latchDevice()
+            override fun setLine(irq: Int, high: Boolean) = Unit
+        })
+        val lensParams = com.github.nyabanban.fuji.emulator.api.LensParameters("gf45-100", 50.0, 2.0, 2.0, 0.9, 1.0)
+        val mockLens = object : com.github.nyabanban.fuji.emulator.api.LensPort, com.github.nyabanban.fuji.emulator.api.OpticalSceneFilter {
+            override val enabled: Boolean = true
+            override fun parameters() = lensParams
+            override fun sensorBlackLevelAdu(bitDepth: Int): Int = if (bitDepth == 16) 4096 else 4096 ushr (16 - bitDepth).coerceAtLeast(0)
+            override fun filterLinearRgbToBayer(
+                srcWidth: Int,
+                srcHeight: Int,
+                red: FloatArray,
+                green: FloatArray,
+                blue: FloatArray,
+                depthMeters: FloatArray?,
+                exposure: Exposure,
+                geometry: com.github.nyabanban.fuji.emulator.api.SensorGeometry,
+                destination: ByteBuffer,
+                frameIndex: Long,
+            ): Int = 0
+        }
+        ports.register("lens", "lens", com.github.nyabanban.fuji.emulator.api.LensPort::class.java, mockLens)
+        ports.register("cmos", "cmos", SensorPort::class.java, object : SensorPort {
+            override fun expose(exposure: Exposure, destination: ByteBuffer): Int {
+                val sample16 = (4096 + 10752).toShort()
+                repeat(64 * 32) { destination.putShort(sample16) }
+                return 64 * 32 * 2
+            }
+        })
+        val yuvBuf = ByteArray(64 * 32 * 2)
+        ports.register("cpu", "cpu.memory", DmaMemory::class.java, object : DmaMemory {
+            override fun check(address: Long, size: Long, write: Boolean) = Unit
+            override fun read(address: Long, destination: ByteBuffer) {
+                destination.putInt(0x011b7f14)
+            }
+            override fun write(address: Long, source: ByteBuffer) {
+                source.get(yuvBuf, 0, source.remaining())
+            }
+        })
+        var mockMdsel = 0x1E
+        var mockLvTiming = true
+        ports.register("soc-isp-cmd", "soc-isp-cmd.imx461.exposure", Imx461ExposurePort::class.java, object : Imx461ExposurePort {
+            override val hasExposureRegs: Boolean = true
+            override val shr15: Int = 500
+            override val svr12: Int = 0
+            override val pgc12: Int = 2066
+            override val pgcSecondary12: Int = 0
+            override val hcgEnabled: Boolean = false
+            override val vmax12: Int = 2000
+            override val dgain8: Int = 0
+            override val mdsel8: Int get() = mockMdsel
+            override val liveViewTimingActive: Boolean get() = mockLvTiming
+        })
+
+        val factory = SocIspFactory()
+        val comp = factory.create(
+            ctx,
+            mapOf(
+                "profile" to SocIspFactory.PROFILE_V3,
+                "initialFill" to 0L,
+                "resultSurfaceFile" to "",
+                "resultSurfaceSha256" to "",
+                "autoFrameIrqs" to true,
+                "slvsEcSilicon" to false,
+            ),
+        )
+        comp.start()
+        val core = ports.find(SocIspFactory.PORT_CORE, MmioDevice::class.java) as com.github.nyabanban.fuji.emulator.api.ScheduledMmioDevice
+        val lv0 = ports.find(SocIspFactory.PORT_LIVE_VIEW_0, MmioDevice::class.java)!!
+        val bank6e = ports.find(SocIspFactory.PORT_BANK_6E000, MmioDevice::class.java)!!
+        val surf0 = ports.find(SocIspFactory.PORT_RESULT_SURFACE_V3, MmioDevice::class.java)!!
+
+        // Program OB window 0 (width=4, height=1290 -> N=1290 quads/channel) & bank 0 destinations (incl. sel 16 @ 0x274)
+        core.write(0x1ac, 4, 0x000A0003L)
+        core.write(0x1b0, 4, 0x000B0509L)
+        core.write(0x22c, 4, 0xFFF10000L)
+        core.write(0x254, 4, 0xFFF11060L)
+        core.write(0x274, 4, 0xFFF129A0L)
+        lv0.write(0x018, 4, ((32L - 1L) shl 16) or (64L - 1L))
+        lv0.write(0x0c4, 4, 0x4000_0000L)
+        lv0.write(0x0d0, 4, 128L)
+        lv0.write(0x0d4, 4, LiveViewDmaEngine.ENABLE_BIT_28)
+
+        fun readSel16Win0Ch0(): Long {
+            val off = (IspStatsSramEngine.SEL16_OFF - IspStatsSramEngine.RESULT_SURFACE_BASE_OFF).toLong()
+            return surf0.read(off, 4) or (surf0.read(off + 4, 4) shl 32)
+        }
+
+        // 1. LiveView frame -> sel 16 must report 12-bit OB = 4096 >> 4 = 256 so FW aeOb/4 = 64 == 4096 >> 6
+        val dl1 = checkNotNull(core.nextDeadline())
+        nowTick = dl1
+        core.beforeInstruction(dl1)
+        assertEquals(1_290L * 256L, readSel16Win0Ch0(), "LiveView sel 16 must use 12-bit black level (blackLevel16 >> 4)")
+
+        // 2. Still capture readout -> sel 16 must report full 16-bit OB = 4096 for FujiIFD 0xF00A
+        mockMdsel = Imx461ExposurePort.MDSEL_STILL_14BIT
+        mockLvTiming = false
+        bank6e.write(0x018, 4, 8754L)
+        val dl2 = checkNotNull(core.nextDeadline())
+        nowTick = dl2
+        core.beforeInstruction(dl2)
+        assertEquals(1_290L * 4096L, readSel16Win0Ch0(), "Still capture sel 16 must use full 16-bit black level for FujiIFD 0xF00A")
+
+        comp.close()
+    }
+
+    @Test
+    fun stillModeClosedLoopAeConvergesMonotonicallyWithoutOscillation() {
+        // Reproduce the exact GFX100S 2.13 Still-mode LiveView AE feedback loop:
+        // - 16-bit sensor readout with real GFX100S pedestal blackLevel16 = 4096
+        // - IspStatsSramEngine: sel 6..9 accumulates 10-bit (raw16 >> 6), LiveView sel 16..18 reports 12-bit (blackLevel16 >> 4 = 256)
+        // - FW S5 0x0237196C: lvObQ9 = (sum << 9) / N; S5 0x021D4F04: aeOb = (lvObQ9 >> 9).coerceIn(0, 1023)
+        // - FW S5 0x024B9364: subtracts N_ch * (aeOb / 4) from each 16x16 cell in sel 6..9, clamped >= 0
+        // - Standard proportional APEX AE update targeting Y_target = 168 (18% middle gray)
+        val w = 64
+        val h = 32
+        val blackLevel16 = 4096
+        val targetAe = 168.0
+        val sceneLinearAtUnitExposure = 168.0 * 64.0 // 10,752 ADU above pedestal at 1.0x exposure
+        val reg5c = (15L shl 12) or 63L // cellW = 64
+        val reg60 = (15L shl 12) or 35L // cellH = 36 -> N_ch = 576
+        val nChPerCell = (64L * 36L) / 4L
+        val obWinX = 0x000A0003L // width = 4
+        val obWinY = 0x000B0509L // height = 1290 -> N_ob = 1290
+        val obQuads = 1_290L
+
+        for (initialExposure in listOf(0.125, 8.0)) { // -3 EV underexposed and +3 EV overexposed
+            val engine = IspStatsSramEngine()
+            engine.updateBlackReferenceWindow(0, obWinX, obWinY, blackLevel16 ushr 4)
+            val sel16Off = IspStatsSramEngine.SEL16_OFF - IspStatsSramEngine.RESULT_SURFACE_BASE_OFF
+            val obSum = engine.readResultSurfaceWord(sel16Off) or (engine.readResultSurfaceWord(sel16Off + 4) shl 32)
+            val lvObQ9 = (obSum shl 9) / obQuads
+            val aeOb = (lvObQ9 ushr 9).toInt().coerceIn(0, 1023)
+            assertEquals(256, aeOb, "12-bit LiveView OB must not clip at 1023")
+
+            var exposure = initialExposure
+            val errors = mutableListOf<Double>()
+            val netAes = mutableListOf<Double>()
+            for (frame in 0 until 15) {
+                val sample16 = (blackLevel16 + sceneLinearAtUnitExposure * exposure).roundToInt().coerceIn(0, 65535)
+                val raw = ByteArray(w * h * 2)
+                val lo = (sample16 and 0xFF).toByte()
+                val hi = ((sample16 ushr 8) and 0xFF).toByte()
+                var i = 0
+                while (i < raw.size) {
+                    raw[i] = lo
+                    raw[i + 1] = hi
+                    i += 2
+                }
+                engine.updateAeFromBayer(
+                    raw = raw,
+                    srcW = w,
+                    srcH = h,
+                    is16Bit = true,
+                    reg5c = reg5c,
+                    reg60 = reg60,
+                    obR = 0,
+                    obG1 = 0,
+                    obB = 0,
+                    obG2 = 0,
+                )
+                val rawCellSum = engine.readResultSurfaceWord(0x0000)
+                val obSub = nChPerCell * (aeOb / 4L)
+                val netCellSum = (rawCellSum - obSub).coerceAtLeast(0L)
+                val netAe = netCellSum.toDouble() / nChPerCell.toDouble()
+                netAes += netAe
+                errors += kotlin.math.abs(netAe - targetAe)
+                val ratio = (targetAe / netAe.coerceAtLeast(1.0)).coerceIn(0.25, 4.0)
+                exposure = (exposure * ratio).coerceIn(1.0 / 256.0, 256.0)
+            }
+            // Must converge within <= 4 frames and exhibit zero oscillation afterwards
+            assertTrue(
+                errors[4] <= 2.0,
+                "AE from initialExposure=$initialExposure must converge within 4 frames; netAes=$netAes",
+            )
+            for (f in 1 until 5) {
+                assertTrue(
+                    errors[f] <= errors[f - 1] + 1.0,
+                    "AE error must decrease monotonically during convergence (frame $f): errors=$errors",
+                )
+            }
+            val settled = netAes.subList(4, netAes.size)
+            val span = settled.max() - settled.min()
+            assertTrue(span <= 1.5, "Settled AE must have zero oscillation (span=$span, settled=$settled)")
+        }
+    }
+
+    @Test
+    fun liveViewDemosaicSubtractsSensorBlackLevelAcrossScalarAndNativeSimd() {
+        // Real GFX100S 16-bit CMOS pedestal = 4096 ADU (256 in 12-bit). Without front-end OB
+        // subtraction in the ISP demosaicers, dark pixels (raw16=4096) get amplified by WB gain
+        // (~1.18x) and DR boost (~1.70x) into washed-out mid-gray (Y ~ 95..115).
+        val w = 64
+        val h = 32
+        val stride = w * 2
+        val sizeWord = ((h - 1).toLong() shl 16) or (w - 1).toLong()
+        val ctrl = LiveViewDmaEngine.ENABLE_BIT_28
+        val raw = ByteArray(w * h * 2)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val adu16 = when {
+                    x < 20 -> 4096 // pure black at sensor pedestal
+                    x >= 44 -> 65535 // peak white
+                    else -> 4096 + ((x - 20) * (65535 - 4096)) / 24
+                }
+                val off = (y * w + x) * 2
+                raw[off] = (adu16 and 0xFF).toByte()
+                raw[off + 1] = ((adu16 ushr 8) and 0xFF).toByte()
+            }
+        }
+        val sensor = object : SensorPort {
+            override fun expose(exposure: Exposure, destination: ByteBuffer): Int {
+                destination.put(raw)
+                return raw.size
+            }
+        }
+        fun runWithEngine(allowNative: Boolean, blackLevel12: Int): ByteArray {
+            val captured = ByteArray(h * stride)
+            val mem = object : DmaMemory {
+                override fun check(address: Long, size: Long, write: Boolean) = Unit
+                override fun read(address: Long, destination: ByteBuffer) = error("unused")
+                override fun write(address: Long, source: ByteBuffer) {
+                    val off = (address - 0x4000_0000L).toInt()
+                    val len = source.remaining()
+                    source.get(captured, off, len)
+                }
+            }
+            val engine = LiveViewDmaEngine().apply { allowNativeSimd = allowNative }
+            val exp = LiveViewDmaEngine.ExposureParams(
+                durationNanos = 1000L,
+                iso = 100,
+                gainR1024 = 1207,
+                gainG1024 = 1208,
+                gainB1024 = 1207,
+                blackLevel12 = blackLevel12,
+            )
+            assertTrue(
+                engine.pumpLiveViewDma(
+                    tick = 100L,
+                    addr = 0x4000_0000L,
+                    strideLong = stride.toLong(),
+                    sizeWord = sizeWord,
+                    ctrl = ctrl,
+                    sensor = sensor,
+                    memory = mem,
+                    lens = null,
+                    exposure = exp,
+                    yyuv422 = true,
+                ),
+            )
+            return captured
+        }
+
+        val scalarFixed = runWithEngine(allowNative = false, blackLevel12 = 256)
+        val simdFixed = runWithEngine(allowNative = true, blackLevel12 = 256)
+        val unsubtracted = runWithEngine(allowNative = false, blackLevel12 = 0)
+
+        // 0-LSB bit-exact parity between Kotlin scalar and native SIMD ISP paths
+        assertTrue(scalarFixed.contentEquals(simdFixed), "Kotlin scalar and native SIMD ISP must match bit-for-bit with blackLevel12=256")
+
+        // YYUV422 layout: [Y0, Y1, Cb, Cr] per 2 pixels -> pixel x luma is at (y * stride) + (x / 2) * 4 + (x and 1)
+        fun yAt(buf: ByteArray, x: Int, y: Int): Int =
+            buf[y * stride + (x ushr 1) * 4 + (x and 1)].toInt() and 0xFF
+
+        val yBlackUnsub = yAt(unsubtracted, 8, 16)
+        val yBlackFixed = yAt(scalarFixed, 8, 16)
+        val yWhiteFixed = yAt(scalarFixed, 54, 16)
+        assertTrue(yBlackUnsub >= 65, "Sanity: unsubtracted 4096 pedestal lifts black to gray (got $yBlackUnsub)")
+        assertEquals(0, yBlackFixed, "Subtracted blackLevel12=256 must restore true black Y=0")
+        assertEquals(255, yWhiteFixed, "White-level normalization must preserve peak white Y=255")
     }
 }

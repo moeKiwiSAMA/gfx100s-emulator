@@ -44,7 +44,9 @@ enum class OpticalScenePreset(val id: String, val uri: String) {
     DEPTH_STUDIO("depth-studio", "scene://depth-studio"),
     BOKEH_CITY("bokeh-city", "scene://bokeh-city"),
     STAR_BOKEH("star-bokeh", "scene://star-bokeh"),
-    RESOLUTION_CHART("resolution-chart", "scene://resolution-chart");
+    RESOLUTION_CHART("resolution-chart", "scene://resolution-chart"),
+    DARK_FIELD("dark-field", "scene://dark-field"),
+    FLAT_FIELD("flat-field", "scene://flat-field");
 
     companion object {
         fun parse(sourceRef: String): OpticalScenePreset {
@@ -97,7 +99,7 @@ open class ProceduralOpticsSceneSource internal constructor(
 
     @Volatile
     private var closed: Boolean = false
-    private val baseLinearFrame by lazy { synthesizeScene(preset, width, height) }
+    private val baseLinearFrame by lazy { synthesizeScene(preset, width, height, activeSourceRef) }
     private val baseRadianceFrame by lazy {
         baseLinearFrame.toRadianceFrame(pose = CameraPose3D.IDENTITY, sequence = 1L)
     }
@@ -674,7 +676,12 @@ open class ProceduralOpticsSceneSource internal constructor(
             fun toLinearRgbFrame(): LinearRgbFrame = LinearRgbFrame(w, h, r, g, b, depth)
         }
 
-        internal fun synthesizeScene(preset: OpticalScenePreset, width: Int, height: Int): LinearRgbFrame =
+        internal fun synthesizeScene(
+            preset: OpticalScenePreset,
+            width: Int,
+            height: Int,
+            sourceRef: String = preset.uri,
+        ): LinearRgbFrame =
             when (preset) {
                 OpticalScenePreset.QR_BALL -> buildQrBall(width, height)
                 OpticalScenePreset.MONA_LISA -> MonaLisaSceneSource(width = width, height = height, motionEnabled = false).use { it.latestLinearRgbFrame() }
@@ -683,6 +690,8 @@ open class ProceduralOpticsSceneSource internal constructor(
                 OpticalScenePreset.BOKEH_CITY -> buildBokehCity(width, height)
                 OpticalScenePreset.STAR_BOKEH -> buildStarBokeh(width, height)
                 OpticalScenePreset.RESOLUTION_CHART -> buildResolutionChart(width, height)
+                OpticalScenePreset.DARK_FIELD -> buildDarkField(width, height, CalibrationSceneParams.parseDark(sourceRef))
+                OpticalScenePreset.FLAT_FIELD -> buildFlatField(width, height, CalibrationSceneParams.parseFlat(sourceRef))
             }
 
         /**
@@ -2018,6 +2027,75 @@ open class ProceduralOpticsSceneSource internal constructor(
             return c.toLinearRgbFrame()
         }
 
+        /**
+         * Calibration dark-field scene (`scene://dark-field`):
+         * Simulates a sealed lens-cap-on dark exposure with configurable linear dark floor (`level`)
+         * and optional deterministic row-FPN banding (`rowfpn`) for CMOS hot-pixel & OB/FPN calibration.
+         */
+        private fun buildDarkField(w: Int, h: Int, params: CalibrationSceneParams.Dark): LinearRgbFrame {
+            val n = w * h
+            val red = FloatArray(n)
+            val green = FloatArray(n)
+            val blue = FloatArray(n)
+            val depth = FloatArray(n) { MIDGROUND_DEPTH_M }
+            val base = params.level
+            val rowFpn = params.rowFpn
+            if (base > 0f || rowFpn > 0f) {
+                var rng = params.seed xor 0x517CC1B727220A95L
+                for (y in 0 until h) {
+                    val delta = if (rowFpn > 0f) {
+                        rng = rng * 6364136223846793005L + 1442695040888963407L
+                        val u = (((rng ushr 33) and 0x7FFF_FFFFL).toDouble() / 2147483647.0) * 2.0 - 1.0
+                        (u * rowFpn).toFloat()
+                    } else {
+                        0f
+                    }
+                    val v = (base + delta).coerceIn(0f, 1f)
+                    val rowStart = y * w
+                    java.util.Arrays.fill(red, rowStart, rowStart + w, v)
+                    java.util.Arrays.fill(green, rowStart, rowStart + w, v)
+                    java.util.Arrays.fill(blue, rowStart, rowStart + w, v)
+                }
+            }
+            return LinearRgbFrame(w, h, red, green, blue, depth)
+        }
+
+        /**
+         * Calibration flat-field scene (`scene://flat-field`):
+         * Simulates a calibrated D65 neutral diffuser / integrating-sphere light box with configurable
+         * luminance (`level`), smooth radial cos^4-like illumination falloff (`vignette`), and optional
+         * RGB tint (`r`, `g`, `b`) for CMOS dead-pixel & flat-field PRNU/shading calibration.
+         */
+        private fun buildFlatField(w: Int, h: Int, params: CalibrationSceneParams.Flat): LinearRgbFrame {
+            val n = w * h
+            val red = FloatArray(n)
+            val green = FloatArray(n)
+            val blue = FloatArray(n)
+            val depth = FloatArray(n) { MIDGROUND_DEPTH_M }
+            val cx = (w - 1) * 0.5
+            val cy = (h - 1) * 0.5
+            val invR2 = 1.0 / (cx * cx + cy * cy).coerceAtLeast(1.0)
+            val vig = params.vignette.toDouble()
+            val baseR = params.level * params.rGain
+            val baseG = params.level * params.gGain
+            val baseB = params.level * params.bGain
+            for (y in 0 until h) {
+                val dy = y - cy
+                val dy2 = dy * dy
+                val rowStart = y * w
+                for (x in 0 until w) {
+                    val dx = x - cx
+                    val r2 = (dx * dx + dy2) * invR2
+                    val falloff = if (vig > 0.0) (1.0 - vig * r2).coerceIn(0.1, 1.0).toFloat() else 1.0f
+                    val idx = rowStart + x
+                    red[idx] = (baseR * falloff).coerceIn(0f, 1f)
+                    green[idx] = (baseG * falloff).coerceIn(0f, 1f)
+                    blue[idx] = (baseB * falloff).coerceIn(0f, 1f)
+                }
+            }
+            return LinearRgbFrame(w, h, red, green, blue, depth)
+        }
+
         // Helper for unit tests verifying exact metric distance presence.
         internal fun distinctDepthPlanes(frame: LinearRgbFrame): Set<Float> {
             val d = frame.depthMeters ?: return emptySet()
@@ -2057,6 +2135,10 @@ class ProceduralOpticsSceneSourceProvider(
             MonaLisaSceneSource.parseAndOpen(request.sourceRef, width = 64, height = 48, loop = request.loop).close()
         } else if (preset == OpticalScenePreset.MILK_FROG) {
             MilkFrogSceneSource.parseAndOpen(request.sourceRef, width = 64, height = 48, loop = request.loop).close()
+        } else if (preset == OpticalScenePreset.DARK_FIELD) {
+            CalibrationSceneParams.parseDark(request.sourceRef)
+        } else if (preset == OpticalScenePreset.FLAT_FIELD) {
+            CalibrationSceneParams.parseFlat(request.sourceRef)
         }
     }
 
@@ -2095,6 +2177,99 @@ class ProceduralOpticsSceneSourceProvider(
             width = width,
             height = height,
             loop = request.loop,
+            activeSourceRef = request.sourceRef,
         )
+    }
+}
+
+/**
+ * Validated query parameters for built-in CMOS calibration test scenes (`scene://dark-field` and
+ * `scene://flat-field`).
+ */
+internal object CalibrationSceneParams {
+    data class Dark(val level: Float = 0f, val rowFpn: Float = 0f, val seed: Long = 0L)
+    data class Flat(
+        val level: Float = 0.55f,
+        val vignette: Float = 0.18f,
+        val rGain: Float = 1.0f,
+        val gGain: Float = 1.0f,
+        val bGain: Float = 1.0f,
+    )
+
+    private fun parseQuery(sourceRef: String): Map<String, String> {
+        val qIdx = sourceRef.indexOf('?')
+        if (qIdx < 0 || qIdx + 1 >= sourceRef.length) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (part in sourceRef.substring(qIdx + 1).split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            require(eq > 0 && eq + 1 < part.length) { "Invalid calibration scene query parameter: '$part'" }
+            out[part.substring(0, eq).lowercase()] = part.substring(eq + 1)
+        }
+        return out
+    }
+
+    fun parseDark(sourceRef: String): Dark {
+        var level = 0f
+        var rowFpn = 0f
+        var seed = 0L
+        for ((k, v) in parseQuery(sourceRef)) {
+            when (k) {
+                "level" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid dark-field level: '$v'")
+                    require(f.isFinite() && f in 0f..0.25f) { "dark-field level must be in 0.0..0.25 (got $f)" }
+                    level = f
+                }
+                "rowfpn" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid dark-field rowfpn: '$v'")
+                    require(f.isFinite() && f in 0f..0.05f) { "dark-field rowfpn must be in 0.0..0.05 (got $f)" }
+                    rowFpn = f
+                }
+                "seed" -> {
+                    seed = v.toLongOrNull() ?: throw IllegalArgumentException("Invalid dark-field seed: '$v'")
+                }
+                else -> throw IllegalArgumentException("Unknown scene://dark-field parameter: '$k'")
+            }
+        }
+        return Dark(level = level, rowFpn = rowFpn, seed = seed)
+    }
+
+    fun parseFlat(sourceRef: String): Flat {
+        var level = 0.55f
+        var vignette = 0.18f
+        var rGain = 1.0f
+        var gGain = 1.0f
+        var bGain = 1.0f
+        for ((k, v) in parseQuery(sourceRef)) {
+            when (k) {
+                "level" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid flat-field level: '$v'")
+                    require(f.isFinite() && f in 0.05f..0.95f) { "flat-field level must be in 0.05..0.95 (got $f)" }
+                    level = f
+                }
+                "vignette" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid flat-field vignette: '$v'")
+                    require(f.isFinite() && f in 0f..0.6f) { "flat-field vignette must be in 0.0..0.6 (got $f)" }
+                    vignette = f
+                }
+                "r" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid flat-field r gain: '$v'")
+                    require(f.isFinite() && f in 0.5f..1.5f) { "flat-field r must be in 0.5..1.5 (got $f)" }
+                    rGain = f
+                }
+                "g" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid flat-field g gain: '$v'")
+                    require(f.isFinite() && f in 0.5f..1.5f) { "flat-field g must be in 0.5..1.5 (got $f)" }
+                    gGain = f
+                }
+                "b" -> {
+                    val f = v.toFloatOrNull() ?: throw IllegalArgumentException("Invalid flat-field b gain: '$v'")
+                    require(f.isFinite() && f in 0.5f..1.5f) { "flat-field b must be in 0.5..1.5 (got $f)" }
+                    bGain = f
+                }
+                else -> throw IllegalArgumentException("Unknown scene://flat-field parameter: '$k'")
+            }
+        }
+        return Flat(level = level, vignette = vignette, rGain = rGain, gGain = gGain, bGain = bGain)
     }
 }

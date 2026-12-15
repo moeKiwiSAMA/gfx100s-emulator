@@ -567,9 +567,9 @@ class DualI2sAudioTest {
         rx0.consume(4)
         buf24.flip()
         assertEquals(0x00123400, buf24.int)
-        assertEquals(0x00FED000, buf24.int)
+        assertEquals(0xFFFED000.toInt(), buf24.int)
         assertEquals(0x007FFF00, buf24.int)
-        assertEquals(0x00800000, buf24.int)
+        assertEquals(0xFF800000.toInt(), buf24.int)
 
         // 3. 32-bit per-sample words over I2S1 DMA RX
         c1Low.write(0x04L, 4, 31L) // 32-bit
@@ -590,7 +590,7 @@ class DualI2sAudioTest {
         c0Low.write(0x04L, 4, 23L) // 24-bit: 2 consecutive PIO reads return L then R
         assertEquals(1, audio.pushRxSamples(shortArrayOf(0x0555, (-16).toShort()), 1))
         assertEquals(0x00055500L, fifo0.read(0x00L, 4))
-        assertEquals(0x00FFF000L, fifo0.read(0x00L, 4))
+        assertEquals(0xFFFFF000L, fifo0.read(0x00L, 4))
 
         // 5. Snapshot save/restore remains 100% compatible and clears transient RX ring cleanly
         assertEquals(1, audio.pushRxSamples(shortArrayOf(99, -99), 1))
@@ -787,6 +787,75 @@ class DualI2sAudioTest {
         c0Low.write(0x04L, 4, 15L)
         assertEquals(4, tx0.pacedBytesPerFrame())
         assertEquals(4, rx0.pacedBytesPerFrame())
+        comp.close()
+    }
+
+    @Test
+    fun i2s0FullDuplexReadbackAndStatus24AndCodecInputRouteDspWorkCleanly() {
+        val ctx = TestContext()
+        val factory = IspSetupFactory()
+        val comp = factory.create(
+            ctx,
+            mapOf(
+                "profile" to IspSetupFactory.PROFILE,
+                "initialFill" to 0L,
+                "poll7801cProfile" to IspSetupFactory.POLL_UNLIMITED,
+                "i2sAudioProfile" to IspSetupFactory.I2S_AUDIO_PROFILE,
+            ),
+        )
+        val c0Low = ctx.ports.find(IspSetupFactory.PORT_CTRL0_LOW, MmioDevice::class.java)!!
+        val c0High = ctx.ports.find(IspSetupFactory.PORT_CTRL0_HIGH, MmioDevice::class.java)!!
+        val audio = assertIs<DualI2sAudioEngine>(ctx.ports.find(IspSetupFactory.PORT_I2S_AUDIO, I2sAudioPort::class.java))
+
+        // I2S0 +0x08..+0x28 full-duplex RMW readability (while 0xFFF4F01C stays strictly outside ctrl0-low!)
+        c0Low.write(0x00L, 4, 0x0000_0001L) // +0x08
+        c0Low.write(0x04L, 4, 0x0000_0417L) // +0x0C (24-bit)
+        c0Low.write(0x08L, 4, 0x0000_0010L) // +0x10
+        c0Low.write(0x0CL, 4, 0x0000_0020L) // +0x14
+        c0Low.write(0x10L, 4, 0x0000_0003L) // +0x18
+        assertEquals(0x0000_0001L, c0Low.read(0x00L, 4))
+        assertEquals(0x0000_0417L, c0Low.read(0x04L, 4))
+        assertEquals(0x0000_0010L, c0Low.read(0x08L, 4))
+        assertEquals(0x0000_0020L, c0Low.read(0x0CL, 4))
+        assertEquals(0x0000_0003L, c0Low.read(0x10L, 4))
+        assertFailsWith<IllegalArgumentException> { c0Low.read(0x14L, 4) } // 0xFFF4F01C still disjoint!
+
+        c0High.write(0x00L, 4, 0x7D3D_0F0FL) // +0x20 FIFO_CFG
+        c0High.write(0x04L, 4, 0x0000_0005L) // +0x24 mapped when i2sAudioProfile active
+        c0High.write(0x08L, 4, 0x0000_0003L) // +0x28 DMA_EN
+        assertEquals(0x7D3D_0F0FL, c0High.read(0x00L, 4))
+        assertEquals(0x0000_0005L, c0High.read(0x04L, 4))
+        assertEquals(0x0000_0003L, c0High.read(0x08L, 4))
+
+        // WM8962 AudioInputRoute gain/mute/HPF applied in-place during pullRxSamples
+        var activeInputRoute = AudioInputRoute(
+            adcLeftEnabled = true, adcRightEnabled = true, inLeftEnabled = true, inRightEnabled = true,
+            adcVolumeLeft = 0xC0, adcVolumeRight = 0xC0, pgaMutedLeft = false, pgaMutedRight = false,
+            hpfEnabled = false, alcEnabled = false, effectiveLeftGain = 0.5f, effectiveRightGain = 0.25f,
+            configured = true,
+        )
+        audio.bindOutputCodec(object : AudioCodecControlPort {
+            override fun exchange16(mosi: Int): Int = 0
+            override fun readRegister(address: Int): Int = 0
+            override fun outputRoute(): AudioOutputRoute = AudioOutputRoute(false, 0, false, 0, 0, true, false, false, 0f, 0f, AudioSinkKind.MUTED)
+            override fun inputRoute(): AudioInputRoute = activeInputRoute
+            override fun resetCount(): Long = 0
+            override fun dsp2ProgramWriteCount(): Int = 0
+            override fun dsp2DataWriteCount(): Int = 0
+            override fun dsp2CalibrationWriteCount(): Int = 0
+        })
+        audio.pushRxSamples(shortArrayOf(1000, -2000), 1)
+        val out = ShortArray(2)
+        audio.pullRxSamples(0, out, 1)
+        assertEquals(500.toShort(), out[0])
+        assertEquals((-500).toShort(), out[1])
+
+        // Muted input route zeros capture cleanly
+        activeInputRoute = activeInputRoute.copy(effectiveLeftGain = 0f, effectiveRightGain = 0f)
+        audio.pushRxSamples(shortArrayOf(1000, -2000), 1)
+        audio.pullRxSamples(0, out, 1)
+        assertEquals(0.toShort(), out[0])
+        assertEquals(0.toShort(), out[1])
         comp.close()
     }
 }

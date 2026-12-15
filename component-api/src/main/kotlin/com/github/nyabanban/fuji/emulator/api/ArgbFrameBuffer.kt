@@ -53,6 +53,13 @@ class ArgbFrameBuffer(override val width: Int, override val height: Int) : Displ
             pixels.copyInto(target); return true
         }
     }
+    override fun copyLatestArgbNonBlocking(target: IntArray): Boolean {
+        synchronized(lock) {
+            require(target.size == pixels.size)
+            if (sequence == 0L) return false
+            pixels.copyInto(target); return true
+        }
+    }
     private fun findQuickMismatch(a: IntArray, b: IntArray): Int {
         val last = lastDiffIndex
         if (last in a.indices && a[last] != b[last]) return last

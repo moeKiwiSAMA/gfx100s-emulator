@@ -130,6 +130,7 @@ object NativeCodecBridge {
         val jpegEncodeYyuvAlloc: MethodHandle?,
         val jpegEncodeBgr24Alloc: MethodHandle,
         val jpegEncodeScaledBgr24: MethodHandle,
+        val method4Decode: MethodHandle?,
     )
 
     private val log: Logger = Logger.getLogger(NativeCodecBridge::class.java.name)
@@ -432,6 +433,21 @@ object NativeCodecBridge {
                     ValueLayout.ADDRESS,  // out_len
                 ),
             )
+            val method4Decode = lookup.find("fuji_codec_method4_decode").map { sym ->
+                linker.downcallHandle(
+                    sym,
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,  // src
+                        ValueLayout.JAVA_INT, // src_len
+                        ValueLayout.ADDRESS,  // dst
+                        ValueLayout.JAVA_INT, // dst_cap
+                        ValueLayout.ADDRESS,  // history (2048B)
+                        ValueLayout.ADDRESS,  // state (int32[6])
+                    ),
+                    Linker.Option.critical(true),
+                )
+            }.orElse(null)
 
             Handles(
                 libraryPath = path,
@@ -449,6 +465,7 @@ object NativeCodecBridge {
                 jpegEncodeYyuvAlloc = jpegEncYyuv,
                 jpegEncodeBgr24Alloc = jpegEncBgr,
                 jpegEncodeScaledBgr24 = jpegEncScaledBgr,
+                method4Decode = method4Decode,
             )
         } catch (t: Throwable) {
             lastLoadError = "${t.javaClass.simpleName}: ${t.message} (path=$path)"
@@ -1014,5 +1031,33 @@ object NativeCodecBridge {
             rc == ERR_OVERFLOW -> JpegEncodeOutcome.Overflow(outLenSeg.get(ValueLayout.JAVA_INT, 0L))
             else -> JpegEncodeOutcome.Error(rc)
         }
+    }
+
+    /** Whether zero-copy native C Method-4 LZSS page decoding is available. */
+    val hasMethod4Decode: Boolean
+        get() = handles?.method4Decode != null
+
+    /**
+     * Zero-copy critical native C Method-4 LZSS page decoder operating directly on off-heap or heap
+     * [MemorySegment] source/destination buffers. Returns decoded byte count (>= 0) on success,
+     * or negative error code (`-10..-14`, `-1`, `-2`, `-4` if unavailable).
+     */
+    fun method4Decode(
+        src: MemorySegment,
+        srcLen: Int,
+        dst: MemorySegment,
+        dstCap: Int,
+        history: ByteArray,
+        state: IntArray,
+    ): Int {
+        val h = handles?.method4Decode ?: return ERR_NO_BACKEND
+        return h.invokeExact(
+            src,
+            srcLen,
+            dst,
+            dstCap,
+            MemorySegment.ofArray(history),
+            MemorySegment.ofArray(state),
+        ) as Int
     }
 }

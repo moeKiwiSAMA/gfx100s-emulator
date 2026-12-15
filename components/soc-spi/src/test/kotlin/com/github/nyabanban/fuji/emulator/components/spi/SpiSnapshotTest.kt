@@ -827,8 +827,8 @@ class SpiSnapshotTest {
         assertEquals(1L, (rx4 ushr 24) and 0x7L) // slaveSeq=1 confirms second DATA frame (rx3) so host dispatches cmdId=0xf immediately
         assertEquals(1L, (rx4 ushr 27) and 0x1fL)
         assertEquals(Frame32SpiPeer.checksum(rx4), (rx4 ushr 1) and 0x1fL)
-        assertEquals(0L, resumedTransfer32(0xA55A3CC3L)) // cmdId=0 data response == 0; idle poll clears pending
-        assertEquals(0L, resumedTransfer32(0xA55A3CC3L)) // no pending command -> 0
+        assertEquals(0L, resumedTransfer32(0xA55A3CC3L)) // cmdId=0 data response == 0; S12 probe loads 0xC33CA55A
+        assertEquals(0xC33CA55AL, resumedTransfer32(0xA55A3CC3L)) // S12 resync ready response
     }
 
     @Test fun biscomVersion0x2001AndReadyIrq171WorkAcrossSnapshot() {

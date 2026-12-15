@@ -47,8 +47,12 @@ internal class Imx461SpiShadow(
         activeRegisters[REG_STBY] = DEFAULT_STBY
         activeRegisters[REG_MDSEL] = DEFAULT_MDSEL
         activeRegisters[REG_REGHOLD] = 0x00
-        activeRegisters[REG_PGC_LO] = 0x00
-        activeRegisters[REG_PGC_HI] = 0x00
+        activeRegisters[REG_WINPV_LO] = 0x00
+        activeRegisters[REG_WINPV_HI] = 0x00
+        activeRegisters[REG_WINWV_LO] = 0x00
+        activeRegisters[REG_WINWV_HI] = 0x00
+        activeRegisters[REG_SVR_LO] = 0x00
+        activeRegisters[REG_SVR_HI] = 0x00
         activeRegisters[REG_DGAIN] = 0x00
         activeRegisters[REG_VMAX_LO] = 0x00
         activeRegisters[REG_VMAX_HI] = 0x00
@@ -59,6 +63,7 @@ internal class Imx461SpiShadow(
         activeRegisters[REG_SHR_2] = 0x00
         activeRegisters[REG_READ_GATE] = 0x00
         activeRegisters[REG_SLEEP_GATE] = 0x00
+        activeRegisters[REG_ZAF_MODE] = ZAF_MODE_ENABLED
     }
 
     val isRegholdActive: Boolean
@@ -130,6 +135,23 @@ internal class Imx461SpiShadow(
     fun svr12(): Int =
         (activeRegisters[REG_SVR_LO] ?: 0) or (((activeRegisters[REG_SVR_HI] ?: 0) and 0x0F) shl 8)
 
+    fun winpv16(): Int =
+        (activeRegisters[REG_WINPV_LO] ?: 0) or ((activeRegisters[REG_WINPV_HI] ?: 0) shl 8)
+
+    fun winwv16(): Int =
+        (activeRegisters[REG_WINWV_LO] ?: 0) or ((activeRegisters[REG_WINWV_HI] ?: 0) shl 8)
+
+    fun zafMode(): Int = activeRegisters[REG_ZAF_MODE] ?: ZAF_MODE_ENABLED
+
+    fun isNonZafMode(): Boolean = zafMode() == ZAF_MODE_NON_ZAF
+
+    /** Total frame periods held before readout when `SVR >= 1` (`(SVR + 1)` periods; `fuji-spx4-camera.c:3171`). */
+    fun svrHoldFrames(): Int = svr12() + 1
+
+    /** Effective rolling-reset hold duration in microseconds (`(SVR + 1) * baseFramePeriodUs`, default T[0] 182,203 us). */
+    fun effectiveRollingResetDurationUs(baseFramePeriodUs: Long = DEFAULT_T0_FRAME_PERIOD_US): Long =
+        (svr12().toLong() + 1L) * baseFramePeriodUs
+
     fun shr15(): Int =
         (activeRegisters[REG_SHR_15_LO] ?: 0) or (((activeRegisters[REG_SHR_15_HI] ?: 0) and 0x7F) shl 8)
 
@@ -139,9 +161,20 @@ internal class Imx461SpiShadow(
     fun pgcSecondary12(): Int =
         (activeRegisters[REG_PGC2_LO] ?: 0) or (((activeRegisters[REG_PGC2_HI] ?: 0) and 0x0F) shl 8)
 
-    fun hcgEnabled(): Boolean = ((activeRegisters[REG_HCG] ?: 0) and 0x01) != 0
+    fun hcgReg8(): Int = activeRegisters[REG_HCG] ?: 0
+
+    /** Dual-channel FDG_SEL (`0x002D`): real silicon writes `0x05` (bits 0+2) for HCG, `0x00` for LCG; single-bit `0x01` also enables HCG. */
+    fun hcgEnabled(): Boolean = (hcgReg8() and 0x01) != 0
 
     fun dgain8(): Int = activeRegisters[REG_DGAIN] ?: 0
+
+    fun dgainCh0(): Int = (activeRegisters[REG_DGAIN_CH0_LO] ?: 0) and 0x03
+
+    fun dgainCh1(): Int = (activeRegisters[REG_DGAIN_CH1_LO] ?: 0) and 0x03
+
+    /** Real-silicon IMX461 digital gain shift (`0x003A` primary ch0, falling back to `0x003C` ch1 if unprogrammed; `0..3` -> `1x..8x`). */
+    fun dgainShift(): Int =
+        (if (REG_DGAIN_CH0_LO in activeRegisters) dgainCh0() else dgainCh1()).coerceIn(0, 3)
 
     fun mdsel8(): Int = activeRegisters[REG_MDSEL] ?: 0
 
@@ -182,7 +215,22 @@ internal class Imx461SpiShadow(
         "regholdActive" to isRegholdActive,
         "readGateOpen" to isReadGateOpen,
         "pgc16" to pgc16(),
+        "pgc12" to pgc12(),
+        "pgcSecondary12" to pgcSecondary12(),
+        "hcgReg" to hcgReg8(),
+        "hcgEnabled" to hcgEnabled(),
+        "shr15" to shr15(),
+        "svr12" to svr12(),
+        "svrHoldFrames" to svrHoldFrames(),
+        "rollingResetDurationUs" to effectiveRollingResetDurationUs(),
+        "winpv16" to winpv16(),
+        "winwv16" to winwv16(),
+        "zafMode" to zafMode(),
+        "nonZafMode" to isNonZafMode(),
         "dgain" to (activeRegisters[REG_DGAIN] ?: 0),
+        "dgainCh0" to dgainCh0(),
+        "dgainCh1" to dgainCh1(),
+        "dgainShift" to dgainShift(),
         "shr24" to shr24(),
         "vmax12" to vmax12(),
         "hmax15" to hmax15(),
@@ -229,8 +277,10 @@ internal class Imx461SpiShadow(
         const val REG_REGHOLD = 0x0002
         const val REG_MODE_FLAGS_04 = 0x0004
         const val REG_MODE_FLAGS_05 = 0x0005
-        const val REG_PGC_LO = 0x0012
-        const val REG_PGC_HI = 0x0013
+        const val REG_WINPV_LO = 0x0006
+        const val REG_WINPV_HI = 0x0007
+        const val REG_WINWV_LO = 0x0008
+        const val REG_WINWV_HI = 0x0009
         const val REG_SVR_LO = 0x0012
         const val REG_SVR_HI = 0x0013
         const val REG_SHR_15_LO = 0x0016
@@ -241,10 +291,16 @@ internal class Imx461SpiShadow(
         const val REG_HMAX_LO = 0x0023
         const val REG_HMAX_HI = 0x0024
         const val REG_HCG = 0x002D
+        const val REG_PGC_LO = 0x002E
+        const val REG_PGC_HI = 0x002F
         const val REG_PGC_12_LO = 0x002E
         const val REG_PGC_12_HI = 0x002F
         const val REG_PGC2_LO = 0x0030
         const val REG_PGC2_HI = 0x0031
+        const val REG_DGAIN_CH0_LO = 0x003A
+        const val REG_DGAIN_CH0_HI = 0x003B
+        const val REG_DGAIN_CH1_LO = 0x003C
+        const val REG_DGAIN_CH1_HI = 0x003D
         const val REG_TEMP_LO = 0x0040
         const val REG_TEMP_HI = 0x0041
         const val REG_SHR_0 = 0x0047
@@ -252,6 +308,11 @@ internal class Imx461SpiShadow(
         const val REG_SHR_2 = 0x0049
         const val REG_READ_GATE = 0x004F
         const val REG_SLEEP_GATE = 0x019E
+        const val REG_ZAF_MODE = 0x0595
+
+        const val ZAF_MODE_ENABLED = 0x01
+        const val ZAF_MODE_NON_ZAF = 0x02
+        const val DEFAULT_T0_FRAME_PERIOD_US = 182_203L
 
         const val REGHOLD_BIT = 0x40
         const val READ_GATE_BIT = 0x08
@@ -262,8 +323,8 @@ internal class Imx461SpiShadow(
         const val DEFAULT_SENSOR_TEMP_RAW = 0x00FA // 25.0 C * 10
 
         private val GROUP_HOLD_REGISTERS = setOf(
-            REG_PGC_LO,
-            REG_PGC_HI,
+            REG_SVR_LO,
+            REG_SVR_HI,
             REG_SHR_15_LO,
             REG_SHR_15_HI,
             REG_DGAIN,
@@ -272,10 +333,14 @@ internal class Imx461SpiShadow(
             REG_HMAX_LO,
             REG_HMAX_HI,
             REG_HCG,
-            REG_PGC_12_LO,
-            REG_PGC_12_HI,
+            REG_PGC_LO,
+            REG_PGC_HI,
             REG_PGC2_LO,
             REG_PGC2_HI,
+            REG_DGAIN_CH0_LO,
+            REG_DGAIN_CH0_HI,
+            REG_DGAIN_CH1_LO,
+            REG_DGAIN_CH1_HI,
             REG_SHR_0,
             REG_SHR_1,
             REG_SHR_2,

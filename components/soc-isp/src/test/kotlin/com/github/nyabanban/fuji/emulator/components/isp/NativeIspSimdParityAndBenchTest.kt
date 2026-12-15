@@ -1,9 +1,12 @@
 package com.github.nyabanban.fuji.emulator.components.isp
 
+import com.github.nyabanban.fuji.emulator.api.DirectGuestRamPort
 import com.github.nyabanban.fuji.emulator.api.DmaMemory
 import com.github.nyabanban.fuji.emulator.api.Exposure
 import com.github.nyabanban.fuji.emulator.api.LensParameters
 import com.github.nyabanban.fuji.emulator.api.SensorPort
+import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -333,6 +336,317 @@ class NativeIspSimdParityAndBenchTest {
             val speedup = kMs / nMs
             println("[ISP-BENCH ${w}x${h} | ${NativeIspSimdBridge.backendName} | threads=${NativeIspSimdBridge.defaultThreads}] Kotlin=%.2f ms -> Native=%.2f ms (%.2fx)".format(kMs, nMs, speedup))
             assertTrue(nMs < kMs, "Expected native ISP SIMD (${nMs}ms) to beat pure Kotlin (${kMs}ms) at ${w}x${h}")
+        }
+    }
+
+    @Test
+    fun `S1 102MP still Bayer and YYUV422 strip upscalers match Kotlin bit-for-bit and benchmark speedup`() {
+        requireOrAssumeNativeAvailable()
+        assumeTrue(NativeIspSimdBridge.isStillUpscaleAvailable, "S1 upscale kernels unavailable")
+        val raw = buildSyntheticBayer16(1024, 576)
+        val sensor = SyntheticBayerSensor(raw)
+        val lens = LensParameters("GF63mmF2.8", 63.0, 2.8, 5.0, 0.9, 0.0)
+        val exposure = LiveViewDmaEngine.ExposureParams(1000L, 400, 1024, 1024, 1024)
+
+        Arena.ofConfined().use { arena ->
+            // 1) Bit-exact parity test on padded strip (non-zero firstRow, stride > width*2)
+            val wP = 11648
+            val hP = 8736
+            val stripRows = 32
+            val strideP = wP * 2 + 64
+            val firstRow = 17
+            val memBytes = firstRow * strideP + stripRows * strideP + 4096
+            val segK = arena.allocate(memBytes.toLong(), 64L)
+            val segN = arena.allocate(memBytes.toLong(), 64L)
+            segK.fill(0xA5.toByte())
+            segN.fill(0xA5.toByte())
+
+            fun directMem(seg: MemorySegment) = object : DmaMemory, DirectGuestRamPort {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    require(address >= 0L && address + size <= seg.byteSize())
+                }
+                override fun read(address: Long, destination: ByteBuffer) {
+                    val n = destination.remaining()
+                    val tmp = ByteArray(n)
+                    MemorySegment.copy(seg, address, MemorySegment.ofArray(tmp), 0L, n.toLong())
+                    destination.put(tmp)
+                }
+                override fun write(address: Long, source: ByteBuffer) {
+                    val n = source.remaining()
+                    val tmp = ByteArray(n)
+                    source.get(tmp)
+                    MemorySegment.copy(MemorySegment.ofArray(tmp), 0L, seg, address, n.toLong())
+                }
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): MemorySegment? {
+                    if (address < 0L || address + size > seg.byteSize()) return null
+                    return seg.asSlice(address, size)
+                }
+                override fun notifyDirectWrite(address: Long, size: Long) = Unit
+            }
+
+            val memK = directMem(segK)
+            val memN = directMem(segN)
+            val engK = LiveViewDmaEngine().apply { allowNativeSimd = false }
+            val engN = LiveViewDmaEngine().apply { allowNativeSimd = true }
+            assertTrue(engK.renderStillBayerStrip(10L, 64L, wP, hP, firstRow, stripRows, strideP, 14, sensor, memK, lens, exposure))
+            assertTrue(engN.renderStillBayerStrip(10L, 64L, wP, hP, firstRow, stripRows, strideP, 14, sensor, memN, lens, exposure))
+            assertEquals(-1L, segK.mismatch(segN), "S1 Bayer strip mismatch vs Kotlin (including stride padding)")
+
+            segK.fill(0x5A.toByte())
+            segN.fill(0x5A.toByte())
+            assertTrue(engK.renderOpticalUyvyToDma(20L, 64L, wP, stripRows, strideP, sensor, memK, lens, exposure, firstRow = firstRow, frameHeight = hP))
+            assertTrue(engN.renderOpticalUyvyToDma(20L, 64L, wP, stripRows, strideP, sensor, memN, lens, exposure, firstRow = firstRow, frameHeight = hP))
+            assertEquals(-1L, segK.mismatch(segN), "S1 YYUV422 strip mismatch vs Kotlin (including stride padding)")
+
+            // 2) Full 102MP (11648x8736 = 203.5 MiB) benchmark: Kotlin vs Native MT+NT
+            val fullW = 11648
+            val fullH = 8736
+            val fullStride = fullW * 2
+            val fullSeg = arena.allocate(fullH.toLong() * fullStride.toLong() + 4096L, 64L)
+            val fullMem = directMem(fullSeg)
+            // Warmup
+            assertTrue(engN.renderStillBayerStrip(100L, 64L, fullW, fullH, 0, fullH, fullStride, 14, sensor, fullMem, lens, exposure))
+            val bK0 = System.nanoTime()
+            assertTrue(engK.renderStillBayerStrip(101L, 64L, fullW, fullH, 0, fullH, fullStride, 14, sensor, fullMem, lens, exposure))
+            val bayerKMs = (System.nanoTime() - bK0) / 1e6
+            val bN0 = System.nanoTime()
+            repeat(3) { i ->
+                assertTrue(engN.renderStillBayerStrip(102L + i, 64L, fullW, fullH, 0, fullH, fullStride, 14, sensor, fullMem, lens, exposure))
+            }
+            val bayerNMs = (System.nanoTime() - bN0) / 1e6 / 3.0
+
+            val uK0 = System.nanoTime()
+            assertTrue(engK.renderOpticalUyvyToDma(201L, 64L, fullW, fullH, fullStride, sensor, fullMem, lens, exposure))
+            val uyvyKMs = (System.nanoTime() - uK0) / 1e6
+            val uN0 = System.nanoTime()
+            repeat(3) { i ->
+                assertTrue(engN.renderOpticalUyvyToDma(202L + i, 64L, fullW, fullH, fullStride, sensor, fullMem, lens, exposure))
+            }
+            val uyvyNMs = (System.nanoTime() - uN0) / 1e6 / 3.0
+
+            println(
+                "[BENCH-S1-102MP 11648x8736] Bayer: Kotlin=${"%.1f".format(bayerKMs)} ms -> Native=${"%.1f".format(bayerNMs)} ms (${"%.2f".format(bayerKMs / bayerNMs)}x) | " +
+                    "YYUV422: Kotlin=${"%.1f".format(uyvyKMs)} ms -> Native=${"%.1f".format(uyvyNMs)} ms (${"%.2f".format(uyvyKMs / uyvyNMs)}x)"
+            )
+            assertTrue(bayerNMs < bayerKMs, "Expected Native S1 Bayer (${bayerNMs}ms) < Kotlin (${bayerKMs}ms)")
+            assertTrue(uyvyNMs < uyvyKMs, "Expected Native S1 YYUV422 (${uyvyNMs}ms) < Kotlin (${uyvyKMs}ms)")
+        }
+    }
+
+    @Test
+    fun `M1 native HEVC 10-bit slice encoder matches Kotlin HevcIntraSlice byte-for-byte and benchmarks 4K`() {
+        requireOrAssumeNativeAvailable()
+        assumeTrue(NativeIspSimdBridge.isMveHevcAvailable, "M1 native HEVC encoder unavailable")
+
+        fun buildY0l2Frame(w: Int, h: Int, seed: Int): ByteArray {
+            val tileRows = (h + 1) / 2
+            val stride = ((w + 1) / 2) * 8
+            val buf = ByteArray(tileRows * stride)
+            for (ty in 0 until tileRows) {
+                for (tx in 0 until (w + 1) / 2) {
+                    val y00 = ((tx * 7 + ty * 11 + seed) and 1023)
+                    val y01 = ((tx * 7 + ty * 11 + 3 + seed) and 1023)
+                    val y10 = ((tx * 7 + ty * 11 + 5 + seed) and 1023)
+                    val y11 = ((tx * 7 + ty * 11 + 9 + seed) and 1023)
+                    val cb = (512 + ((tx - ty + seed) and 63) - 32).coerceIn(0, 1023)
+                    val cr = (512 + ((tx + ty - seed) and 63) - 32).coerceIn(0, 1023)
+                    val top = y00 or (cb shl 10) or (y01 shl 20)
+                    val bot = y10 or (cr shl 10) or (y11 shl 20)
+                    val off = ty * stride + tx * 8
+                    buf[off + 0] = (top and 0xFF).toByte()
+                    buf[off + 1] = ((top ushr 8) and 0xFF).toByte()
+                    buf[off + 2] = ((top ushr 16) and 0xFF).toByte()
+                    buf[off + 3] = ((top ushr 24) and 0xFF).toByte()
+                    buf[off + 4] = (bot and 0xFF).toByte()
+                    buf[off + 5] = ((bot ushr 8) and 0xFF).toByte()
+                    buf[off + 6] = ((bot ushr 16) and 0xFF).toByte()
+                    buf[off + 7] = ((bot ushr 24) and 0xFF).toByte()
+                }
+            }
+            return buf
+        }
+
+        // 1) Exhaustive 0-byte parity across non-aligned dims (176x100), IDR + P-unchanged + P-changed + PCM CBR/VBR + 8/10-bit
+        Arena.ofConfined().use { arena ->
+            val w = 176
+            val h = 100
+            val stride = ((w + 1) / 2) * 8
+            val y0l2A = buildY0l2Frame(w, h, 17)
+            val y0l2B = buildY0l2Frame(w, h, 17)
+            // Mutate ~30% of y0l2B
+            for (i in 0 until y0l2B.size / 3) y0l2B[i] = (y0l2B[i].toInt() xor 0x35).toByte()
+            val pageCount = (y0l2A.size + 4095) / 4096
+            val segA = arena.allocate(pageCount.toLong() * 4096L, 4096L)
+            val segB = arena.allocate(pageCount.toLong() * 4096L, 4096L)
+            MemorySegment.copy(MemorySegment.ofArray(y0l2A), 0L, segA, 0L, y0l2A.size.toLong())
+            MemorySegment.copy(MemorySegment.ofArray(y0l2B), 0L, segB, 0L, y0l2B.size.toLong())
+            val pagesA = LongArray(pageCount) { segA.address() + it * 4096L }
+            val pagesB = LongArray(pageCount) { segB.address() + it * 4096L }
+
+            val cols = (w + 15) / 16
+            val rows = (h + 15) / 16
+            val total = cols * rows
+            val yA = ByteArray(total); val cbA = ByteArray(total); val crA = ByteArray(total); val fineA = ByteArray(total * 16)
+            val yB = ByteArray(total); val cbB = ByteArray(total); val crB = ByteArray(total); val fineB = ByteArray(total * 16)
+            assertTrue(NativeIspSimdBridge.mveSampleMacroblocksY0l2(pagesA, pageCount, 0, w, h, stride, yA, cbA, crA, fineA))
+            assertTrue(NativeIspSimdBridge.mveSampleMacroblocksY0l2(pagesB, pageCount, 0, w, h, stride, yB, cbB, crB, fineB))
+
+            fun pcmSource(raw: ByteArray): MvePcmSource {
+                val strip = ByteBuffer.allocate(stride * 8)
+                return MvePcmTileSource(w, h, stride, true, 0L, 0L, strip) { addr, dst ->
+                    val n = dst.remaining()
+                    if (addr < 0 || addr + n > raw.size) false
+                    else { dst.put(raw, addr.toInt(), n); true }
+                }
+            }
+
+            for (bitDepth10 in listOf(true, false)) {
+                for (pcmEnabled in listOf(false, true)) {
+                    for (cbr in listOf(true, false)) {
+                        val targetBytes = if (pcmEnabled) 24_000 else 0
+                        // Kotlin reference: IDR(A) -> P1(A unchanged) -> P2(B changed)
+                        val kRef0 = HevcReferenceFrame(w, h, yA, cbA, crA, fineA, bitDepth10, keepReference = true)
+                        val kNal0 = MaliV61BitstreamEncoder.buildH265Picture(
+                            kRef0, null, 0, if (pcmEnabled) pcmSource(y0l2A) else null, targetBytes, cbr,
+                        )
+                        val kRef1 = HevcReferenceFrame(w, h, yA, cbA, crA, fineA, bitDepth10, keepReference = true)
+                        val kNal1 = MaliV61BitstreamEncoder.buildH265Picture(
+                            kRef1, kRef0, 1, if (pcmEnabled) pcmSource(y0l2A) else null, targetBytes, cbr,
+                        )
+                        val kRef2 = HevcReferenceFrame(w, h, yB, cbB, crB, fineB, bitDepth10, keepReference = true)
+                        val kNal2 = MaliV61BitstreamEncoder.buildH265Picture(
+                            kRef2, kRef1, 2, if (pcmEnabled) pcmSource(y0l2B) else null, targetBytes, cbr,
+                        )
+
+                        // Native C: IDR(A) -> P1(A unchanged) -> P2(B changed)
+                        val outBuf = ByteArray(256 * 1024)
+                        val usedOut = IntArray(1)
+                        val cfg = IntArray(13)
+
+                        fun runNat(
+                            poc: Int, pred: Boolean,
+                            mbY: ByteArray, mbCb: ByteArray, mbCr: ByteArray, fine: ByteArray,
+                            prev: HevcReferenceFrame?, pages: LongArray,
+                        ): Pair<ByteArray, HevcReferenceFrame> {
+                            val cur = HevcReferenceFrame(w, h, mbY, mbCb, mbCr, fine, bitDepth10, keepReference = true).apply {
+                                ensureNativeBuffers(true, pcmEnabled)
+                                if (pcmEnabled) ensurePcmSlabCapacity(total * HevcReferenceFrame.PCM_BLOCK_SHORTS)
+                            }
+                            cfg[0] = w; cfg[1] = h; cfg[2] = poc; cfg[3] = if (bitDepth10) 1 else 0
+                            cfg[4] = if (pred) 1 else 0; cfg[5] = targetBytes; cfg[6] = if (cbr) 1 else 0
+                            cfg[7] = if (pcmEnabled) 1 else 0; cfg[8] = if (pcmEnabled) pageCount else 0
+                            cfg[9] = 0; cfg[10] = stride
+                            cfg[11] = cur.pcmSlab?.size ?: 0; cfg[12] = outBuf.size
+                            val len = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                                cfg, mbY, mbCb, mbCr, fine,
+                                prev?.y, prev?.cb, prev?.cr, prev?.fineLuma, prev?.borders, prev?.pcmOffsets, prev?.pcmSlab,
+                                cur.borders, cur.pcmOffsets, cur.pcmSlab, usedOut,
+                                if (pcmEnabled) pages else null, outBuf,
+                            )
+                            assertTrue(len > 0, "HEVC native returned $len (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr poc=$poc)")
+                            cur.pcmSlabUsed = usedOut[0]
+                            return outBuf.copyOf(len) to cur
+                        }
+
+                        val (nNal0, nRef0) = runNat(0, false, yA, cbA, crA, fineA, null, pagesA)
+                        val (nNal1, nRef1) = runNat(1, true, yA, cbA, crA, fineA, nRef0, pagesA)
+                        val (nNal2, _) = runNat(2, true, yB, cbB, crB, fineB, nRef1, pagesB)
+
+                        assertEquals(kNal0.size, nNal0.size, "HEVC IDR size mismatch (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr)")
+                        assertTrue(kNal0.contentEquals(nNal0), "HEVC IDR bytes mismatch (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr)")
+                        assertEquals(kNal1.size, nNal1.size, "HEVC P1 size mismatch (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr)")
+                        assertTrue(kNal1.contentEquals(nNal1), "HEVC P1 bytes mismatch (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr)")
+                        assertEquals(kNal2.size, nNal2.size, "HEVC P2 size mismatch (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr)")
+                        assertTrue(kNal2.contentEquals(nNal2), "HEVC P2 bytes mismatch (bd10=$bitDepth10 pcm=$pcmEnabled cbr=$cbr)")
+                    }
+                }
+            }
+
+            // 2) Full 4K (3840x2160) 10-bit 400Mbps HEVC IDR + P benchmark: Kotlin vs Native C
+            val w4 = 3840; val h4 = 2160
+            val s4 = (w4 / 2) * 8
+            val f4A = buildY0l2Frame(w4, h4, 41)
+            val f4B = buildY0l2Frame(w4, h4, 41)
+            for (i in 0 until f4B.size / 4) f4B[i] = (f4B[i].toInt() xor 0x1F).toByte()
+            val p4Count = (f4A.size + 4095) / 4096
+            val s4A = arena.allocate(p4Count.toLong() * 4096L, 4096L)
+            val s4B = arena.allocate(p4Count.toLong() * 4096L, 4096L)
+            MemorySegment.copy(MemorySegment.ofArray(f4A), 0L, s4A, 0L, f4A.size.toLong())
+            MemorySegment.copy(MemorySegment.ofArray(f4B), 0L, s4B, 0L, f4B.size.toLong())
+            val pp4A = LongArray(p4Count) { s4A.address() + it * 4096L }
+            val pp4B = LongArray(p4Count) { s4B.address() + it * 4096L }
+            val tot4 = (w4 / 16) * (h4 / 16)
+            val y4A = ByteArray(tot4); val cb4A = ByteArray(tot4); val cr4A = ByteArray(tot4); val fn4A = ByteArray(tot4 * 16)
+            val y4B = ByteArray(tot4); val cb4B = ByteArray(tot4); val cr4B = ByteArray(tot4); val fn4B = ByteArray(tot4 * 16)
+            assertTrue(NativeIspSimdBridge.mveSampleMacroblocksY0l2(pp4A, p4Count, 0, w4, h4, s4, y4A, cb4A, cr4A, fn4A))
+            assertTrue(NativeIspSimdBridge.mveSampleMacroblocksY0l2(pp4B, p4Count, 0, w4, h4, s4, y4B, cb4B, cr4B, fn4B))
+            val target4k = 1_666_666 // 400 Mbps @ 30fps
+
+            fun pcm4(raw: ByteArray): MvePcmSource {
+                val strip = ByteBuffer.allocate(s4 * 8)
+                return MvePcmTileSource(w4, h4, s4, true, 0L, 0L, strip) { addr, dst ->
+                    val n = dst.remaining(); dst.put(raw, addr.toInt(), n); true
+                }
+            }
+            val kt0 = System.nanoTime()
+            val k4Ref0 = HevcReferenceFrame(w4, h4, y4A, cb4A, cr4A, fn4A, true, keepReference = true)
+            val k4Idr = MaliV61BitstreamEncoder.buildH265Picture(k4Ref0, null, 0, pcm4(f4A), target4k, true)
+            val k4IdrMs = (System.nanoTime() - kt0) / 1e6
+            val kt1 = System.nanoTime()
+            val k4Ref1 = HevcReferenceFrame(w4, h4, y4B, cb4B, cr4B, fn4B, true, keepReference = true)
+            val k4P = MaliV61BitstreamEncoder.buildH265Picture(k4Ref1, k4Ref0, 1, pcm4(f4B), target4k, true)
+            val k4PMs = (System.nanoTime() - kt1) / 1e6
+
+            val nal4 = ByteArray(4 * 1024 * 1024)
+            val used4 = IntArray(1)
+            val cfg4 = IntArray(13)
+            val n4Ref0 = HevcReferenceFrame(w4, h4, y4A, cb4A, cr4A, fn4A, true, keepReference = true).apply {
+                ensureNativeBuffers(true, true); ensurePcmSlabCapacity(tot4 * HevcReferenceFrame.PCM_BLOCK_SHORTS)
+            }
+            val n4Ref1 = HevcReferenceFrame(w4, h4, y4B, cb4B, cr4B, fn4B, true, keepReference = true).apply {
+                ensureNativeBuffers(true, true); ensurePcmSlabCapacity(tot4 * HevcReferenceFrame.PCM_BLOCK_SHORTS)
+            }
+            cfg4[0] = w4; cfg4[1] = h4; cfg4[2] = 0; cfg4[3] = 1; cfg4[4] = 0; cfg4[5] = target4k; cfg4[6] = 1
+            cfg4[7] = 1; cfg4[8] = p4Count; cfg4[9] = 0; cfg4[10] = s4; cfg4[11] = n4Ref0.pcmSlab!!.size; cfg4[12] = nal4.size
+            // Warmup + timed 3x
+            var n4IdrLen = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                cfg4, y4A, cb4A, cr4A, fn4A, null, null, null, null, null, null, null,
+                n4Ref0.borders, n4Ref0.pcmOffsets, n4Ref0.pcmSlab, used4, pp4A, nal4,
+            )
+            assertEquals(k4Idr.size, n4IdrLen)
+            assertTrue(k4Idr.contentEquals(nal4.copyOf(n4IdrLen)), "4K HEVC IDR byte mismatch!")
+            val nt0 = System.nanoTime()
+            repeat(3) {
+                n4IdrLen = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                    cfg4, y4A, cb4A, cr4A, fn4A, null, null, null, null, null, null, null,
+                    n4Ref0.borders, n4Ref0.pcmOffsets, n4Ref0.pcmSlab, used4, pp4A, nal4,
+                )
+            }
+            val n4IdrMs = (System.nanoTime() - nt0) / 1e6 / 3.0
+            n4Ref0.pcmSlabUsed = used4[0]
+
+            cfg4[2] = 1; cfg4[4] = 1; cfg4[11] = n4Ref1.pcmSlab!!.size
+            var n4PLen = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                cfg4, y4B, cb4B, cr4B, fn4B, y4A, cb4A, cr4A, fn4A, n4Ref0.borders, n4Ref0.pcmOffsets, n4Ref0.pcmSlab,
+                n4Ref1.borders, n4Ref1.pcmOffsets, n4Ref1.pcmSlab, used4, pp4B, nal4,
+            )
+            assertEquals(k4P.size, n4PLen)
+            assertTrue(k4P.contentEquals(nal4.copyOf(n4PLen)), "4K HEVC P-frame byte mismatch!")
+            val nt1 = System.nanoTime()
+            repeat(3) {
+                n4PLen = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                    cfg4, y4B, cb4B, cr4B, fn4B, y4A, cb4A, cr4A, fn4A, n4Ref0.borders, n4Ref0.pcmOffsets, n4Ref0.pcmSlab,
+                    n4Ref1.borders, n4Ref1.pcmOffsets, n4Ref1.pcmSlab, used4, pp4B, nal4,
+                )
+            }
+            val n4PMs = (System.nanoTime() - nt1) / 1e6 / 3.0
+
+            println(
+                "[BENCH-M1-HEVC-4K-10BIT 3840x2160 400Mbps] 0-BYTE EXACT | " +
+                    "IDR(${n4IdrLen}B): Kotlin=${"%.1f".format(k4IdrMs)} ms -> Native=${"%.1f".format(n4IdrMs)} ms (${"%.1f".format(k4IdrMs / n4IdrMs)}x) | " +
+                    "P25%(${n4PLen}B): Kotlin=${"%.1f".format(k4PMs)} ms -> Native=${"%.1f".format(n4PMs)} ms (${"%.1f".format(k4PMs / n4PMs)}x)"
+            )
+            assertTrue(n4IdrMs < k4IdrMs && n4PMs < k4PMs)
         }
     }
 }

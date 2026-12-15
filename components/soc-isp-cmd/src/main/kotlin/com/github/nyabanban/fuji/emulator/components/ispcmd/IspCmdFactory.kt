@@ -57,6 +57,8 @@ class IspCmdFactory : ComponentFactory {
         const val CH2_IRQ = 97
         const val CH3_IRQ = 98
         const val CHANNEL_IRQ_PERIOD_TICKS = 2_000_000L
+        /** Real-silicon CCDTG bank force-stop control word (`mode=4, lr=1`; `fuji-spx4-shutter.c:120, 787`). */
+        const val CCDTG_BANK_STOP_VAL = 0x00040100L
         private const val CH2_START_OFF = 0x40
         private const val CH2_MASK_OFF = 0x60
         private const val CH2_STATUS_OFF = 0x64
@@ -670,6 +672,11 @@ class IspCmdFactory : ComponentFactory {
         private var stillRearCurtainDelayTicks: Long? = null
         private var stillFrontCurtainDelayTicks: Long? = null
         private var stillExposureSpiWritten = false
+        private var bankSwAbortFaultMask = 0
+        private var bankSwAbortFaultCount = 0L
+
+        private fun isMasterTgActive(): Boolean =
+            c000Bytes?.let { (readWord(it, 0x184) and 1L) != 0L } == true
 
         private fun isLiveViewTimingActive(): Boolean =
             c000Bytes?.let { readWord(it, 0x024) and 0x20000L == 0L } == true
@@ -698,6 +705,15 @@ class IspCmdFactory : ComponentFactory {
 
         private fun statefulHcgEnabled(): Boolean =
             ((statefulRegisters[Imx461SpiShadow.REG_HCG] ?: 0) and 0x01) != 0
+
+        private fun statefulDgainShift(): Int {
+            val reg = if (Imx461SpiShadow.REG_DGAIN_CH0_LO in statefulRegisters) {
+                statefulRegisters[Imx461SpiShadow.REG_DGAIN_CH0_LO] ?: 0
+            } else {
+                statefulRegisters[Imx461SpiShadow.REG_DGAIN_CH1_LO] ?: 0
+            }
+            return (reg and 0x03).coerceIn(0, 3)
+        }
 
         private fun statefulRegholdActive(): Boolean =
             ((statefulRegisters[Imx461SpiShadow.REG_REGHOLD] ?: 0) and Imx461SpiShadow.REGHOLD_BIT) != 0
@@ -742,6 +758,7 @@ class IspCmdFactory : ComponentFactory {
             val vmax = shadow?.vmax12() ?: statefulVmax12()
             val pgc = shadow?.pgc12() ?: statefulPgc12()
             val hcg = shadow?.hcgEnabled() ?: statefulHcgEnabled()
+            val dgainShift = shadow?.dgainShift() ?: statefulDgainShift()
             val reghold = shadow?.isRegholdActive ?: statefulRegholdActive()
             val mode = shadow?.mdsel8() ?: statefulMdsel8()
             val flags04 = shadow?.modeFlags04() ?: statefulModeFlags04()
@@ -785,6 +802,7 @@ class IspCmdFactory : ComponentFactory {
                 modeFlags04 = flags04,
                 movieShr15 = mShr,
                 movieFrameRows = if (frameMode) committedMovieFrameRows else 0,
+                dgainShift = dgainShift,
             )
         }
 
@@ -1176,6 +1194,17 @@ class IspCmdFactory : ComponentFactory {
                         val mode = (words[2] ushr 16) and 0x7L
                         val delayTicks = words[3] and 0x0FFF_FFFFL
                         if (offset == 0L && (value and 1L) != 0L) {
+                            // Real-silicon CCDTG quirk (fuji-spx4-shutter.c:762-797):
+                            // +0x00=1 is the bank FORCE-STOP / SW-ABORT strobe; issuing it while
+                            // master TG_ACT (0xFFF6C184 bit 0) == 0 latches a SW-ABORT fault and forces stop.
+                            if (!isMasterTgActive()) {
+                                bankSwAbortFaultMask = bankSwAbortFaultMask or (1 shl bank)
+                                bankSwAbortFaultCount++
+                                if (mode == 4L || words[2] == CCDTG_BANK_STOP_VAL) {
+                                    words[1] = words[1] and 1L.inv()
+                                    configBankMirrors[bank]?.writeSlot(1, words[1].toInt())
+                                }
+                            }
                             if (mode == 4L) {
                                 words[1] = words[1] and 1L.inv()
                                 configBankMirrors[bank]?.writeSlot(1, words[1].toInt())
@@ -1240,6 +1269,8 @@ class IspCmdFactory : ComponentFactory {
                             get() = imx461Shadow?.vmax12() ?: statefulVmax12()
                         override val dgain8: Int
                             get() = imx461Shadow?.dgain8() ?: reg(Imx461SpiShadow.REG_DGAIN)
+                        override val dgainShift: Int
+                            get() = imx461Shadow?.dgainShift() ?: statefulDgainShift()
                         override val mdsel8: Int
                             get() = imx461Shadow?.mdsel8() ?: statefulMdsel8()
                         override val modeFlags04: Int
@@ -1258,6 +1289,7 @@ class IspCmdFactory : ComponentFactory {
                                 modeFlags04 = modeFlags04,
                                 movieShr15 = movieShr15,
                                 movieFrameRows = if (isLiveViewCcdtgFrameMode(mdsel8)) committedMovieFrameRows else 0,
+                                dgainShift = dgainShift,
                             )
 
                         override val stillShutterTiming: StillShutterHardwareTiming?
@@ -1282,6 +1314,7 @@ class IspCmdFactory : ComponentFactory {
                                     rearCurtainDelayTicks = rear,
                                     frontCurtainDelayTicks = front,
                                     modeFlags05 = imx461Shadow?.modeFlags05() ?: statefulModeFlags05(),
+                                    dgainShift = dgainShift,
                                 )
                             }
                     },
@@ -1528,6 +1561,8 @@ class IspCmdFactory : ComponentFactory {
                     else -> programmedReply?.receipt()
                 },
                 "piezo" to piezoController?.state(),
+                "bankSwAbortFaultMask" to bankSwAbortFaultMask,
+                "bankSwAbortFaultCount" to bankSwAbortFaultCount,
                 "basis" to "DAT section4/5 addresses, wordRuns & ultrasonic piezo controller (0xFFF6C400..0xFFF6C42B, IRQ 104); C000StopReply, clearC204Start, ch2/ch3 IRQ 97/98 W1C, ProgrammedCommandReply, Imx461SpiShadow DmaMemory readback, and config banks are HYPOTHESIS; physical identity/timing UNKNOWN",
             )
         }
@@ -1562,6 +1597,8 @@ class IspCmdFactory : ComponentFactory {
             stillRearCurtainDelayTicks?.let { result["stillRearCurtainDelayTicks"] = it }
             stillFrontCurtainDelayTicks?.let { result["stillFrontCurtainDelayTicks"] = it }
             if (stillExposureSpiWritten) result["stillExposureSpiWritten"] = true
+            if (bankSwAbortFaultMask != 0) result["bankSwAbortFaultMask"] = bankSwAbortFaultMask
+            if (bankSwAbortFaultCount != 0L) result["bankSwAbortFaultCount"] = bankSwAbortFaultCount
             if (active && channelIrqsEnabled) {
                 result["channelStartWritten"] = channelStartWritten.toList()
                 result["channelMaskWritten"] = channelMaskWritten.toList()
@@ -1597,8 +1634,16 @@ class IspCmdFactory : ComponentFactory {
             } else {
                 false
             }
+            val nextBankSwAbortMask = if ("bankSwAbortFaultMask" in data) {
+                require(active) { "Disabled soc-isp-cmd snapshot cannot carry bankSwAbortFaultMask" }
+                snapshotLong(data["bankSwAbortFaultMask"], "bankSwAbortFaultMask", 0L, 0x3FL).toInt()
+            } else 0
+            val nextBankSwAbortCount = if ("bankSwAbortFaultCount" in data) {
+                require(active) { "Disabled soc-isp-cmd snapshot cannot carry bankSwAbortFaultCount" }
+                snapshotLong(data["bankSwAbortFaultCount"], "bankSwAbortFaultCount", 0L, Long.MAX_VALUE)
+            } else 0L
             val allowedKeys = SNAPSHOT_KEYS + OPTIONAL_CHANNEL_SNAPSHOT_KEYS +
-                setOf("stillReadoutBits", "stillRearCurtainDelayTicks", "stillFrontCurtainDelayTicks", "stillExposureSpiWritten") +
+                setOf("stillReadoutBits", "stillRearCurtainDelayTicks", "stillFrontCurtainDelayTicks", "stillExposureSpiWritten", "bankSwAbortFaultMask", "bankSwAbortFaultCount") +
                 (if (hasPiezo) setOf("piezo") else emptySet()) +
                 (if (hasExposureLatch) setOf("exposureLatch") else emptySet())
             require(data.keys.containsAll(SNAPSHOT_KEYS) && allowedKeys.containsAll(data.keys)) {
@@ -1850,6 +1895,8 @@ class IspCmdFactory : ComponentFactory {
             stillRearCurtainDelayTicks = nextStillRear
             stillFrontCurtainDelayTicks = nextStillFront
             stillExposureSpiWritten = nextStillSpiWritten
+            bankSwAbortFaultMask = nextBankSwAbortMask
+            bankSwAbortFaultCount = nextBankSwAbortCount
             imx461LastReadPtr = REQUEST_ADDR
             if (hasExposureLatch) {
                 exposureLatch.restore(nextExposureLatch.snapshot())

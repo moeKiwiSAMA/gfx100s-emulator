@@ -11,10 +11,18 @@ import com.github.nyabanban.fuji.emulator.api.LiveViewIspStatsRequest
 import com.github.nyabanban.fuji.emulator.api.PipelineStage
 import com.github.nyabanban.fuji.emulator.api.PipelineStageProbe
 import com.github.nyabanban.fuji.emulator.api.SensorPort
+import com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectInjector
+import com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectPort
+import java.lang.foreign.Arena
+import java.lang.foreign.FunctionDescriptor
+import java.lang.foreign.Linker
 import java.lang.foreign.MemorySegment
+import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
+import java.lang.invoke.MethodHandle
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Path
 import java.util.Arrays
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -589,6 +597,62 @@ internal class LiveViewDmaEngine {
         stillBayerBase = base
         stillBayerNextRow = firstRow + rows
         val crop = computeStillCrop(DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT, width, frameHeight, 1.0)
+        val defectModel = (sensor as? CmosDefectPort)
+            ?.takeIf { it.cmosDefectEnabled }
+            ?.activeDefectModel()
+            ?.takeIf { !it.isEmpty }
+        val fullResDefectModel = if (defectModel != null &&
+            (defectModel.sensorWidth != DEFAULT_SENSOR_WIDTH || defectModel.sensorHeight != DEFAULT_SENSOR_HEIGHT)
+        ) {
+            defectModel
+        } else {
+            null
+        }
+        // Real GFX100S 102MP RAW envelope (11808x8754, active width 11664) leaves row 0 and
+        // bottom padding rows 8750..8753 zeroed (verified against real GFX100S DSCF4081.RAF).
+        val isFullResGfx100sEnvelope = width == 11664 && frameHeight >= 8750
+        val effectiveRows = if (isFullResGfx100sEnvelope && firstRow + rows > 8750) {
+            (8750 - firstRow).coerceAtLeast(0)
+        } else {
+            rows
+        }
+        val zeroTailRows = rows - effectiveRows
+        val zeroHeadRow = isFullResGfx100sEnvelope && firstRow == 0
+
+        // S1 fast path: write directly to DirectGuestRamPort with MT AVX-512/AVX2 + NT streaming stores
+        if (fullResDefectModel == null && memory is DirectGuestRamPort && allowNativeSimd && NativeIspSimdBridge.isStillUpscaleAvailable) {
+            val directDst = memory.sliceDirect(start, span, write = true)
+            if (directDst != null && (effectiveRows == 0 || NativeIspSimdBridge.upscaleBayerStripMt(
+                    src = source,
+                    srcW = DEFAULT_SENSOR_WIDTH,
+                    srcH = DEFAULT_SENSOR_HEIGHT,
+                    is16Bit = (stillBayerBytes == pixels * 2),
+                    cropX = crop[0],
+                    cropY = crop[1],
+                    cropW = crop[2],
+                    cropH = crop[3],
+                    dst = directDst,
+                    dstW = width,
+                    frameH = frameHeight,
+                    firstRow = firstRow,
+                    rows = effectiveRows,
+                    dstStride = stride,
+                    dstBits = bits,
+                ))
+            ) {
+                if (zeroHeadRow) {
+                    directDst.asSlice(0L, width.toLong() * 2L).fill(0)
+                }
+                if (zeroTailRows > 0) {
+                    for (r in 0 until zeroTailRows) {
+                        val rowOff = (effectiveRows + r).toLong() * stride.toLong()
+                        directDst.asSlice(rowOff, width.toLong() * 2L).fill(0)
+                    }
+                }
+                memory.notifyDirectWrite(start, span)
+                return true
+            }
+        }
         // Scale the four Bayer phases independently. Copying the nearest individual pixel
         // would turn red samples into green or blue at alternating destination coordinates.
         val sourceX = IntArray(width) { x -> crop[0] + ((x / 2 * crop[2] / width) * 2) + x % 2 }
@@ -601,6 +665,10 @@ internal class LiveViewDmaEngine {
             val count = minOf(stripRows, rows - offset)
             for (j in 0 until count) {
                 val y = firstRow + offset + j
+                if (isFullResGfx100sEnvelope && (y == 0 || y >= 8750)) {
+                    strip.fill(0, j * stride, j * stride + rowBytes)
+                    continue
+                }
                 val parity = y and 1
                 val sy = crop[1] + (y / 2 * crop[3] / frameHeight) * 2 + parity
                 val row = rowCache[parity]
@@ -621,6 +689,18 @@ internal class LiveViewDmaEngine {
                 }
                 row.copyInto(strip, j * stride)
             }
+            if (fullResDefectModel != null) {
+                CmosDefectInjector.injectIntoU16LeStrip(
+                    model = fullResDefectModel,
+                    strip = strip,
+                    width = width,
+                    strideBytes = stride,
+                    firstRow = firstRow + offset,
+                    rowCount = count,
+                    dstBitDepth = bits,
+                    iso = exposure.iso,
+                )
+            }
             writeStrided2D(memory, start + offset.toLong() * stride, strip, rowBytes, stride, count)
         }
         return true
@@ -632,12 +712,14 @@ internal class LiveViewDmaEngine {
         val gainR1024: Int = UNITY_GAIN_1024,
         val gainG1024: Int = UNITY_GAIN_1024,
         val gainB1024: Int = UNITY_GAIN_1024,
+        val blackLevel12: Int = 0,
     ) {
         val isUnityGain: Boolean get() = gainR1024 == UNITY_GAIN_1024 && gainG1024 == UNITY_GAIN_1024 && gainB1024 == UNITY_GAIN_1024
         val gainSignature: Long
-            get() = (gainR1024.toLong() and 0xFFFFFL) or
-                ((gainG1024.toLong() and 0xFFFFFL) shl 20) or
-                ((gainB1024.toLong() and 0xFFFFFL) shl 40)
+            get() = (gainR1024.toLong() and 0xFFFFL) or
+                ((gainG1024.toLong() and 0xFFFFL) shl 16) or
+                ((gainB1024.toLong() and 0xFFFFL) shl 32) or
+                ((blackLevel12.toLong() and 0xFFFFL) shl 48)
     }
 
     internal data class StatsConfig(
@@ -796,6 +878,7 @@ internal class LiveViewDmaEngine {
         val gainR1024: Int,
         val gainG1024: Int,
         val gainB1024: Int,
+        val blackLevel12: Int,
         val durationNanos: Long,
         val iso: Int,
         val colorSignature: Long,
@@ -846,6 +929,62 @@ internal class LiveViewDmaEngine {
     private var slotAccessSeq: Long = 0L
     private val yuvSlots = Array(YUV_CACHE_SLOTS) { CachedYuvSlot() }
     private var srcXMapScratch: IntArray? = null
+    private var srcXMapDstW: Int = -1
+    private var srcXMapSrcW: Int = -1
+    private var srcXMapCropX: Int = -1
+    private var srcXMapCropW: Int = -1
+    private var srcXMapFitW: Int = -1
+    private var srcXMapOffX: Int = -1
+    private var srcXMapEndX: Int = -1
+    private var srcXMapSameDims: Boolean = false
+
+    private class ColorPipelineSnapshot(
+        val pipeline: IspColorPipeline,
+        val signature: Long,
+        val hasCcm: Boolean,
+        val hasYuvMat: Boolean,
+        val hasToneLut: Boolean,
+        val ccm: IntArray?,
+        val yuv: IntArray?,
+        val toneLutR: IntArray,
+        val toneLutG: IntArray,
+        val toneLutB: IntArray,
+    )
+
+    private var cachedColorSnapshot: ColorPipelineSnapshot? = null
+
+    private fun snapshotColorPipeline(colorPipeline: IspColorPipeline?): ColorPipelineSnapshot? {
+        if (colorPipeline == null) return null
+        val sig = colorPipeline.signature
+        val hasCcm = colorPipeline.hasCcm
+        val hasYuv = colorPipeline.hasYuvMatrix
+        val hasTone = colorPipeline.hasToneLut
+        val cur = cachedColorSnapshot
+        if (cur != null &&
+            sig != 0L &&
+            cur.pipeline === colorPipeline &&
+            cur.signature == sig &&
+            cur.hasCcm == hasCcm &&
+            cur.hasYuvMat == hasYuv &&
+            cur.hasToneLut == hasTone
+        ) {
+            return cur
+        }
+        val snap = ColorPipelineSnapshot(
+            pipeline = colorPipeline,
+            signature = sig,
+            hasCcm = hasCcm,
+            hasYuvMat = hasYuv,
+            hasToneLut = hasTone,
+            ccm = if (hasCcm) colorPipeline.ccm.copyOf() else null,
+            yuv = if (hasYuv) colorPipeline.yuv.copyOf() else null,
+            toneLutR = if (hasTone) colorPipeline.toneLutR.copyOf() else LINEAR_TO_SRGB,
+            toneLutG = if (hasTone) colorPipeline.toneLutG.copyOf() else LINEAR_TO_SRGB,
+            toneLutB = if (hasTone) colorPipeline.toneLutB.copyOf() else LINEAR_TO_SRGB,
+        )
+        if (sig != 0L) cachedColorSnapshot = snap
+        return snap
+    }
     private val ispCfgScratch = IntArray(20)
     private val histYrgbScratch = IntArray(1024)
     private val fusedStatsScratch = IntArray(LiveViewIspFusionRequest.STATS_OUTPUT_WORDS)
@@ -904,8 +1043,9 @@ internal class LiveViewDmaEngine {
         val plane1Addr = ((uvHighAddr and 0x3L) shl 32) or (uvAddr and 0xFFFF_FFFFL)
         if (plane0Addr == 0L || (ctrl and ENABLE_BIT_28) == 0L) return false
 
-        val width = ((sizeWord and 0xffffL) + 1L).toInt()
-        val height = (((sizeWord ushr 16) and 0xffffL) + 1L).toInt()
+        // Real GFX100S silicon LV0/LV1 +0x18 (outDims) is an 11-bit hardware field per axis (max 2048x2048).
+        val width = ((sizeWord and 0x07FFL) + 1L).toInt()
+        val height = (((sizeWord ushr 16) and 0x07FFL) + 1L).toInt()
         if (width !in 2..2048 || width % 2 != 0 || height !in 1..2048) return false
 
         activeStageProbe = stageProbe
@@ -1128,7 +1268,9 @@ internal class LiveViewDmaEngine {
         ) {
             return
         }
-        if (VulkanIspStatsBridge.isHardwareGpuAvailable) {
+        // Prefer CPU L3-resident AVX-512/AVX2 MT Bayer AE + full 13x9 multi-band CDAF (~0.06-0.4 ms)
+        // over uploading 1.18 MiB to Vulkan + blocking on vkWaitForFences on the owner thread.
+        if (!NativeIspSimdBridge.isBayerAeCdafHistAvailable && VulkanIspStatsBridge.isHardwareGpuAvailable) {
             val activeX0 = vx.coerceIn(0, (srcW - 2).coerceAtLeast(0)) and 1.inv()
             val activeY0 = vy.coerceIn(0, (srcH - 2).coerceAtLeast(0)) and 1.inv()
             val activeW = vw.coerceIn(2, srcW - activeX0) and 1.inv()
@@ -1385,8 +1527,20 @@ internal class LiveViewDmaEngine {
     }
 
     private fun ensureSrcXMap(dstW: Int, srcW: Int, cropX: Int, cropW: Int, fitW: Int, offX: Int, endX: Int, sameDims: Boolean): IntArray {
-        val map = srcXMapScratch?.takeIf { it.size >= dstW }
-            ?: IntArray(dstW).also { srcXMapScratch = it }
+        val existing = srcXMapScratch
+        if (existing != null &&
+            srcXMapDstW == dstW &&
+            srcXMapSrcW == srcW &&
+            srcXMapCropX == cropX &&
+            srcXMapCropW == cropW &&
+            srcXMapFitW == fitW &&
+            srcXMapOffX == offX &&
+            srcXMapEndX == endX &&
+            srcXMapSameDims == sameDims
+        ) {
+            return existing
+        }
+        val map = IntArray(dstW)
         val maxX = srcW - 1
         if (sameDims && cropX == 0 && cropW == srcW) {
             for (x in 0 until dstW) {
@@ -1397,6 +1551,15 @@ internal class LiveViewDmaEngine {
                 map[x] = (cropX + (((x - offX).toLong() * cropW) / fitW).toInt()).coerceIn(0, maxX)
             }
         }
+        srcXMapScratch = map
+        srcXMapDstW = dstW
+        srcXMapSrcW = srcW
+        srcXMapCropX = cropX
+        srcXMapCropW = cropW
+        srcXMapFitW = fitW
+        srcXMapOffX = offX
+        srcXMapEndX = endX
+        srcXMapSameDims = sameDims
         return map
     }
 
@@ -1722,6 +1885,7 @@ internal class LiveViewDmaEngine {
         if (peaking.enabled) flags = flags or LiveViewIspFusionRequest.FLAG_PEAKING_ENABLED
         if (activeCrop != null) flags = flags or LiveViewIspFusionRequest.FLAG_SRC_CROP
         val hasTone = colorPipeline?.hasToneLut == true
+        val colorSnap = snapshotColorPipeline(colorPipeline)
         return LiveViewIspFusionRequest(
             exposure = Exposure(
                 startTick = tick,
@@ -1742,11 +1906,11 @@ internal class LiveViewDmaEngine {
             gainG1024 = exposure.gainG1024,
             gainB1024 = exposure.gainB1024,
             yuvShift = colorPipeline?.yuvShift ?: 10,
-            ccm = if (hasCcm) colorPipeline.ccm else null,
-            yuvMat = if (hasYuvMat) colorPipeline.yuv else null,
-            lutR = if (hasTone) colorPipeline.toneLutR else null,
-            lutG = if (hasTone) colorPipeline.toneLutG else null,
-            lutB = if (hasTone) colorPipeline.toneLutB else null,
+            ccm = if (hasCcm) colorSnap?.ccm else null,
+            yuvMat = if (hasYuvMat) colorSnap?.yuv else null,
+            lutR = if (hasTone) colorSnap?.toneLutR else null,
+            lutG = if (hasTone) colorSnap?.toneLutG else null,
+            lutB = if (hasTone) colorSnap?.toneLutB else null,
             peakingThreshold = peaking.effectiveThreshold,
             peakingHiY = peaking.highlightY,
             peakingHiCb = peaking.cb,
@@ -1754,6 +1918,8 @@ internal class LiveViewDmaEngine {
             statsRequest = statsRequest,
             outStatsWords = outStatsWords,
             asyncAllowed = asyncAllowed,
+            colorPipelineSignature = colorPipeline?.signature ?: 0L,
+            blackLevel12 = if (colorPipeline?.hasObPivot == true) 0 else exposure.blackLevel12.coerceIn(0, 4094),
         )
     }
 
@@ -2120,11 +2286,12 @@ internal class LiveViewDmaEngine {
                 invalidateDirectRamCacheIfOverlapping(memory, addr, byteCountLong)
             }
             val ispWorker = if (asyncDirectEnabled && directDst != null &&
+                colorPipeline?.hasObPivot != true &&
                 (statsConfig == null || statsConfig.engine.histFramesUpdated > 0L)
             ) AsyncPipelineFences.ispThread() else null
             if (directDst != null && ispWorker != null && directDst.isAccessibleBy(ispWorker)) {
                 val sameDims = !cropRect.zoomed && cropRect.offX == 0 && cropRect.offY == 0 && srcW == width && srcH == height
-                val srcXMapCopy = ensureSrcXMap(width, srcW, cropRect.cropX, cropRect.cropW, cropRect.fitW, cropRect.offX, cropRect.offX + cropRect.fitW, sameDims).copyOf()
+                val srcXMapCopy = ensureSrcXMap(width, srcW, cropRect.cropX, cropRect.cropW, cropRect.fitW, cropRect.offX, cropRect.offX + cropRect.fitW, sameDims)
                 val needsCropSlice = cropRect.zoomed && (cropRect.cropY > 0 || cropRect.cropH < srcH)
                 val cropSliceOffsetBytes = if (needsCropSlice) cropRect.cropY * srcW * (if (is16Bit) 2 else 1) else 0
                 val cropSliceBytes = if (needsCropSlice) cropRect.cropH * srcW * (if (is16Bit) 2 else 1) else 0
@@ -2133,17 +2300,22 @@ internal class LiveViewDmaEngine {
                 val hasCcm = colorPipeline?.hasCcm == true
                 val hasYuvMat = colorPipeline?.hasYuvMatrix == true
                 val monoMode = colorPipeline?.monochromeMode == true
-                val ccmCopy = if (hasCcm) colorPipeline.ccm.copyOf() else null
-                val yuvCopy = if (hasYuvMat) colorPipeline.yuv.copyOf() else null
-                val lutRCopy = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutR.copyOf() else LINEAR_TO_SRGB
-                val lutGCopy = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutG.copyOf() else LINEAR_TO_SRGB
-                val lutBCopy = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutB.copyOf() else LINEAR_TO_SRGB
+                val colorSnap = snapshotColorPipeline(colorPipeline)
+                val ccmCopy = colorSnap?.ccm
+                val yuvCopy = colorSnap?.yuv
+                val lutRCopy = colorSnap?.toneLutR ?: LINEAR_TO_SRGB
+                val lutGCopy = colorSnap?.toneLutG ?: LINEAR_TO_SRGB
+                val lutBCopy = colorSnap?.toneLutB ?: LINEAR_TO_SRGB
                 var flags = 0
                 if (hasCcm) flags = flags or NativeIspSimdBridge.FLAG_HAS_CCM
                 if (hasYuvMat) flags = flags or NativeIspSimdBridge.FLAG_HAS_YUV_MAT
                 if (monoMode) flags = flags or NativeIspSimdBridge.FLAG_MONO_MODE
                 if (peaking.enabled) flags = flags or NativeIspSimdBridge.FLAG_PEAKING
                 if (yyuv422) flags = flags or NativeIspSimdBridge.FLAG_YYUV422
+                val effectiveBl12 = if (is16Bit) exposure.blackLevel12.coerceIn(0, 4094) else 0
+                if (effectiveBl12 > 0) {
+                    flags = flags or ((effectiveBl12 and 0xFFF) shl NativeIspSimdBridge.FLAG_BLACK_LEVEL_SHIFT)
+                }
                 val cfgCopy = intArrayOf(
                     srcW, effectiveSrcH, if (is16Bit) 1 else 0, width, height, stride,
                     0, 0, cropRect.offX, cropRect.offY, cropRect.fitW, cropRect.fitH,
@@ -2442,6 +2614,7 @@ internal class LiveViewDmaEngine {
                     lutR = fusedBaseReq.lutR,
                     lutG = fusedBaseReq.lutG,
                     lutB = fusedBaseReq.lutB,
+                    blackLevel12 = fusedBaseReq.blackLevel12,
                 )
                 val gpuUyvy = ByteArray(height * stride)
                 if (sensor.tryExposeStillUyvy(directReq, gpuUyvy)) {
@@ -2475,6 +2648,7 @@ internal class LiveViewDmaEngine {
                     lutR = fusedBaseReq.lutR,
                     lutG = fusedBaseReq.lutG,
                     lutB = fusedBaseReq.lutB,
+                    blackLevel12 = fusedBaseReq.blackLevel12,
                 )
                 val croppedUyvy = ByteArray(cropH * cropStride)
                 if (sensor.tryExposeStillUyvy(cropReq, croppedUyvy)) {
@@ -2520,6 +2694,7 @@ internal class LiveViewDmaEngine {
                     it.gainR1024 == effectiveExposure.gainR1024 &&
                     it.gainG1024 == effectiveExposure.gainG1024 &&
                     it.gainB1024 == effectiveExposure.gainB1024 &&
+                    it.blackLevel12 == effectiveExposure.blackLevel12 &&
                     it.durationNanos == effectiveExposure.durationNanos &&
                     it.iso == effectiveExposure.iso &&
                     it.colorSignature == colorSignature &&
@@ -2637,6 +2812,7 @@ internal class LiveViewDmaEngine {
                 gainR1024 = effectiveExposure.gainR1024,
                 gainG1024 = effectiveExposure.gainG1024,
                 gainB1024 = effectiveExposure.gainB1024,
+                blackLevel12 = effectiveExposure.blackLevel12,
                 durationNanos = effectiveExposure.durationNanos,
                 iso = effectiveExposure.iso,
                 colorSignature = colorSignature,
@@ -2742,6 +2918,27 @@ internal class LiveViewDmaEngine {
         val directPort = memory as? DirectGuestRamPort
         val directDst = directPort?.sliceDirect(addr, totalBytes, write = true)
         if (directPort != null && directDst != null) {
+            if (allowNativeSimd && NativeIspSimdBridge.isStillUpscaleAvailable &&
+                NativeIspSimdBridge.upscaleYyuv422StripMt(
+                    src = srcUyvy,
+                    srcW = srcW,
+                    srcH = srcH,
+                    srcStride = srcStride,
+                    cropOffX = cropOffX,
+                    cropOffY = cropOffY,
+                    cropW = cropW,
+                    cropH = cropH,
+                    dst = directDst,
+                    dstW = width,
+                    dstH = height,
+                    dstStride = stride,
+                    firstRow = firstRow,
+                    frameH = frameHeight,
+                )
+            ) {
+                directPort.notifyDirectWrite(addr, totalBytes)
+                return
+            }
             var lastSy = -1
             var dstOffset = 0L
             val lastRowIdx = height - 1
@@ -3237,7 +3434,7 @@ internal class LiveViewDmaEngine {
         cropRect: ResolvedCropRect = resolveCropRect(srcW, srcH, dstW, dstH, CropZoom.FULL_FRAME),
         yyuv422: Boolean = false,
     ): Int {
-        if (!allowNativeSimd || !NativeIspSimdBridge.isAvailable) return NATIVE_ISP_NONE
+        if (!allowNativeSimd || !NativeIspSimdBridge.isAvailable || colorPipeline?.hasObPivot == true) return NATIVE_ISP_NONE
         val sameDims = !cropRect.zoomed && cropRect.offX == 0 && cropRect.offY == 0 && srcW == dstW && srcH == dstH
         val fitW = cropRect.fitW
         val fitH = cropRect.fitH
@@ -3273,6 +3470,10 @@ internal class LiveViewDmaEngine {
         if (monoMode) flags = flags or NativeIspSimdBridge.FLAG_MONO_MODE
         if (peaking.enabled) flags = flags or NativeIspSimdBridge.FLAG_PEAKING
         if (!isSemiPlanar && yyuv422) flags = flags or NativeIspSimdBridge.FLAG_YYUV422
+        val effectiveBl12 = if (is16Bit) exposure.blackLevel12.coerceIn(0, 4094) else 0
+        if (effectiveBl12 > 0) {
+            flags = flags or ((effectiveBl12 and 0xFFF) shl NativeIspSimdBridge.FLAG_BLACK_LEVEL_SHIFT)
+        }
 
         val cfg = ispCfgScratch
         cfg[0] = srcW
@@ -3342,6 +3543,11 @@ internal class LiveViewDmaEngine {
         val unityGain = exposure.isUnityGain
         val hasCcm = colorPipeline?.hasCcm == true
         val ccm = colorPipeline?.ccm
+        val preLutR = if (colorPipeline?.hasObPivot == true) colorPipeline.preCcmLutR else null
+        val preLutG = if (colorPipeline?.hasObPivot == true) colorPipeline.preCcmLutG else null
+        val preLutB = if (colorPipeline?.hasObPivot == true) colorPipeline.preCcmLutB else null
+        val bl12 = if (is16Bit && preLutR == null) exposure.blackLevel12.coerceIn(0, 4094) else 0
+        val blackScaleQ16 = computeBlackScaleQ16(bl12)
         val lutR = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutR else LINEAR_TO_SRGB
         val lutG = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutG else LINEAR_TO_SRGB
         val lutB = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutB else LINEAR_TO_SRGB
@@ -3400,9 +3606,9 @@ internal class LiveViewDmaEngine {
                         if (inX0) {
                             val sx0 = srcXMap[x]
                             val packed0 = if (is16Bit) {
-                                demosaicPixelSrgb16(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb16(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB, bl12, blackScaleQ16)
                             } else {
-                                demosaicPixelSrgb8(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb8(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB)
                             }
                             r0 = packed0 and 0xFF
                             g0 = (packed0 ushr 8) and 0xFF
@@ -3421,9 +3627,9 @@ internal class LiveViewDmaEngine {
                         if (inX1) {
                             val sx1 = srcXMap[x1]
                             val packed1 = if (is16Bit) {
-                                demosaicPixelSrgb16(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb16(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB, bl12, blackScaleQ16)
                             } else {
-                                demosaicPixelSrgb8(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb8(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB)
                             }
                             r1 = packed1 and 0xFF
                             g1 = (packed1 ushr 8) and 0xFF
@@ -3504,6 +3710,11 @@ internal class LiveViewDmaEngine {
         val unityGain = exposure.isUnityGain
         val hasCcm = colorPipeline?.hasCcm == true
         val ccm = colorPipeline?.ccm
+        val preLutR = if (colorPipeline?.hasObPivot == true) colorPipeline.preCcmLutR else null
+        val preLutG = if (colorPipeline?.hasObPivot == true) colorPipeline.preCcmLutG else null
+        val preLutB = if (colorPipeline?.hasObPivot == true) colorPipeline.preCcmLutB else null
+        val bl12 = if (is16Bit && preLutR == null) exposure.blackLevel12.coerceIn(0, 4094) else 0
+        val blackScaleQ16 = computeBlackScaleQ16(bl12)
         val lutR = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutR else LINEAR_TO_SRGB
         val lutG = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutG else LINEAR_TO_SRGB
         val lutB = if (colorPipeline?.hasToneLut == true) colorPipeline.toneLutB else LINEAR_TO_SRGB
@@ -3562,9 +3773,9 @@ internal class LiveViewDmaEngine {
                         if (inX0) {
                             val sx0 = srcXMap[x]
                             val packed0 = if (is16Bit) {
-                                demosaicPixelSrgb16(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb16(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB, bl12, blackScaleQ16)
                             } else {
-                                demosaicPixelSrgb8(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb8(raw, maxX, sx0, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB)
                             }
                             r0 = packed0 and 0xFF
                             g0 = (packed0 ushr 8) and 0xFF
@@ -3583,9 +3794,9 @@ internal class LiveViewDmaEngine {
                         if (inX1) {
                             val sx1 = srcXMap[x1]
                             val packed1 = if (is16Bit) {
-                                demosaicPixelSrgb16(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb16(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB, bl12, blackScaleQ16)
                             } else {
-                                demosaicPixelSrgb8(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB)
+                                demosaicPixelSrgb8(raw, maxX, sx1, rowCurr, rowPrev, rowNext, syOdd, gainR, gainG, gainB, unityGain, hasCcm, ccm, lutR, lutG, lutB, preLutR, preLutG, preLutB)
                             }
                             r1 = packed1 and 0xFF
                             g1 = (packed1 ushr 8) and 0xFF
@@ -3641,7 +3852,303 @@ internal class LiveViewDmaEngine {
         statsEngine?.commitHistogram()
     }
 
+    /**
+     * Converts a LiveView frame residing in guest RAM (packed YYUV422 or semi-planar NV12) into
+     * host `0xFFRRGGBB` XRGB8888 scanout pixels via our hand-written x86-64 AVX2 ASM kernels
+     * (`fuji_isp_yyuv422_to_xrgb8888_mt` / `fuji_isp_nv12_to_xrgb8888_mt`), with zero-copy
+     * `DirectGuestRamPort` fast path and bit-exact pure-Kotlin Q6 scalar fallback.
+     */
+    fun convertGuestLiveViewToXrgb8888(
+        memory: DmaMemory,
+        plane0Addr: Long,
+        plane1Addr: Long,
+        stride: Int,
+        width: Int,
+        height: Int,
+        isNv12: Boolean,
+        dstXrgb: IntArray,
+        dstStridePx: Int = width,
+        bt709: Boolean = false,
+        threads: Int = 0,
+    ): Boolean {
+        if (width < 2 || height < 2 || stride < width || dstStridePx < width) return false
+        if (dstXrgb.size < (height - 1) * dstStridePx + width) return false
+        val direct = memory as? DirectGuestRamPort
+        return if (isNv12) {
+            val uvAddr = if (plane1Addr != 0L) plane1Addr else plane0Addr + height.toLong() * stride
+            val uvH = (height + 1) ushr 1
+            val ySpan = (height - 1L) * stride + width
+            val uvSpan = (uvH - 1L) * stride + ((width + 1) and 1.inv())
+            if (direct != null && isAvx2ScanoutAvailable) {
+                val ySeg = direct.sliceDirect(plane0Addr, ySpan, write = false)
+                val uvSeg = direct.sliceDirect(uvAddr, uvSpan, write = false)
+                if (ySeg != null && uvSeg != null &&
+                    convertNv12ToXrgb8888Direct(
+                        ySeg, uvSeg, stride, stride, MemorySegment.ofArray(dstXrgb), dstStridePx,
+                        width, height, bt709, threads,
+                    )
+                ) {
+                    return true
+                }
+            }
+            val yBuf = ByteArray(ySpan.toInt())
+            val uvBuf = ByteArray(uvSpan.toInt())
+            memory.read(plane0Addr, ByteBuffer.wrap(yBuf))
+            memory.read(uvAddr, ByteBuffer.wrap(uvBuf))
+            convertNv12ToXrgb8888(yBuf, uvBuf, stride, stride, dstXrgb, dstStridePx, width, height, bt709, threads)
+        } else {
+            if (stride < width * 2) return false
+            val span = (height - 1L) * stride + width.toLong() * 2L
+            if (direct != null && isAvx2ScanoutAvailable) {
+                val srcSeg = direct.sliceDirect(plane0Addr, span, write = false)
+                if (srcSeg != null &&
+                    convertYyuv422ToXrgb8888Direct(
+                        srcSeg, stride, MemorySegment.ofArray(dstXrgb), dstStridePx,
+                        width, height, bt709, threads,
+                    )
+                ) {
+                    return true
+                }
+            }
+            val srcBuf = ByteArray(span.toInt())
+            memory.read(plane0Addr, ByteBuffer.wrap(srcBuf))
+            convertYyuv422ToXrgb8888(srcBuf, stride, dstXrgb, dstStridePx, width, height, bt709, threads)
+        }
+    }
+
     companion object {
+        private object Avx2ScanoutNative {
+            private val arena = Arena.global()
+            private val lock = Any()
+            @Volatile private var attempted = false
+            @Volatile private var yyuvToXrgbHandle: MethodHandle? = null
+            @Volatile private var nv12ToXrgbHandle: MethodHandle? = null
+
+            val isAvailable: Boolean
+                get() {
+                    if (NativeIspSimdBridge.forceDisabled) return false
+                    ensureLoaded()
+                    return yyuvToXrgbHandle != null && nv12ToXrgbHandle != null
+                }
+
+            private fun ensureLoaded() {
+                if (attempted) return
+                synchronized(lock) {
+                    if (attempted) return
+                    attempted = true
+                    if (!NativeIspSimdBridge.ensureLoaded()) return
+                    val libPathStr = NativeIspSimdBridge.loadedLibraryPath ?: return
+                    try {
+                        val lib = SymbolLookup.libraryLookup(Path.of(libPathStr), arena)
+                        val linker = Linker.nativeLinker()
+                        val critical = Linker.Option.critical(true)
+                        yyuvToXrgbHandle = lib.find("fuji_isp_yyuv422_to_xrgb8888_mt").orElse(null)?.let { sym ->
+                            linker.downcallHandle(
+                                sym,
+                                FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS,  // src_yyuv
+                                    ValueLayout.JAVA_INT, // src_stride
+                                    ValueLayout.ADDRESS,  // dst_xrgb
+                                    ValueLayout.JAVA_INT, // dst_stride_px
+                                    ValueLayout.JAVA_INT, // width
+                                    ValueLayout.JAVA_INT, // height
+                                    ValueLayout.JAVA_INT, // bt709
+                                    ValueLayout.JAVA_INT, // threads
+                                ),
+                                critical,
+                            )
+                        }
+                        nv12ToXrgbHandle = lib.find("fuji_isp_nv12_to_xrgb8888_mt").orElse(null)?.let { sym ->
+                            linker.downcallHandle(
+                                sym,
+                                FunctionDescriptor.of(
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS,  // src_y
+                                    ValueLayout.ADDRESS,  // src_uv
+                                    ValueLayout.JAVA_INT, // src_y_stride
+                                    ValueLayout.JAVA_INT, // src_uv_stride
+                                    ValueLayout.ADDRESS,  // dst_xrgb
+                                    ValueLayout.JAVA_INT, // dst_stride_px
+                                    ValueLayout.JAVA_INT, // width
+                                    ValueLayout.JAVA_INT, // height
+                                    ValueLayout.JAVA_INT, // bt709
+                                    ValueLayout.JAVA_INT, // threads
+                                ),
+                                critical,
+                            )
+                        }
+                    } catch (_: Throwable) {
+                        yyuvToXrgbHandle = null
+                        nv12ToXrgbHandle = null
+                    }
+                }
+            }
+
+            fun yyuv422ToXrgbDirect(
+                srcYyuv: MemorySegment, srcStride: Int,
+                dstXrgb: MemorySegment, dstStridePx: Int,
+                width: Int, height: Int, bt709: Boolean, threads: Int,
+            ): Boolean {
+                if (NativeIspSimdBridge.forceDisabled) return false
+                ensureLoaded()
+                val h = yyuvToXrgbHandle ?: return false
+                return try {
+                    (h.invokeExact(
+                        srcYyuv, srcStride, dstXrgb, dstStridePx,
+                        width, height, if (bt709) 1 else 0, threads,
+                    ) as Int) == 0
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+
+            fun nv12ToXrgbDirect(
+                srcY: MemorySegment, srcUv: MemorySegment,
+                srcYStride: Int, srcUvStride: Int,
+                dstXrgb: MemorySegment, dstStridePx: Int,
+                width: Int, height: Int, bt709: Boolean, threads: Int,
+            ): Boolean {
+                if (NativeIspSimdBridge.forceDisabled) return false
+                ensureLoaded()
+                val h = nv12ToXrgbHandle ?: return false
+                return try {
+                    (h.invokeExact(
+                        srcY, srcUv, srcYStride, srcUvStride,
+                        dstXrgb, dstStridePx, width, height, if (bt709) 1 else 0, threads,
+                    ) as Int) == 0
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+
+        val isAvx2ScanoutAvailable: Boolean
+            get() = Avx2ScanoutNative.isAvailable
+
+        fun convertYyuv422ToXrgb8888Direct(
+            srcYyuv: MemorySegment,
+            srcStride: Int,
+            dstXrgb: MemorySegment,
+            dstStridePx: Int,
+            width: Int,
+            height: Int,
+            bt709: Boolean = false,
+            threads: Int = 0,
+        ): Boolean = Avx2ScanoutNative.yyuv422ToXrgbDirect(
+            srcYyuv, srcStride, dstXrgb, dstStridePx, width, height, bt709, threads,
+        )
+
+        fun convertNv12ToXrgb8888Direct(
+            srcY: MemorySegment,
+            srcUv: MemorySegment,
+            srcYStride: Int,
+            srcUvStride: Int,
+            dstXrgb: MemorySegment,
+            dstStridePx: Int,
+            width: Int,
+            height: Int,
+            bt709: Boolean = false,
+            threads: Int = 0,
+        ): Boolean = Avx2ScanoutNative.nv12ToXrgbDirect(
+            srcY, srcUv, srcYStride, srcUvStride, dstXrgb, dstStridePx, width, height, bt709, threads,
+        )
+
+        fun convertYyuv422ToXrgb8888(
+            srcYyuv: ByteArray,
+            srcStride: Int,
+            dstXrgb: IntArray,
+            dstStridePx: Int,
+            width: Int,
+            height: Int,
+            bt709: Boolean = false,
+            threads: Int = 0,
+        ): Boolean {
+            if (width < 2 || height < 1 || srcStride < width * 2 || dstStridePx < width) return false
+            if (Avx2ScanoutNative.yyuv422ToXrgbDirect(
+                    MemorySegment.ofArray(srcYyuv), srcStride,
+                    MemorySegment.ofArray(dstXrgb), dstStridePx,
+                    width, height, bt709, threads,
+                )
+            ) {
+                return true
+            }
+            // Bit-exact pure-Kotlin Q6 integer scalar fallback
+            val cRv = if (bt709) 101 else 90
+            val cGu = if (bt709) -12 else -22
+            val cGv = if (bt709) -30 else -46
+            val cBu = if (bt709) 119 else 113
+            val pairs = width ushr 1
+            for (y in 0 until height) {
+                val sRow = y * srcStride
+                val dRow = y * dstStridePx
+                for (p in 0 until pairs) {
+                    val o = sRow + (p shl 2)
+                    val y0 = ((srcYyuv[o].toInt() and 0xff) shl 6) + 32
+                    val y1 = ((srcYyuv[o + 1].toInt() and 0xff) shl 6) + 32
+                    val d = (srcYyuv[o + 2].toInt() and 0xff) - 128
+                    val e = (srcYyuv[o + 3].toInt() and 0xff) - 128
+                    val rd = e * cRv
+                    val gd = d * cGu + e * cGv
+                    val bd = d * cBu
+                    val r0 = ((y0 + rd) shr 6).coerceIn(0, 255)
+                    val g0 = ((y0 + gd) shr 6).coerceIn(0, 255)
+                    val b0 = ((y0 + bd) shr 6).coerceIn(0, 255)
+                    val r1 = ((y1 + rd) shr 6).coerceIn(0, 255)
+                    val g1 = ((y1 + gd) shr 6).coerceIn(0, 255)
+                    val b1 = ((y1 + bd) shr 6).coerceIn(0, 255)
+                    dstXrgb[dRow + (p shl 1)] = (0xFF shl 24) or (r0 shl 16) or (g0 shl 8) or b0
+                    dstXrgb[dRow + (p shl 1) + 1] = (0xFF shl 24) or (r1 shl 16) or (g1 shl 8) or b1
+                }
+            }
+            return true
+        }
+
+        fun convertNv12ToXrgb8888(
+            srcY: ByteArray,
+            srcUv: ByteArray,
+            srcYStride: Int,
+            srcUvStride: Int,
+            dstXrgb: IntArray,
+            dstStridePx: Int,
+            width: Int,
+            height: Int,
+            bt709: Boolean = false,
+            threads: Int = 0,
+        ): Boolean {
+            if (width < 2 || height < 2 || srcYStride < width || srcUvStride < ((width + 1) and 1.inv()) || dstStridePx < width) {
+                return false
+            }
+            if (Avx2ScanoutNative.nv12ToXrgbDirect(
+                    MemorySegment.ofArray(srcY), MemorySegment.ofArray(srcUv),
+                    srcYStride, srcUvStride,
+                    MemorySegment.ofArray(dstXrgb), dstStridePx,
+                    width, height, bt709, threads,
+                )
+            ) {
+                return true
+            }
+            val cRv = if (bt709) 101 else 90
+            val cGu = if (bt709) -12 else -22
+            val cGv = if (bt709) -30 else -46
+            val cBu = if (bt709) 119 else 113
+            for (y in 0 until height) {
+                val yRow = y * srcYStride
+                val uvRow = (y ushr 1) * srcUvStride
+                val dRow = y * dstStridePx
+                for (x in 0 until width) {
+                    val y64 = ((srcY[yRow + x].toInt() and 0xff) shl 6) + 32
+                    val uvOff = uvRow + (x and 1.inv())
+                    val d = (srcUv[uvOff].toInt() and 0xff) - 128
+                    val e = (srcUv[uvOff + 1].toInt() and 0xff) - 128
+                    val r = ((y64 + e * cRv) shr 6).coerceIn(0, 255)
+                    val g = ((y64 + d * cGu + e * cGv) shr 6).coerceIn(0, 255)
+                    val b = ((y64 + d * cBu) shr 6).coerceIn(0, 255)
+                    dstXrgb[dRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            return true
+        }
         private fun computeStillCrop(sW: Int, sH: Int, width: Int, height: Int, cropFactor: Double): IntArray {
             val srcAspect = sW.toDouble() / sH.toDouble()
             val dstAspect = width.toDouble() / height.toDouble()
@@ -3698,6 +4205,13 @@ internal class LiveViewDmaEngine {
         private fun sample12From8(raw: ByteArray, idx: Int): Int =
             SAMPLE8_TO_12[raw[idx].toInt() and 0xff]
 
+        private fun computeBlackScaleQ16(bl12: Int): Int {
+            val clamped = bl12.coerceIn(0, 4094)
+            if (clamped <= 0) return 65536
+            val usable = 4095 - clamped
+            return ((4095L * 65536L + (usable ushr 1)) / usable).toInt()
+        }
+
         /**
          * Demosaics a single 16-bit Bayer pixel into packed sRGB `r | (g shl 8) | (b shl 16)`
          * with zero heap allocations and optional Q10 RGB digital gain modulation.
@@ -3719,6 +4233,11 @@ internal class LiveViewDmaEngine {
             lutR: IntArray = LINEAR_TO_SRGB,
             lutG: IntArray = LINEAR_TO_SRGB,
             lutB: IntArray = LINEAR_TO_SRGB,
+            preLutR: IntArray? = null,
+            preLutG: IntArray? = null,
+            preLutB: IntArray? = null,
+            blackLevel12: Int = 0,
+            blackScaleQ16: Int = 65536,
         ): Int {
             // Mirror edge columns by 1 to preserve 2x2 RGGB Bayer CFA parity on left/right borders (BUG-V3-7-6).
             val xPrev = if (sx > 0) sx - 1 else minOf(1, maxX)
@@ -3757,9 +4276,21 @@ internal class LiveViewDmaEngine {
                     sample12From16(raw, rowNext + sx) + 2) ushr 2
                 bLin = c
             }
-            val rGained = if (unityGain) rLin else ((rLin.toLong() * gainR1024) ushr 10).toInt().coerceIn(0, 4095)
-            val gGained = if (unityGain) gLin else ((gLin.toLong() * gainG1024) ushr 10).toInt().coerceIn(0, 4095)
-            val bGained = if (unityGain) bLin else ((bLin.toLong() * gainB1024) ushr 10).toInt().coerceIn(0, 4095)
+            val rNorm: Int
+            val gNorm: Int
+            val bNorm: Int
+            if (blackLevel12 > 0 && preLutR == null) {
+                rNorm = (((rLin - blackLevel12).coerceAtLeast(0) * blackScaleQ16 + 32768) ushr 16).coerceAtMost(4095)
+                gNorm = (((gLin - blackLevel12).coerceAtLeast(0) * blackScaleQ16 + 32768) ushr 16).coerceAtMost(4095)
+                bNorm = (((bLin - blackLevel12).coerceAtLeast(0) * blackScaleQ16 + 32768) ushr 16).coerceAtMost(4095)
+            } else {
+                rNorm = rLin
+                gNorm = gLin
+                bNorm = bLin
+            }
+            val rGained = if (preLutR != null) preLutR[rNorm] else if (unityGain) rNorm else ((rNorm.toLong() * gainR1024) ushr 10).toInt().coerceIn(0, 4095)
+            val gGained = if (preLutG != null) preLutG[gNorm] else if (unityGain) gNorm else ((gNorm.toLong() * gainG1024) ushr 10).toInt().coerceIn(0, 4095)
+            val bGained = if (preLutB != null) preLutB[bNorm] else if (unityGain) bNorm else ((bNorm.toLong() * gainB1024) ushr 10).toInt().coerceIn(0, 4095)
             val rIdx: Int
             val gIdx: Int
             val bIdx: Int
@@ -3799,6 +4330,9 @@ internal class LiveViewDmaEngine {
             lutR: IntArray = LINEAR_TO_SRGB,
             lutG: IntArray = LINEAR_TO_SRGB,
             lutB: IntArray = LINEAR_TO_SRGB,
+            preLutR: IntArray? = null,
+            preLutG: IntArray? = null,
+            preLutB: IntArray? = null,
         ): Int {
             // Mirror edge columns by 1 to preserve 2x2 RGGB Bayer CFA parity on left/right borders (BUG-V3-7-6).
             val xPrev = if (sx > 0) sx - 1 else minOf(1, maxX)
@@ -3837,9 +4371,9 @@ internal class LiveViewDmaEngine {
                     sample12From8(raw, rowNext + sx) + 2) ushr 2
                 bLin = c
             }
-            val rGained = if (unityGain) rLin else ((rLin.toLong() * gainR1024) ushr 10).toInt().coerceIn(0, 4095)
-            val gGained = if (unityGain) gLin else ((gLin.toLong() * gainG1024) ushr 10).toInt().coerceIn(0, 4095)
-            val bGained = if (unityGain) bLin else ((bLin.toLong() * gainB1024) ushr 10).toInt().coerceIn(0, 4095)
+            val rGained = if (preLutR != null) preLutR[rLin] else if (unityGain) rLin else ((rLin.toLong() * gainR1024) ushr 10).toInt().coerceIn(0, 4095)
+            val gGained = if (preLutG != null) preLutG[gLin] else if (unityGain) gLin else ((gLin.toLong() * gainG1024) ushr 10).toInt().coerceIn(0, 4095)
+            val bGained = if (preLutB != null) preLutB[bLin] else if (unityGain) bLin else ((bLin.toLong() * gainB1024) ushr 10).toInt().coerceIn(0, 4095)
             val rIdx: Int
             val gIdx: Int
             val bIdx: Int

@@ -63,6 +63,23 @@ class ColdBootOptimizationBenchmarkTest {
                 }
             }
         }
+        val nativeDst = workRoot.resolve("runtime/native")
+        val nativeLibs = listOf(
+            repo.resolve(".tools/dynarmic-v1/build-linux/libfuji_dynarmic.so"),
+            repo.resolve(".tools/audio-bridge/build-linux/libfuji_audio.so"),
+            repo.resolve(".tools/render-bridge/build-linux/libfuji_render.so"),
+            repo.resolve(".tools/vulkan-optics/build-linux/libfuji_vulkan_optics.so"),
+            repo.resolve(".tools/isp-simd/build-linux/libfuji_isp_simd.so"),
+            repo.resolve(".tools/codec-bridge/build-linux/libfuji_codec.so"),
+            repo.resolve(".tools/gamepad-bridge/build-linux/libfuji_gamepad.so"),
+        )
+        if (Files.isDirectory(nativeDst)) {
+            for (lib in nativeLibs) {
+                if (Files.isRegularFile(lib)) {
+                    Files.copy(lib, nativeDst.resolve(lib.fileName), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        }
     }
 
     private fun readU32(rt: EmulatorRuntime, addr: Long): Int = rt.owner.submit {

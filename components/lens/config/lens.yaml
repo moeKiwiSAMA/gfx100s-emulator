@@ -1,2 +1,2 @@
-# GFX100S 16-bit CMOS readout pedestal in ADU. Set 0 for an ideal zero-offset sensor.
-blackLevel: 256
+# GFX100S 16-bit CMOS readout pedestal in ADU (real GFX100S = 4096, i.e. 1024 in 14-bit). Set 0 for an ideal zero-offset sensor.
+blackLevel: 4096

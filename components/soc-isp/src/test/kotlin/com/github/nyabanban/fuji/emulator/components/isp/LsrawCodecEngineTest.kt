@@ -110,9 +110,9 @@ class LsrawCodecEngineTest {
             assertEquals(ImagingCompanionEngines.LSRAW_IRQ_ENCODE_DONE, lsraw.read(0x004, 4))
             assertEquals(0L, lsraw.read(0x000, 4) and 1L, "Busy bit cleared on encode done")
             val encodedSize = lsraw.read(0x0A4, 4).toInt()
-            assertTrue(encodedSize in (hdrBytes + 256)..1_048_576, "Encoded size in bounds: $encodedSize")
-            // Verify section5 @ 0x022B95CC..0x022B961C alignment invariant for Lossless (bit 8 == 1)
-            assertEquals(0, (encodedSize - hdrBytes) and 0xFF, "Lossless 256-byte tail alignment ($bits-bit)")
+            assertTrue(encodedSize in (hdrBytes + blocksX * 16)..1_048_576, "Encoded size in bounds: $encodedSize")
+            // Real GFX100S lossless Bayer streams keep every strip strictly 16-byte aligned (no 256B tail padding).
+            assertEquals(0, (encodedSize - hdrBytes) and 0xF, "Lossless 16-byte strip alignment ($bits-bit)")
 
             // Verify "IS" header bytes in DRAM
             val hdr = ByteArray(16)

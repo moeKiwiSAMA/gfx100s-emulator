@@ -50,11 +50,32 @@ internal class LcdcPicturePostProcessor {
         }
     }
 
+    internal class ViewAssistSnapshot(
+        val fingerprint: Long,
+        val degamma256: IntArray,
+        val matrixQ10: IntArray,
+        val gamma1024: IntArray,
+    )
+
     private var cachedLutFingerprint: Long = Long.MIN_VALUE
     private var viewAssistActive: Boolean = false
     private val degamma256 = IntArray(256)
     private val gamma1024 = IntArray(1024)
     private val matrixQ10 = IntArray(9)
+    private var cachedSnapshot: ViewAssistSnapshot? = null
+
+    /** Returns an immutable cached LUT snapshot for thread-safe native/async LCDC composition (zero alloc steady-state). */
+    fun activeViewAssistSnapshot(): ViewAssistSnapshot? {
+        if (!viewAssistActive) return null
+        val cur = cachedSnapshot
+        if (cur != null && cur.fingerprint == cachedLutFingerprint) return cur
+        return ViewAssistSnapshot(
+            fingerprint = cachedLutFingerprint,
+            degamma256 = degamma256.copyOf(),
+            matrixQ10 = matrixQ10.copyOf(),
+            gamma1024 = gamma1024.copyOf(),
+        ).also { cachedSnapshot = it }
+    }
 
     // Reusable scratch arrays for zero-allocation LUT rebuilding on register change.
     private val knotsScratch = IntArray(LUT_KNOTS)

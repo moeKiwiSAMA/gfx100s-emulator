@@ -1,6 +1,9 @@
 package com.github.nyabanban.fuji.emulator.components.cmos
 
 import com.github.nyabanban.fuji.emulator.api.*
+import com.github.nyabanban.fuji.emulator.api.cmos.*
+import java.nio.ByteOrder
+import java.nio.file.Path
 
 /**
  * Hardware component factory for the CMOS image sensor (`cmos`).
@@ -22,11 +25,19 @@ class CmosFactory(
             Setting("sourceKind", ValueKind.TEXT, "JPEG", choices = registry.registeredKinds().toList()),
             Setting("sourceFile", ValueKind.TEXT, ""),
             Setting("loop", ValueKind.BOOLEAN, false),
+            Setting("cmosDefectEnabled", ValueKind.BOOLEAN, false, description = "Enable simulated CMOS bad-pixel injection"),
+            Setting("cmosDefectConfigPath", ValueKind.TEXT, "", description = "JSON config path for CMOS bad-pixel map (relative to cmos dir or absolute)"),
+            Setting("cmosDefectSeed", ValueKind.INTEGER, 0L, description = "Deterministic PRNG seed for procedural CMOS bad-pixel generation"),
+            Setting("cmosDefectHotCount", ValueKind.INTEGER, 0L, minimum = 0.0, maximum = 200000.0, description = "Procedural hot pixel count when cmosDefectConfigPath is empty"),
+            Setting("cmosDefectDeadCount", ValueKind.INTEGER, 0L, minimum = 0.0, maximum = 200000.0, description = "Procedural dead pixel count when cmosDefectConfigPath is empty"),
+            Setting("cmosDefectStuckCount", ValueKind.INTEGER, 0L, minimum = 0.0, maximum = 200000.0, description = "Procedural stuck pixel count when cmosDefectConfigPath is empty"),
+            Setting("cmosDefectAvoidPdaf", ValueKind.BOOLEAN, true, description = "Avoid Sony IMX461 PDAF photosites during procedural generation"),
         ),
     )
 
-    override fun create(context: ComponentContext, config: Map<String, Any>): HardwareComponent =
-        object : ScalarComponent("cmos", context, config), SensorPort, LiveSensorReadout, CameraTimedSceneAudioProvider, StatefulComponent {
+    override fun create(context: ComponentContext, config: Map<String, Any>): HardwareComponent {
+        val normalizedInitial = normalizeInitialConfig(descriptor.settings, config)
+        return object : ScalarComponent("cmos", context, normalizedInitial), SensorPort, CmosDefectPort, LiveSensorReadout, CameraTimedSceneAudioProvider, StatefulComponent {
             @Volatile
             private var sceneSource: SceneSource? = null
             @Volatile
@@ -52,6 +63,116 @@ class CmosFactory(
             private var trackedShutterPort: ShutterPort? = null
             private var shutterSyncSub: AutoCloseable? = null
             private val shutterTracker = FlashOpticalIlluminator.ShutterSyncTracker()
+            @Volatile
+            private var defectState: ResolvedDefectState = ResolvedDefectState.EMPTY
+            @Volatile
+            private var defectRevisionCounter: Long = 0L
+
+            override val cmosDefectEnabled: Boolean
+                get() = defectState.enabled
+
+            override val cmosDefectRevision: Long
+                get() = defectRevisionCounter
+
+            override fun activeDefectModel(): CmosDefectModel? {
+                val st = defectState
+                return if (st.enabled) st.model?.takeIf { !it.isEmpty } else null
+            }
+
+            override fun activeDefectConfig(): CmosDefectConfig? = defectState.config
+
+            override fun activeDefectConfigPath(): String = defectState.configPath
+
+            override fun saveActiveDefectConfig(path: Path): Path {
+                val resolved = if (path.isAbsolute) {
+                    path.toAbsolutePath().normalize()
+                } else {
+                    context.dataPath(path.toString())
+                }
+                val cfg = defectState.config ?: CmosDefectConfig(
+                    enabled = defectState.enabled,
+                    seed = (values["cmosDefectSeed"] as? Number)?.toLong() ?: 0L,
+                    avoidPdaf = (values["cmosDefectAvoidPdaf"] as? Boolean) ?: true,
+                    defects = emptyList(),
+                )
+                CmosDefectConfigCodec.save(resolved, cfg.copy(enabled = defectState.enabled))
+                return resolved
+            }
+
+            private fun resolveDefectPath(rawPath: String): Path {
+                val trimmed = rawPath.trim()
+                require(trimmed.isNotEmpty()) { "cmosDefectConfigPath is empty" }
+                val parsed = Path.of(trimmed)
+                return if (parsed.isAbsolute) {
+                    parsed.toAbsolutePath().normalize()
+                } else {
+                    context.dataPath(trimmed)
+                }
+            }
+
+            private fun resolveDefectState(settings: Map<String, Any>): ResolvedDefectState {
+                val enabled = (settings["cmosDefectEnabled"] as? Boolean) ?: false
+                val configPath = ((settings["cmosDefectConfigPath"] as? String).orEmpty()).trim()
+                val seed = (settings["cmosDefectSeed"] as? Number)?.toLong() ?: 0L
+                val hotCount = (settings["cmosDefectHotCount"] as? Number)?.toInt() ?: 0
+                val deadCount = (settings["cmosDefectDeadCount"] as? Number)?.toInt() ?: 0
+                val stuckCount = (settings["cmosDefectStuckCount"] as? Number)?.toInt() ?: 0
+                val avoidPdaf = (settings["cmosDefectAvoidPdaf"] as? Boolean) ?: true
+                require(hotCount >= 0 && deadCount >= 0 && stuckCount >= 0) {
+                    "CMOS defect counts must be non-negative"
+                }
+                val totalProcedural = hotCount.toLong() + deadCount.toLong() + stuckCount.toLong()
+                require(totalProcedural <= CmosDefectConfig.MAX_DEFECT_COUNT.toLong()) {
+                    "Requested procedural CMOS defect count $totalProcedural exceeds ${CmosDefectConfig.MAX_DEFECT_COUNT}"
+                }
+                if (configPath == BANK14_STOCK_DPC_PROFILE) {
+                    val seeded = buildBank14StockDpcConfig(
+                        seed = if (seed != 0L) seed else BANK14_STOCK_DPC_DEFAULT_SEED,
+                        enabled = enabled,
+                        avoidPdaf = avoidPdaf,
+                    )
+                    return ResolvedDefectState(
+                        enabled = enabled,
+                        configPath = configPath,
+                        config = seeded,
+                        model = seeded.compile(),
+                    )
+                }
+                if (configPath.isNotEmpty()) {
+                    val filePath = resolveDefectPath(configPath)
+                    val loaded = CmosDefectConfigCodec.load(filePath)
+                    val compiled = loaded.compile()
+                    return ResolvedDefectState(
+                        enabled = enabled,
+                        configPath = configPath,
+                        config = loaded,
+                        model = compiled,
+                    )
+                }
+                if (totalProcedural > 0L) {
+                    val generated = CmosDefectGenerator.generate(
+                        CmosDefectGenerationParams(
+                            seed = seed,
+                            hotCount = hotCount,
+                            deadCount = deadCount,
+                            stuckCount = stuckCount,
+                            avoidPdaf = avoidPdaf,
+                        ),
+                    )
+                    return ResolvedDefectState(
+                        enabled = enabled,
+                        configPath = "",
+                        config = generated,
+                        model = generated.compile(),
+                    )
+                }
+                return ResolvedDefectState(
+                    enabled = enabled,
+                    configPath = "",
+                    config = null,
+                    model = null,
+                )
+            }
 
             override fun beginLiveReadout(tick: Long): AutoCloseable {
                 activeReadoutTick = tick
@@ -115,6 +236,7 @@ class CmosFactory(
             }
 
             init {
+                defectState = resolveDefectState(values)
                 sceneSource = loadValidatedSource(values)
                 context.ports.register(id, "cmos", SensorPort::class.java, this)
             }
@@ -164,6 +286,12 @@ class CmosFactory(
                 }
                 if (flashStateSig != 0L) {
                     h = mix64(h, flashStateSig)
+                }
+                val st = defectState
+                if (st.enabled) {
+                    h = mix64(h, 0x444546454354534CL)
+                    h = mix64(h, defectRevisionCounter)
+                    h = mix64(h, st.model?.contentHash ?: 0L)
                 }
                 return h xor (h ushr 31)
             }
@@ -391,6 +519,10 @@ class CmosFactory(
             }
 
             override fun validateSettings(settings: Map<String, Any>) {
+                val merged = values + settings
+                if (settings.keys.any { it in DEFECT_SETTING_KEYS }) {
+                    resolveDefectState(merged)
+                }
                 val request = buildRequest(settings)
                 val provider = registry.providerFor(request.kind)
                 if (request.sourceRef.isEmpty()) return
@@ -399,6 +531,8 @@ class CmosFactory(
 
             override fun applySettings(settings: Map<String, Any>) {
                 val nextValues = values + settings
+                val defectTouched = settings.keys.any { it in DEFECT_SETTING_KEYS }
+                val nextDefects = if (defectTouched) resolveDefectState(nextValues) else defectState
                 val previous = sceneSource
                 val nextSource = loadValidatedSource(nextValues, existing = previous)
                 if (previous !== nextSource) {
@@ -406,9 +540,15 @@ class CmosFactory(
                     previous?.close()
                 }
                 sceneSource = nextSource
+                if (defectTouched) {
+                    defectState = nextDefects
+                    defectRevisionCounter++
+                }
                 values = nextValues
-                framesExposed = 0L
-                exhausted = false
+                if (settings.keys.any { it in SOURCE_SETTING_KEYS } || previous !== nextSource) {
+                    framesExposed = 0L
+                    exhausted = false
+                }
                 hasExposedFrame = false
                 lastAsyncExposedGen = -1L
                 frameGeneration.incrementAndGet()
@@ -435,6 +575,7 @@ class CmosFactory(
                 exposeInternal(exposure, destination, allowAsync = false, isStillCapture = true)
 
             override fun supportsFusedIspStats(): Boolean {
+                if (activeDefectModel() != null) return false
                 val file = values["sourceFile"] as String
                 if (file.isEmpty() || exhausted) return false
                 val kind = values["sourceKind"] as String
@@ -593,6 +734,7 @@ class CmosFactory(
                 outYOrPacked: ByteArray,
                 outUvPlane: ByteArray?,
             ): Boolean {
+                if (activeDefectModel() != null) return false
                 val file = values["sourceFile"] as String
                 if (file.isEmpty() || exhausted) return false
                 val kind = values["sourceKind"] as String
@@ -700,6 +842,7 @@ class CmosFactory(
                 }
                 if (exhausted) return 0
                 val source = checkNotNull(sceneSource) { "CMOS $kind scene source not initialized" }
+                val dstStartPos = destination.position()
                 val opticalFilter = findOpticalFilter()
                 val filterStack = findOpticalFilterStack()
                 val ibis = findIbisShiftPort()
@@ -857,6 +1000,37 @@ class CmosFactory(
                         source.radiance(directExposure, SENSOR_GEOMETRY, destination)
                     }
                 }
+                if (!asyncCopySkipped) {
+                    val defectModel = activeDefectModel()
+                    if (defectModel != null && destination.position() >= dstStartPos + FRAME_BYTES) {
+                        val frameSlice = destination.duplicate()
+                            .position(dstStartPos)
+                            .limit(dstStartPos + FRAME_BYTES)
+                            .slice()
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                        if (defectModel.sensorWidth == SENSOR_WIDTH && defectModel.sensorHeight == SENSOR_HEIGHT) {
+                            CmosDefectInjector.injectInPlace(
+                                model = defectModel,
+                                buffer = frameSlice,
+                                width = SENSOR_WIDTH,
+                                height = SENSOR_HEIGHT,
+                                dstBitDepth = SENSOR_BIT_DEPTH,
+                                offsetX = defectModel.obOffsetX,
+                                offsetY = defectModel.obOffsetY,
+                                iso = exposure.iso,
+                            )
+                        } else if (!isStillCapture) {
+                            CmosDefectInjector.injectProjectedU16Le(
+                                model = defectModel,
+                                buffer = frameSlice,
+                                dstWidth = SENSOR_WIDTH,
+                                dstHeight = SENSOR_HEIGHT,
+                                dstBitDepth = SENSOR_BIT_DEPTH,
+                                iso = exposure.iso,
+                            )
+                        }
+                    }
+                }
                 if (asyncPublishedGen >= 0L) {
                     val sig = mix64(0x4153594E4347454EL, asyncPublishedGen)
                     recordExposeGeneration(sig, alwaysBump = false)
@@ -937,6 +1111,17 @@ class CmosFactory(
                 if (activeSource is StreamIngestSceneSource) {
                     base["streamIngestPort"] = activeSource.boundPort
                 }
+                val defSt = defectState
+                val defModel = defSt.model
+                base["cmosDefectCount"] = defModel?.size ?: 0
+                base["cmosDefectHotActive"] = defModel?.hotCount ?: 0
+                base["cmosDefectDeadActive"] = defModel?.deadCount ?: 0
+                base["cmosDefectStuckActive"] = defModel?.stuckCount ?: 0
+                base["cmosDefectSensorWidth"] = defModel?.sensorWidth ?: 0
+                base["cmosDefectSensorHeight"] = defModel?.sensorHeight ?: 0
+                base["cmosDefectContentHash"] = defModel?.let {
+                    java.lang.Long.toUnsignedString(it.contentHash, 16).padStart(16, '0')
+                } ?: ""
                 return base
             }
 
@@ -974,7 +1159,12 @@ class CmosFactory(
                 }
                 val nextScalars = LinkedHashMap<String, Any>(values)
                 for (setting in descriptor.settings) {
-                    if (!supplied.containsKey(setting.key)) continue
+                    if (!supplied.containsKey(setting.key)) {
+                        if (setting.key in DEFECT_SETTING_KEYS) {
+                            nextScalars[setting.key] = setting.default
+                        }
+                        continue
+                    }
                     val validated = setting.validate(checkNotNull(supplied[setting.key]) { "Null setting ${setting.key} in $id" })
                     nextScalars[setting.key] = validated
                 }
@@ -991,6 +1181,7 @@ class CmosFactory(
                 } else if (liveSourceFile.isNotEmpty() && snapshotSourceFile.isEmpty()) {
                     return
                 }
+                val nextDefects = resolveDefectState(nextScalars)
                 val previous = sceneSource
                 val nextSource = loadValidatedSource(nextScalars, existing = previous)
                 if (previous !== nextSource) {
@@ -1000,6 +1191,8 @@ class CmosFactory(
                     clearReadout()
                 }
                 sceneSource = nextSource
+                defectState = nextDefects
+                defectRevisionCounter++
                 values = nextScalars.toMap()
                 framesExposed = nextFramesExposed
                 exhausted = nextExhausted
@@ -1017,6 +1210,18 @@ class CmosFactory(
                 sceneSource = null
             }
         }
+    }
+
+    private data class ResolvedDefectState(
+        val enabled: Boolean,
+        val configPath: String,
+        val config: CmosDefectConfig?,
+        val model: CmosDefectModel?,
+    ) {
+        companion object {
+            val EMPTY = ResolvedDefectState(false, "", null, null)
+        }
+    }
 
     /** Per-pixel conversion remains lazy, including when the readout is handed to the optics worker. */
     private class ReadoutImage(val packed: PackedRawFrame, subjectDistanceM: Double?) {
@@ -1677,6 +1882,12 @@ class CmosFactory(
         private var lutCacheBRef: IntArray? = null
         private var lutCacheBCopy: IntArray? = null
         private var lutCacheBSig: Long = 0L
+        private var ccmCacheRef: IntArray? = null
+        private var ccmCacheCopy: IntArray? = null
+        private var ccmCacheSig: Long = 0L
+        private var yuvCacheRef: IntArray? = null
+        private var yuvCacheCopy: IntArray? = null
+        private var yuvCacheSig: Long = 0L
         private val thread: Thread = Thread(::workerLoop, "fuji-cmos-fused-isp-worker").apply {
             isDaemon = true
             start()
@@ -1689,6 +1900,19 @@ class CmosFactory(
                 h = (h xor v.toLong()) * 1099511628211L
             }
             return h xor (h ushr 32)
+        }
+
+        private fun snapshotMatrix(src: IntArray?, sig: Long, isCcm: Boolean): IntArray? {
+            if (src == null) return null
+            return if (isCcm) {
+                val cur = ccmCacheCopy
+                if (cur != null && ccmCacheSig == sig && (ccmCacheRef === src || java.util.Arrays.equals(cur, src))) cur
+                else src.copyOf().also { ccmCacheRef = src; ccmCacheCopy = it; ccmCacheSig = sig }
+            } else {
+                val cur = yuvCacheCopy
+                if (cur != null && yuvCacheSig == sig && (yuvCacheRef === src || java.util.Arrays.equals(cur, src))) cur
+                else src.copyOf().also { yuvCacheRef = src; yuvCacheCopy = it; yuvCacheSig = sig }
+            }
         }
 
         private fun snapshotLut(src: IntArray?, sig: Long, channel: Int): IntArray? {
@@ -1823,11 +2047,25 @@ class CmosFactory(
             val poseKey = pose?.quantizedFullKey() ?: 0L
             val liveSeq = readout?.packed?.sequence ?: (source as? LiveStreamSceneSource)?.latestFrameSequence ?: -1L
             val opticsVer = opticalFilter.opticalStateVersion()
-            val ccmSig = hashIntArray(request.ccm)
-            val yuvSig = hashIntArray(request.yuvMat)
-            val lutRSig = hashIntArray(request.lutR)
-            val lutGSig = hashIntArray(request.lutG)
-            val lutBSig = hashIntArray(request.lutB)
+            val colorSig = request.colorPipelineSignature
+            val ccmSig: Long
+            val yuvSig: Long
+            val lutRSig: Long
+            val lutGSig: Long
+            val lutBSig: Long
+            if (colorSig != 0L) {
+                ccmSig = if (request.ccm != null) colorSig else 0L
+                yuvSig = if (request.yuvMat != null) colorSig else 0L
+                lutRSig = if (request.lutR != null) colorSig else 0L
+                lutGSig = if (request.lutG != null) colorSig else 0L
+                lutBSig = if (request.lutB != null) colorSig else 0L
+            } else {
+                ccmSig = hashIntArray(request.ccm)
+                yuvSig = hashIntArray(request.yuvMat)
+                lutRSig = hashIntArray(request.lutR)
+                lutGSig = hashIntArray(request.lutG)
+                lutBSig = hashIntArray(request.lutB)
+            }
             val contentSig = computeContentSig(
                 source = source,
                 sourceSeq = liveSeq,
@@ -1907,6 +2145,7 @@ class CmosFactory(
                     statsRequest = if (wantStats) request.statsRequest else null,
                     outStatsWords = syncStats,
                     asyncAllowed = false,
+                    colorPipelineSignature = request.colorPipelineSignature,
                 )
                 val ok = renderFn(syncReq, s.backY, if (uvNeeded > 0) s.backUv else null, readout, pose, frameIndex)
                 if (!ok) return false
@@ -2018,8 +2257,8 @@ class CmosFactory(
                     gainG1024 = request.gainG1024,
                     gainB1024 = request.gainB1024,
                     yuvShift = request.yuvShift,
-                    ccm = request.ccm?.copyOf(),
-                    yuvMat = request.yuvMat?.copyOf(),
+                    ccm = snapshotMatrix(request.ccm, ccmSig, isCcm = true),
+                    yuvMat = snapshotMatrix(request.yuvMat, yuvSig, isCcm = false),
                     lutR = snapshotLut(request.lutR, lutRSig, 0),
                     lutG = snapshotLut(request.lutG, lutGSig, 1),
                     lutB = snapshotLut(request.lutB, lutBSig, 2),
@@ -2030,6 +2269,7 @@ class CmosFactory(
                     statsRequest = if (wantStats) request.statsRequest else null,
                     outStatsWords = if (wantStats) IntArray(LiveViewIspFusionRequest.STATS_OUTPUT_WORDS) else null,
                     asyncAllowed = false,
+                    colorPipelineSignature = request.colorPipelineSignature,
                 )
                 lock.lock()
                 try {
@@ -2176,7 +2416,7 @@ class CmosFactory(
         }
     }
 
-    private companion object {
+    companion object {
         /**
          * Unified zero-extra-copy radiance frame sampler bridging typed [SceneSource3D],
          * [SceneSource2D], and legacy external [LinearRgbFrameSource] backends.
@@ -2212,6 +2452,142 @@ class CmosFactory(
         )
         val SNAPSHOT_KEYS_V1 = setOf("schema", "componentId", "scalarValues")
         val SNAPSHOT_KEYS = setOf("schema", "componentId", "scalarValues", "framesExposed", "exhausted")
+        val SOURCE_SETTING_KEYS = setOf("sourceKind", "sourceFile", "loop")
+        val DEFECT_SETTING_KEYS = setOf(
+            "cmosDefectEnabled",
+            "cmosDefectConfigPath",
+            "cmosDefectSeed",
+            "cmosDefectHotCount",
+            "cmosDefectDeadCount",
+            "cmosDefectStuckCount",
+            "cmosDefectAvoidPdaf",
+        )
+        const val SYS_PROP_DEFECT_CONFIG = "fuji.cmos.defectConfig"
+        const val SYS_PROP_DEFECT_ENABLED = "fuji.cmos.defectEnabled"
+
+        /** Realistic GFX100S Bank 14 factory DPC table counts (`top = 61,900 + bot = 61,794 = 123,694`). */
+        const val BANK14_STOCK_DPC_TOP_COUNT = 61_900
+        const val BANK14_STOCK_DPC_BOT_COUNT = 61_794
+        const val BANK14_STOCK_DPC_TOTAL_COUNT = BANK14_STOCK_DPC_TOP_COUNT + BANK14_STOCK_DPC_BOT_COUNT
+        const val BANK14_STOCK_DPC_PROFILE = "bank14-stock-123694-v1"
+        const val BANK14_STOCK_DPC_DEFAULT_SEED = 0x42414E4B3134L
+
+        /**
+         * Seeds a realistic GFX100S Bank 14 factory Defect Pixel Correction (DPC) table with
+         * `123,694` unique photosites (`top = 61,900` in rows `0..4367` + `bot = 61,794` in rows
+         * `4368..8735`) when requested by a silicon-parity profile, preserving `EMPTY` defaults
+         * for unit tests that expect 0 defects.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun buildBank14StockDpcConfig(
+            seed: Long = BANK14_STOCK_DPC_DEFAULT_SEED,
+            enabled: Boolean = true,
+            avoidPdaf: Boolean = true,
+        ): CmosDefectConfig {
+            val w = CmosDefectConfig.DEFAULT_SENSOR_WIDTH
+            val h = CmosDefectConfig.DEFAULT_SENSOR_HEIGHT
+            val splitRow = h / 2 // 4368
+            val total = BANK14_STOCK_DPC_TOTAL_COUNT
+            val out = ArrayList<CmosDefectPixel>(total)
+            // Primitive open-addressed coordinate table (power-of-two capacity 262,144) for zero-box generation.
+            val cap = 1 shl 18
+            val mask = cap - 1
+            val table = LongArray(cap)
+            var state = seed
+            fun nextLong(): Long {
+                state += -7046029254386353131L
+                var z = state
+                z = (z xor (z ushr 30)) * -4658895280553007687L
+                z = (z xor (z ushr 27)) * -7723592293110705685L
+                return z xor (z ushr 31)
+            }
+            fun nextBound(bound: Int): Int = ((nextLong() ushr 1) % bound.toLong()).toInt()
+            fun insertCoord(x: Int, y: Int): Boolean {
+                val key = ((y.toLong() + 1L) shl 32) or (x.toLong() and 0xFFFF_FFFFL)
+                var slot = ((key xor (key ushr 33)) * -49064778989728563L).toInt() and mask
+                while (true) {
+                    val cur = table[slot]
+                    if (cur == 0L) {
+                        table[slot] = key
+                        return true
+                    }
+                    if (cur == key) return false
+                    slot = (slot + 1) and mask
+                }
+            }
+            fun seedHalf(count: Int, yStart: Int, ySpan: Int) {
+                var emitted = 0
+                while (emitted < count) {
+                    val x = nextBound(w)
+                    val y = yStart + nextBound(ySpan)
+                    if (avoidPdaf && CmosDefectConfig.isPdafSite(x, y)) continue
+                    if (!insertCoord(x, y)) continue
+                    val roll = nextBound(100)
+                    val type: CmosDefectType
+                    val dn: Int
+                    when {
+                        roll < 75 -> {
+                            type = CmosDefectType.HOT
+                            dn = 8000 + nextBound(8384)
+                        }
+                        roll < 92 -> {
+                            type = CmosDefectType.DEAD
+                            dn = nextBound(257)
+                        }
+                        else -> {
+                            type = CmosDefectType.STUCK
+                            dn = 1024 + nextBound(14337)
+                        }
+                    }
+                    out.add(CmosDefectPixel(x, y, type, dn))
+                    emitted++
+                }
+            }
+            seedHalf(BANK14_STOCK_DPC_TOP_COUNT, 0, splitRow)
+            seedHalf(BANK14_STOCK_DPC_BOT_COUNT, splitRow, h - splitRow)
+            out.sortWith(compareBy<CmosDefectPixel> { it.y }.thenBy { it.x })
+            return CmosDefectConfig(
+                version = CmosDefectConfig.CURRENT_VERSION,
+                enabled = enabled,
+                seed = seed,
+                sensorWidth = w,
+                sensorHeight = h,
+                bitDepth = CmosDefectConfig.DEFAULT_BIT_DEPTH,
+                avoidPdaf = avoidPdaf,
+                defects = out,
+            )
+        }
+
+        @JvmStatic
+        @JvmOverloads
+        fun buildBank14StockDpcModel(
+            seed: Long = BANK14_STOCK_DPC_DEFAULT_SEED,
+            avoidPdaf: Boolean = true,
+        ): CmosDefectModel = buildBank14StockDpcConfig(seed = seed, enabled = true, avoidPdaf = avoidPdaf).compile()
+
+        fun normalizeInitialConfig(settings: List<Setting>, supplied: Map<String, Any>): Map<String, Any> {
+            val merged = LinkedHashMap<String, Any>(settings.size)
+            for (s in settings) {
+                merged[s.key] = s.default
+            }
+            for ((k, v) in supplied) {
+                merged[k] = v
+            }
+            if ("cmosDefectConfigPath" !in supplied) {
+                val propPath = System.getProperty(SYS_PROP_DEFECT_CONFIG)?.trim().orEmpty()
+                if (propPath.isNotEmpty()) {
+                    merged["cmosDefectConfigPath"] = propPath
+                }
+            }
+            if ("cmosDefectEnabled" !in supplied) {
+                val propEnabled = System.getProperty(SYS_PROP_DEFECT_ENABLED)?.trim()?.lowercase().orEmpty()
+                if (propEnabled == "true" || propEnabled == "false") {
+                    merged["cmosDefectEnabled"] = (propEnabled == "true")
+                }
+            }
+            return merged
+        }
 
         fun exactLong(value: Any?, field: String): Long = when (value) {
             is Byte, is Short, is Int, is Long -> (value as Number).toLong()

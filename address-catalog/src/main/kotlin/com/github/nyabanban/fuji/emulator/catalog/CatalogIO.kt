@@ -14,10 +14,27 @@ import java.security.MessageDigest
 object CatalogIO {
     const val MAX_BYTES=16*1024*1024
     private const val MAX_COMPILED_CACHE = 8
+    private data class CompiledFileStamp(
+        val realPath: Path,
+        val sizeBytes: Long,
+        val lastModifiedNanos: Long,
+        val fileKey: Any?,
+    )
     private val compiledCache = java.util.concurrent.ConcurrentHashMap<String, AddressCatalog>()
+    private val compiledFileCache = java.util.concurrent.ConcurrentHashMap<CompiledFileStamp, AddressCatalog>()
     val json=ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     private val yaml=ObjectMapper(YAMLFactory.builder().loaderOptions(LoaderOptions().apply {maxAliasesForCollections=0;codePointLimit=16*1024*1024}).build()).enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
     fun sha256(bytes:ByteArray):String=java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+    fun canonicalSha256(value:Any?):String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val out = object : java.io.OutputStream() {
+            override fun write(b: Int) { digest.update(b.toByte()) }
+            override fun write(b: ByteArray, off: Int, len: Int) { digest.update(b, off, len) }
+        }
+        json.writeValue(out, value)
+        digest.update(10.toByte())
+        return java.util.HexFormat.of().formatHex(digest.digest())
+    }
     fun canonical(value:Any?):ByteArray=(json.writeValueAsString(value)+"\n").toByteArray(StandardCharsets.UTF_8)
     fun readText(bytes:ByteArray):String {
         require(bytes.isNotEmpty()&&bytes.last()==10.toByte()&&bytes.none{it==13.toByte()}) {"catalog text requires final LF and forbids CR"}
@@ -27,12 +44,37 @@ object CatalogIO {
     fun readYaml(path:Path):Map<String,Any?> {require(Files.size(path)<=16*1024*1024);return obj(yaml.readValue(readText(Files.readAllBytes(path)),Map::class.java))}
     fun writeJson(path:Path,value:Any?) {Files.createDirectories(path.toAbsolutePath().parent);Files.write(path,canonical(value))}
     fun writeText(path:Path,text:String) {require(!text.contains('\r')&&!text.startsWith('\uFEFF'));Files.createDirectories(path.toAbsolutePath().parent);Files.writeString(path,text.trimEnd('\n')+"\n",StandardCharsets.UTF_8)}
+    fun readCompiledFile(path: Path): AddressCatalog {
+        val stamp = runCatching {
+            val real = path.toRealPath()
+            val attrs = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes::class.java)
+            if (!attrs.isRegularFile) return@runCatching null
+            require(attrs.size() <= MAX_BYTES) { "compiled dictionary exceeds limit" }
+            val mtime = attrs.lastModifiedTime().toInstant()
+            val mtimeNanos = mtime.epochSecond * 1_000_000_000L + mtime.nano.toLong()
+            CompiledFileStamp(real, attrs.size(), mtimeNanos, attrs.fileKey())
+        }.getOrElse { err ->
+            if (err is IllegalArgumentException) throw err
+            null
+        }
+        if (stamp != null) {
+            compiledFileCache[stamp]?.let { return it }
+        } else {
+            require(Files.size(path) <= MAX_BYTES) { "compiled dictionary exceeds limit" }
+        }
+        val built = readCompiled(Files.readAllBytes(path))
+        if (stamp != null) {
+            if (compiledFileCache.size >= MAX_COMPILED_CACHE) compiledFileCache.clear()
+            compiledFileCache[stamp] = built
+        }
+        return built
+    }
     fun readCompiled(bytes:ByteArray):AddressCatalog {
         require(bytes.size<=MAX_BYTES){"compiled dictionary exceeds limit"}
         val rawSha=sha256(bytes)
         compiledCache[rawSha]?.let { return it }
         val envelope=obj(json.readValue(readText(bytes),Map::class.java));require(envelope.keys==setOf("schema","payloadSha256","data")&&valueLong(envelope["schema"])==1L)
-        val data=obj(envelope["data"]);require(sha256(canonical(data))==envelope["payloadSha256"]){"compiled dictionary digest differs"}
+        val data=obj(envelope["data"]);require(canonicalSha256(data)==envelope["payloadSha256"]){"compiled dictionary digest differs"}
         CatalogCompiler.validate(data)
         val built=AddressCatalog(data,envelope.text("payloadSha256"))
         if(compiledCache.size>=MAX_COMPILED_CACHE)compiledCache.clear()

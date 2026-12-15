@@ -1165,4 +1165,117 @@ class IspCmdFactoryTest {
         assertEquals(0, exposure.effectiveExposureState.movieFrameRows)
         comp.close()
     }
+
+    @Test
+    fun ccdtgBankForceStopStrobeWhileTgActZeroLatchesSwAbortFaultAndImx461FixesWork() {
+        val ctx = TestContext()
+        val ram = TestRam()
+        ctx.ports.register("cpu", "cpu.memory", DmaMemory::class.java, ram)
+        val comp = IspCmdFactory().create(
+            ctx,
+            defaultConfig(mapOf("clearC204Start" to true, "replyProfile" to IspCmdFactory.REPLY_IMX461_SILICON)),
+        ) as StatefulComponent
+        val c000 = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_C000, MmioDevice::class.java))
+        val bank0 = requireNotNull(ctx.ports.find(IspCmdFactory.CONFIG_BANK_PORTS[0], MmioDevice::class.java))
+        val bank1 = requireNotNull(ctx.ports.find(IspCmdFactory.CONFIG_BANK_PORTS[1], MmioDevice::class.java))
+        val c204 = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_C204, MmioDevice::class.java))
+        val c20c = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_C20C, MmioDevice::class.java))
+
+        // 1. CCDTG Bank +0x00=1 while TG_ACT (0x184) == 0 latches SW-ABORT fault
+        bank0.write(0x04L, 4, 1L)
+        bank0.write(0x08L, 4, IspCmdFactory.CCDTG_BANK_STOP_VAL)
+        bank0.write(0x00L, 4, 1L)
+        assertEquals(0L, bank0.read(0x04L, 4))
+        assertEquals(1, comp.state()["bankSwAbortFaultMask"])
+        assertEquals(1L, comp.state()["bankSwAbortFaultCount"])
+
+        // 2. Writing +0x00=1 with 0x00040100 while TG_ACT (0x184) == 1 cleanly stops without adding a fault
+        c000.write(0x184L, 4, 1L)
+        bank1.write(0x04L, 4, 1L)
+        bank1.write(0x08L, 4, IspCmdFactory.CCDTG_BANK_STOP_VAL)
+        bank1.write(0x00L, 4, 1L)
+        assertEquals(0L, bank1.read(0x04L, 4))
+        assertEquals(1, comp.state()["bankSwAbortFaultMask"])
+        assertEquals(1L, comp.state()["bankSwAbortFaultCount"])
+
+        // 3. IMX461 shadow: REG_SVR (0x0012/0x0013) is distinct from REG_PGC (0x002E/0x002F),
+        //    plus WINPV/WINWV (0x0006..0x0009), 0x0595 non-ZAF mode, and SVR>=1 rolling-reset duration
+        assertEquals(0x0012, Imx461SpiShadow.REG_SVR_LO)
+        assertEquals(0x0013, Imx461SpiShadow.REG_SVR_HI)
+        assertEquals(0x002E, Imx461SpiShadow.REG_PGC_LO)
+        assertEquals(0x002F, Imx461SpiShadow.REG_PGC_HI)
+        val pairs = listOf(
+            Imx461SpiShadow.REG_SVR_LO to 0x02,
+            Imx461SpiShadow.REG_SVR_HI to 0x00,
+            Imx461SpiShadow.REG_PGC_LO to 0x34,
+            Imx461SpiShadow.REG_PGC_HI to 0x05,
+            Imx461SpiShadow.REG_WINPV_LO to 0x10,
+            Imx461SpiShadow.REG_WINPV_HI to 0x01,
+            Imx461SpiShadow.REG_WINWV_LO to 0x90,
+            Imx461SpiShadow.REG_WINWV_HI to 0x04,
+            Imx461SpiShadow.REG_ZAF_MODE to Imx461SpiShadow.ZAF_MODE_NON_ZAF,
+        )
+        pairs.forEachIndexed { i, (sel, v) ->
+            ram.bytes[i * 8] = 0x81.toByte()
+            ram.bytes[i * 8 + 1] = ((sel ushr 8) and 0xFF).toByte()
+            ram.bytes[i * 8 + 2] = (sel and 0xFF).toByte()
+            ram.bytes[i * 8 + 3] = (v and 0xFF).toByte()
+        }
+        c20c.write(4L, 4, 0x028f2000L)
+        c204.write(4L, 4, 0x0001_0000L or pairs.size.toLong())
+        c204.write(0L, 4, 1L)
+        @Suppress("UNCHECKED_CAST")
+        val shadowState = comp.state()["programmedReply"] as Map<String, Any?>
+        assertEquals(2, shadowState["svr12"])
+        assertEquals(0x0534, shadowState["pgc16"])
+        assertEquals(0x0110, shadowState["winpv16"])
+        assertEquals(0x0490, shadowState["winwv16"])
+        assertEquals(0x02, shadowState["zafMode"])
+        assertEquals(true, shadowState["nonZafMode"])
+        assertEquals(3, shadowState["svrHoldFrames"])
+        assertEquals(3L * Imx461SpiShadow.DEFAULT_T0_FRAME_PERIOD_US, shadowState["rollingResetDurationUs"])
+
+        // 4. Real-silicon REGHOLD atomic staging of dual-channel HCG (0x002D=0x05) & DGAIN (0x003A/0x003C=2)
+        val exposure = requireNotNull(ctx.ports.find(IspCmdFactory.PORT_IMX461_EXPOSURE, Imx461ExposurePort::class.java))
+        val regholdBurst = listOf(
+            Imx461SpiShadow.REG_REGHOLD to Imx461SpiShadow.REGHOLD_BIT,
+            Imx461SpiShadow.REG_SVR_LO to 0x00,
+            Imx461SpiShadow.REG_SVR_HI to 0x00,
+            Imx461SpiShadow.REG_SHR_15_LO to (727 and 0xFF),
+            Imx461SpiShadow.REG_SHR_15_HI to (727 ushr 8),
+            Imx461SpiShadow.REG_PGC_12_LO to (4001 and 0xFF),
+            Imx461SpiShadow.REG_PGC_12_HI to (4001 ushr 8),
+            Imx461SpiShadow.REG_HCG to 0x05,
+            Imx461SpiShadow.REG_DGAIN_CH0_LO to 0x02,
+            Imx461SpiShadow.REG_DGAIN_CH1_LO to 0x02,
+        )
+        regholdBurst.forEachIndexed { i, (sel, v) ->
+            ram.bytes[i * 8] = 0x81.toByte()
+            ram.bytes[i * 8 + 1] = ((sel ushr 8) and 0xFF).toByte()
+            ram.bytes[i * 8 + 2] = (sel and 0xFF).toByte()
+            ram.bytes[i * 8 + 3] = (v and 0xFF).toByte()
+        }
+        c204.write(4L, 4, 0x0001_0000L or regholdBurst.size.toLong())
+        c204.write(0L, 4, 1L)
+        // Still staged while REGHOLD=1
+        assertFalse(exposure.hcgEnabled)
+        assertEquals(0, exposure.dgainShift)
+
+        // Release REGHOLD=0 -> commits HCG=0x05 and DGAIN=2 atomically (ISO ~25600)
+        ram.bytes[0] = 0x81.toByte(); ram.bytes[1] = 0x00; ram.bytes[2] = Imx461SpiShadow.REG_REGHOLD.toByte(); ram.bytes[3] = 0x00
+        c204.write(4L, 4, 0x0001_0001L)
+        c204.write(0L, 4, 1L)
+        assertTrue(exposure.hcgEnabled)
+        assertEquals(2, exposure.dgainShift)
+        @Suppress("UNCHECKED_CAST")
+        val shadowAfter = comp.state()["programmedReply"] as Map<String, Any?>
+        assertEquals(0x05, shadowAfter["hcgReg"])
+        assertEquals(true, shadowAfter["hcgEnabled"])
+        assertEquals(2, shadowAfter["dgainCh0"])
+        assertEquals(2, shadowAfter["dgainCh1"])
+        assertEquals(2, shadowAfter["dgainShift"])
+        val eff = Imx461ExposurePort.computeEffectiveExposure(exposure)
+        assertTrue(eff.iso in 24_000..27_200, "Expected ~ISO 25600 with PGC=4001 HCG=0x05 DGAIN=2, got ${eff.iso}")
+        comp.close()
+    }
 }

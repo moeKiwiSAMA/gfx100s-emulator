@@ -597,8 +597,39 @@ int main() {
         ASSERT_TRUE(uyvyPeak[edgeOff + 0] == 0x55u && uyvyPeak[edgeOff + 2] == 0xFFu && uyvyPeak[edgeOff + 1] == 76u,
                     "ISP Focus Peaking must stamp RED highlight on sharp vertical edge");
         ASSERT_TRUE(uyvyPeak[(16 * iw + 4) * 2 + 1] == yLeft, "ISP Focus Peaking must leave flat regions untouched");
-        std::printf("[test_vulkan_optics] Phase 3 ISP Demosaic + Peaking PASSED (yL=%u, yR=%u, edgeStamped=RED, %.2f ms)\n",
-                    yLeft, yRight, ms);
+
+        /* Optical black pedestal subtraction + white-level normalization (blackLevel16=4096 -> blackLevel12=256) */
+        std::vector<uint8_t> blRaw(iw * ih * 2, 0);
+        for (uint32_t y = 0; y < ih; ++y) {
+            for (uint32_t x = 0; x < iw; ++x) {
+                uint16_t v16 = (x < iw / 2) ? 4096u : 65535u;
+                size_t o = (static_cast<size_t>(y) * iw + x) * 2;
+                blRaw[o] = static_cast<uint8_t>(v16 & 0xFFu);
+                blRaw[o + 1] = static_cast<uint8_t>((v16 >> 8) & 0xFFu);
+            }
+        }
+        FujiVkIspDemosaicParams blIp{};
+        blIp.srcWidth = iw;
+        blIp.srcHeight = ih;
+        blIp.dstWidth = iw;
+        blIp.dstHeight = ih;
+        blIp.is16Bit = 1u;
+        blIp.outputFormat = FUJI_VK_ISP_FMT_YYUV422;
+        blIp.gainR1024 = 1208u;
+        blIp.gainG1024 = 1208u;
+        blIp.gainB1024 = 1208u;
+        blIp.yuvShift = 10u;
+        blIp.blackLevel12 = 256u;
+        std::vector<uint8_t> blYyuv(iw * ih * 2, 0);
+        ASSERT_TRUE(fuji_vk_isp_demosaic(ctx, blRaw.data(), blRaw.size(), nullptr, nullptr, nullptr,
+                                         blYyuv.data(), blYyuv.size(), nullptr, 0, &blIp, &ms) == FUJI_VK_OK,
+                    "ISP blackLevel12=256 demosaic failed");
+        const uint8_t yBlDark = blYyuv[(16 * iw + 4) * 2 + 0];
+        const uint8_t yBlBright = blYyuv[(16 * iw + 24) * 2 + 0];
+        ASSERT_TRUE(yBlDark == 0u && yBlBright == 255u, "ISP blackLevel12=256 must map pedestal 4096->0 and 65535->255");
+
+        std::printf("[test_vulkan_optics] Phase 3 ISP Demosaic + Peaking + BlackLevel PASSED (yL=%u, yR=%u, blDark=%u, blBright=%u, edgeStamped=RED, %.2f ms)\n",
+                    yLeft, yRight, yBlDark, yBlBright, ms);
     }
 
     /* 3F. Fused GPU-Resident Optics -> CMOS Bayer -> LiveView ISP Demosaic [+ Peaking] (Zero Bayer Readback) */

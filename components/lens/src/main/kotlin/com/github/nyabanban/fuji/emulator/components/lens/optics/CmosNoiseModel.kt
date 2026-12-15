@@ -3,6 +3,7 @@ package com.github.nyabanban.fuji.emulator.components.lens.optics
 import com.github.nyabanban.fuji.emulator.api.BayerPattern
 import com.github.nyabanban.fuji.emulator.api.Exposure
 import com.github.nyabanban.fuji.emulator.api.SensorGeometry
+import java.lang.foreign.MemorySegment
 import java.nio.ByteBuffer
 import kotlin.math.cos
 import kotlin.math.exp
@@ -240,6 +241,41 @@ object CmosNoiseModel {
         val optScale = opticalExposureScale(exposure, config, fNumber, transmission)
         val bayer = geometry.bayer
         val iso = exposure.iso
+
+        if (NativeOpticsSimdBridge.isAvailable && !destination.isReadOnly) {
+            val fullWell = config.fullWellElectrons
+            val isoGain = iso.toDouble() / config.baseIso.toDouble()
+            val usableRange = (maxCode - config.blackLevel).toDouble()
+            val electronToAdu = (usableRange / fullWell) * isoGain
+            val readNoiseAduScale = if (config.enableNoise) {
+                config.readNoiseBaseElectrons * (1.0 + config.readNoiseIsoSlope * max(0.0, isoGain - 1.0)) * electronToAdu
+            } else {
+                0.0
+            }
+            val radToElectrons = optScale * fullWell
+            val seedFrameKey = if (config.enableNoise) config.seed xor (frameIndex * GOLDEN_GAMMA) else 0L
+            val dstSeg: MemorySegment? = when {
+                destination.isDirect -> MemorySegment.ofBuffer(destination)
+                destination.hasArray() -> MemorySegment.ofArray(destination.array())
+                    .asSlice((destination.arrayOffset() + destination.position()).toLong(), requiredBytes.toLong())
+                else -> null
+            }
+            if (dstSeg != null &&
+                NativeOpticsSimdBridge.mosaicReadoutMt(
+                    red = red, green = green, blue = blue, dst = dstSeg,
+                    width = width, height = height, bayerPattern = bayer.ordinal,
+                    bytesPerSample = bytesPerSample, maxCode = maxCode,
+                    enableNoise = config.enableNoise, seedFrameKey = seedFrameKey,
+                    radToElectrons = radToElectrons, fullWell = fullWell,
+                    electronToAdu = electronToAdu, readNoiseAduScale = readNoiseAduScale,
+                    blackLevel = config.blackLevel.toDouble(),
+                    threads = if (parallelThreads > 1 && pixelCount >= PARALLEL_PIXEL_THRESHOLD) 0 else 1,
+                )
+            ) {
+                destination.position(destination.position() + requiredBytes)
+                return requiredBytes
+            }
+        }
 
         if (!config.enableNoise) {
             return mosaicAndReadoutNoiseless(

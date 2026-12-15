@@ -100,14 +100,14 @@ internal class IspStatsSramEngine {
         }
     }
 
-    /** Four Bayer sums per shielded window, in the sensor's 12-bit ADU domain (S5 0x02371780). */
+    /** Four Bayer sums per shielded window, in the sensor's 16-bit ADU domain (S5 0x02371780..0x02371974). */
     fun updateBlackReferenceWindow(window: Int, xRegister: Long, yRegister: Long, blackLevel16: Int) {
-        // S4 0x011BAD00..0x011BAD3C programs the dimensions minus one. S5 0x02371864..0x02371898
-        // divides the window area by four for the live Bayer readout before normalizing each sum.
+        // S4 0x011BAD00..0x011BAD3C programs the dimensions minus one. S5 0x02371864..0x02371974
+        // divides the window area by four and computes `(sum << 9) / N` directly into FujiIFD 0xF00A
+        // (verified against real GFX100S DSCF4081.RAF where 0xF00A == (4095, 4095, 4096, 4096)).
         val width = (xRegister and 0x3F) + 1L
         val height = (yRegister and 0xFFF) + 1L
-        // The CMOS port and its Bayer samples use 16-bit codes. The OB accumulator consumes bits 15:4.
-        val sum = (width * height / 4L) * (blackLevel16 ushr 4)
+        val sum = (width * height / 4L) * blackLevel16.coerceIn(0, 65535).toLong()
         if (blackReferenceSums[window] == sum) return
         blackReferenceSums[window] = sum
         val offset = SEL16_OFF + window * BLACK_REFERENCE_WINDOW_BYTES

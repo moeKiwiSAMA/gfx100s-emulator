@@ -47,6 +47,7 @@ class SourceSelectorPaneTest {
             listOf(
                 "scene://qr-ball", "scene://mona-lisa", "scene://milk-frog",
                 "scene://depth-studio", "scene://star-bokeh", "scene://bokeh-city",
+                "scene://dark-field", "scene://flat-field",
             ),
             presets3d.map { it.sourceFile },
         )

@@ -12,6 +12,8 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.ServiceLoader
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger
 import java.util.zip.ZipFile
 
@@ -276,7 +278,13 @@ object LensModuleLoader {
         val activeLoaders = ArrayList<URLClassLoader>()
         var loadedJarCount = 0
 
-        for (jarPath in jarPaths) {
+        data class JarScanResult(
+            val loader: URLClassLoader?,
+            val lenses: List<LensModule>,
+            val adapters: List<MountAdapterModule>,
+        )
+
+        fun scanOneJar(jarPath: Path): JarScanResult {
             val zipOk = try {
                 ZipFile(jarPath.toFile()).use { zf -> zf.size() >= 0 }
             } catch (err: Throwable) {
@@ -286,10 +294,11 @@ object LensModuleLoader {
                 )
                 false
             }
-            if (!zipOk) continue
+            if (!zipOk) return JarScanResult(null, emptyList(), emptyList())
 
             var loader: URLClassLoader? = null
-            var loadedAnyFromJar = false
+            val lenses = ArrayList<LensModule>(2)
+            val adapters = ArrayList<MountAdapterModule>(2)
             try {
                 loader = URLClassLoader(arrayOf(jarPath.toUri().toURL()), LensModule::class.java.classLoader)
                 val lensIt = ServiceLoader.load(LensModule::class.java, loader).iterator()
@@ -298,9 +307,7 @@ object LensModuleLoader {
                         val module = lensIt.next()
                         if (module.javaClass.classLoader !== loader) continue
                         module.validateContract()
-                        discoveredLenses[module.id] = module
-                        jarModuleIds.add(module.id)
-                        loadedAnyFromJar = true
+                        lenses.add(module)
                     } catch (err: Throwable) {
                         LOGGER.warning(
                             "[FALLBACK][lens-plugin] Skipping invalid LensModule in '$jarPath': " +
@@ -314,9 +321,7 @@ object LensModuleLoader {
                         val adapter = adapterIt.next()
                         if (adapter.javaClass.classLoader !== loader) continue
                         adapter.validateContract()
-                        discoveredAdapters[adapter.id] = adapter
-                        jarModuleIds.add(adapter.id)
-                        loadedAnyFromJar = true
+                        adapters.add(adapter)
                     } catch (err: Throwable) {
                         LOGGER.warning(
                             "[FALLBACK][lens-plugin] Skipping invalid MountAdapterModule in '$jarPath': " +
@@ -324,18 +329,49 @@ object LensModuleLoader {
                         )
                     }
                 }
-                if (loadedAnyFromJar) {
-                    activeLoaders.add(loader)
-                    loadedJarCount++
-                } else {
-                    runCatching { loader.close() }
+                if (lenses.isNotEmpty() || adapters.isNotEmpty()) {
+                    return JarScanResult(loader, lenses, adapters)
                 }
+                runCatching { loader.close() }
+                return JarScanResult(null, emptyList(), emptyList())
             } catch (err: Throwable) {
                 LOGGER.warning(
                     "[FALLBACK][lens-plugin] Skipping failed lens plugin JAR '$jarPath': " +
                         "${err.javaClass.simpleName}: ${err.message}",
                 )
                 runCatching { loader?.close() }
+                return JarScanResult(null, emptyList(), emptyList())
+            }
+        }
+
+        val scanResults: List<JarScanResult> = if (jarPaths.size >= 4) {
+            val threads = minOf(jarPaths.size, Runtime.getRuntime().availableProcessors().coerceIn(2, 8))
+            val counter = AtomicInteger(1)
+            val pool = Executors.newFixedThreadPool(threads) { r ->
+                Thread(r, "fuji-lens-scan-${counter.getAndIncrement()}").apply { isDaemon = true }
+            }
+            try {
+                val futures = jarPaths.map { p -> pool.submit<JarScanResult> { scanOneJar(p) } }
+                futures.map { it.get() }
+            } finally {
+                pool.shutdownNow()
+            }
+        } else {
+            jarPaths.map { scanOneJar(it) }
+        }
+
+        for (res in scanResults) {
+            if (res.loader != null) {
+                for (module in res.lenses) {
+                    discoveredLenses[module.id] = module
+                    jarModuleIds.add(module.id)
+                }
+                for (adapter in res.adapters) {
+                    discoveredAdapters[adapter.id] = adapter
+                    jarModuleIds.add(adapter.id)
+                }
+                activeLoaders.add(res.loader)
+                loadedJarCount++
             }
         }
 

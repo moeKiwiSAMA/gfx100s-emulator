@@ -123,11 +123,22 @@ class Wm8962FactoryTest {
         comp2.restoreSnapshot(snap)
         assertEquals(comp.state(), comp2.state())
 
-        // Software reset clears volatile registers while keeping ID 0x6243
+        // Software reset clears volatile registers while keeping ID 0x6243 and reseeding POR defaults
         i2cWrite16(slave, Wm8962CodecDevice.REG_SOFTWARE_RESET, 0x6243)
         assertEquals(1L, codec.resetCount())
         assertEquals(0, codec.readRegister(0x2000))
         assertEquals(0x6243, i2cRead16(slave, 0x000F))
+        assertEquals(Wm8962CodecDevice.POR_ADC_VOL, codec.readRegister(Wm8962CodecDevice.REG_ADCL_VOL))
+        assertEquals(Wm8962CodecDevice.POR_ADC_VOL, codec.readRegister(Wm8962CodecDevice.REG_ADCR_VOL))
+
+        // Verify AudioInputRoute tracks ADC enable, gain, HPF, and ALC
+        i2cWrite16(slave, Wm8962CodecDevice.REG_PWR_MGMT_1, 0x003C) // INL/INR + ADCL/ADCR enabled
+        i2cWrite16(slave, Wm8962CodecDevice.REG_ALC1, 0x0180) // ALC enabled
+        val inRoute = assertNotNull(codec.inputRoute())
+        assertTrue(inRoute.configured && inRoute.adcLeftEnabled && inRoute.adcRightEnabled)
+        assertTrue(inRoute.hpfEnabled && inRoute.alcEnabled)
+        assertEquals(1.0f, inRoute.effectiveLeftGain, 0.01f)
+        assertEquals(1.0f, inRoute.effectiveRightGain, 0.01f)
 
         comp.close()
         comp2.close()

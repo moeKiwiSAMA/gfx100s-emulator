@@ -433,6 +433,7 @@ class SocSdioFactoryTest {
         assertEquals(16, written.size)
         assertEquals(0x01, written[0].toInt() and 0xff)
         assertEquals(0x10, written[15].toInt() and 0xff)
+        assertEquals(0x65E8C3B0L, mmio.read(0x40, 4), "SDIO CAPS0 must match real silicon 0x65E8C3B0")
 
         comp.close()
     }

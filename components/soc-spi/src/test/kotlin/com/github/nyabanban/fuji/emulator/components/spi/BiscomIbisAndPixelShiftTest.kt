@@ -181,6 +181,17 @@ class BiscomIbisAndPixelShiftTest {
         assertEquals(1.0, shiftX, 1e-3)
         assertEquals(-2.5, shiftY, 1e-3)
 
+        // 3b) S5 0x0220FE50..0x02210028 sequence: 0x186(axis=3) -> 0x188 -> consecutive 0x187(X) + 0x187(Y)
+        runCommand(peer, 0x186L, 3L shl 1) // axis = 3 (both X+Y)
+        runCommand(peer, 0x188L, 1L shl 1) // shot mode
+        runCommand(peer, 0x187L, (0x8000 - 150).toLong()) // first 0x187 -> X = -1.50 px
+        runCommand(peer, 0x187L, (0x8000 + 50).toLong())  // second 0x187 -> Y = +0.50 px
+        assertEquals(0x8000 - 150, peer.pixelShiftTargetX)
+        assertEquals(0x8000 + 50, peer.pixelShiftTargetY)
+        val (shiftX3, shiftY3, _) = peer.sampleShiftPixels(pixelPitchUm = 3.76, tick = 0L)
+        assertEquals(-1.5, shiftX3, 1e-3)
+        assertEquals(0.5, shiftY3, 1e-3)
+
         // 4) Accel bank=7 via 0x181 + 0x122 (DAT 0x01231948: b0[5:2]=bank, b0[1:0]=subIdx; levelsens 0x01216f88: 0->Y, 1->X, 2->Z)
         runCommand(peer, 0x181L, 7L shl 1)
         val sub0Y = runCommand(peer, 0x122L, (7L shl 2) or 0L)
@@ -299,5 +310,55 @@ class BiscomIbisAndPixelShiftTest {
 
         // Back in Frame32 mode cleanly after 0xFF00 final packet
         assertEquals(0x0120L, runCommand(restored, 0x014L, 0L))
+    }
+
+    @Test
+    fun biscomAcceptsC33cA55aSyncWordAndWires0a8LockAndUnlock() {
+        val peer = Frame32SpiPeer()
+        // Sync word 0xC33CA55AL resets shift state cleanly without tripping checksum error
+        sendWord(peer, 0xC33CA55AL)
+        assertEquals(0x0120L, runCommand(peer, 0x014L))
+
+        // 0x080(0) OFF + 0x0A8(1) unlock -> stageLocked == false; 0x0A8(5) lock -> stageLocked == true
+        runCommand(peer, 0x080L, 0L)
+        assertTrue(peer.stageLocked)
+        runCommand(peer, 0x0A8L, 1L)
+        assertFalse(peer.stageLocked, "BISCOM 0x0A8(1) must unlock IBIS stage")
+        runCommand(peer, 0x0A8L, 5L)
+        assertTrue(peer.stageLocked, "BISCOM 0x0A8(5) must lock IBIS stage")
+    }
+
+    @Test
+    fun biscomS12ResyncRepliesC33cA55aThenServesVersion014AndIbisLockUnlock() {
+        val peer = Frame32SpiPeer()
+
+        // S12 resync: 1st 0xA55A3CC3 clocks out initial 0L and loads 0xC33CA55AL;
+        // 2nd 0xA55A3CC3 clocks out 0xC33CA55AL and loads 0xA55A3CC3L for first S03 cmd.
+        assertEquals(0L, sendWord(peer, 0xA55A3CC3L))
+        assertEquals(0xC33CA55AL, sendWord(peer, 0xA55A3CC3L))
+
+        // First S03 command 0x014 (VERSION) using Linux driver's 2-word + 0x000 flush sequence
+        val rx1Ver = sendWord(peer, frame(0x014L, frameType = 0L, payload16 = 0L))
+        assertEquals(0xA55A3CC3L, rx1Ver)
+        val rx2VerAck = sendWord(peer, frame(0x000L, frameType = 1L, payload16 = 0x0810L))
+        assertEquals(0x014L, (rx2VerAck ushr 6) and 0x1ffL)
+        assertEquals(1L, (rx2VerAck ushr 15) and 1L)
+        assertEquals(0L, (rx2VerAck ushr 24) and 7L)
+        val rx1Flush = sendWord(peer, frame(0x000L, frameType = 0L, payload16 = 0L))
+        assertEquals(0x014L, (rx1Flush ushr 6) and 0x1ffL)
+        assertEquals(0L, (rx1Flush ushr 15) and 1L)
+        assertEquals(0x0120L, (rx1Flush ushr 16) and 0xffffL)
+        val rx2FlushAck = sendWord(peer, frame(0x014L, frameType = 1L, payload16 = 0x0900L))
+        assertEquals(0x000L, (rx2FlushAck ushr 6) and 0x1ffL)
+        assertEquals(1L, (rx2FlushAck ushr 15) and 1L)
+        assertEquals(0L, (rx2FlushAck ushr 24) and 7L)
+
+        // Verify 0x0A8(5) lock and 0x0A8(1) unlock after S12 resync
+        runCommand(peer, 0x0A8L, 1L)
+        assertFalse(peer.stageLocked, "BISCOM 0x0A8(1) must unlock IBIS stage")
+        runCommand(peer, 0x0A8L, 5L)
+        assertTrue(peer.stageLocked, "BISCOM 0x0A8(5) must lock IBIS stage")
+        runCommand(peer, 0x0A8L, 1L)
+        assertFalse(peer.stageLocked, "BISCOM 0x0A8(1) must unlock IBIS stage after lock")
     }
 }

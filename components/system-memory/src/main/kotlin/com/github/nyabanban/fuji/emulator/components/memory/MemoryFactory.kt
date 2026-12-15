@@ -5,8 +5,11 @@ import com.github.nyabanban.fuji.emulator.api.*
 /** Explicit region/permission policy. Byte backing remains the native CPU's shared physical RAM. */
 class MemoryFactory : ComponentFactory {
     companion object {
+        /** 8 GiB ARMv7-A LPAE physical address ceiling (UMC0 2.25 GiB + UMC1..3 5.75 GiB @ 0x00_0000_0000..0x01_FFFF_FFFF). */
+        const val MAX_PHYSICAL_ADDRESS = 0x2_0000_0000L
+        const val LPAE_8G_PROFILE = "linux-lpae-8g-v1"
         private val DESCRIPTOR = ComponentDescriptor("system-memory","0.0.1",settings = listOf(
-            Setting("profile",ValueKind.TEXT,"loader-low128-experimental-v1",choices = listOf("loader-low128-experimental-v1","loader-workspace-experimental-v1","loader-footer-experimental-v2","loader-kernel-experimental-v3","loader-segments-experimental-v4","kernel-stacks-experimental-v5","kernel-page-table-experimental-v6","kernel-byte-pool-experimental-v7","kernel-trace-pools-experimental-v8","kernel-l2-tables-experimental-v9","kernel-flash-buffer-experimental-v10","kernel-aux-buffer-experimental-v11","kernel-auxiliary-task-buffer-experimental-v12","kernel-auxiliary-task-pair-experimental-v13","kernel-paired-flash-read-buffer-experimental-v14","kernel-config-record-pages-experimental-v15","kernel-runtime-flash-staging-experimental-v16","post-lens-object-loading-experimental-v17","calc-fixed-workspace-experimental-v18","raw-segment2-tail-experimental-v19","fixed-table-row5-buffer-experimental-v20","seven-row-table-buffer-experimental-v21","xlog-first-buffer-experimental-v22","xlog-all-buffers-experimental-v23","flashload-request-buffer-experimental-v24","linux-contiguous-256m-experimental-v1","boot-rom-cold-start-experimental-v1","boot-rom-cold-start-segments-experimental-v2","boot-rom-full-boot-v1"),live = false),
+            Setting("profile",ValueKind.TEXT,"loader-low128-experimental-v1",choices = listOf("loader-low128-experimental-v1","loader-workspace-experimental-v1","loader-footer-experimental-v2","loader-kernel-experimental-v3","loader-segments-experimental-v4","kernel-stacks-experimental-v5","kernel-page-table-experimental-v6","kernel-byte-pool-experimental-v7","kernel-trace-pools-experimental-v8","kernel-l2-tables-experimental-v9","kernel-flash-buffer-experimental-v10","kernel-aux-buffer-experimental-v11","kernel-auxiliary-task-buffer-experimental-v12","kernel-auxiliary-task-pair-experimental-v13","kernel-paired-flash-read-buffer-experimental-v14","kernel-config-record-pages-experimental-v15","kernel-runtime-flash-staging-experimental-v16","post-lens-object-loading-experimental-v17","calc-fixed-workspace-experimental-v18","raw-segment2-tail-experimental-v19","fixed-table-row5-buffer-experimental-v20","seven-row-table-buffer-experimental-v21","xlog-first-buffer-experimental-v22","xlog-all-buffers-experimental-v23","flashload-request-buffer-experimental-v24","linux-contiguous-256m-experimental-v1","boot-rom-cold-start-experimental-v1","boot-rom-cold-start-segments-experimental-v2","boot-rom-full-boot-v1",LPAE_8G_PROFILE),live = false),
             Setting("spanPolicy",ValueKind.TEXT,"single-region-v1",choices=listOf("single-region-v1","contiguous-compatible-v1"),live=false),
             Setting("additionalRamProfile",ValueKind.TEXT,"",choices=listOf("",AdditionalRamRegions.PROFILE,AdditionalRamRegions.EXEC_CAPABLE_PROFILE),live=false,
                 description="Explicit one-time finite RAM addition with profile-selected RW/NX or RWX permissions; zero native backing is HYPOTHESIS"),
@@ -111,7 +114,7 @@ class MemoryFactory : ComponentFactory {
             val plan = selected.regions(profile).sortedBy { it.address }
             require(plan.isNotEmpty() && plan.map { it.id }.distinct().size == plan.size)
             plan.forEach { r ->
-                require(r.id.isNotBlank() && r.address >= 0 && r.size > 0 && r.address <= 0x1_0000_0000L - r.size && r.address % 4096 == 0L && r.size % 4096 == 0L && r.permissions in 1..7) { "invalid RAM region" }
+                require(r.id.isNotBlank() && r.address >= 0 && r.size > 0 && r.address <= MAX_PHYSICAL_ADDRESS - r.size && r.address % 4096 == 0L && r.size % 4096 == 0L && r.permissions in 1..7) { "invalid RAM region" }
             }
             plan.zipWithNext().forEach { (a,b) -> require(a.address + a.size <= b.address) { "overlapping RAM regions" } }
             cached = java.util.List.copyOf(plan); source = selected; return cached
@@ -123,7 +126,7 @@ class MemoryFactory : ComponentFactory {
                 }) { "transaction outside declared RAM/permissions" }
                 return
             }
-            require(address>=0 && size>0 && size<=0x1_0000_0000L && address<=0x1_0000_0000L-size && permissions in 1..7) { "transaction outside declared RAM/permissions" }
+            require(address>=0 && size>0 && size<=MAX_PHYSICAL_ADDRESS && address<=MAX_PHYSICAL_ADDRESS-size && permissions in 1..7) { "transaction outside declared RAM/permissions" }
             val end=address+size; var cursor=address
             for(region in regions()) {
                 val regionEnd=region.address+region.size
@@ -196,8 +199,8 @@ class MemoryFactory : ComponentFactory {
                     val regionMap = snapshotMap(rawRegion, "additionalRegions[$index]")
                     require(regionMap.keys == REGION_KEYS) { "Unexpected region keys at additionalRegions[$index]" }
                     val regionId = snapshotString(regionMap["id"], "additionalRegions[$index].id")
-                    val address = snapshotLong(regionMap["address"], "additionalRegions[$index].address", 0L, 0x1_0000_0000L)
-                    val size = snapshotLong(regionMap["size"], "additionalRegions[$index].size", 1L, 0x1_0000_0000L)
+                    val address = snapshotLong(regionMap["address"], "additionalRegions[$index].address", 0L, MAX_PHYSICAL_ADDRESS)
+                    val size = snapshotLong(regionMap["size"], "additionalRegions[$index].size", 1L, MAX_PHYSICAL_ADDRESS)
                     val permissions = snapshotInt(regionMap["permissions"], "additionalRegions[$index].permissions", 1, 7)
                     MemoryRegion(regionId, address, size, permissions)
                 }

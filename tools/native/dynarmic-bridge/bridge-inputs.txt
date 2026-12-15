@@ -1,6 +1,8 @@
 bridge-inputs.txt
 fuji_dynarmic.h
 fuji_mmu_tlb.hpp
+fuji_avx2_asm.h
+fuji_avx2_asm.S
 fuji_dynarmic.cpp
 CMakeLists.txt
 a32-checked-memory.patch

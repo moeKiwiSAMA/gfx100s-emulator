@@ -2,6 +2,7 @@ package com.github.nyabanban.fuji.emulator.components.sdhost
 
 import com.github.nyabanban.fuji.emulator.api.*
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -50,6 +51,14 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         val uhsPhyReadOnlyFields = setOf("uhs410c", "uhs410e")
         private val lines = intArrayOf(230, 237)
         private const val NORMAL_EVENTS = 0x00fb
+        // Real GFX100S SDHCI v3.00 capabilities: ADMA2 (BIT19), HS (BIT21), SDMA (BIT22), 3.3V/3.0V/1.8V
+        const val CAPS0_SILICON = 0x65E8C3B0L
+        // SDR50 (BIT0) | SDR104 (BIT1) | DDR50 (BIT2) | Use Tuning for SDR50 (BIT13)
+        const val CAPS1_SILICON = 0x00002007L
+        const val HOST_VERSION_V3 = 0x1002L
+        const val UHS2_DEFAULT_CARD_NFCU = 16
+        const val UHS2_ERR_DEADLOCK_NFCU = 0x0002_0000L // ue=0x20000 when host_nfcu > card_nfcu
+        const val OFF_UHS2_LINK_CAPS_REL = 0x48L // PHY+0x308 relative to uhs2ErrPort (+0x2C0)
         private fun integer(value: Any?): Long {
             require(value is Byte || value is Short || value is Int || value is Long) { "SD integral value required" }
             return (value as Number).toLong()
@@ -405,10 +414,22 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
     ) : TickAwareMmioDevice {
         var identity: SdCardIdentity? = initialIdentity
             private set
-        var card: SdCardProtocol? = initialIdentity?.let { SdCardProtocol(it) { isSlotReadOnly() } }
+        var card: SdCardProtocol? = initialIdentity?.let { SdCardProtocol(it, uhsEnabled = uhsPhy) { isSlotReadOnly() } }
             private set
         private var dmaAddress = 0L
         var addressHighBit = initialAddressHigh
+            private set
+        var uhs2DmaHi0 = 0L
+            private set
+        var uhs2DmaHi1 = 0L
+            private set
+        private var admaErrorStatus = 0L
+        private var admaSysAddrLo = 0L
+        private var admaSysAddrHi = 0L
+        private var uhs2CardNfcu = UHS2_DEFAULT_CARD_NFCU
+        private var uhs2HostNfcu = UHS2_DEFAULT_CARD_NFCU
+        private var uhs2LinkCapsRaw = (UHS2_DEFAULT_CARD_NFCU.toLong() shl 8) or 0x0000_0001L
+        var uhs2PhyClockGateHazardCount = 0L
             private set
         private var vendor41e0 = initialVendorPhy["vendor41e0"] ?: 0L
         private var vendor41e4 = initialVendorPhy["vendor41e4"] ?: 0L
@@ -479,10 +500,18 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         fun syncMirror() {
             val h = mirror ?: return
             pullDirtyMirror()
-            if (!started || closed || pending != null || reset != 0 || clockDeadline != null || deadline != null) {
+            if (!started || closed || fault != null) {
                 h.invalidateAll()
                 return
             }
+            val p = pending
+            // PIO transfers mutate buffer/ready state on 0x20 FIFO reads; keep PIO unmirrored.
+            if (p != null && !p.dma) {
+                h.invalidateAll()
+                return
+            }
+            val idle = (p == null && reset == 0 && clockDeadline == null && deadline == null)
+            val coalescedDma = uhsPhy && deadline != null && p != null && p.phase == 1 && p.dma && !p.ready && p.cursor == 0 && p.plan.mediaOffset != null
             val pres = present()
             h.writeSlotRaw(0, dmaAddress.toInt())
             h.writeSlotRaw(1, blockSizeWord)
@@ -514,9 +543,13 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             } else {
                 true
             }
-            val valid = h.allSlotsMask and MIRROR_WRITE_ONLY_BITS.inv() and
+            var valid = h.allSlotsMask and MIRROR_WRITE_ONLY_BITS.inv() and
                 (if (presentStable) -1L else MIRROR_PRESENT_BITS.inv())
-            if (h.hasRwControl) h.setWritableMask(MIRROR_IDLE_WRITABLE_BITS)
+            if (coalescedDma) {
+                // During coalesced multi-block SDMA, 0x00 (dmaAddress) and 0x06 (blockCount) can advance on read().
+                valid = valid and ((1L shl 0) or (1L shl 2)).inv()
+            }
+            if (h.hasRwControl) h.setWritableMask(if (idle) MIRROR_IDLE_WRITABLE_BITS else 0L)
             h.setValidMask(valid)
         }
         fun vendorPhyMap(): Map<String, Long> = linkedMapOf(
@@ -532,14 +565,39 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         val addressHighPort = object : MmioDevice {
             override val clockOrder = 85
             override val clockIndex = 30 + slot
-            override fun read(offset: Long, size: Int): Long = error("SD address sideband readback is not qualified")
+            override fun read(offset: Long, size: Int): Long {
+                usable()
+                if (!uhsPhy) error("SD address sideband readback is not qualified")
+                require(size == 4 && (offset == 0L || (slot == 0 && (offset == 4L || offset == 8L)))) {
+                    "SD address sideband requires aligned READ4 at +0 (or +4/+8 UHS-II hi latches on slot 0)"
+                }
+                return when (offset) {
+                    0L -> addressHighBit
+                    4L -> slots[1].uhs2DmaHi0
+                    8L -> slots[1].uhs2DmaHi1
+                    else -> error("Unreachable SD address sideband offset")
+                }
+            }
             override fun write(offset: Long, size: Int, value: Long) {
                 usable()
-                require(offset == 0L && size == 4 && value in 0..1) { "SD address sideband requires exact WRITE4 bit0" }
+                val validOffset = offset == 0L || (uhsPhy && (offset == 4L || offset == 8L))
+                require(validOffset && size == 4 && value in 0..1) { "SD address sideband requires exact WRITE4 bit0" }
                 val p = pending
                 require(p == null || p.dma && p.dmaPaused && p.phase == 1 && fault == null) { "SD address sideband write while active" }
                 // Configuration only. The normal low-word write performs resume preflight and schedules work.
-                addressHighBit = value
+                when (offset) {
+                    0L -> addressHighBit = value
+                    4L -> {
+                        // 0xFFF4A88C (uhs2_dma_hi0): applies to SD2 UHS-II PA[32] (and slot itself if invoked directly)
+                        uhs2DmaHi0 = value
+                        if (slot == 0 && slots.size > 1) slots[1].uhs2DmaHi0 = value
+                    }
+                    8L -> {
+                        // 0xFFF4A890 (uhs2_dma_hi1): applies to SD2 UHS-II PA[32] (and slot itself if invoked directly)
+                        uhs2DmaHi1 = value
+                        if (slot == 0 && slots.size > 1) slots[1].uhs2DmaHi1 = value
+                    }
+                }
             }
         }
         val vendorAPort = object : MmioDevice {
@@ -562,6 +620,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             override fun read(offset: Long, size: Int): Long {
                 usable()
                 require(offset == 0L && size == 4) { "SD phy6060 requires exact READ4" }
+                if (uhsPhy && (uhsPhyRegs["uhs2_6280"] ?: 0L) == 0L) uhs2PhyClockGateHazardCount++
                 return phy6060
             }
             override fun write(offset: Long, size: Int, value: Long) {
@@ -748,6 +807,12 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                     4L -> { require(size == 4) { "SD uhs2_62c4 requires READ4" }; uhsPhyRegs.getValue("uhs2_62c4") }
                     8L -> { require(size == 4) { "SD uhs2_62c8 requires READ4" }; uhsPhyRegs.getValue("uhs2_62c8") }
                     12L -> error("SD uhs2_62cc is write-only")
+                    OFF_UHS2_LINK_CAPS_REL -> {
+                        // PHY+0x308 (N_FCU link caps): reports negotiated symmetric N_FCU = min(host, card) in [15:8]
+                        require(size == 4) { "SD uhs2_6308 requires READ4" }
+                        val negotiated = minOf(uhs2HostNfcu, uhs2CardNfcu) and 0xFF
+                        (uhs2LinkCapsRaw and 0xFFFF_00FFL) or (negotiated.toLong() shl 8)
+                    }
                     else -> throw IllegalArgumentException("Unsupported SD uhs2-err read offset $offset")
                 }
             }
@@ -759,6 +824,18 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                     4L -> { require(size == 4 && value in 0L..0xffffffffL) { "SD uhs2_62c4 requires WRITE4 u32" }; uhsPhyRegs["uhs2_62c4"] = value }
                     8L -> { require(size == 4 && value in 0L..0xffffffffL) { "SD uhs2_62c8 requires WRITE4 u32" }; uhsPhyRegs["uhs2_62c8"] = value }
                     12L -> { require(size == 4 && value in 0L..0xffffffffL) { "SD uhs2_62cc requires WRITE4 u32" }; uhsPhyRegs["uhs2_62cc"] = value }
+                    OFF_UHS2_LINK_CAPS_REL -> {
+                        // PHY+0x308 (N_FCU): bits [15:8] = host N_FCU. Setting host_nfcu > card_nfcu triggers
+                        // proven real-silicon UHS-II deadlock error ue=0x20000 in uhs2_62c4!
+                        require(size == 4 && value in 0L..0xffffffffL) { "SD uhs2_6308 requires WRITE4 u32" }
+                        uhs2LinkCapsRaw = value
+                        uhs2HostNfcu = ((value ushr 8) and 0xFFL).toInt()
+                        if (uhs2HostNfcu > uhs2CardNfcu) {
+                            uhsPhyRegs["uhs2_62c4"] = uhsPhyRegs.getValue("uhs2_62c4") or UHS2_ERR_DEADLOCK_NFCU
+                            errorStatus = errorStatus or (0x8000 and errorEnable)
+                            recomputeIrq()
+                        }
+                    }
                     else -> throw IllegalArgumentException("Unsupported SD uhs2-err write offset $offset")
                 }
             }
@@ -779,11 +856,19 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         }
         private fun media() = storage ?: error("SD storage not started")
         private fun memory() = context.ports.find("cpu.memory", DmaMemory::class.java) ?: error("SDMA requires physical cpu.memory")
-        private fun effectiveAddress(low: Long = dmaAddress) = (addressHighBit shl 32) or low
+        private fun effectiveAddress(low: Long = dmaAddress): Long {
+            val hi = if (uhsPhy && (uhs2DmaHi0 != 0L || uhs2DmaHi1 != 0L)) {
+                (uhs2DmaHi0 or uhs2DmaHi1) and 1L
+            } else {
+                addressHighBit
+            }
+            return (hi shl 32) or low
+        }
+        private fun isAdma2Selected(): Boolean = uhsPhy && (hostControl and 0x18) == 0x10
         private fun resolveDmaAddress(low: Long, size: Long, write: Boolean): Long {
             val full = effectiveAddress(low)
             val mem = memory()
-            if (addressHighBit == 0L || profileName != SdHostFactory.UHS_PHY_PROFILE) {
+            if ((full ushr 32) == 0L || profileName != SdHostFactory.UHS_PHY_PROFILE) {
                 mem.check(full, size, write)
                 return full
             }
@@ -828,7 +913,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 ?: SdCardIdentity.syntheticForMedia(slot, mediaSize, mediaReadOnly)
             if (identity != reconciled || card == null) {
                 identity = reconciled
-                card = SdCardProtocol(reconciled) { isSlotReadOnly() }
+                card = SdCardProtocol(reconciled, uhsEnabled = uhsPhy) { isSlotReadOnly() }
             }
             if (hotPlug == null || hotPlug.isMediaReady(slotNumber)) {
                 media.checkAccess(slotNumber, 0, mediaSize, false)
@@ -880,7 +965,9 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         }
         private fun checkRead(offset: Long, size: Int) {
             usable()
-            require(when (offset.toInt()) {
+            val maxOff = if (uhsPhy) 0xFFL else 63L
+            val off = offset.toInt()
+            require(when (off) {
                 0x00, 0x0c, 0x20, 0x24 -> size == 4
                 0x26 -> size == 2
                 0x3c -> size == 2 || size == 4
@@ -888,17 +975,26 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 0x30 -> size == 2 || size == 4
                 0x2f -> size == 1
                 in 0x10..0x1e -> offset % 2 == 0L && size == 2
+                0x40, 0x44 -> uhsPhy && (size == 4 || size == 2)
+                0x42, 0x46 -> uhsPhy && size == 2
+                0x54 -> uhsPhy && (size == 1 || size == 2 || size == 4)
+                0x58, 0x5c -> uhsPhy && size == 4
+                0xfc -> uhsPhy && size == 4
+                0xfe -> uhsPhy && size == 2
                 else -> false
-            } && offset in 0..63) { "Unsupported SD transaction read width/offset" }
+            } && offset in 0..maxOff) { "Unsupported SD transaction read width/offset" }
         }
         private fun checkWrite(offset: Long, size: Int, value: Long) {
             usable()
-            require(when (offset.toInt()) {
+            val maxOff = if (uhsPhy) 0xFFL else 63L
+            val off = offset.toInt()
+            require(when (off) {
                 0x00, 0x0c, 0x20 -> size == 4
                 0x04, 0x06, 0x08, 0x0a, 0x28, 0x2c, 0x2e, 0x30, 0x32, 0x34, 0x36, 0x38, 0x3a, 0x3e -> size == 2
                 0x2f -> size == 1
+                0x58, 0x5c -> uhsPhy && size == 4
                 else -> false
-            } && offset in 0..63 && value >= 0 && value <= if (size == 4) 0xffffffffL else (1L shl (size * 8)) - 1) { "Unsupported SD transaction write width/offset/value" }
+            } && offset in 0..maxOff && value >= 0 && value <= if (size == 4) 0xffffffffL else (1L shl (size * 8)) - 1) { "Unsupported SD transaction write width/offset/value" }
         }
         override fun read(offset: Long, size: Int): Long {
             checkRead(offset, size)
@@ -931,6 +1027,15 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 0x3a -> errorSignal.toLong()
                 0x3c -> autoError.toLong() or (if (size == 4) control2.toLong() shl 16 else 0L)
                 0x3e -> control2.toLong()
+                0x40 -> if (size == 2) (CAPS0_SILICON and 0xffffL) else CAPS0_SILICON
+                0x42 -> (CAPS0_SILICON ushr 16) and 0xffffL
+                0x44 -> if (size == 2) (CAPS1_SILICON and 0xffffL) else CAPS1_SILICON
+                0x46 -> (CAPS1_SILICON ushr 16) and 0xffffL
+                0x54 -> admaErrorStatus and (if (size == 1) 0xffL else if (size == 2) 0xffffL else 0xffffffffL)
+                0x58 -> admaSysAddrLo
+                0x5c -> admaSysAddrHi
+                0xfc -> HOST_VERSION_V3 shl 16
+                0xfe -> HOST_VERSION_V3
                 else -> error("validated offset missing")
             }
         }
@@ -963,7 +1068,12 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 0x0a -> { require(pending?.phase != 0); argument = argument and 0xffffL or (value shl 16) }
                 0x0c -> issue(value)
                 0x20 -> fifoWrite(value)
-                0x28 -> { require(pending == null && v and 0x18 == 0) { "Unsupported SD DMA mode or active power change" }; hostControl = v }
+                0x28 -> {
+                    val dmaSel = v and 0x18
+                    val validDma = dmaSel == 0 || (uhsPhy && dmaSel == 0x10)
+                    require(pending == null && validDma) { "Unsupported SD DMA mode or active power change" }
+                    hostControl = v
+                }
                 0x2c -> {
                     require(pending == null && v and 0x0038 == 0) { "Unsupported SD clock bits or active clock change" }
                     val next = if (v and 1 != 0 && clockControl and 2 == 0 && clockDeadline == null) after(now(), commandTicks) else clockDeadline
@@ -985,7 +1095,16 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 0x36 -> { errorEnable = v; errorStatus = errorStatus and v; recomputeIrq() }
                 0x38 -> { normalSignal = v and 0x7fff; recomputeIrq() }
                 0x3a -> { errorSignal = v; recomputeIrq() }
-                0x3e -> { require(pending == null); control2 = v }
+                0x3e -> {
+                    require(pending == null)
+                    control2 = v
+                    if (uhsPhy && (v and 0x0008) != 0) {
+                        // Mirror 1.8V signaling enable into vendor +0x114[18]
+                        uhsPhyRegs["uhs4114"] = uhsPhyRegs.getValue("uhs4114") or 0x40000L
+                    }
+                }
+                0x58 -> { require(pending == null); admaSysAddrLo = value }
+                0x5c -> { require(pending == null); admaSysAddrHi = value }
             }
             syncMirror()
         }
@@ -1045,8 +1164,12 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             require(bytes in 0..(65535L * 2048))
             plan.mediaOffset?.let { media().checkAccess(slot + 1, it, bytes, plan.direction == SdDataDirection.WRITE) }
             if (hasData && mode and 1 != 0) {
-                require(dmaAddress <= 0x100000000L - bytes) { "SDMA address wraps" }
-                resolveDmaAddress(dmaAddress, bytes, plan.direction == SdDataDirection.READ)
+                if (isAdma2Selected()) {
+                    resolveDmaAddress(admaSysAddrLo, 8L, false)
+                } else {
+                    require(dmaAddress <= 0x100000000L - bytes) { "SDMA address wraps" }
+                    resolveDmaAddress(dmaAddress, bytes, plan.direction == SdDataDirection.READ)
+                }
             }
             require(commandCount < Long.MAX_VALUE); Math.addExact(transferredBytes, bytes)
             val next = after(now(), commandTicks)
@@ -1097,7 +1220,15 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                     deadline = null
                     val p = pending ?: continue
                     try {
-                        if (uhsPhy && p.phase == 1 && p.dma && !p.ready && p.cursor == 0 && p.plan.mediaOffset != null) {
+                        if (p.phase == 1 && p.dma && isAdma2Selected()) {
+                            val probe = resolveStageProbe()
+                            val tok = probe.enterStage(PipelineStage.IO_AUDIO)
+                            try {
+                                advanceAdma2(p, at)
+                            } finally {
+                                probe.exitStage(PipelineStage.IO_AUDIO, tok)
+                            }
+                        } else if (uhsPhy && p.phase == 1 && p.dma && !p.ready && p.cursor == 0 && p.plan.mediaOffset != null) {
                             val probe = resolveStageProbe()
                             val tok = probe.enterStage(PipelineStage.IO_AUDIO)
                             try {
@@ -1110,12 +1241,114 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                         }
                     } catch (failure: Exception) {
                         p.ready = false; deadline = null; fault = failure.message?.take(512) ?: failure.javaClass.simpleName
-                        failedTransactions++; throw failure
+                        failedTransactions++; mirror?.invalidateAll(); throw failure
                     }
                 }
             }
             if (events > 0) syncMirror()
         }
+        private fun advanceAdma2(p: Pending, at: Long) {
+            val isRead = p.plan.direction == SdDataDirection.READ
+            val totalBytes = p.plan.dataBytes
+            val memory = memory()
+            val directRam = memory as? DirectGuestRamPort
+            var descAddrLo = admaSysAddrLo
+            val descBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            var guard = 0
+            while (p.done < totalBytes && guard++ < 8192) {
+                val descPa = resolveDmaAddress(descAddrLo, 8L, false)
+                descBuf.clear()
+                memory.read(descPa, descBuf)
+                descBuf.flip()
+                val attr = descBuf.short.toInt() and 0xffff
+                val rawLen = descBuf.short.toInt() and 0xffff
+                val bufAddrLo = descBuf.int.toLong() and 0xffffffffL
+                val valid = (attr and 0x01) != 0
+                val end = (attr and 0x02) != 0
+                val intFlag = (attr and 0x04) != 0
+                val act = (attr ushr 4) and 0x03
+                if (!valid) {
+                    admaErrorStatus = 1L
+                    errorStatus = errorStatus or (0x0200 and errorEnable)
+                    pending = null; deadline = null; recomputeIrq()
+                    return
+                }
+                when (act) {
+                    0x02 -> { // TRAN
+                        val segLen = if (rawLen == 0) 65536L else rawLen.toLong()
+                        val take = minOf(segLen, totalBytes - p.done).toInt()
+                        if (take > 0) {
+                            val bufPa = resolveDmaAddress(bufAddrLo, take.toLong(), isRead)
+                            val payload = p.plan.payload
+                            if (payload != null) {
+                                val seg = directRam?.sliceDirect(bufPa, take.toLong(), true)
+                                if (seg != null) {
+                                    seg.asByteBuffer().put(payload, p.done.toInt(), take)
+                                    directRam.notifyDirectWrite(bufPa, take.toLong())
+                                } else {
+                                    memory.write(bufPa, ByteBuffer.wrap(payload, p.done.toInt(), take))
+                                }
+                            } else {
+                                val mediaOffset = requireNotNull(p.plan.mediaOffset) { "ADMA2 missing media offset" } + p.done
+                                val seg = directRam?.sliceDirect(bufPa, take.toLong(), isRead)
+                                if (seg != null) {
+                                    val view = seg.asByteBuffer()
+                                    if (isRead) {
+                                        require(media().read(slot + 1, mediaOffset, view) == take) { "Short SD media read" }
+                                        directRam.notifyDirectWrite(bufPa, take.toLong())
+                                    } else {
+                                        media().checkAccess(slot + 1, mediaOffset, take.toLong(), true)
+                                        require(media().write(slot + 1, mediaOffset, view) == take) { "Short SD media write" }
+                                    }
+                                } else {
+                                    if (bulkScratch.size < take) bulkScratch = ByteArray(take)
+                                    val view = ByteBuffer.wrap(bulkScratch, 0, take)
+                                    if (isRead) {
+                                        require(media().read(slot + 1, mediaOffset, view) == take) { "Short SD media read" }
+                                        view.flip()
+                                        memory.write(bufPa, view)
+                                        require(!view.hasRemaining()) { "Short ADMA2 transfer" }
+                                    } else {
+                                        media().checkAccess(slot + 1, mediaOffset, take.toLong(), true)
+                                        memory.read(bufPa, view)
+                                        require(!view.hasRemaining()) { "Short ADMA2 transfer" }
+                                        view.flip()
+                                        require(media().write(slot + 1, mediaOffset, view) == take) { "Short SD media write" }
+                                    }
+                                }
+                                mediaBytes += take
+                            }
+                            transferredBytes += take
+                            p.done += take
+                        }
+                        descAddrLo = (descAddrLo + 8L) and 0xffffffffL
+                    }
+                    0x03 -> descAddrLo = bufAddrLo // LINK
+                    else -> descAddrLo = (descAddrLo + 8L) and 0xffffffffL // NOP
+                }
+                if (intFlag) latch(0x08)
+                if (end) break
+            }
+            admaSysAddrLo = descAddrLo
+            if (p.done < totalBytes) {
+                admaErrorStatus = 1L
+                errorStatus = errorStatus or (0x0200 and errorEnable)
+                pending = null; deadline = null; recomputeIrq()
+                return
+            }
+            p.cursor = 0
+            p.ready = false
+            if (p.transferMode and 2 != 0 && p.blockSize > 0) {
+                blockCount = (blockCount - (p.done / p.blockSize).toInt()).coerceAtLeast(0)
+            }
+            if (p.autoStop || p.plan.direction == SdDataDirection.WRITE) {
+                p.phase = 2
+                deadline = after(at, blockTicks)
+            } else {
+                complete(p)
+            }
+        }
+
         private fun advanceBulkSdma(p: Pending, at: Long, tick: Long): Int {
             val boundary = 4096L shl ((blockSizeWord ushr 12) and 7)
             val bytesToBoundary = boundary - (dmaAddress % boundary)
@@ -1275,6 +1508,11 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
         private fun complete(p: Pending) {
             // Auto CMD12 R1 reports state when STOP is received, before completion.
             if (p.autoStop) response[3] = card!!.status()
+            // CMD19 tuning block completion clears HOST_CTRL2.EXEC_TUNING (BIT6) and sets TUNED_CLK (BIT7).
+            val cmdIndex = ((command ushr 24) and 63L).toInt()
+            if (uhsPhy && cmdIndex == 19 && (control2 and 0x0040) != 0) {
+                control2 = (control2 and 0x0040.inv()) or 0x0080
+            }
             p.plan.complete()
             if (p.plan.direction == SdDataDirection.WRITE) {
                 storage?.flush(slot + 1)
@@ -1288,11 +1526,11 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
             if (request and 1 != 0) {
                 dmaAddress = 0; blockSizeWord = 0; blockCount = 0; argument = 0; command = 0; response.fill(0)
                 hostControl = 0; control2 = 0; clockControl = 0; clockDeadline = null
-                timeoutControl = 0
+                timeoutControl = 0; admaErrorStatus = 0; admaSysAddrLo = 0; admaSysAddrHi = 0
                 normalStatus = 0; errorStatus = 0; normalEnable = 0; errorEnable = 0; normalSignal = 0; errorSignal = 0; autoError = 0
             } else {
                 if (request and 2 != 0) { normalStatus = normalStatus and 1.inv(); command = 0 }
-                if (request and 4 != 0) { normalStatus = normalStatus and 0x3e.inv(); errorStatus = 0; autoError = 0 }
+                if (request and 4 != 0) { normalStatus = normalStatus and 0x3e.inv(); errorStatus = 0; autoError = 0; admaErrorStatus = 0 }
             }
             reset = 0; resetDeadline = null; recomputeIrq(); syncMirror()
         }
@@ -1397,7 +1635,7 @@ internal class SdTransactionHost(context: ComponentContext, config: Map<String, 
                 SdHostSnapshotSupport.parseUnsigned32(rawResponse[wordIndex], "slot.response.$wordIndex")
             }
             val nextHostControl = SdHostSnapshotSupport.parseIntegralInt(slotMap["hostControl"], "slot.hostControl")
-            require(nextHostControl in 0..0xffff && (nextHostControl and 0x18) == 0) { "Invalid SD hostControl" }
+            require(nextHostControl in 0..0xffff && ((nextHostControl and 0x18) == 0 || (uhsPhy && (nextHostControl and 0x18) == 0x10))) { "Invalid SD hostControl" }
             val nextControl2 = SdHostSnapshotSupport.parseIntegralInt(slotMap["control2"], "slot.control2")
             require(nextControl2 in 0..0xffff) { "Invalid SD control2" }
             val nextClockControl = SdHostSnapshotSupport.parseIntegralInt(slotMap["clockControl"], "slot.clockControl")

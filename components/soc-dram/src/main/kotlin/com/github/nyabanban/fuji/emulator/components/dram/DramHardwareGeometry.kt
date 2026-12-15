@@ -31,6 +31,9 @@ object DramHardwareGeometry {
     const val TOTAL_CAPACITY_BYTES: Long = CHANNEL_COUNT * BYTES_PER_CHANNEL
     const val TOTAL_CAPACITY_MIB: Int = 8192
     const val TOTAL_CAPACITY_GIB: Int = 8
+    /** Usable upper-channel BurstMem capacity on real GFX100S silicon: UMC1 1.75 GiB (<0xF0000000 MMIO) + UMC2 2.00 GiB + UMC3 2.00 GiB = 5.75 GiB. */
+    const val BURSTMEM_UMC1_USABLE_BYTES: Long = 0x7000_0000L
+    const val BURSTMEM_USABLE_CAPACITY_BYTES: Long = BURSTMEM_UMC1_USABLE_BYTES + 2L * BYTES_PER_CHANNEL
 
     const val CK_FREQUENCY_MHZ_HYPOTHESIS: Int = 1200
     const val DFI_FREQUENCY_MHZ_HYPOTHESIS: Int = 600

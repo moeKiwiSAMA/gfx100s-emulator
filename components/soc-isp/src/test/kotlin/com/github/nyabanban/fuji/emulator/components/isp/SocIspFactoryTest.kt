@@ -249,9 +249,11 @@ class SocIspFactoryTest {
         assertFails { lut59.read(0, 4) }
 
         // Bank 68000, 69000, 69100 (+IRQ 296), 6b000, 6d000, 6e000
+        b68.write(0x100, 4, (2048L shl 16) or 2048L) // OB_G | OB_R
+        b68.write(0x104, 4, 2048L) // OB_B
         b68.write(0xd00, 4, 0x5555L)
         assertFails { b68.read(0, 4) }
-        assertFails { b68.write(0x100, 4, 1L) }
+        assertFails { b68.write(0x0fc, 4, 1L) }
 
         c690.write(0x14, 4, 0x7777L)
         assertEquals(0x7777L, c690.read(0x14, 4))

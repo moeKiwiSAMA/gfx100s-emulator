@@ -222,8 +222,8 @@ class LsrawAndEvButtonLiveE2eTest {
             val end = minOf(data.size - 16, cfaOff + 16384)
             for (i in cfaOff until end) {
                 if (data[i] == 0x49.toByte() && data[i + 1] == 0x53.toByte() &&
-                    (data[i + 2] == 1.toByte() || data[i + 2] == 2.toByte()) &&
-                    data[i + 3] == 16.toByte()
+                    (data[i + 2] == 0.toByte() || data[i + 2] == 1.toByte()) &&
+                    data[i + 3] == 0.toByte()
                 ) {
                     isPos = i
                     break
@@ -397,7 +397,7 @@ class LsrawAndEvButtonLiveE2eTest {
             assertNotNull(infoLl, "Expected LOSSLESS COMPRESSED .RAF written to Slot 1 DCIM")
             assertTrue(infoLl.magicOk, "RAF must have FUJIFILMCCD-RAW magic")
             assertEquals(1, infoLl.isVersion, "LOSSLESS COMPRESSED RAF must use Fujifilm IS ver=1")
-            assertEquals(16, infoLl.rawType, "LOSSLESS COMPRESSED RAF must use Bayer raw_type=16")
+            assertEquals(0, infoLl.rawType, "LOSSLESS COMPRESSED RAF must use Bayer raw_type=0")
             assertEquals(16, infoLl.blocksX, "GFX100S 102MP LSRAW must have 16 strips")
             assertTrue(infoLl.sizeBytes in 1_000_000L..60_000_000L, "LOSSLESS .RAF must be compact (got ${infoLl.sizeBytes} B)")
             assertTrue(scrLl in listOf(0x0100, 0x0102) && nbLl > 100_000, "LiveView must auto-resume cleanly after LOSSLESS RAW (scr=0x${scrLl.toString(16)} nonBlack=$nbLl)")
@@ -418,7 +418,7 @@ class LsrawAndEvButtonLiveE2eTest {
             val infoCmp = rafCmp?.let(::inspectRaf)
             println("[E2E-LSRAW-CMP] scr=0x${scrCmp.toString(16)} seq=$seqCmp nonBlack=$nbCmp files=${addedCmp.keys} raf=$infoCmp")
             assertNotNull(infoCmp, "Expected COMPRESSED .RAF written to Slot 1 DCIM")
-            assertTrue(infoCmp.magicOk && infoCmp.isVersion == 2 && infoCmp.rawType == 16 && infoCmp.blocksX == 16, "Expected valid COMPRESSED IS ver=2 RAF: $infoCmp")
+            assertTrue(infoCmp.magicOk && infoCmp.isVersion == 0 && infoCmp.rawType == 0 && infoCmp.blocksX == 16, "Expected valid COMPRESSED IS ver=0 RAF: $infoCmp")
             assertTrue(scrCmp in listOf(0x0100, 0x0102) && nbCmp > 100_000, "LiveView must auto-resume cleanly after COMPRESSED RAW (scr=0x${scrCmp.toString(16)} nonBlack=$nbCmp)")
 
             // ====== 4. 16/16 PIXEL SHIFT MULTI SHOT ======

@@ -13,6 +13,8 @@
 #                        scene://depth-studio      (multi-plane color checker & star chart)
 #                        scene://bokeh-city        (night bokeh highlights)
 #                        scene://resolution-chart  (sharpness & distortion chart)
+#                        scene://dark-field        (lens-cap-on dark frame for CMOS calibration)
+#                        scene://flat-field        (uniform diffuser flat frame for CMOS calibration)
 #   - JPEG / PNG     : Static image file (paths resolve under runtime/compoments/cmos/)
 #   - screen-capture : Live desktop, region, or window capture
 #   - ffmpeg-pipe    : Live webcam, local video file, or RTSP/HTTP stream via ffmpeg
@@ -56,3 +58,13 @@ loop: true
 # sourceKind: "stream-ingest"
 # sourceFile: "tcp://127.0.0.1:9555"
 # loop: true
+#
+# --- CMOS Bad-Pixel Simulation (disabled by default) --------------------------
+# Enable zero-copy bad-pixel injection from a saved JSON map or procedural seed:
+# cmosDefectEnabled: true
+# cmosDefectConfigPath: "defects.json"   # Relative to cmos dir or absolute path
+# cmosDefectSeed: 42                     # Used when cmosDefectConfigPath is ""
+# cmosDefectHotCount: 100
+# cmosDefectDeadCount: 50
+# cmosDefectStuckCount: 20
+# cmosDefectAvoidPdaf: true

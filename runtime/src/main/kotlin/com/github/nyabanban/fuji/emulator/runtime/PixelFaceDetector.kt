@@ -40,7 +40,17 @@ internal object PixelFaceDetector {
     )
 
     private const val MAX_FACES = 16
+    private const val MAX_RAW_CANDIDATES = 4096
     private const val CELL = 4
+
+    private data class RawCand(
+        val cx: Float,
+        val cy: Float,
+        val side: Float,
+        val scaleIdx: Int,
+        val orientRollIdx: Int,
+        val score: Double,
+    )
 
     // Precomputed 256x256 (cb, cr) skin-chroma base weight LUTs (0..100f) eliminating per-pixel sqrt()
     // during 640x480 YYUV422 integral construction.
@@ -86,6 +96,9 @@ internal object PixelFaceDetector {
         var intY2 = DoubleArray(0)
         var intSkin = DoubleArray(0)
         val activeBounds = IntArray(2)
+        val candGeom = FloatArray(MAX_RAW_CANDIDATES * 3)
+        val candMeta = IntArray(MAX_RAW_CANDIDATES * 2)
+        val candScores = DoubleArray(MAX_RAW_CANDIDATES)
         var refineCopy = ByteArray(0)
         fun ensure(size: Int) {
             if (intY.size < size) {
@@ -155,15 +168,56 @@ internal object PixelFaceDetector {
         val iw = dw + 1
         val ih = dh + 1
         val scratch = scratchLocal.get()
+
+        var activeTop = 0
+        var activeBot = 0
+        var materializedArr: ByteArray? = frameArr
+        val nativeSeg = frameSeg ?: MemorySegment.ofArray(checkNotNull(frameArr))
+        val candidates = ArrayList<RawCand>(32)
+
+        // Wave 3 fused native Steps 1-3: letterbox + native 4x4 integrals (zero 468 KB JVM copy) + Haar scan.
+        val fusedCands = NativeRuntimeSimdBridge.faceDetectCandidatesYyuv422(
+            frame = nativeSeg,
+            frameLen = frameLen,
+            width = width,
+            height = height,
+            strideBytes = strideBytes,
+            skinNormLut = SKIN_CHROMA_NORM,
+            skinHighLut = SKIN_CHROMA_HIGH,
+            lumaWLut = SKIN_LUMA_WEIGHT,
+            halfSizeQ7 = HALF_SIZE_Q7,
+            scaleEnableMask = scaleEnableMask,
+            outActiveBounds = scratch.activeBounds,
+            outCandGeom = scratch.candGeom,
+            outCandMeta = scratch.candMeta,
+            outCandScores = scratch.candScores,
+            maxCandidates = MAX_RAW_CANDIDATES,
+        )
+        if (fusedCands == 0) {
+            return emptyList()
+        } else if (fusedCands in 1 until MAX_RAW_CANDIDATES) {
+            activeTop = scratch.activeBounds[0]
+            activeBot = scratch.activeBounds[1]
+            val geom = scratch.candGeom
+            val meta = scratch.candMeta
+            val scores = scratch.candScores
+            for (i in 0 until fusedCands) {
+                candidates.add(
+                    RawCand(
+                        cx = geom[i * 3],
+                        cy = geom[i * 3 + 1],
+                        side = geom[i * 3 + 2],
+                        scaleIdx = meta[i * 2],
+                        orientRollIdx = meta[i * 2 + 1],
+                        score = scores[i],
+                    ),
+                )
+            }
+        } else {
         scratch.ensure(iw * ih)
         val intY = scratch.intY
         val intY2 = scratch.intY2
         val intSkin = scratch.intSkin
-
-        var activeTop: Int
-        var activeBot: Int
-        var materializedArr: ByteArray? = frameArr
-        val nativeSeg = frameSeg ?: MemorySegment.ofArray(checkNotNull(frameArr))
         val nativeRc = NativeRuntimeSimdBridge.faceIntegralsYyuv422(
             frame = nativeSeg,
             frameLen = frameLen,
@@ -278,16 +332,6 @@ internal object PixelFaceDetector {
         // 3. Multi-scale sliding window across enabled hardware scale pyramid,
         //    evaluating upright (0 deg, rollIdx=0) and portrait +-90 deg (rollIdx=3 CW, rollIdx=9 CCW)
         //    orientations over the shared integral tables whenever the fast skinCore pre-filter passes.
-        data class RawCand(
-            val cx: Float,
-            val cy: Float,
-            val side: Float,
-            val scaleIdx: Int,
-            val orientRollIdx: Int,
-            val score: Double,
-        )
-
-        val candidates = ArrayList<RawCand>(32)
         for (scaleIdx in HALF_SIZE_Q7.indices) {
             if ((scaleEnableMask and (1 shl scaleIdx)) == 0) continue
             val sidePx = (HALF_SIZE_Q7[scaleIdx] * 2.0f) / 128.0f
@@ -575,6 +619,7 @@ internal object PixelFaceDetector {
                 }
                 y0 += step
             }
+        }
         }
 
         if (candidates.isEmpty()) return emptyList()

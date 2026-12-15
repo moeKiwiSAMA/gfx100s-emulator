@@ -148,4 +148,45 @@ class TimerChannelWriteMaskTest {
         assertEquals(0L, legacyAudit.ch6DisableCount)
         assertEquals(0L, legacyAudit.blindMultiChannelDisableCount)
     }
+
+    @Test
+    fun perCpuCh3ToCh7RoutesAndMaskedOrUnroutedChannelsWrapSilentlyWithoutThrowing() {
+        val maskedSink = object : EnabledEdgeInterruptSink {
+            val irqs = ArrayList<Int>()
+            val enabled = mutableSetOf(61, 62, 63, 64) // ch3 IRQ 60 intentionally masked (Linux lockless sched_clock!)
+            override fun lineEnabled(irq: Int): Boolean = irq in enabled
+            override fun edgeState(irq: Int) = EdgeInterruptState(edge = irq in enabled, high = false, pending = false)
+            override fun setLine(irq: Int, high: Boolean) { if (high) irqs.add(irq) }
+        }
+        val routes = mapOf(
+            "timer3-7.json" to mapOf(
+                "profile" to TimerFactory.ROUTED,
+                "clock" to "one-tick-per-attempt",
+                "routes" to (3..7).map { ch -> mapOf("channel" to ch, "irq" to (57 + ch)) },
+            ),
+        )
+        val ctx = Context(routes).apply { claims["soc-gic.lines"] = maskedSink }
+        val timer = TimerFactory().create(
+            ctx,
+            mapOf("profile" to TimerFactory.ROUTED, "inputFile" to "timer3-7.json", "irqSink" to "soc-gic.lines"),
+        ) as TimerFactory.Timer
+
+        // Program unrouted ch0, masked ch3 (IRQ 60 sched_clock), and enabled ch4..7 (IRQ 61..64)
+        ctx.tick = 100L
+        for (ch in listOf(0, 3, 4, 5, 6, 7)) {
+            val base = 0x10L + ch * 8L
+            timer.write(base, 4, 9L)
+            timer.write(base + 4L, 4, 9L)
+        }
+        timer.write(0x00, 4, 0x00F9_00F9L) // enable ch0, ch3..ch7
+
+        // Advance past expiry -> ch0 (unrouted) and ch3 (masked) wrap silently without throwing; ch4..ch7 fire IRQ 61..64!
+        ctx.tick = 110L
+        timer.beforeInstruction(110L)
+        assertEquals(listOf(61, 62, 63, 64), maskedSink.irqs)
+        assertEquals(120L, timer.nextDeadline())
+        // Counter value for ch3 continues free-running cleanly after wrap
+        ctx.tick = 113L
+        assertEquals(6L, timer.read(0x10L + 3L * 8L, 4))
+    }
 }

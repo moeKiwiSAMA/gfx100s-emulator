@@ -272,4 +272,47 @@ class LcdcFunctionalTest {
         val missing = factory.create(Context(), selected)
         assertFailsWith<IllegalArgumentException> { missing.start() }
     }
+
+    @Test fun pll0Clk9OverclockStallsLcdc1VsyncAndSoftResetClearsPlaneRegistersWhenEnabled() {
+        // 1. PLL0 CLK9 == 0x101 (600 MHz) stalls LCDC1 VSYNC; 0x102 (400 MHz) runs normally
+        val ctx = Context()
+        val pulses = mutableListOf<Pair<Int, Boolean>>()
+        ctx.entries["soc-gic.lines"] = object : EnabledEdgeInterruptSink {
+            override fun lineEnabled(irq: Int) = true
+            override fun edgeState(irq: Int) = EdgeInterruptState(true, false, false)
+            override fun setLine(irq: Int, high: Boolean) { pulses += irq to high }
+        }
+        val bank1 = LcdcFunctional(ctx, 1, softResetClearsRegisters = true)
+        val irq118 = LcdcIrq118(ctx, bank1, deadline = 100L, continuous = true, periodTicks = 100L)
+        irq118.bind()
+
+        bank1.setPll0Clk9Override(LcdcFunctional.PLL0_CLK9_ILLEGAL_600MHZ)
+        assertTrue(bank1.isVsyncStalled())
+        assertEquals(true, bank1.state()["vsyncStalled"])
+        ctx.tick = 100L
+        irq118.beforeInstruction(100L)
+        assertTrue(pulses.isEmpty(), "Illegal PLL0 CLK9=0x101 must stall LCDC1 VSYNC IRQ 118")
+
+        bank1.setPll0Clk9Override(LcdcFunctional.PLL0_CLK9_EVF_400MHZ)
+        assertFalse(bank1.isVsyncStalled())
+        assertEquals(false, bank1.state()["vsyncStalled"])
+        ctx.tick = 200L
+        irq118.beforeInstruction(200L)
+        assertEquals(listOf(118 to true, 118 to false), pulses)
+
+        // 2. LCDC1 +0x000 = 0 soft-reset zeroes +0x028, +0x02C, +0x030..+0x060, +0x160..+0x17C
+        bank1.write(0x004L, 4, 1L)
+        bank1.write(0x008L, 4, 0x0001_1010L)
+        for (off in LcdcFunctional.SOFT_RESET_ZERO_OFFSETS) {
+            bank1.write(off.toLong(), 4, 0x1234_5678L)
+            assertEquals(0x1234_5678L, bank1.read(off.toLong(), 4))
+        }
+        bank1.write(0x000L, 4, 0L)
+        assertEquals(1L, bank1.read(0x000L, 4))
+        assertEquals(1L, bank1.read(0x004L, 4), "+0x004 should not be zeroed by soft-reset list")
+        assertEquals(0x0001_1010L, bank1.read(0x008L, 4), "+0x008 should not be zeroed by soft-reset list")
+        for (off in LcdcFunctional.SOFT_RESET_ZERO_OFFSETS) {
+            assertEquals(0L, bank1.read(off.toLong(), 4), "Expected LCDC1 soft-reset to zero +0x${off.toString(16)}")
+        }
+    }
 }

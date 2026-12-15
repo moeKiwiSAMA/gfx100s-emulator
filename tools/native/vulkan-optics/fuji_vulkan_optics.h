@@ -281,8 +281,8 @@ typedef struct FujiVkIspDemosaicParams {
     uint32_t peakingHiCb;       /* Highlight Cb (0..255) */
     uint32_t peakingHiCr;       /* Highlight Cr (0..255) */
 
-    uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t blackLevel12;      /* Optional 12-bit sensor optical black pedestal (0..4094; 0=none) */
+    uint32_t blackScaleQ16;     /* Auto-computed in normalize_isp_params: Q16 white normalization scale */
 } FujiVkIspDemosaicParams;
 
 /*

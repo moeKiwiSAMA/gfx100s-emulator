@@ -270,6 +270,32 @@ FUJI_RENDER_EXPORT int32_t fuji_render_composite_lcdc_to_argb_pre(
 );
 
 /**
+ * Extended multi-threaded fused 3-plane LCDC compositor supporting hardware:
+ *   - OSD0 H/V flip (ext_cfg[0] bits 0/1, ext_cfg[1]=osd_w, ext_cfg[2]=osd_h)
+ *   - PIC1 Q12 hardware scaling (ext_cfg[3]=pic1_src_w, ext_cfg[4]=pic1_src_h, ext_cfg[5]=scale_x, ext_cfg[6]=scale_y)
+ *   - F-Log View Assist 3-stage pipeline (ext_cfg[7]=active, va_degamma256[256], va_matrix_q10[9], va_gamma1024[1024])
+ *   - Per-plane Zebra overlay for PIC0 (ext_cfg[8..14]) and PIC1 (ext_cfg[15..21]) + frame_index (ext_cfg[22])
+ *   - Straight ARGB8888 (ext_cfg[23]=0) or premultiplied INT_ARGB_PRE (ext_cfg[23]=1) output.
+ *
+ * Operates zero-copy directly on guest RAM pointers (no staging/flip/scale scratch buffers).
+ * Returns 1 if all output pixels are opaque (alpha==0xFF), 0 if any translucent pixel was premultiplied.
+ */
+FUJI_RENDER_EXPORT int32_t fuji_render_composite_lcdc_ext(
+    const uint8_t* osd_bytes,
+    const uint8_t* pic0_bytes,
+    const uint8_t* pic1_bytes,
+    const int32_t* source_rows,
+    const int32_t* source_cols,
+    const int32_t* color_matrix_q10,
+    const int32_t* cfg,
+    const int32_t* ext_cfg,
+    const int32_t* va_degamma256,
+    const int32_t* va_matrix_q10,
+    const int32_t* va_gamma1024,
+    uint32_t* output_argb
+);
+
+/**
  * Fused single-pass LiveView ISP pipeline:
  *   RGGB Bayer (16-bit LE or 8-bit) -> bilinear demosaic -> Q10 exposure gain ->
  *   3x3 Q10 RGB CCM -> 4096-entry composed DR/Tone LUT -> RGB->YCbCr / Monochrome ->

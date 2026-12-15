@@ -27,6 +27,7 @@ data class StillShutterHardwareTiming(
     val rearCurtainDelayTicks: Long? = null,
     val frontCurtainDelayTicks: Long? = null,
     val modeFlags05: Int = 0,
+    val dgainShift: Int = 0,
 )
 
 /** Receives timing-generator mode changes that affect the next CCDIF vertical sync. */
@@ -82,7 +83,7 @@ interface Imx461ExposurePort {
     /** 12-bit secondary analog gain (`0x0030` lo, `0x0031[3:0]` hi). */
     val pgcSecondary12: Int
 
-    /** Dual Conversion Gain / High Conversion Gain enable (`0x002D` bit 0). */
+    /** Dual Conversion Gain / High Conversion Gain enable (`0x002D` bits 0+2: `0x05` or `0x01`). */
     val hcgEnabled: Boolean
 
     /** 12-bit `VMAX` (`0x001F` lo, `0x0020[3:0]` hi). */
@@ -90,6 +91,13 @@ interface Imx461ExposurePort {
 
     /** 8-bit sensor digital gain `DGAIN` (`0x0018`). */
     val dgain8: Int
+
+    /**
+     * Real-silicon IMX461 dual-channel digital gain power-of-two shift (`0x003A`/`0x003C`, `0..3` -> `1x..8x`)
+     * used above ISO 6400 (ISO 12800 = `1`, ISO 25600 = `2`, ISO 51200 = `3`).
+     */
+    val dgainShift: Int
+        get() = 0
 
     /** 8-bit drive mode selector `MDSEL` (`0x0001`; e.g. `0xB1` still 60p LV, `0x92` FHD movie, `0x91` 4K movie). */
     val mdsel8: Int
@@ -110,7 +118,7 @@ interface Imx461ExposurePort {
      * out-of-frame mode reloads and `REGHOLD` bursts.
      */
     val effectiveExposureState: Imx461ExposureState
-        get() = Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15)
+        get() = Imx461ExposureState(shr15, svr12, vmax12, pgc12, hcgEnabled, mdsel8, modeFlags04, movieShr15, 0, dgainShift)
 
     /** Effective electronic-shutter timing `(SHR, SVR, VMAX)` derived from [effectiveExposureState]. */
     val effectiveShutterTiming: Imx461ShutterTiming
@@ -302,7 +310,7 @@ interface Imx461ExposurePort {
                     .roundToLong()
                     .coerceIn(1L, 256_000L)
             }
-            val iso = computeEffectiveIso(state.pgc12, state.hcgEnabled, nominalIso)
+            val iso = computeEffectiveIso(state.pgc12, state.hcgEnabled, nominalIso, state.dgainShift)
             return EffectiveSensorExposure(durationNanos, iso)
         }
 
@@ -373,18 +381,26 @@ interface Imx461ExposurePort {
             val durationNanos = ((exposureTicks.toDouble() / STILL_NOMINAL_TGCLK_TICKS) * nominalDurationNanos.toDouble())
                 .roundToLong()
                 .coerceIn(1L, 256_000L)
-            val iso = computeEffectiveIso(timing.pgc12, timing.hcgEnabled, nominalIso)
+            val iso = computeEffectiveIso(timing.pgc12, timing.hcgEnabled, nominalIso, timing.dgainShift)
             return EffectiveSensorExposure(durationNanos, iso)
         }
 
-        private fun computeEffectiveIso(pgc12: Int, hcgEnabled: Boolean, nominalIso: Int): Int {
+        private fun computeEffectiveIso(
+            pgc12: Int,
+            hcgEnabled: Boolean,
+            nominalIso: Int,
+            dgainShift: Int = 0,
+        ): Int {
             val pgc = pgc12.coerceIn(0, 4030)
+            val shift = dgainShift.coerceIn(0, 3)
             // Live IMX461 ISO 100 baseline PGC = 2066 (ISO 125 = 2470, ISO 160 = 2802 -> exact 2^(1/3) steps).
             val basePgcGain = 4096.0 / (4096.0 - 2066.0)
             val pgcGain = if (pgc > 0) 4096.0 / (4096.0 - pgc.toDouble()) else basePgcGain
             val hcgMult = if (hcgEnabled) HCG_GAIN_MULTIPLIER else 1.0
-            val relGain = (pgcGain * hcgMult) / basePgcGain
-            return (nominalIso.toDouble() * relGain).roundToInt().coerceIn(25, 25_600)
+            val dgainMult = (1 shl shift).toDouble()
+            val relGain = (pgcGain * hcgMult * dgainMult) / basePgcGain
+            val maxIso = if (shift > 0) 51_200 else 25_600
+            return (nominalIso.toDouble() * relGain).roundToInt().coerceIn(25, maxIso)
         }
     }
 }

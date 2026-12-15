@@ -30,6 +30,7 @@ internal class RearTouchDevice(
     val irqLine: Int = DEFAULT_IRQ_LINE,
     val resetGpioBank: Int = DEFAULT_RESET_GPIO_BANK,
     val resetGpioPin: Int = DEFAULT_RESET_GPIO_PIN,
+    val resetActiveLow: Boolean = false,
     private val irqSinkProvider: (() -> InterruptSink?)? = null,
     private val gpioOutputProvider: (() -> GpioOutputPort?)? = null,
 ) : I2cSlaveDevice {
@@ -268,11 +269,13 @@ internal class RearTouchDevice(
         val gpio = gpioOutputProvider?.invoke() ?: return
         val seq = gpio.outputSequence(resetGpioBank, resetGpioPin)
         if (seq == lastResetSeq) return
-        // DAT s4:0x0124d81c / 0x0124d918: GPIO(7, 2) is ACTIVE-HIGH reset/sleep (1 = RESET/OFF, 0 = ACTIVE/RUN).
+        // Legacy stock-FW tests model active-HIGH reset (1=RESET, 0=RUN); live GFX100S silicon
+        // verified in fuji-spx4-touch.c uses active-LOW reset (0=RESET/OFF, 1=ACTIVE/RUN).
         val level = gpio.outputLevel(resetGpioBank, resetGpioPin)
+        val resetAsserted = if (resetActiveLow) !level else level
         val wasInitialized = lastResetSeq >= 0L
         lastResetSeq = seq
-        if (level) {
+        if (resetAsserted) {
             if (!inReset && (wasInitialized || seq > 0L)) {
                 inReset = true
                 resetCount++
@@ -282,7 +285,7 @@ internal class RearTouchDevice(
             val wasInReset = inReset
             inReset = false
             if (wasInReset) {
-                // DAT s4:0x0124d940: releasing reset (1 -> 0) pulses boot-ready GIC IRQ 153 within 20 ms.
+                // Releasing reset pulses boot-ready GIC IRQ 153 within 20 ms.
                 signalIrq()
             }
         }
@@ -476,6 +479,7 @@ internal class RearTouchDevice(
         "address7" to address7,
         "irqLine" to irqLine,
         "resetGpio" to "bank$resetGpioBank.pin$resetGpioPin",
+        "resetActiveLow" to resetActiveLow,
         "inReset" to inReset,
         "resetCount" to resetCount,
         "touchCount" to activeTouchCount(),

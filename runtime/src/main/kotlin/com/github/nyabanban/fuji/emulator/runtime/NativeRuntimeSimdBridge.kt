@@ -31,6 +31,7 @@ object NativeRuntimeSimdBridge {
     @Volatile private var scaleYyuv422BilinearHandle: MethodHandle? = null
     @Volatile private var scaleFacePreviewHandle: MethodHandle? = null
     @Volatile private var faceIntegralsHandle: MethodHandle? = null
+    @Volatile private var faceDetectCandidatesHandle: MethodHandle? = null
     @Volatile internal var forceDisabled: Boolean = false
 
     internal val isPackMovieTilesAvailable: Boolean
@@ -50,6 +51,9 @@ object NativeRuntimeSimdBridge {
 
     internal val isFaceIntegralsAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() && faceIntegralsHandle != null
+
+    internal val isFaceDetectCandidatesAvailable: Boolean
+        get() = !forceDisabled && ensureLoaded() && faceDetectCandidatesHandle != null
 
     val isAvailable: Boolean
         get() = !forceDisabled && ensureLoaded() &&
@@ -209,7 +213,32 @@ object NativeRuntimeSimdBridge {
                         critical,
                     )
                 }
-                return !forceDisabled && (packMovieTilesHandle != null || scaleFacePreviewHandle != null || faceIntegralsHandle != null)
+                faceDetectCandidatesHandle = lib.find("fuji_isp_face_detect_candidates_yyuv422").orElse(null)?.let { sym ->
+                    linker.downcallHandle(
+                        sym,
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS, // frame
+                            ValueLayout.JAVA_INT, // frame_len
+                            ValueLayout.JAVA_INT, // width
+                            ValueLayout.JAVA_INT, // height
+                            ValueLayout.JAVA_INT, // stride_bytes
+                            ValueLayout.ADDRESS, // skin_norm_lut
+                            ValueLayout.ADDRESS, // skin_high_lut
+                            ValueLayout.ADDRESS, // luma_w_lut
+                            ValueLayout.ADDRESS, // half_size_q7
+                            ValueLayout.JAVA_INT, // scale_count
+                            ValueLayout.JAVA_INT, // scale_enable_mask
+                            ValueLayout.ADDRESS, // out_active_bounds
+                            ValueLayout.ADDRESS, // out_cand_geom
+                            ValueLayout.ADDRESS, // out_cand_meta
+                            ValueLayout.ADDRESS, // out_cand_scores
+                            ValueLayout.JAVA_INT, // max_candidates
+                        ),
+                        critical,
+                    )
+                }
+                return !forceDisabled && (packMovieTilesHandle != null || scaleFacePreviewHandle != null || faceIntegralsHandle != null || faceDetectCandidatesHandle != null)
             } catch (_: Throwable) {
                 return false
             }
@@ -412,6 +441,49 @@ object NativeRuntimeSimdBridge {
                 MemorySegment.ofArray(outIntY2),
                 MemorySegment.ofArray(outIntSkin),
                 MemorySegment.ofArray(outActiveBounds),
+            ) as Int
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    internal fun faceDetectCandidatesYyuv422(
+        frame: MemorySegment,
+        frameLen: Int,
+        width: Int,
+        height: Int,
+        strideBytes: Int,
+        skinNormLut: FloatArray,
+        skinHighLut: FloatArray,
+        lumaWLut: FloatArray,
+        halfSizeQ7: IntArray,
+        scaleEnableMask: Int,
+        outActiveBounds: IntArray,
+        outCandGeom: FloatArray,
+        outCandMeta: IntArray,
+        outCandScores: DoubleArray,
+        maxCandidates: Int,
+    ): Int {
+        if (forceDisabled || !ensureLoaded()) return -1
+        val h = faceDetectCandidatesHandle ?: return -1
+        return try {
+            h.invokeExact(
+                frame,
+                frameLen,
+                width,
+                height,
+                strideBytes,
+                MemorySegment.ofArray(skinNormLut),
+                MemorySegment.ofArray(skinHighLut),
+                MemorySegment.ofArray(lumaWLut),
+                MemorySegment.ofArray(halfSizeQ7),
+                halfSizeQ7.size,
+                scaleEnableMask,
+                MemorySegment.ofArray(outActiveBounds),
+                MemorySegment.ofArray(outCandGeom),
+                MemorySegment.ofArray(outCandMeta),
+                MemorySegment.ofArray(outCandScores),
+                maxCandidates,
             ) as Int
         } catch (_: Throwable) {
             -1

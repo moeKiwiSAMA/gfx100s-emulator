@@ -272,4 +272,30 @@ class MemorySnapshotTest {
         worker.join()
         assertTrue(workerFailure.get() is IllegalStateException)
     }
+
+    @Test
+    fun supportsEightGibLpaePhysicalMemoryLayoutAndRejectsAboveEightGib() {
+        val ctx = TestContext()
+        ctx.claims["board.memory-layouts"] = object : MemoryLayoutSource {
+            override fun regions(profile: String): List<MemoryRegion> = listOf(
+                MemoryRegion("umc0-low", 0x0000_0000L, 0x8000_0000L, 7),
+                MemoryRegion("umc1-mid", 0x8000_0000L, 0x7000_0000L, 3),
+                MemoryRegion("umc2-high", 0x1_0000_0000L, 0x8000_0000L, 3),
+                MemoryRegion("umc3-high", 0x1_8000_0000L, 0x8000_0000L, 3),
+            )
+        }
+        val factory = MemoryFactory()
+        val cfg = factory.descriptor.settings.associate { it.key to it.default } + mapOf(
+            "profile" to MemoryFactory.LPAE_8G_PROFILE,
+            "spanPolicy" to "contiguous-compatible-v1",
+        )
+        factory.create(ctx, cfg)
+        val layout = ctx.ports.find("system-memory.layout", MemoryLayout::class.java)!!
+        assertEquals(4, layout.regions().size)
+        layout.check(0x0000_0000L, 0x1000L, 7)
+        layout.check(0x1_0000_0000L, 0x1000_0000L, 3)
+        layout.check(0x1_FFFF_F000L, 0x1000L, 3)
+        assertFailsWith<IllegalArgumentException> { layout.check(0x2_0000_0000L, 0x1000L, 1) }
+        assertFailsWith<IllegalArgumentException> { layout.check(0x1_0000_0000L, 0x1000L, 4) }
+    }
 }

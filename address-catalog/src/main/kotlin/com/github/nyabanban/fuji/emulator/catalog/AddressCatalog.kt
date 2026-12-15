@@ -357,7 +357,7 @@ class AddressCatalog internal constructor(input: Map<String, Any?>, val artifact
             } ?: error("bundled address dictionary missing")
         }
 
-        fun load(path:Path):AddressCatalog = if(Files.isDirectory(path)||path.fileName.toString().endsWith(".yaml"))CatalogCompiler.compile(if(Files.isDirectory(path))path else path.parent) else {require(Files.size(path)<=CatalogIO.MAX_BYTES){"compiled dictionary exceeds limit"};CatalogIO.readCompiled(Files.readAllBytes(path))}
+        fun load(path:Path):AddressCatalog = if(Files.isDirectory(path)||path.fileName.toString().endsWith(".yaml"))CatalogCompiler.compile(if(Files.isDirectory(path))path else path.parent) else CatalogIO.readCompiledFile(path)
         fun bundled():AddressCatalog = bundledInstance
         private fun freeze(value:Any?):Any? = when(value) {
             is FrozenStringMap -> value

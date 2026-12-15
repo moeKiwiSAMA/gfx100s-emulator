@@ -104,9 +104,9 @@ public final class Dynarmic implements ArmCpuBackend {
     public static final long GIC_SHADOW_SIZE = 2464L;
     private static final int RO_BATCH_MAX = 64;
 
-    private static final ValueLayout.OfInt LITTLE_INT = JAVA_INT.withOrder(ByteOrder.LITTLE_ENDIAN);
-    private static final ValueLayout.OfShort LITTLE_SHORT = JAVA_SHORT.withOrder(ByteOrder.LITTLE_ENDIAN);
-    private static final ValueLayout.OfLong LITTLE_LONG = JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfInt LITTLE_INT = JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfShort LITTLE_SHORT = JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfLong LITTLE_LONG = JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final Object POSIX_SIGNAL_LOCK = new Object();
     private static final int LINUX_SIGBUS = 7;
     private static final int LINUX_SIGSEGV = 11;
@@ -278,6 +278,10 @@ public final class Dynarmic implements ArmCpuBackend {
     private final MethodHandle getJitStatsFn;
     private final MethodHandle getMmioStatsFn, resetMmioStatsFn;
     private final MethodHandle mapRam64Fn, unmapRam64Fn, memRead64Fn, memWrite64Fn, translate64Fn;
+    // Optional Lane-1 native turbo symbols (looked up dynamically via SymbolLookup.find)
+    private final MethodHandle mmioShadowRegisterPageFn, mmioShadowUpdateWordFn, mmioShadowUnregisterPageFn, mmioShadowClearFn;
+    private final MethodHandle fastResetFn;
+    private final MethodHandle mapBacking64Fn, unmapBacking64Fn, getRamHostPtr64Fn;
     private final boolean nativeMmioFastpathsSupported;
     private final boolean liveStateSupported;
     private final boolean roRangesSupported;
@@ -292,6 +296,9 @@ public final class Dynarmic implements ArmCpuBackend {
     private final boolean notifyOtherDeadlineSupported;
     private final boolean jitStatsSupported;
     private final boolean highPhysRamSupported;
+    private final boolean nativeMmioShadowSupported;
+    private final boolean fastResetSupported;
+    private final boolean mapBacking64Supported;
     private final long fastmemBase;
     private final boolean fastmemDualView;
     private final int nativeAbiVersion;
@@ -304,6 +311,7 @@ public final class Dynarmic implements ArmCpuBackend {
     private MappedRegion[] mappedRegions = new MappedRegion[0];
     private MappedRegion lastMapped;
     private final ArrayList<long[]> mappedHighRamRanges = new ArrayList<>();
+    private final ArrayList<long[]> mappedBacking64Ranges = new ArrayList<>();
     private final ArrayList<long[]> mappedMmioRanges = new ArrayList<>();
     private final ArrayList<String> fastmemFallbackRegions = new ArrayList<>();
     private final ArrayList<String> osZeroRamFallbacks = new ArrayList<>();
@@ -441,6 +449,14 @@ public final class Dynarmic implements ArmCpuBackend {
             memRead64Fn = bindOptional("fuji_dyn_mem_read64", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, JAVA_INT));
             memWrite64Fn = bindOptional("fuji_dyn_mem_write64", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, JAVA_INT));
             translate64Fn = bindLeafOptional("fuji_dyn_translate64", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS));
+            mmioShadowRegisterPageFn = bindLeafOptional("fuji_dyn_mmio_shadow_register_page", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT));
+            mmioShadowUpdateWordFn = bindLeafOptional("fuji_dyn_mmio_shadow_update_word", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT));
+            mmioShadowUnregisterPageFn = bindLeafOptional("fuji_dyn_mmio_shadow_unregister_page", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+            mmioShadowClearFn = bindLeafOptional("fuji_dyn_mmio_shadow_clear", FunctionDescriptor.ofVoid(ADDRESS));
+            fastResetFn = bindOptional("fuji_dyn_fast_reset", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+            mapBacking64Fn = bindOptional("fuji_dyn_map_backing64", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_LONG, JAVA_LONG, JAVA_INT));
+            unmapBacking64Fn = bindOptional("fuji_dyn_unmap_backing64", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, JAVA_LONG));
+            getRamHostPtr64Fn = bindLeafOptional("fuji_dyn_get_ram_host_ptr64", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_LONG));
             nativeMmioFastpathsSupported = setTimerShadowFn != null && clearTimerShadowFn != null
                 && setRoMmioWordFn != null && removeRoMmioWordFn != null
                 && clearRoMmioRangeFn != null && clearRoMmioFn != null
@@ -458,6 +474,10 @@ public final class Dynarmic implements ArmCpuBackend {
             jitStatsSupported = getJitStatsFn != null;
             highPhysRamSupported = mapRam64Fn != null && unmapRam64Fn != null
                 && memRead64Fn != null && memWrite64Fn != null && translate64Fn != null;
+            nativeMmioShadowSupported = mmioShadowRegisterPageFn != null && mmioShadowUpdateWordFn != null
+                && mmioShadowUnregisterPageFn != null && mmioShadowClearFn != null;
+            fastResetSupported = fastResetFn != null;
+            mapBacking64Supported = mapBacking64Fn != null && unmapBacking64Fn != null;
             // V1 fuji_dyn_run_cluster_fast re-applied stale batch-entry irq_pending_mask across quanta;
             // V2 (exporting fuji_dyn_set_gic_shadow_ptr) reads live per-core irq_pending each quantum.
             liveClusterIrqSupported = clusterFastSupported && gicShadowSupported;
@@ -1032,6 +1052,42 @@ public final class Dynarmic implements ArmCpuBackend {
             check((int) mapRam64Fn.invokeExact(engine, physBase, size, backing, permissions));
             mappedHighRamRanges.add(new long[] { physBase, size });
             addHighRegion(physBase, size, backing);
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    /**
+     * Maps a sparse native-owned 64-bit physical RAM backing region (e.g. 8 GiB LPAE `UMC2`/`UMC3`)
+     * via `fuji_dyn_map_backing64`, returning the zero-copy host {@link MemorySegment}.
+     */
+    public MemorySegment mapBacking64(long physBase, long size, int permissions) {
+        if (!mapBacking64Supported) {
+            throw new UnsupportedOperationException("Native libfuji_dynarmic does not export fuji_dyn_map_backing64");
+        }
+        try {
+            MemorySegment rawPtr = (MemorySegment) mapBacking64Fn.invokeExact(engine, physBase, size, permissions);
+            if (rawPtr == null || rawPtr.equals(MemorySegment.NULL)) {
+                throw new IllegalStateException("fuji_dyn_map_backing64 returned NULL for base=0x" + Long.toHexString(physBase));
+            }
+            MemorySegment seg = rawPtr.reinterpret(size, ramArena, null);
+            mappedBacking64Ranges.add(new long[] { physBase, size });
+            if (physBase >= 0x1_0000_0000L) {
+                addHighRegion(physBase, size, seg);
+            } else {
+                addRegion(physBase, size, seg);
+            }
+            return seg;
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    public void unmapBacking64(long physBase, long size) {
+        if (!mapBacking64Supported) return;
+        try {
+            check((int) unmapBacking64Fn.invokeExact(engine, physBase, size));
+            mappedBacking64Ranges.removeIf(r -> r[0] == physBase && r[1] == size);
         } catch (Throwable e) {
             throw failure(e);
         }
@@ -2050,6 +2106,102 @@ public final class Dynarmic implements ArmCpuBackend {
         }
     }
 
+    /** Returns true when `libfuji_dynarmic` exports the optional `fuji_dyn_mmio_shadow_*` symbols. */
+    public boolean supportsNativeMmioShadows() {
+        return nativeMmioShadowSupported;
+    }
+
+    /** Returns true when `libfuji_dynarmic` exports the optional `fuji_dyn_fast_reset` symbol. */
+    public boolean supportsFastReset() {
+        return fastResetSupported;
+    }
+
+    /** Returns true when `libfuji_dynarmic` exports the optional `fuji_dyn_map_backing64` symbol. */
+    public boolean supportsMapBacking64() {
+        return mapBacking64Supported;
+    }
+
+    /** Hot-peripheral page bases eligible for native RO/poll MMIO shadow acceleration. */
+    public static final long[] HOT_PERIPHERAL_SHADOW_PAGES = new long[] {
+        0xFFF4_1000L, // soc-gpio
+        0xFFF4_0000L, // soc-adc
+        0xFF70_1000L, // soc-configuration (PLL0)
+        0xFFFD_8000L, // soc-flash
+    };
+
+    public boolean registerNativeMmioShadowPage(long physPageBase, MemorySegment wordsBuf, MemorySegment readValidBitmap, int wordCount, int flags) {
+        if (!nativeMmioShadowSupported || wordCount <= 0 || wordsBuf == null || wordsBuf.equals(MemorySegment.NULL)
+            || readValidBitmap == null || readValidBitmap.equals(MemorySegment.NULL)) {
+            return false;
+        }
+        try {
+            return ((int) mmioShadowRegisterPageFn.invokeExact(engine, (int) physPageBase, wordsBuf, readValidBitmap, wordCount, flags)) == 0;
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    public boolean updateNativeMmioShadowWord(long physAddr, int value, boolean valid) {
+        if (!nativeMmioShadowSupported) return false;
+        try {
+            return ((int) mmioShadowUpdateWordFn.invokeExact(engine, (int) physAddr, value, valid ? 1 : 0)) == 0;
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    public boolean unregisterNativeMmioShadowPage(long physPageBase) {
+        if (!nativeMmioShadowSupported) return false;
+        try {
+            return ((int) mmioShadowUnregisterPageFn.invokeExact(engine, (int) physPageBase)) == 0;
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    public void clearNativeMmioShadows() {
+        if (!nativeMmioShadowSupported) return;
+        try {
+            mmioShadowClearFn.invokeExact(engine);
+        } catch (Throwable e) {
+            throw failure(e);
+        }
+    }
+
+    /**
+     * Registers native RO/poll shadow pages for the hottest peripheral pages (`soc-gpio`,
+     * `soc-adc`, `soc-configuration`, `soc-flash`) when `libfuji_dynarmic` exports
+     * `fuji_dyn_mmio_shadow_register_page`. Initial read-valid bitmaps start zeroed so words
+     * only bypass FFM upcalls once explicitly populated via {@link #updateNativeMmioShadowWord}.
+     * Returns the number of pages registered (`0` if unsupported).
+     */
+    public int registerDefaultHotPeripheralShadows(long[] activePageBases, int flags) {
+        if (!nativeMmioShadowSupported || activePageBases == null || activePageBases.length == 0) {
+            return 0;
+        }
+        int registered = 0;
+        for (long page : HOT_PERIPHERAL_SHADOW_PAGES) {
+            boolean present = false;
+            for (long active : activePageBases) {
+                if (active == page) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) continue;
+            MemorySegment wordsBuf = ramArena.allocate(4096L, 64L);
+            wordsBuf.fill((byte) 0);
+            MemorySegment bitmapBuf = ramArena.allocate(16L * 8L, 64L);
+            bitmapBuf.fill((byte) 0);
+            if (registerNativeMmioShadowPage(page, wordsBuf, bitmapBuf, 1024, flags)) {
+                roRangeSegments.add(wordsBuf);
+                roRangeSegments.add(bitmapBuf);
+                registered++;
+            }
+        }
+        return registered;
+    }
+
     public void readMmioStats(MmioStats out) {
         if (!nativeMmioFastpathsSupported) {
             out.timerFastHits = 0L;
@@ -2410,6 +2562,7 @@ public final class Dynarmic implements ArmCpuBackend {
         clearRoMmio();
         clearRoMmioRanges();
         clearMmioMirrors();
+        clearNativeMmioShadows();
         if (liveStateSupported) {
             liveStateBuf.set(LITTLE_INT, LIVE_OFF_VALID_MASK, 0);
         }
@@ -2433,6 +2586,12 @@ public final class Dynarmic implements ArmCpuBackend {
                 }
             }
             mappedHighRamRanges.clear();
+            if (mapBacking64Supported) {
+                for (long[] br : mappedBacking64Ranges) {
+                    check((int) unmapBacking64Fn.invokeExact(engine, br[0], br[1]));
+                }
+            }
+            mappedBacking64Ranges.clear();
             mappedHighRegions = new MappedRegion[0];
             lastMappedHigh = null;
             ramArena.close();
@@ -2444,12 +2603,20 @@ public final class Dynarmic implements ArmCpuBackend {
             for (int c = 0; c < coreCount; c++) {
                 cachedIrqPending[c] = false;
                 cachedIrqValid[c] = false;
-                setIrqPending(c, false);
-                resetCore(c);
-                flushTlb(c);
-                clearExclusive(c);
             }
-            flushBlocks();
+            if (fastResetFn != null && ((int) fastResetFn.invokeExact(engine)) == 0) {
+                for (int c = 0; c < coreCount; c++) {
+                    setIrqPending(c, false);
+                }
+            } else {
+                for (int c = 0; c < coreCount; c++) {
+                    setIrqPending(c, false);
+                    resetCore(c);
+                    flushTlb(c);
+                    clearExclusive(c);
+                }
+                flushBlocks();
+            }
         } catch (Throwable e) {
             throw failure(e);
         }

@@ -289,7 +289,7 @@ class AsyncDisplayBridge(portNames: Collection<String> = DEFAULT_PORTS) {
         private val overwrittenCounter = AtomicLong(0L)
         private val consumedCounter = AtomicLong(0L)
 
-        fun publishIfChanged(port: DisplayPort): Boolean {
+        fun publishIfChanged(port: DisplayPort, awaitPendingComposite: Boolean = false): Boolean {
             val seq = port.sequence
             if (seq <= 0L) return false
             val w = port.width
@@ -299,7 +299,8 @@ class AsyncDisplayBridge(portNames: Collection<String> = DEFAULT_PORTS) {
                 "Invalid display dimensions ${w}x${h}"
             }
             val target = producerBuf.ensureCapacity(w * h)
-            if (!port.copyArgb(target)) return false
+            val copied = if (awaitPendingComposite) port.copyArgb(target) else port.copyLatestArgbNonBlocking(target)
+            if (!copied) return false
             val nextGen = ++producerGeneration
             producerBuf.width = w
             producerBuf.height = h
@@ -429,7 +430,7 @@ class AsyncDisplayBridge(portNames: Collection<String> = DEFAULT_PORTS) {
         for (i in slotNames.indices) {
             val port = cachedDisplayPorts[i] ?: continue
             try {
-                if (slotValues[i].publishIfChanged(port)) published++
+                if (slotValues[i].publishIfChanged(port, awaitPendingComposite = true)) published++
             } catch (_: IllegalStateException) {
                 // Component closed concurrently (e.g. cold reset / hot-reload); drop stale handle and re-resolve once.
                 cachedDisplayPorts[i] = null
@@ -439,7 +440,7 @@ class AsyncDisplayBridge(portNames: Collection<String> = DEFAULT_PORTS) {
                 if (fresh != null && fresh !== port) {
                     cachedDisplayPorts[i] = fresh
                     runCatching {
-                        if (slotValues[i].publishIfChanged(fresh)) published++
+                        if (slotValues[i].publishIfChanged(fresh, awaitPendingComposite = true)) published++
                     }.onFailure {
                         cachedDisplayPorts[i] = null
                         slotValues[i].resetProducerSequence()

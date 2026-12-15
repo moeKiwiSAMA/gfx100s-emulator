@@ -33,6 +33,7 @@ class VglibInitFactory:ComponentFactory {
             Setting(LcdcFirstScanout.STRICT_ACTIVE_GATE_SETTING,ValueKind.BOOLEAN,false,live=false),
             Setting("lcdc0ClockGated",ValueKind.BOOLEAN,false,live=false),
             Setting("lcdc1ClockGated",ValueKind.BOOLEAN,false,live=false),
+            Setting("softResetClearsRegisters",ValueKind.BOOLEAN,false,live=false),
             Setting("unclockedAccessPolicy",ValueKind.TEXT,LcdcFunctional.POLICY_WARN,choices=listOf(LcdcFunctional.POLICY_WARN,LcdcFunctional.POLICY_REFUSE,LcdcFunctional.POLICY_ABORT),live=false),
             Setting("lcdcSnapshotInputFile",ValueKind.TEXT,"",live=false)))
     }
@@ -74,6 +75,8 @@ class VglibInitFactory:ComponentFactory {
             ?: throw IllegalArgumentException("lcdc0ClockGated requires boolean")
         private val lcdc1ClockGated = (config.getOrDefault("lcdc1ClockGated", false) as? Boolean)
             ?: throw IllegalArgumentException("lcdc1ClockGated requires boolean")
+        private val softResetClearsRegisters = (config.getOrDefault("softResetClearsRegisters", false) as? Boolean)
+            ?: throw IllegalArgumentException("softResetClearsRegisters requires boolean")
         private val unclockedAccessPolicy = (config.getOrDefault("unclockedAccessPolicy", LcdcFunctional.POLICY_WARN) as? String)
             ?.also { require(it in LcdcFunctional.VALID_POLICIES) { "Unsupported unclockedAccessPolicy: $it" } }
             ?: throw IllegalArgumentException("unclockedAccessPolicy requires string")
@@ -85,6 +88,7 @@ class VglibInitFactory:ComponentFactory {
                     scanout = evfScanout,
                     initiallyPowered = !lcdc0ClockGated,
                     unclockedAccessPolicy = unclockedAccessPolicy,
+                    softResetClearsRegisters = softResetClearsRegisters,
                 ),
                 LcdcFunctional(
                     context = context,
@@ -92,6 +96,7 @@ class VglibInitFactory:ComponentFactory {
                     scanout = scanout,
                     initiallyPowered = !lcdc1ClockGated,
                     unclockedAccessPolicy = unclockedAccessPolicy,
+                    softResetClearsRegisters = softResetClearsRegisters,
                 ),
             )
         } else {
@@ -325,7 +330,7 @@ class VglibInitFactory:ComponentFactory {
             "schema" to snapshotSchemaVersion,
             "componentId" to id,
             "settings" to saveScalarValues().filterKeys { (it != GraphicsIrq92Sequence.SETTING || successors != null) && (it != LcdcIrq117.SETTING || phase != null) && (it != LcdcIrq118.SYNC || syncStart > 0) && (it != GraphicsCopyIrq92.SETTING || copyIrq != null) && (it != GraphicsFillIrq92.SETTING || fillIrq != null) && (it != GraphicsFillTail.SETTING || fill != null) && (it != LcdcIrq118.SETTING || irq != null) &&
-                (it != LcdcIrq118.RESUME || resumeTick > 0) && (it != LcdcIrq118.FOLLOWUPS || syncFollowups.isNotEmpty()) && (it != LcdcIrq118.PERIOD_SETTING || frameSyncPeriodSetting > 0L) && (it != LcdcIrq117.FOLLOWUPS || phaseTicks.isNotEmpty()) && (it != LcdcFirstScanout.SETTING || scanout != null) && (it != LcdcFirstScanout.LIMIT_SETTING || frameLimit > 1) && (it != LcdcFirstScanout.EVF_SETTING || evfScanout != null) && (it != LcdcFirstScanout.EVF_LIMIT_SETTING || evfFrameLimit > 1) && (it != LcdcFirstScanout.STRICT_ACTIVE_GATE_SETTING || strictActiveOutputGate) && (it != "lcdc0ClockGated" || lcdc0ClockGated) && (it != "lcdc1ClockGated" || lcdc1ClockGated) && (it != "unclockedAccessPolicy" || unclockedAccessPolicy != LcdcFunctional.POLICY_WARN) },
+                (it != LcdcIrq118.RESUME || resumeTick > 0) && (it != LcdcIrq118.FOLLOWUPS || syncFollowups.isNotEmpty()) && (it != LcdcIrq118.PERIOD_SETTING || frameSyncPeriodSetting > 0L) && (it != LcdcIrq117.FOLLOWUPS || phaseTicks.isNotEmpty()) && (it != LcdcFirstScanout.SETTING || scanout != null) && (it != LcdcFirstScanout.LIMIT_SETTING || frameLimit > 1) && (it != LcdcFirstScanout.EVF_SETTING || evfScanout != null) && (it != LcdcFirstScanout.EVF_LIMIT_SETTING || evfFrameLimit > 1) && (it != LcdcFirstScanout.STRICT_ACTIVE_GATE_SETTING || strictActiveOutputGate) && (it != "lcdc0ClockGated" || lcdc0ClockGated) && (it != "lcdc1ClockGated" || lcdc1ClockGated) && (it != "softResetClearsRegisters" || softResetClearsRegisters) && (it != "unclockedAccessPolicy" || unclockedAccessPolicy != LcdcFunctional.POLICY_WARN) },
             "active" to active,
             "sequence" to linkedMapOf(
                 "position" to position,
@@ -477,6 +482,12 @@ class VglibInitFactory:ComponentFactory {
                 }
                 if ("lcdc1ClockGated" in settingsMap && "lcdc1ClockGated" !in values && settingsMap["lcdc1ClockGated"] == false) {
                     add("lcdc1ClockGated")
+                }
+                if ("softResetClearsRegisters" in settingsMap && "softResetClearsRegisters" !in values && settingsMap["softResetClearsRegisters"] == false) {
+                    add("softResetClearsRegisters")
+                }
+                if (softResetClearsRegisters && settingsMap["softResetClearsRegisters"] as? Boolean != true) {
+                    add("softResetClearsRegisters")
                 }
                 if ("unclockedAccessPolicy" in settingsMap && "unclockedAccessPolicy" !in values && settingsMap["unclockedAccessPolicy"] == LcdcFunctional.POLICY_WARN) {
                     add("unclockedAccessPolicy")

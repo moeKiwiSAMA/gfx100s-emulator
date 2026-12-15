@@ -17,6 +17,10 @@ import com.github.nyabanban.fuji.emulator.api.UvFilterPreset
 import com.github.nyabanban.fuji.emulator.api.WifiNetworkConfig
 import com.github.nyabanban.fuji.emulator.api.WifiNetworkMode
 import com.github.nyabanban.fuji.emulator.api.WifiNetworkStatus
+import com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectConfig
+import com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectConfigCodec
+import com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectGenerationParams
+import com.github.nyabanban.fuji.emulator.api.cmos.CmosDefectGenerator
 import com.github.nyabanban.fuji.emulator.desktop.EmulatorRuntime
 import com.github.nyabanban.fuji.emulator.desktop.i18n.I18n
 import com.github.nyabanban.fuji.emulator.desktop.wifi.WifiNetworkValidation
@@ -901,8 +905,8 @@ class EmulatorConsole(
                 ConsoleCommand(
                     name = "cmos",
                     owner = "cmos",
-                    description = "Inspect virtual CMOS image sensor source and exposure status",
-                    usage = "/cmos [status]",
+                    description = "Inspect virtual CMOS image sensor status and configure CMOS bad-pixel simulation",
+                    usage = "/cmos [status | scene <dark|flat|qr-ball|...|scene://...> | defects [status | on | off | load <path> | save <path> | generate <seed> [hot] [dead] [stuck] [savePath] | clear]]",
                     executor = ::execCmos,
                 ),
             )
@@ -2358,22 +2362,201 @@ class EmulatorConsole(
     }
 
     private fun execCmos(ctx: ConsoleCommandContext): CommandResult {
+        if (ctx.args.isNotEmpty() && ctx.args[0].equals("scene", ignoreCase = true)) {
+            return execCmosScene(ctx, ctx.args.drop(1))
+        }
+        if (ctx.args.isNotEmpty() && ctx.args[0].equals("defects", ignoreCase = true)) {
+            return execCmosDefects(ctx, ctx.args.drop(1))
+        }
         if (ctx.args.isNotEmpty() && !ctx.args[0].equals("status", ignoreCase = true)) {
             return CommandResult.UsageError("Unknown subcommand \"${ctx.args[0]}\".")
         }
         val state = backend.componentState("cmos")
             ?: return CommandResult.Error("cmos component is not loaded.")
         val status = CmosSourceStatus.fromMaps(state, state)
+        val defectsOn = state["cmosDefectEnabled"] == true
+        val defectCount = (state["cmosDefectCount"] as? Number)?.toInt() ?: 0
         val extra = buildString {
             if (status.opticsFilterActive) append(" | optics=ON")
             if (status.hasDepthBuffer) append(" | depth=3D")
             if (status.streamIngestPort != null && status.streamIngestPort > 0) append(" | port=${status.streamIngestPort}")
+            if (defectsOn || defectCount > 0) {
+                append(" | defects=${if (defectsOn) "ON" else "OFF"}($defectCount)")
+            }
             if (!status.lastSourceError.isNullOrBlank()) append(" | error=${status.lastSourceError}")
         }
         ctx.info(
             "CMOS sensor: sourceKind=${status.sourceKind} | sourceFile=${status.activeSourceRef} | loop=${status.loop} | framesExposed=${status.framesExposed}$extra",
         )
         return CommandResult.Ok
+    }
+
+    private fun execCmosScene(ctx: ConsoleCommandContext, args: List<String>): CommandResult {
+        if (backend.componentState("cmos") == null) {
+            return CommandResult.Error("cmos component is not loaded.")
+        }
+        val raw = args.firstOrNull()?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return CommandResult.UsageError(
+                "Usage: /cmos scene <dark|flat|qr-ball|mona-lisa|milk-frog|depth-studio|bokeh-city|star-bokeh|resolution-chart|scene://...>",
+            )
+        }
+        val uri = when (raw.lowercase(Locale.ROOT)) {
+            "dark", "dark-field", "darkfield" -> "scene://dark-field"
+            "flat", "flat-field", "flatfield" -> "scene://flat-field"
+            else -> if (raw.startsWith("scene://", ignoreCase = true)) raw else "scene://$raw"
+        }
+        return try {
+            backend.patchComponent(
+                "cmos",
+                linkedMapOf("sourceKind" to "optical-scene", "sourceFile" to uri, "loop" to true),
+            )
+            ctx.info("CMOS scene -> $uri")
+            CommandResult.Ok
+        } catch (err: Exception) {
+            CommandResult.Error("Failed to switch CMOS scene to $uri: ${err.message}")
+        }
+    }
+
+    private fun execCmosDefects(ctx: ConsoleCommandContext, args: List<String>): CommandResult {
+        val state = backend.componentState("cmos")
+            ?: return CommandResult.Error("cmos component is not loaded.")
+        val sub = args.firstOrNull()?.lowercase(Locale.ROOT) ?: "status"
+        return when (sub) {
+            "status" -> {
+                val enabled = state["cmosDefectEnabled"] == true
+                val path = (state["cmosDefectConfigPath"] as? String).orEmpty()
+                val seed = (state["cmosDefectSeed"] as? Number)?.toLong() ?: 0L
+                val total = (state["cmosDefectCount"] as? Number)?.toInt() ?: 0
+                val hot = (state["cmosDefectHotActive"] as? Number)?.toInt() ?: 0
+                val dead = (state["cmosDefectDeadActive"] as? Number)?.toInt() ?: 0
+                val stuck = (state["cmosDefectStuckActive"] as? Number)?.toInt() ?: 0
+                val w = (state["cmosDefectSensorWidth"] as? Number)?.toInt() ?: 0
+                val h = (state["cmosDefectSensorHeight"] as? Number)?.toInt() ?: 0
+                val hash = (state["cmosDefectContentHash"] as? String).orEmpty()
+                ctx.info(
+                    "CMOS defects: enabled=$enabled | total=$total (hot=$hot, dead=$dead, stuck=$stuck) | sensor=${w}x${h} | seed=$seed" +
+                        (if (path.isNotEmpty()) " | config=$path" else "") +
+                        (if (hash.isNotEmpty()) " | hash=$hash" else ""),
+                )
+                CommandResult.Ok
+            }
+            "on", "enable" -> {
+                backend.patchComponent("cmos", linkedMapOf("cmosDefectEnabled" to true))
+                ctx.info("CMOS defects -> ON")
+                CommandResult.Ok
+            }
+            "off", "disable" -> {
+                backend.patchComponent("cmos", linkedMapOf("cmosDefectEnabled" to false))
+                ctx.info("CMOS defects -> OFF")
+                CommandResult.Ok
+            }
+            "clear" -> {
+                backend.patchComponent(
+                    "cmos",
+                    linkedMapOf(
+                        "cmosDefectEnabled" to false,
+                        "cmosDefectConfigPath" to "",
+                        "cmosDefectHotCount" to 0L,
+                        "cmosDefectDeadCount" to 0L,
+                        "cmosDefectStuckCount" to 0L,
+                    ),
+                )
+                ctx.info("CMOS defects -> cleared and disabled")
+                CommandResult.Ok
+            }
+            "load" -> {
+                val path = args.getOrNull(1)?.trim().orEmpty()
+                if (path.isEmpty()) return CommandResult.UsageError("Missing defect config file path.")
+                backend.patchComponent(
+                    "cmos",
+                    linkedMapOf("cmosDefectEnabled" to true, "cmosDefectConfigPath" to path),
+                )
+                ctx.info("CMOS defects -> loaded $path (enabled=true)")
+                CommandResult.Ok
+            }
+            "save" -> {
+                val targetRaw = args.getOrNull(1)?.trim().orEmpty()
+                if (targetRaw.isEmpty()) return CommandResult.UsageError("Missing destination config file path.")
+                val target = Path.of(targetRaw).toAbsolutePath().normalize()
+                val existingPath = (state["cmosDefectConfigPath"] as? String).orEmpty().trim()
+                val enabled = state["cmosDefectEnabled"] == true
+                val cfg = if (existingPath.isNotEmpty() && Path.of(existingPath).isAbsolute && Files.isRegularFile(Path.of(existingPath))) {
+                    CmosDefectConfigCodec.load(Path.of(existingPath)).copy(enabled = enabled)
+                } else {
+                    val seed = (state["cmosDefectSeed"] as? Number)?.toLong() ?: 0L
+                    val hot = (state["cmosDefectHotCount"] as? Number)?.toInt() ?: 0
+                    val dead = (state["cmosDefectDeadCount"] as? Number)?.toInt() ?: 0
+                    val stuck = (state["cmosDefectStuckCount"] as? Number)?.toInt() ?: 0
+                    val avoidPdaf = (state["cmosDefectAvoidPdaf"] as? Boolean) ?: true
+                    if (hot + dead + stuck > 0) {
+                        CmosDefectGenerator.generate(
+                            CmosDefectGenerationParams(
+                                seed = seed,
+                                hotCount = hot,
+                                deadCount = dead,
+                                stuckCount = stuck,
+                                avoidPdaf = avoidPdaf,
+                            ),
+                        ).copy(enabled = enabled)
+                    } else {
+                        CmosDefectConfig(enabled = enabled, seed = seed, avoidPdaf = avoidPdaf, defects = emptyList())
+                    }
+                }
+                CmosDefectConfigCodec.save(target, cfg)
+                ctx.info("CMOS defects -> saved ${cfg.defects.size} defects to $target")
+                CommandResult.Ok
+            }
+            "generate", "gen" -> {
+                val seed = args.getOrNull(1)?.toLongOrNull()
+                    ?: return CommandResult.UsageError("Usage: /cmos defects generate <seed> [hot] [dead] [stuck] [savePath]")
+                val hot = args.getOrNull(2)?.toIntOrNull() ?: 100
+                val dead = args.getOrNull(3)?.toIntOrNull() ?: 50
+                val stuck = args.getOrNull(4)?.toIntOrNull() ?: 20
+                val savePath = args.getOrNull(5)?.trim().orEmpty()
+                val avoidPdaf = (state["cmosDefectAvoidPdaf"] as? Boolean) ?: true
+                if (savePath.isNotEmpty()) {
+                    val target = Path.of(savePath).toAbsolutePath().normalize()
+                    val cfg = CmosDefectGenerator.generate(
+                        CmosDefectGenerationParams(
+                            seed = seed,
+                            hotCount = hot,
+                            deadCount = dead,
+                            stuckCount = stuck,
+                            avoidPdaf = avoidPdaf,
+                        ),
+                    )
+                    CmosDefectConfigCodec.save(target, cfg)
+                    backend.patchComponent(
+                        "cmos",
+                        linkedMapOf(
+                            "cmosDefectEnabled" to true,
+                            "cmosDefectConfigPath" to target.toString(),
+                            "cmosDefectSeed" to seed,
+                            "cmosDefectHotCount" to hot.toLong(),
+                            "cmosDefectDeadCount" to dead.toLong(),
+                            "cmosDefectStuckCount" to stuck.toLong(),
+                        ),
+                    )
+                    ctx.info("CMOS defects -> generated ${cfg.defects.size} defects (seed=$seed, hot=$hot, dead=$dead, stuck=$stuck) and saved to $target")
+                } else {
+                    backend.patchComponent(
+                        "cmos",
+                        linkedMapOf(
+                            "cmosDefectEnabled" to true,
+                            "cmosDefectConfigPath" to "",
+                            "cmosDefectSeed" to seed,
+                            "cmosDefectHotCount" to hot.toLong(),
+                            "cmosDefectDeadCount" to dead.toLong(),
+                            "cmosDefectStuckCount" to stuck.toLong(),
+                        ),
+                    )
+                    ctx.info("CMOS defects -> generated procedural map (seed=$seed, hot=$hot, dead=$dead, stuck=$stuck, enabled=true)")
+                }
+                CommandResult.Ok
+            }
+            else -> CommandResult.UsageError("Unknown defects subcommand \"$sub\". Expected: status, on, off, load, save, generate, clear.")
+        }
     }
 
     private fun execSource(ctx: ConsoleCommandContext): CommandResult {

@@ -25,8 +25,8 @@ template: "gf45-100"
 # Enable real-time lens optical rendering (depth-of-field, bokeh, aberrations).
 opticsEnabled: true
 
-# ADC pedestal in the 16-bit CMOS readout. Set 0 for an ideal zero-offset sensor.
-blackLevel: 256
+# ADC pedestal in the 16-bit CMOS readout (real GFX100S = 4096, i.e. 1024 in 14-bit). Set 0 for an ideal zero-offset sensor.
+blackLevel: 4096
 
 # --- Examples (uncomment and replace the values above) ------------------------
 # Portrait prime for shallow depth-of-field:

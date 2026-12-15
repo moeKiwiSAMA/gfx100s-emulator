@@ -660,6 +660,7 @@ class LensOpticalSceneFilter(
             peakingHiY = request.peakingHiY,
             peakingHiCb = request.peakingHiCb,
             peakingHiCr = request.peakingHiCr,
+            blackLevel12 = request.blackLevel12,
         )
         val wantStats = request.statsRequest != null && request.outStatsWords != null
         val ok = backend.tryRenderOpticsToIspYuv(
@@ -789,6 +790,7 @@ class LensOpticalSceneFilter(
             peakingHiY = request.peakingHiY,
             peakingHiCb = request.peakingHiCb,
             peakingHiCr = request.peakingHiCr,
+            blackLevel12 = request.blackLevel12,
         )
         val wantStats = request.statsRequest != null && request.outStatsWords != null
         val depthGrid = backend.tryRenderGpuScene3dToIspYuv(

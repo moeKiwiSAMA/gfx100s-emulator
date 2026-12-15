@@ -1183,4 +1183,121 @@ class LcdcFirstScanoutTest {
             }
         }
     }
+
+    @Test
+    fun pic1Supports34BitHighPhysicalAddressViaDirectRamAndResetDefaultUnitScale() {
+        val main = ArgbFrameBuffer(640, 480)
+        val highBase = 0x1_0000_0000L
+        val pic1Low = 0x0010_0000L
+        val pic1Addr = highBase or pic1Low
+        val width = 640
+        val height = 480
+        val stride = width * 2
+        val byteLen = stride * height
+        java.lang.foreign.Arena.ofConfined().use { arena ->
+            val seg = arena.allocate(byteLen.toLong(), 8L)
+            val bb = seg.asByteBuffer()
+            // Fill Milbeaut YYUV422 white (Y0=0xFF, Y1=0xFF, U=0x80, V=0x80)
+            repeat(width * height / 2) {
+                bb.put(0xFF.toByte()).put(0xFF.toByte()).put(0x80.toByte()).put(0x80.toByte())
+            }
+            context.entries["display.main"] = main
+            context.entries["cpu.memory"] = object : DirectGuestRamPort {
+                override fun check(address: Long, size: Long, write: Boolean) {
+                    require(!write && address == pic1Addr && size == byteLen.toLong())
+                }
+                override fun read(address: Long, destination: ByteBuffer) {
+                    destination.put(seg.asByteBuffer())
+                }
+                override fun write(address: Long, source: ByteBuffer) = error("Unexpected write")
+                override fun sliceDirect(address: Long, size: Long, write: Boolean): java.lang.foreign.MemorySegment? =
+                    if (!write && address == pic1Addr && size == byteLen.toLong()) seg else null
+                override fun notifyDirectWrite(address: Long, size: Long) = Unit
+            }
+            val comp = bounded(4, LcdcFirstScanout.PIC_YUV_OSD0)
+            val b = bank()
+            // Reset LCDC1 (+0x000 = 0) -> defaults PIC1 +0x17C to 0x10001000 unit Q12 scale without writing +0x17C!
+            b.write(0x000, 4, 0L)
+            b.write(0x008, 4, 0x10L) // PIC1 enabled
+            b.write(0x160, 4, 0xFFL)
+            b.write(0x164, 4, 1L) // 34-bit high PA[33:32] = 1 -> 0x1_0010_0000L!
+            b.write(0x168, 4, pic1Low)
+            b.write(0x16c, 4, (stride / 8).toLong())
+            b.write(0x170, 4, (height.toLong() shl 16) or width.toLong())
+            b.write(0x174, 4, 0L)
+            b.write(0x178, 4, (height.toLong() shl 16) or width.toLong())
+            b.write(0x600, 4, 0x1000_0005L)
+
+            assertEquals(1L, main.sequence, "34-bit high-PA PIC1 with reset-default +0x17C must publish cleanly")
+            val px = IntArray(width * height)
+            assertTrue(main.copyArgb(px))
+            assertEquals(0xFFFFFFFF.toInt(), px[0])
+            comp.close()
+        }
+    }
+
+    @Test
+    fun evfOsd0HardwareQ12UpscaleAnd34BitPaRenderCleanly() {
+        val main = ArgbFrameBuffer(640, 480)
+        val srcW = 1024
+        val srcH = 768
+        val dstW = 1280
+        val dstH = 960
+        val osdLow = 0x0020_0000L
+        val osdAddr = 0x1_0000_0000L or osdLow // 34-bit high-PA (+0x040 = 1)
+        val byteLen = srcW * srcH * 4
+        val buf = ByteArray(byteLen)
+        // Paint top-left quadrant red (0xFF0000FF LE = [A,B,G,R]) and bottom-right quadrant blue (0x0000FFFF LE)
+        for (y in 0 until srcH) {
+            for (x in 0 until srcW) {
+                val off = (y * srcW + x) * 4
+                if (x < srcW / 2 && y < srcH / 2) {
+                    buf[off] = 0xFF.toByte(); buf[off + 1] = 0x00; buf[off + 2] = 0x00; buf[off + 3] = 0xFF.toByte()
+                } else if (x >= srcW / 2 && y >= srcH / 2) {
+                    buf[off] = 0xFF.toByte(); buf[off + 1] = 0xFF.toByte(); buf[off + 2] = 0x00; buf[off + 3] = 0x00
+                } else {
+                    buf[off] = 0xFF.toByte(); buf[off + 1] = 0x00; buf[off + 2] = 0xFF.toByte(); buf[off + 3] = 0x00
+                }
+            }
+        }
+        context.entries["display.main"] = main
+        context.entries["cpu.memory"] = object : DmaMemory {
+            override fun check(address: Long, size: Long, write: Boolean) {
+                require(!write && address == osdAddr && size == byteLen.toLong())
+            }
+            override fun read(address: Long, destination: ByteBuffer) {
+                destination.put(buf)
+            }
+            override fun write(address: Long, source: ByteBuffer) = error("Unexpected write")
+        }
+        context.entries.keys.removeIf { it.startsWith("soc-vglib-init.") }
+        val comp = VglibInitFactory().create(
+            context,
+            config + mapOf(
+                LcdcFirstScanout.SETTING to LcdcFirstScanout.PIC_YUV_OSD0,
+                LcdcFirstScanout.LIMIT_SETTING to 4L,
+                "continuousScanout" to true,
+            ),
+        ) as StatefulComponent
+        comp.start()
+        val b = bank()
+        b.write(0x008, 4, 0x0001_1000L) // OSD0 + active output gate
+        b.write(0x030, 4, LcdcFirstScanout.OSD0_OOBE_OPAQUE_CONTROL)
+        b.write(0x040, 4, 1L) // 34-bit high PA[33:32] = 1
+        b.write(0x044, 4, osdLow)
+        b.write(0x050, 4, 0x0001_0000L or srcW.toLong()) // RGBA8888, pitch=1024
+        b.write(0x054, 4, (srcH.toLong() shl 16) or srcW.toLong())
+        b.write(0x058, 4, 0L)
+        b.write(0x05c, 4, (dstH.toLong() shl 16) or dstW.toLong()) // 1280x960 EVF window
+        b.write(0x060, 4, 0x0CCC_0CCCL) // 1.25x Q12 hardware upscale (fuji-spx4-drm.c:13)
+        b.write(0x600, 4, 0x1000_0001L)
+
+        assertEquals(1L, main.sequence, "1.25x Q12 OSD0 upscale + 34-bit PA must publish cleanly")
+        val px = IntArray(main.width * main.height)
+        assertTrue(main.copyArgb(px))
+        // Top-left is red, bottom-right is blue
+        assertEquals(0xFFFF0000.toInt(), px[0])
+        assertEquals(0xFF0000FF.toInt(), px[px.size - 1])
+        comp.close()
+    }
 }

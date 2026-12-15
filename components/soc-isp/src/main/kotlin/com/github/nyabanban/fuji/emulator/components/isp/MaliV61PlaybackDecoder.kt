@@ -21,6 +21,7 @@ internal class MaliV61PlaybackDecoder : AutoCloseable {
     private var process: Process? = null
     private val input = ArrayBlockingQueue<Packet>(4)
     private val output = ArrayBlockingQueue<Frame>(2)
+    private val framePool = ArrayBlockingQueue<ByteArray>(4)
     private var writer: Thread? = null
     private var reader: Thread? = null
     var acceptedPictures = 0L
@@ -37,9 +38,9 @@ internal class MaliV61PlaybackDecoder : AutoCloseable {
      * GFX100S MVE option 1, value 16 uses four-byte little-endian NAL lengths.
      * Validate the entire descriptor before transferring any bytes to the decoder.
      */
-    fun submit(lengthPrefixedLittleEndian: ByteArray): Boolean {
+    fun submit(lengthPrefixedLittleEndian: ByteArray, takeOwnership: Boolean = false): Boolean {
         if (closed || ending || lastError != null || lengthPrefixedLittleEndian.size !in 5..MAX_PACKET_BYTES) return false
-        val bytes = lengthPrefixedLittleEndian.copyOf()
+        val bytes = if (takeOwnership) lengthPrefixedLittleEndian else lengthPrefixedLittleEndian.copyOf()
         var offset = 0
         var stream = codec
         var picture = false
@@ -92,10 +93,21 @@ internal class MaliV61PlaybackDecoder : AutoCloseable {
     fun takeFrame(width: Int, height: Int, waitMillis: Long): ByteArray? {
         val frame = takeNativeFrame(width, height, waitMillis) ?: return null
         if (frame.bitDepth == 8) return frame.pixels
-        return ByteArray(frame.pixels.size / 2) { index ->
-            val offset = index * 2
-            val sample = (frame.pixels[offset].toInt() and 255) or ((frame.pixels[offset + 1].toInt() and 3) shl 8)
-            ((sample + 2) ushr 2).coerceAtMost(255).toByte()
+        return try {
+            ByteArray(frame.pixels.size / 2) { index ->
+                val offset = index * 2
+                val sample = (frame.pixels[offset].toInt() and 255) or ((frame.pixels[offset + 1].toInt() and 3) shl 8)
+                ((sample + 2) ushr 2).coerceAtMost(255).toByte()
+            }
+        } finally {
+            recycleFrame(frame)
+        }
+    }
+
+    /** Returns a consumed frame pixel buffer to the decoder's reusable ring pool (avoids 25 MiB/frame GC). */
+    fun recycleFrame(frame: Frame) {
+        if (!closed) {
+            framePool.offer(frame.pixels)
         }
     }
 
@@ -141,8 +153,8 @@ internal class MaliV61PlaybackDecoder : AutoCloseable {
         val child = try {
             ProcessBuilder(
                 executable, "-nostdin", "-v", "error", "-xerror", "-probesize", "32", "-analyzeduration", "0",
-                "-fpsprobesize", "0", "-f", stream.demuxer, "-threads", "1", "-i", "pipe:0",
-                "-map", "0:v:0", "-threads", "1", "-vf", "format=pix_fmts=yuv420p|yuv420p10le",
+                "-fpsprobesize", "0", "-f", stream.demuxer, "-threads", "0", "-thread_type", "slice", "-i", "pipe:0",
+                "-map", "0:v:0", "-threads", "0", "-vf", "format=pix_fmts=yuv420p|yuv420p10le",
                 "-strict", "unofficial", "-fps_mode", "passthrough",
                 "-flush_packets", "1", "-f", "yuv4mpegpipe", "pipe:1",
             ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
@@ -188,7 +200,7 @@ internal class MaliV61PlaybackDecoder : AutoCloseable {
                         break
                     }
                     require(frameHeader.substringBefore(' ') == "FRAME")
-                    val pixels = ByteArray(bytesPerFrame)
+                    val pixels = framePool.poll()?.takeIf { it.size == bytesPerFrame } ?: ByteArray(bytesPerFrame)
                     source.readPicturePixels(pixels)
                     output.put(Frame(width, height, bitDepth, pixels))
                 }
@@ -236,6 +248,7 @@ internal class MaliV61PlaybackDecoder : AutoCloseable {
         writer?.interrupt()
         input.clear()
         output.clear()
+        framePool.clear()
         outstanding = 0
     }
 

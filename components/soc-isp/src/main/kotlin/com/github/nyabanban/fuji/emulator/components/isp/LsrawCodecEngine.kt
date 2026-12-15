@@ -620,7 +620,7 @@ internal object LsrawCodecEngine {
 
         var cursor = hdrBytes + qTableSize
         for ((index, strip) in stripData.withIndex()) {
-            val length = if (index == stripData.lastIndex) finalSize - cursor else strip.size
+            val length = if (lossyCompressed && index == stripData.lastIndex) finalSize - cursor else strip.size
             writeU32Be(out, 16 + index * 4, length)
             strip.copyInto(out, cursor)
             cursor += strip.size
@@ -935,9 +935,10 @@ internal object LsrawCodecEngine {
     }
 
     /**
-     * Aligns total encoded byte size to match the exact hardware alignment invariant verified in
-     * `section5.bin @ 0x022B95CC..0x022B961C`:
-     * - Lossless (`bit 8 == 1`, `lossyCompressed == false`): `(size - hdrBytes) % 256 == 0`
+     * Aligns total encoded byte size:
+     * - Lossless (`bit 8 == 1`, `lossyCompressed == false`): strictly 16-byte strip alignment with
+     *   zero extra tail padding stuffed into the last strip (verified byte-for-byte against real
+     *   GFX100S `DSCF4081.RAF`: `sum(stripSizes) % 256 == 96`, `FujiIFD 0xF008 == 80 + sum`).
      * - Compressed (`bit 8 == 0`, `lossyCompressed == true`): `(size - hdrBytes - (((blocksY - 1) >> 4) + 1) * (blocksX << 4)) % 256 == 0`
      */
     internal fun alignOutputSize(
@@ -948,12 +949,18 @@ internal object LsrawCodecEngine {
         lossyCompressed: Boolean,
         maxCap: Long,
     ): Long {
-        val baseOffset = if (!lossyCompressed) {
-            hdrBytes.toLong()
-        } else {
-            val byM1 = (blocksY - 1).coerceAtLeast(0)
-            hdrBytes.toLong() + ((byM1 ushr 4) + 1).toLong() * (blocksX.toLong() shl 4)
+        if (!lossyCompressed) {
+            val baseOffset = hdrBytes.toLong()
+            val minRequired = maxOf(rawSize, baseOffset + 16L)
+            val delta = minRequired - baseOffset
+            val alignedDelta = (delta + 15L) and 15L.inv()
+            val candidate = baseOffset + alignedDelta
+            if (maxCap <= 0L || candidate <= maxCap) return candidate
+            val maxDelta = (maxCap - baseOffset).coerceAtLeast(0L) and 15L.inv()
+            return if (maxDelta > 0L) baseOffset + maxDelta else maxCap
         }
+        val byM1 = (blocksY - 1).coerceAtLeast(0)
+        val baseOffset = hdrBytes.toLong() + ((byM1 ushr 4) + 1).toLong() * (blocksX.toLong() shl 4)
         val minRequired = maxOf(rawSize, baseOffset + 256L)
         val delta = minRequired - baseOffset
         val alignedDelta = ((delta + 255L) and 255L.inv())

@@ -555,6 +555,19 @@ class GpioFactory : ComponentFactory {
             if (port == FOCUS_LEVER_BANK) {
                 level = applyFocusLeverOverride(level)
             }
+            if (port == SD_CARD_DET_BANK) {
+                val hotPlug = context.ports.find("sdcard-reader.hotplug", HotPlugCardControlPort::class.java)
+                    ?: (context.ports.find("sdcard-reader", BlockStoragePort::class.java) as? HotPlugCardControlPort)
+                if (hotPlug != null) {
+                    val m0 = 1L shl SD_SLOT0_CARD_DET_PIN
+                    val m1 = 1L shl SD_SLOT1_CARD_DET_PIN
+                    // Active-LOW card detect: 0 when card inserted, 1 when ejected
+                    val sd0Inserted = hotPlug.slotHotPlugStatus(1).cardDetectAsserted
+                    val sd1Inserted = hotPlug.slotHotPlugStatus(2).cardDetectAsserted
+                    level = if (sd0Inserted) level and m0.inv() else level or m0
+                    level = if (sd1Inserted) level and m1.inv() else level or m1
+                }
+            }
             val extShutter = resolveExternalShutter()
             if (extShutter != null && port == 0) {
                 val m1 = 1L shl SHUTTER_CAM1_PIN

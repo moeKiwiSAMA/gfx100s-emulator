@@ -12,10 +12,14 @@ class MountFactory : ComponentFactory {
         Setting("attached", ValueKind.BOOLEAN, true), Setting("lensPort", ValueKind.TEXT, "lens", live = false),
         Setting("protocolProfile", ValueKind.TEXT, "", choices = listOf("", LENSCOM_FRAME32_PROFILE), live = false),
         Setting("eepromFile", ValueKind.TEXT, "", live = false),
+        Setting("focusMaxPos", ValueKind.INTEGER, DEFAULT_FOCUS_MAX_POS.toLong(), 256.0, 32767.0, live = false),
+        Setting("strictFocusCommit", ValueKind.BOOLEAN, false, live = false),
     ))
     override fun create(context: ComponentContext, config: Map<String, Any>): HardwareComponent = object : ScalarComponent("mount", context, config), MountPort, ContactBus, StatefulComponent {
         private val lenscomPipelined = (config["protocolProfile"] as? String).orEmpty() == LENSCOM_FRAME32_PROFILE
         private val eepromFile = (config["eepromFile"] as? String).orEmpty()
+        private val configuredFocusMaxPos = ((config["focusMaxPos"] as? Number)?.toInt() ?: DEFAULT_FOCUS_MAX_POS).coerceIn(0x100, 0x7FFF)
+        private val strictFocusCommit = (config["strictFocusCommit"] as? Boolean) ?: false
         private val customEepromImage: ByteArray? = if (eepromFile.isNotBlank()) loadSafeEepromBin(context.directory, eepromFile) else null
         private fun resolveOpticalEepromImage(
             lens: LensParameters,
@@ -199,6 +203,8 @@ class MountFactory : ComponentFactory {
             val baseState = super.state()
                 .let { if (lenscomPipelined) it else it - "protocolProfile" }
                 .let { if (eepromFile.isNotEmpty()) it else it - "eepromFile" }
+                .let { if (configuredFocusMaxPos != DEFAULT_FOCUS_MAX_POS) it else it - "focusMaxPos" }
+                .let { if (strictFocusCommit) it else it - "strictFocusCommit" }
             return baseState + mapOf(
                 "lens" to attachedLens(),
                 "electronicContacts" to contacts,
@@ -222,6 +228,8 @@ class MountFactory : ComponentFactory {
             val scalars = saveScalarValues()
                 .let { if (lenscomPipelined) it else it - "protocolProfile" }
                 .let { if (eepromFile.isNotEmpty()) it else it - "eepromFile" }
+                .let { if (configuredFocusMaxPos != DEFAULT_FOCUS_MAX_POS) it else it - "focusMaxPos" }
+                .let { if (strictFocusCommit) it else it - "strictFocusCommit" }
             return linkedMapOf<String, Any?>(
                 "schema" to snapshotSchemaVersion,
                 "componentId" to id,
@@ -253,11 +261,26 @@ class MountFactory : ComponentFactory {
                 }
                 compatibleKeys += "eepromFile"
             }
+            val savedFocusMaxPos = (rawScalars["focusMaxPos"] as? Number)?.toInt() ?: DEFAULT_FOCUS_MAX_POS
+            if (savedFocusMaxPos != configuredFocusMaxPos) {
+                require(savedFocusMaxPos == DEFAULT_FOCUS_MAX_POS && (nextBridge == null || nextBridge.frameCount == 0L)) {
+                    "Incompatible mount focusMaxPos transition: $savedFocusMaxPos -> $configuredFocusMaxPos"
+                }
+                compatibleKeys += "focusMaxPos"
+            }
+            val savedStrictFocusCommit = (rawScalars["strictFocusCommit"] as? Boolean) ?: false
+            if (savedStrictFocusCommit != strictFocusCommit) {
+                require(!savedStrictFocusCommit && strictFocusCommit && (nextBridge == null || nextBridge.frameCount == 0L)) {
+                    "Incompatible mount strictFocusCommit transition: $savedStrictFocusCommit -> $strictFocusCommit"
+                }
+                compatibleKeys += "strictFocusCommit"
+            }
             val normalizedScalars = linkedMapOf<String, Any?>()
             rawScalars.forEach { (k, v) -> normalizedScalars[k.toString()] = v }
             restoreScalarValues(normalizedScalars, descriptor, compatibleKeys)
             if (compatibleKeys.isNotEmpty()) {
-                values = values + ("protocolProfile" to currentProfile) + ("eepromFile" to eepromFile)
+                values = values + ("protocolProfile" to currentProfile) + ("eepromFile" to eepromFile) +
+                    ("focusMaxPos" to configuredFocusMaxPos.toLong()) + ("strictFocusCommit" to strictFocusCommit)
             }
             spiBridge.restore(nextBridge)
             syncLensDetectGpio(force = true)
@@ -286,6 +309,10 @@ class MountFactory : ComponentFactory {
             private var bulkEepromImage: ByteArray = ByteArray(0)
             private var lastFocusCtrl = 0
             private var lastFocusSpeed = 0
+            private var learnedFocusMaxPos = configuredFocusMaxPos
+            private var hasStagedFocusDrive = false
+            private var stagedFocusTarget = 0
+            private var stagedFocusSpeed = 0
             private var lastReportedRingMode: String? = null
             private var lastReportedRingStep: Int = -1
             private var lastReportedZoomStep: Int = -1
@@ -315,6 +342,10 @@ class MountFactory : ComponentFactory {
                 bulkEepromImage = ByteArray(0)
                 lastFocusCtrl = 0
                 lastFocusSpeed = 0
+                learnedFocusMaxPos = configuredFocusMaxPos
+                hasStagedFocusDrive = false
+                stagedFocusTarget = 0
+                stagedFocusSpeed = 0
                 lastReportedRingMode = null
                 lastReportedRingStep = -1
                 lastReportedZoomStep = -1
@@ -393,6 +424,11 @@ class MountFactory : ComponentFactory {
                     ringChanged = ringDirty,
                     zoomChanged = zoomDirty,
                     focusChanged = focusDirty,
+                    focusMaxPos = learnedFocusMaxPos,
+                    strictFocusCommit = strictFocusCommit,
+                    hasStagedFocusDrive = hasStagedFocusDrive,
+                    stagedFocusTarget = stagedFocusTarget,
+                    stagedFocusSpeed = stagedFocusSpeed,
                 )
                 when (answeredCmd) {
                     0x030L -> {
@@ -416,6 +452,10 @@ class MountFactory : ComponentFactory {
                 pendingCmdPayload = step.nextPendingCmdPayload
                 lastFocusCtrl = step.nextFocusCtrl
                 lastFocusSpeed = step.nextFocusSpeed
+                learnedFocusMaxPos = step.nextFocusMaxPos
+                hasStagedFocusDrive = step.nextHasStagedFocusDrive
+                stagedFocusTarget = step.nextStagedFocusTarget
+                stagedFocusSpeed = step.nextStagedFocusSpeed
                 if (step.enterBulkCmd >= 0L) {
                     enterBulkMode(step.enterBulkCmd, step.enterBulkArg, lens, elec, modular)
                 }
@@ -461,6 +501,10 @@ class MountFactory : ComponentFactory {
                             else -> BULK_MODE_READ_EEPROM_6
                         }
                         bulkEepromImage = resolveOpticalEepromImage(lens, elec, modular)
+                        val eepromMax = readEepromFocusMaxPos(bulkEepromImage)
+                        if (eepromMax in 0x100..0x7FFF && configuredFocusMaxPos == DEFAULT_FOCUS_MAX_POS) {
+                            learnedFocusMaxPos = eepromMax
+                        }
                         bulkTxBuf = eepromBlockPacket(bulkMode, 0)
                     }
                     else -> {
@@ -637,6 +681,10 @@ class MountFactory : ComponentFactory {
         val enterBulkArg: Int = 0,
         val nextFocusCtrl: Int = 0,
         val nextFocusSpeed: Int = 0,
+        val nextFocusMaxPos: Int = DEFAULT_FOCUS_MAX_POS,
+        val nextHasStagedFocusDrive: Boolean = false,
+        val nextStagedFocusTarget: Int = 0,
+        val nextStagedFocusSpeed: Int = 0,
     )
 
     private data class ParsedBridge(
@@ -671,6 +719,17 @@ class MountFactory : ComponentFactory {
         private const val DEFAULT_BULK_BLOCK_LEN = 128
         private const val EEPROM_BULK_BLOCK_LEN = 2048
         const val LENS_EEPROM_BYTES = 131_072
+        const val DEFAULT_FOCUS_MAX_POS = 0x7A00
+
+        /** Reads per-lens mechanical focus stop ceiling (`eeprom[0x009A2]` u16 LE, or `0x01281` fallback). */
+        internal fun readEepromFocusMaxPos(eeprom: ByteArray): Int {
+            if (eeprom.size < 0x01283) return DEFAULT_FOCUS_MAX_POS
+            val mechMax = (eeprom[0x009A2].toInt() and 0xFF) or ((eeprom[0x009A3].toInt() and 0xFF) shl 8)
+            if (mechMax in 0x100..0x7FFF) return mechMax
+            val afCeiling = (eeprom[0x01281].toInt() and 0xFF) or ((eeprom[0x01282].toInt() and 0xFF) shl 8)
+            if (afCeiling in 0x100..0x7FFF) return afCeiling
+            return DEFAULT_FOCUS_MAX_POS
+        }
         private const val BULK_MODE_NONE = 0
         private const val BULK_MODE_READ_ID = 1
         private const val BULK_MODE_WRITE = 2
@@ -827,20 +886,26 @@ class MountFactory : ComponentFactory {
             ringChanged: Boolean = false,
             zoomChanged: Boolean = false,
             focusChanged: Boolean = false,
+            focusMaxPos: Int = DEFAULT_FOCUS_MAX_POS,
+            strictFocusCommit: Boolean = false,
+            hasStagedFocusDrive: Boolean = false,
+            stagedFocusTarget: Int = 0,
+            stagedFocusSpeed: Int = 0,
         ): LenscomStepResult {
+            val effectiveMaxPos = focusMaxPos.coerceIn(0x100, 0x7FFF)
             if (lens.model.isEmpty()) {
-                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
             }
             // S12 Sync probe (master sends 0xA55A3CC3 expecting 0xC33CA55A, then expects 0xA55A3CC3 on C_0)
             if (tx == SYNC_MASTER_PROBE) {
                 val nextRx = if (clockedOut == SYNC_SLAVE_READY) SYNC_MASTER_PROBE else SYNC_SLAVE_READY
-                return LenscomStepResult(nextRx, -1L, 0L, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+                return LenscomStepResult(nextRx, -1L, 0L, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
             }
             if (tx == SYNC_SLAVE_READY) {
-                return LenscomStepResult(SYNC_SLAVE_READY, -1L, 0L, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+                return LenscomStepResult(SYNC_SLAVE_READY, -1L, 0L, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
             }
             if (tx == SYNC_RESET_SENTINEL) {
-                return LenscomStepResult(SYNC_SLAVE_READY, -1L, 0L, DEFAULT_BULK_BLOCK_LEN, -1L, nextFocusCtrl = 0, nextFocusSpeed = 0)
+                return LenscomStepResult(SYNC_SLAVE_READY, -1L, 0L, DEFAULT_BULK_BLOCK_LEN, -1L, nextFocusCtrl = 0, nextFocusSpeed = 0, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = false, nextStagedFocusTarget = 0, nextStagedFocusSpeed = 0)
             }
             // Burst-flush word tx == 0x00000000 clocking out DATA(C_last) -> ACK(cmdId=0, seq=slaveSeq)
             if (tx == 0L) {
@@ -856,12 +921,16 @@ class MountFactory : ComponentFactory {
                         nextPendingCmdPayload = pendingCmdPayload,
                         nextFocusCtrl = lastFocusCtrl,
                         nextFocusSpeed = lastFocusSpeed,
+                        nextFocusMaxPos = effectiveMaxPos,
+                        nextHasStagedFocusDrive = hasStagedFocusDrive,
+                        nextStagedFocusTarget = stagedFocusTarget,
+                        nextStagedFocusSpeed = stagedFocusSpeed,
                     )
                 }
-                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
             }
             if ((tx and 1L) != 0L || ((tx ushr 1) and 0x1fL) != checksum32(tx)) {
-                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
             }
 
             val cmdId = (tx ushr 6) and 0x1ffL
@@ -886,6 +955,10 @@ class MountFactory : ComponentFactory {
                     nextPendingCmdPayload = txPayload,
                     nextFocusCtrl = lastFocusCtrl,
                     nextFocusSpeed = lastFocusSpeed,
+                    nextFocusMaxPos = effectiveMaxPos,
+                    nextHasStagedFocusDrive = hasStagedFocusDrive,
+                    nextStagedFocusTarget = stagedFocusTarget,
+                    nextStagedFocusSpeed = stagedFocusSpeed,
                 )
             }
             if (frameType == 1L) {
@@ -896,18 +969,51 @@ class MountFactory : ComponentFactory {
                     } else {
                         lastFocusSpeed
                     }
-                    val payload = payloadForLensCommand(
-                        cmdId = pendingCmdId,
-                        lens = lens,
-                        elec = elec,
-                        txPayload = pendingCmdPayload,
-                        modular = modular,
-                        lastFocusCtrl = lastFocusCtrl,
-                        lastFocusSpeed = lastFocusSpeed,
-                        ringChanged = ringChanged,
-                        zoomChanged = zoomChanged,
-                        focusChanged = focusChanged,
-                    )
+                    var nextMaxPos = effectiveMaxPos
+                    var nextStaged = hasStagedFocusDrive
+                    var nextTarget = stagedFocusTarget
+                    var nextStagedSpeed = stagedFocusSpeed
+                    val payload = if (strictFocusCommit && pendingCmdId == 0x056L) {
+                        val (targetEnc, speedPps) = computeFocusDriveTarget(
+                            txPayload = pendingCmdPayload,
+                            lastFocusCtrl = lastFocusCtrl,
+                            lastFocusSpeed = lastFocusSpeed,
+                            focusMaxPos = effectiveMaxPos,
+                        )
+                        if (targetEnc in (effectiveMaxPos + 1)..0x7FFE) nextMaxPos = targetEnc
+                        nextStaged = true
+                        nextTarget = targetEnc
+                        nextStagedSpeed = speedPps
+                        0x0000L
+                    } else if (strictFocusCommit && pendingCmdId == 0x0FFL && pendingCmdPayload == 0L && hasStagedFocusDrive) {
+                        modular?.commandFocusEncoder(stagedFocusTarget, stagedFocusSpeed)
+                        nextStaged = false
+                        nextTarget = 0
+                        nextStagedSpeed = 0
+                        0x0000L
+                    } else {
+                        if (pendingCmdId == 0x058L) {
+                            nextStaged = false
+                            nextTarget = 0
+                            nextStagedSpeed = 0
+                        } else if (pendingCmdId == 0x056L) {
+                            val rawPos = pendingCmdPayload.toShort().toInt()
+                            if (rawPos in (effectiveMaxPos + 1)..0x7FFE) nextMaxPos = rawPos
+                        }
+                        payloadForLensCommand(
+                            cmdId = pendingCmdId,
+                            lens = lens,
+                            elec = elec,
+                            txPayload = pendingCmdPayload,
+                            modular = modular,
+                            lastFocusCtrl = lastFocusCtrl,
+                            lastFocusSpeed = lastFocusSpeed,
+                            ringChanged = ringChanged,
+                            zoomChanged = zoomChanged,
+                            focusChanged = focusChanged,
+                            focusMaxPos = nextMaxPos,
+                        )
+                    }
                     return LenscomStepResult(
                         nextRx = buildDataFrame(pendingCmdId, payload),
                         nextPendingCmdId = -1L,
@@ -917,6 +1023,10 @@ class MountFactory : ComponentFactory {
                         nextPendingCmdPayload = pendingCmdPayload,
                         nextFocusCtrl = nextCtrl,
                         nextFocusSpeed = nextSpeed,
+                        nextFocusMaxPos = nextMaxPos,
+                        nextHasStagedFocusDrive = nextStaged,
+                        nextStagedFocusTarget = nextTarget,
+                        nextStagedFocusSpeed = nextStagedSpeed,
                     )
                 }
                 // Final S05 ACK after burst-flush (tx==0L) of a Bulk command -> enter S17/S14 Bulk Mode
@@ -932,11 +1042,37 @@ class MountFactory : ComponentFactory {
                         enterBulkArg = (pendingCmdPayload and 0xffffL).toInt(),
                         nextFocusCtrl = lastFocusCtrl,
                         nextFocusSpeed = lastFocusSpeed,
+                        nextFocusMaxPos = effectiveMaxPos,
+                        nextHasStagedFocusDrive = hasStagedFocusDrive,
+                        nextStagedFocusTarget = stagedFocusTarget,
+                        nextStagedFocusSpeed = stagedFocusSpeed,
                     )
                 }
-                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+                return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
             }
-            return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed)
+            return LenscomStepResult(0L, -1L, slaveSeq, bulkBlockLen, -1L, nextFocusCtrl = lastFocusCtrl, nextFocusSpeed = lastFocusSpeed, nextFocusMaxPos = effectiveMaxPos, nextHasStagedFocusDrive = hasStagedFocusDrive, nextStagedFocusTarget = stagedFocusTarget, nextStagedFocusSpeed = stagedFocusSpeed)
+        }
+
+        internal fun computeFocusDriveTarget(
+            txPayload: Long,
+            lastFocusCtrl: Int,
+            lastFocusSpeed: Int,
+            focusMaxPos: Int = DEFAULT_FOCUS_MAX_POS,
+        ): Pair<Int, Int> {
+            val clampedMax = focusMaxPos.coerceIn(0x100, 0x7FFF)
+            val rawPos = txPayload.toShort().toInt()
+            val isContinuousSweep = lastFocusSpeed == 0x7fff &&
+                (lastFocusCtrl and 0x01) != 0 &&
+                (lastFocusCtrl and 0x0200) == 0 &&
+                (rawPos <= 0 || rawPos >= 0x7fff)
+            val targetEnc = if (isContinuousSweep) {
+                val towardFar = (lastFocusCtrl and 0x02) != 0
+                if (towardFar) 0x0000 else clampedMax
+            } else {
+                rawPos.coerceIn(0, 0x7fff)
+            }
+            val speedPps = if (lastFocusSpeed in 1..0x7ffe) lastFocusSpeed else 0
+            return targetEnc to speedPps
         }
 
         internal fun payloadForLensCommand(
@@ -950,6 +1086,7 @@ class MountFactory : ComponentFactory {
             ringChanged: Boolean = false,
             zoomChanged: Boolean = false,
             focusChanged: Boolean = false,
+            focusMaxPos: Int = DEFAULT_FOCUS_MAX_POS,
         ): Long = when (cmdId) {
             0x010L, 0x011L -> 0x0100L // handshake / protocol version 1.0 (status=0)
             0x012L, 0x013L -> {
@@ -1031,18 +1168,12 @@ class MountFactory : ComponentFactory {
             //            near/MOD (0x7A00) or far/INF (0x0000) when contDrive sets 0x054=0x7FFF & 0x055(bit0=1, bit9=0).
             0x054L, 0x055L -> 0x0000L
             0x056L -> {
-                val rawPos = txPayload.toShort().toInt()
-                val isContinuousSweep = lastFocusSpeed == 0x7fff &&
-                    (lastFocusCtrl and 0x01) != 0 &&
-                    (lastFocusCtrl and 0x0200) == 0 &&
-                    (rawPos <= 0 || rawPos >= 0x7fff)
-                val targetEnc = if (isContinuousSweep) {
-                    val towardFar = (lastFocusCtrl and 0x02) != 0
-                    if (towardFar) 0x0000 else 0x7a00
-                } else {
-                    rawPos.coerceIn(0, 0x7fff)
-                }
-                val speedPps = if (lastFocusSpeed in 1..0x7ffe) lastFocusSpeed else 0
+                val (targetEnc, speedPps) = computeFocusDriveTarget(
+                    txPayload = txPayload,
+                    lastFocusCtrl = lastFocusCtrl,
+                    lastFocusSpeed = lastFocusSpeed,
+                    focusMaxPos = focusMaxPos,
+                )
                 modular?.commandFocusEncoder(targetEnc, speedPps)
                 0x0000L
             }
@@ -1188,6 +1319,17 @@ class MountFactory : ComponentFactory {
             val zSteps = if (maxFocal > minFocal + 0.5) 64 else 1
 
             // Header (0x720000..0x721FFF)
+            // EXIF lens identity strings read by GFX100S 2.13 section5.bin @ 0x023148DC..0x023149CC:
+            // - 0x00014..0x0001D (10B): EXIF 0xA435 LensSerialNumber
+            // - 0x0002D..0x00038 (12B): EXIF 0xA433 LensMake
+            // - 0x0003A..0x00079 (64B): EXIF 0xA434 LensModel
+            val eepromSerial = (id?.serialAscii ?: "48A0000001").ifBlank { "48A0000001" }.take(10).toByteArray(Charsets.US_ASCII)
+            eepromSerial.copyInto(eeprom, 0x00014, 0, minOf(10, eepromSerial.size))
+            val eepromMake = "FUJIFILM".toByteArray(Charsets.US_ASCII)
+            eepromMake.copyInto(eeprom, 0x0002D, 0, minOf(12, eepromMake.size))
+            val eepromModel = (id?.modelAscii ?: lens.model).ifBlank { "GF Lens" }.take(63).toByteArray(Charsets.US_ASCII)
+            eepromModel.copyInto(eeprom, 0x0003A, 0, minOf(63, eepromModel.size))
+
             // 64-byte (512-bit) supported LENSCOM command bitmap (DAT S4 0x0121AE48..0x0121AEB4):
             // Body ANDs its own supported-command table with EEPROM[0x0007B..0x000BA]; leaving 0x00
             // disables all post-init SPI0 commands (0x021/0x023/0x054..0x058/0x0A0/0x151/0x152).

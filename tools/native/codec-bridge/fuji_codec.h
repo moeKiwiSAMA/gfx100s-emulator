@@ -231,6 +231,31 @@ FUJI_CODEC_EXPORT int32_t fuji_codec_jpeg_encode_scaled_bgr24(
     int32_t* out_len
 );
 
+/**
+ * Wave 4: Atomic native C Method-4 LZSS page decoder (bit-exact to Stream.feedInto).
+ *
+ * state[6] in/out:
+ *   [0] total_output (in)
+ *   [1] total_packed (in)
+ *   [2] consumed     (in/out)
+ *   [3] produced     (in/out)
+ *   [4] literal      (in/out)
+ *   [5] match_first  (in/out, -1 if none)
+ *
+ * history: 2048-byte ring buffer, mutated ONLY on full page validation success.
+ * Returns >= 0 (bytes written to dst[0..rc)), or negative error code:
+ *   -1 invalid args, -2 dst_cap overflow, -10 input exceeds stream, -11 output exceeds declared,
+ *   -12 invalid back-reference, -13 zero literal run, -14 truncated stream / size mismatch.
+ */
+FUJI_CODEC_EXPORT int32_t fuji_codec_method4_decode(
+    const uint8_t* src,
+    int32_t src_len,
+    uint8_t* dst,
+    int32_t dst_cap,
+    uint8_t* history,
+    int32_t* state
+);
+
 #ifdef __cplusplus
 }
 #endif

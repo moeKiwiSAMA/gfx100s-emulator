@@ -1,6 +1,9 @@
 package com.github.nyabanban.fuji.emulator.components.vglib
 
 import com.github.nyabanban.fuji.emulator.api.*
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.MethodType
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
@@ -22,6 +25,7 @@ internal class LcdcFunctional(
     private val scanout: LcdcFirstScanout? = null,
     private val initiallyPowered: Boolean = true,
     private val unclockedAccessPolicy: String = POLICY_WARN,
+    private val softResetClearsRegisters: Boolean = false,
 ) : MmioDevice {
     override val clockOrder = 90
     override val clockIndex = instance
@@ -38,6 +42,40 @@ internal class LcdcFunctional(
     private var lastUnclockedOffset: Long? = null
     private var lastUnclockedWrite: Boolean? = null
     private var warnedUnclocked = false
+    private var explicitPll0Clk9: Long? = null
+    private var pll0Clk9LookupDone = false
+    private var pll0Clk9Handle: MethodHandle? = null
+    private var softResetClearedCount = 0L
+
+    /**
+     * Evaluates real-silicon `PLL0 CLK9` (`0xFF701448`) gating for `LCDC1` VSYNC:
+     * - `0x101` (illegal 600 MHz EVF overclock) stalls LCDC1 VSYNC (`vsyncStalled = true`)
+     * - `0x102` (FW 2.13 400 MHz) or any other valid value runs normal VSYNC (`vsyncStalled = false`)
+     */
+    internal fun currentPll0Clk9(): Long? {
+        explicitPll0Clk9?.let { return it }
+        if (instance != 1) return null
+        if (!pll0Clk9LookupDone) {
+            pll0Clk9LookupDone = true
+            val grp2 = context.ports.find("soc-configuration.group2", MmioDevice::class.java)
+            if (grp2 != null) {
+                pll0Clk9Handle = runCatching {
+                    MethodHandles.publicLookup()
+                        .findVirtual(grp2.javaClass, "appliedPll0Clk9", MethodType.methodType(Long::class.javaPrimitiveType))
+                        .bindTo(grp2)
+                }.getOrNull()
+            }
+        }
+        val mh = pll0Clk9Handle ?: return null
+        return runCatching { mh.invokeExact() as Long }.getOrNull()
+    }
+
+    internal fun setPll0Clk9Override(value: Long?) {
+        explicitPll0Clk9 = value
+    }
+
+    internal fun isVsyncStalled(): Boolean =
+        instance == 1 && currentPll0Clk9() == PLL0_CLK9_ILLEGAL_600MHZ
 
     // First accesses only; counts above stay complete. No per-access allocation.
     private val logOffsets = IntArray(LOG)
@@ -282,6 +320,15 @@ internal class LcdcFunctional(
         if (i == 0 && value == 0L) {
             resetWrites++
             resetCompleted = true
+            if (softResetClearsRegisters && instance == 1) {
+                // Real GFX100S silicon: LCDC1 +0x000=0 soft-reset zeroes +0x028, +0x02C, +0x030..+0x060, +0x160..+0x17C
+                for (off in SOFT_RESET_ZERO_OFFSETS) {
+                    val idx = off ushr 2
+                    words[idx] = 0L
+                    publishMirrorWord(idx, 0L)
+                }
+                softResetClearedCount++
+            }
         }
         words[i] = value
         writeCounts[i]++
@@ -304,6 +351,7 @@ internal class LcdcFunctional(
         "resetWrites" to resetWrites,
         "resetPolls" to resetPolls,
         "resetCompleted" to resetCompleted,
+        "vsyncStalled" to isVsyncStalled(),
         "observedAccesses" to observed,
         "transactionCapacity" to LOG,
         "transactionCount" to logged,
@@ -577,6 +625,15 @@ internal class LcdcFunctional(
         const val SIZE = 0x1000L
         const val WORDS = 0x400
         const val LOG = 1024
+        const val PLL0_CLK9_ILLEGAL_600MHZ = 0x101L
+        const val PLL0_CLK9_EVF_400MHZ = 0x102L
+        /** Registers zeroed by real-silicon `LCDC1 +0x000 = 0` soft-reset: `+0x028, +0x02C, +0x030..+0x060, +0x160..+0x17C`. */
+        val SOFT_RESET_ZERO_OFFSETS: IntArray = buildList {
+            add(0x028)
+            add(0x02C)
+            for (off in 0x030..0x060 step 4) add(off)
+            for (off in 0x160..0x17C step 4) add(off)
+        }.toIntArray()
         private const val MIRROR_BANK_WORDS = 64
         private const val MIRROR_BANK_BYTES = MIRROR_BANK_WORDS * 4L
         private const val LCDC0_MIRROR_BANKS = 7  // 0x000..0x6FF

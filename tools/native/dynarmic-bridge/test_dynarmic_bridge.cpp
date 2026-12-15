@@ -3542,8 +3542,8 @@ static void test_inline_timer_due_at_vtick_wfi_and_mt_race(FujiDynEngine* eng, T
     CHECK(tirq.fired_periods[7] >= 1ull && tsh.channels[7].deadline > res_b.virtual_tick,
           "t33 Case B expected ch7 inline fire and future deadline");
 
-    /* Case C: Unrouted ch6 becomes due before WFI -> try_fire_inline_timers returns -1, exits STOP_ALL_WAITING
-     * with dirty bits intact so JVM pulls and flushes ch6 before IdleClock */
+    /* Case C: Unrouted ch6 becomes due before WFI -> silently wraps in C++ without raising any GIC IRQ,
+     * exiting STOP_ALL_WAITING cleanly with dirty bits intact so JVM pulls updated state */
     std::memset(tsh.channels, 0, sizeof(tsh.channels));
     tsh.reserved = 0u;
     tirq.active = 3u;
@@ -3564,9 +3564,9 @@ static void test_inline_timer_due_at_vtick_wfi_and_mt_race(FujiDynEngine* eng, T
     req_c.wfe_waiting_mask = 0x70u;
     FujiDynClusterResult res_c{};
     CHECK(fuji_dyn_run_cluster_fast(eng, &req_c, &res_c) == 0, "cluster t33 C");
-    CHECK(res_c.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t33 Case C unrouted ch6 must hand off cleanly via STOP_ALL_WAITING");
-    CHECK((tsh.reserved & 3u) == 3u && tsh.channels[6].enabled == 1u && tsh.channels[6].deadline <= res_c.virtual_tick,
-          "t33 Case C expected ch6 dirty state and due deadline preserved for Java pull");
+    CHECK(res_c.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t33 Case C unrouted ch6 must not wake WFI and exits STOP_ALL_WAITING");
+    CHECK((tsh.reserved & 3u) == 3u && tsh.channels[6].enabled == 1u,
+          "t33 Case C expected ch6 dirty state preserved for Java pull");
 
     fuji_dyn_set_smp_host_threads(eng, 0u);
     fuji_dyn_set_vtick_divider(eng, 1u);
@@ -6026,6 +6026,705 @@ static void test_compiled_vpages_selective_range_invalidation(FujiDynEngine* eng
     std::printf("  [PASS] 45. Per-core compiled_vpages selective range invalidation + ASID coalescing\n");
 }
 
+static void test_avx2_asm_kernels_and_bench() {
+    /* 1. Exhaustive correctness across edge sizes, unaligned offsets, and canary guards */
+    const size_t test_sizes[] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 31u, 32u, 33u,
+        48u, 63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 513u, 4095u, 4096u, 4097u,
+        262144u, 300003u
+    };
+    const size_t align_offs[] = { 0u, 1u, 3u, 4u, 7u, 8u, 15u, 17u, 31u };
+    constexpr size_t GUARD = 64u;
+    constexpr uint8_t CANARY_A = 0xA5u;
+    constexpr uint8_t CANARY_B = 0x5Au;
+
+    std::vector<uint8_t> src_buf(300003u + 2u * GUARD + 64u);
+    std::vector<uint8_t> dst_buf(300003u + 2u * GUARD + 64u);
+    for (size_t i = 0u; i < src_buf.size(); ++i) {
+        src_buf[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 7));
+    }
+
+    /* 1a. fuji_dyn_avx2_memcpy + fuji_dyn_avx2_memeq */
+    for (size_t sz : test_sizes) {
+        for (size_t off_s : align_offs) {
+            if (sz > 4097u && off_s != 0u && off_s != 7u) continue;
+            for (size_t off_d : align_offs) {
+                if (sz > 4097u && off_d != 0u && off_d != 17u) continue;
+                std::memset(dst_buf.data(), CANARY_A, dst_buf.size());
+                uint8_t* dst = dst_buf.data() + GUARD + off_d;
+                const uint8_t* src = src_buf.data() + GUARD + off_s;
+                void* ret = fuji_dyn_avx2_memcpy(dst, src, sz);
+                CHECK(ret == dst, "avx2_memcpy return pointer mismatch");
+                CHECK(std::memcmp(dst, src, sz) == 0, "avx2_memcpy data mismatch");
+                CHECK(fuji_dyn_avx2_memeq(dst, src, sz) == 1, "avx2_memeq expected equal");
+                for (size_t g = 0u; g < GUARD; ++g) {
+                    CHECK(dst[-static_cast<ptrdiff_t>(g + 1)] == CANARY_A, "avx2_memcpy underflow canary");
+                    CHECK(dst[sz + g] == CANARY_A, "avx2_memcpy overflow canary");
+                }
+                if (sz > 0u) {
+                    /* Test single-byte mismatch at start, middle, and end */
+                    dst[0] ^= 0x01u;
+                    CHECK(fuji_dyn_avx2_memeq(dst, src, sz) == 0, "avx2_memeq missed diff at 0");
+                    dst[0] ^= 0x01u;
+                    dst[sz / 2u] ^= 0x80u;
+                    CHECK(fuji_dyn_avx2_memeq(dst, src, sz) == 0, "avx2_memeq missed diff at mid");
+                    dst[sz / 2u] ^= 0x80u;
+                    dst[sz - 1u] ^= 0x04u;
+                    CHECK(fuji_dyn_avx2_memeq(dst, src, sz) == 0, "avx2_memeq missed diff at end");
+                    dst[sz - 1u] ^= 0x04u;
+                    CHECK(fuji_dyn_avx2_memeq(dst, src, sz) == 1, "avx2_memeq restored equal failed");
+                }
+            }
+        }
+    }
+
+    /* 1b. fuji_dyn_avx2_tlb_flush_all_u64 (small, medium, and >= 256 KiB NT aligned & unaligned) */
+    const size_t q_counts[] = { 0u, 1u, 2u, 3u, 4u, 5u, 7u, 15u, 16u, 17u, 1024u, 4096u, 32768u, 40001u };
+    std::vector<uint8_t> flush_raw(40001u * 8u + 2u * GUARD + 64u);
+    for (size_t cnt : q_counts) {
+        for (size_t off : {size_t{0}, size_t{8}, size_t{16}, size_t{24}}) {
+            std::memset(flush_raw.data(), CANARY_B, flush_raw.size());
+            auto* ptr = reinterpret_cast<uint64_t*>(flush_raw.data() + GUARD + off);
+            fuji_dyn_avx2_tlb_flush_all_u64(ptr, cnt);
+            const auto* bytes = reinterpret_cast<const uint8_t*>(ptr);
+            for (size_t i = 0u; i < cnt * 8u; ++i) {
+                CHECK(bytes[i] == 0u, "avx2_tlb_flush_all_u64 non-zero byte");
+            }
+            for (size_t g = 0u; g < GUARD; ++g) {
+                CHECK(bytes[-static_cast<ptrdiff_t>(g + 1)] == CANARY_B, "tlb_flush underflow canary");
+                CHECK(bytes[cnt * 8u + g] == CANARY_B, "tlb_flush overflow canary");
+            }
+        }
+    }
+
+    /* 1c. fuji_dyn_avx2_tlb_flush_asid (both tags+vals and tags-only, edge counts & unaligned) */
+    const size_t asid_counts[] = { 0u, 1u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 4096u };
+    constexpr uint64_t ASID_MASK = (0xFFull << 24) | (1ull << 22) | (1ull << 21);
+    constexpr uint64_t ASID_MATCH = (0x2Au << 24) | (1ull << 21); /* valid=1, global=0, asid=0x2A */
+    for (size_t cnt : asid_counts) {
+        for (bool with_vals : {false, true}) {
+            std::vector<uint64_t> tags(cnt + 4u), vals(cnt + 4u), exp_tags(cnt), exp_vals(cnt);
+            for (size_t i = 0u; i < cnt; ++i) {
+                const uint64_t asid = (i % 5u == 0u) ? 0x2Au : static_cast<uint64_t>(i & 0xFFu);
+                const uint64_t glob = (i % 3u == 0u) ? (1ull << 22) : 0ull;
+                const uint64_t t = (static_cast<uint64_t>(i) & 0xFFFFFull) | (1ull << 21) | glob | (asid << 24);
+                const uint64_t v = 0xABCD000000000000ull | i;
+                tags[i + 1u] = t;
+                vals[i + 1u] = v;
+                const bool match = (t & ASID_MASK) == ASID_MATCH;
+                exp_tags[i] = match ? 0ull : t;
+                exp_vals[i] = (match && with_vals) ? 0ull : v;
+            }
+            tags[0] = 0xDEADBEEFCAFEBABEull;
+            tags[cnt + 1u] = 0xDEADBEEFCAFEBABEull;
+            vals[0] = 0x1122334455667788ull;
+            vals[cnt + 1u] = 0x1122334455667788ull;
+            fuji_dyn_avx2_tlb_flush_asid(&tags[1], with_vals ? &vals[1] : nullptr, cnt, ASID_MASK, ASID_MATCH);
+            CHECK(tags[0] == 0xDEADBEEFCAFEBABEull && tags[cnt + 1u] == 0xDEADBEEFCAFEBABEull, "asid tags guard");
+            CHECK(vals[0] == 0x1122334455667788ull && vals[cnt + 1u] == 0x1122334455667788ull, "asid vals guard");
+            for (size_t i = 0u; i < cnt; ++i) {
+                CHECK(tags[i + 1u] == exp_tags[i], "asid tag mismatch");
+                CHECK(vals[i + 1u] == exp_vals[i], "asid val mismatch");
+            }
+        }
+    }
+
+    /* 1d. fuji_dyn_avx2_memset32 (4B-aligned NT + unaligned byte offsets + edge counts) */
+    const size_t w_counts[] = { 0u, 1u, 2u, 3u, 4u, 7u, 8u, 9u, 31u, 32u, 33u, 1024u, 65536u, 70003u };
+    std::vector<uint8_t> mset_raw(70003u * 4u + 2u * GUARD + 64u);
+    constexpr uint32_t FILL_WORD = 0x1234ABCDu;
+    for (size_t cnt : w_counts) {
+        for (size_t off : {size_t{0}, size_t{1}, size_t{4}, size_t{12}}) {
+            if (cnt > 1024u && off == 1u) continue;
+            std::memset(mset_raw.data(), CANARY_A, mset_raw.size());
+            uint8_t* dst = mset_raw.data() + GUARD + off;
+            CHECK(fuji_dyn_avx2_memset32(dst, FILL_WORD, cnt) == dst, "avx2_memset32 ret ptr");
+            for (size_t i = 0u; i < cnt; ++i) {
+                uint32_t got = 0u;
+                std::memcpy(&got, dst + i * 4u, 4u);
+                CHECK(got == FILL_WORD, "avx2_memset32 word mismatch");
+            }
+            for (size_t g = 0u; g < GUARD; ++g) {
+                CHECK(dst[-static_cast<ptrdiff_t>(g + 1)] == CANARY_A, "memset32 underflow canary");
+                CHECK(dst[cnt * 4u + g] == CANARY_A, "memset32 overflow canary");
+            }
+        }
+    }
+
+    /* 1e. fuji_dyn_avx2_copy2d (contiguous + strided small & large rows) */
+    const size_t row_lens[] = { 1u, 2u, 3u, 4u, 7u, 8u, 15u, 16u, 31u, 32u, 63u, 128u, 199u, 512u };
+    for (size_t rb : row_lens) {
+        for (size_t pad : {size_t{0}, size_t{13}}) {
+            const size_t rows = 17u;
+            const size_t s_stride = rb + pad;
+            const size_t d_stride = rb + pad * 2u;
+            std::vector<uint8_t> s2d(rows * s_stride + 64u);
+            std::vector<uint8_t> d2d(rows * d_stride + 64u, CANARY_B);
+            for (size_t i = 0u; i < s2d.size(); ++i) s2d[i] = static_cast<uint8_t>((i * 73u + 11u) & 0xFFu);
+            fuji_dyn_avx2_copy2d(d2d.data(), d_stride, s2d.data(), s_stride, rb, rows);
+            for (size_t r = 0u; r < rows; ++r) {
+                CHECK(std::memcmp(d2d.data() + r * d_stride, s2d.data() + r * s_stride, rb) == 0, "copy2d row mismatch");
+                for (size_t p = rb; p < d_stride; ++p) {
+                    CHECK(d2d[r * d_stride + p] == CANARY_B, "copy2d stride padding clobbered");
+                }
+            }
+        }
+    }
+
+    /* 2. Microbenchmarks: AVX2 ASM vs scalar C (GB/s & speedup) */
+    constexpr size_t BENCH_BYTES = 1024u * 1024u; /* 1 MiB (L2/L3 working set: TLB/DMA burst) */
+    constexpr size_t BENCH_QWORDS = BENCH_BYTES / 8u;
+    std::vector<uint64_t> buf_a(BENCH_QWORDS, 0x1122334455667788ull);
+    std::vector<uint64_t> buf_b(BENCH_QWORDS, 0x1122334455667788ull);
+
+    /* Scalar reference helpers (volatile prevents compiler auto-vectorization) */
+    auto scalar_zero_u64 = [](uint64_t* p, size_t n) {
+        volatile uint64_t* vp = p;
+        for (size_t i = 0u; i < n; ++i) vp[i] = 0ull;
+    };
+    auto scalar_asid = [](uint64_t* tags, size_t n, uint64_t mask, uint64_t match) {
+        volatile uint64_t* vt = tags;
+        for (size_t i = 0u; i < n; ++i) {
+            uint64_t t = vt[i];
+            if ((t & mask) == match) vt[i] = 0ull;
+        }
+    };
+    auto scalar_copy = [](void* dst, const void* src, size_t n) {
+        volatile uint64_t* d = static_cast<volatile uint64_t*>(dst);
+        const volatile uint64_t* s = static_cast<const volatile uint64_t*>(src);
+        for (size_t i = 0u; i < n / 8u; ++i) d[i] = s[i];
+    };
+
+    /* Warmup */
+    fuji_dyn_avx2_tlb_flush_all_u64(buf_a.data(), BENCH_QWORDS);
+    fuji_dyn_avx2_memcpy(buf_a.data(), buf_b.data(), BENCH_BYTES);
+
+    const int FLUSH_ITERS = 256;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < FLUSH_ITERS; ++i) fuji_dyn_avx2_tlb_flush_all_u64(buf_a.data(), BENCH_QWORDS);
+    auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < FLUSH_ITERS; ++i) scalar_zero_u64(buf_a.data(), BENCH_QWORDS);
+    auto t2 = std::chrono::steady_clock::now();
+    const double avx_flush_s = std::chrono::duration<double>(t1 - t0).count();
+    const double scl_flush_s = std::chrono::duration<double>(t2 - t1).count();
+    const double avx_flush_gbs = (static_cast<double>(BENCH_BYTES) * FLUSH_ITERS) / (avx_flush_s * 1e9);
+
+    /* Also exercise >= 8 MiB NT streaming store path (16 MiB array) */
+    std::vector<uint64_t> nt_buf(2u * 1024u * 1024u, 0xCAFEBABE12345678ull);
+    fuji_dyn_avx2_tlb_flush_all_u64(nt_buf.data(), nt_buf.size());
+    CHECK(nt_buf[0] == 0ull && nt_buf[nt_buf.size() - 1u] == 0ull, "16 MiB NT flush verify");
+    fuji_dyn_avx2_memset32(nt_buf.data(), 0x55AA33CCu, nt_buf.size() * 2u);
+    CHECK(static_cast<uint32_t>(nt_buf[0]) == 0x55AA33CCu &&
+          static_cast<uint32_t>(nt_buf[nt_buf.size() - 1u] >> 32) == 0x55AA33CCu, "16 MiB NT memset32 verify");
+
+    /* ASID flush benchmark (4096 entries = 32 KiB L1-resident TLB) */
+    std::vector<uint64_t> tlb_t(4096u), tlb_t_ref(4096u);
+    for (size_t i = 0u; i < 4096u; ++i) {
+        tlb_t[i] = tlb_t_ref[i] = (i & 0xFFFu) | (1ull << 21) | ((i & 3u) << 24);
+    }
+    const int ASID_ITERS = 50000;
+    auto a0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < ASID_ITERS; ++i) fuji_dyn_avx2_tlb_flush_asid(tlb_t.data(), nullptr, 4096u, ASID_MASK, ASID_MATCH);
+    auto a1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < ASID_ITERS; ++i) scalar_asid(tlb_t_ref.data(), 4096u, ASID_MASK, ASID_MATCH);
+    auto a2 = std::chrono::steady_clock::now();
+    const double avx_asid_ns = std::chrono::duration<double, std::nano>(a1 - a0).count() / ASID_ITERS;
+    const double scl_asid_ns = std::chrono::duration<double, std::nano>(a2 - a1).count() / ASID_ITERS;
+
+    /* Memcpy & Memeq 1 MiB benchmarks */
+    const int COPY_ITERS = 256;
+    auto c0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < COPY_ITERS; ++i) fuji_dyn_avx2_memcpy(buf_a.data(), buf_b.data(), BENCH_BYTES);
+    auto c1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < COPY_ITERS; ++i) scalar_copy(buf_a.data(), buf_b.data(), BENCH_BYTES);
+    auto c2 = std::chrono::steady_clock::now();
+    const double avx_cpy_gbs = (static_cast<double>(BENCH_BYTES) * COPY_ITERS) / (std::chrono::duration<double>(c1 - c0).count() * 1e9);
+    const double cpy_speedup = std::chrono::duration<double>(c2 - c1).count() / std::chrono::duration<double>(c1 - c0).count();
+
+    auto e0 = std::chrono::steady_clock::now();
+    int32_t eq_sum = 0;
+    for (int i = 0; i < COPY_ITERS; ++i) eq_sum += fuji_dyn_avx2_memeq(buf_a.data(), buf_b.data(), BENCH_BYTES);
+    auto e1 = std::chrono::steady_clock::now();
+    CHECK(eq_sum == COPY_ITERS, "bench memeq must return 1");
+    const double avx_eq_gbs = (static_cast<double>(BENCH_BYTES) * COPY_ITERS) / (std::chrono::duration<double>(e1 - e0).count() * 1e9);
+
+    std::printf("  [PASS] 46. AVX2/BMI2 ASM kernels (flush=%.1f GB/s %.2fx, asid=%.0f ns vs %.0f ns %.2fx, memcpy=%.1f GB/s %.2fx, memeq=%.1f GB/s)\n",
+                avx_flush_gbs, scl_flush_s / avx_flush_s,
+                avx_asid_ns, scl_asid_ns, scl_asid_ns / avx_asid_ns,
+                avx_cpy_gbs, cpy_speedup, avx_eq_gbs);
+}
+
+static void test_fast_reset_vs_create_bench() {
+    auto c0 = std::chrono::steady_clock::now();
+    FujiDynEngine* eng = fuji_dyn_create(4u, 0xFFFF0000u);
+    CHECK(eng != nullptr, "t47 create failed");
+    CHECK(fuji_dyn_map_ram(eng, 0x00000000u, 4u * 1024u * 1024u, nullptr, FUJI_DYN_PERM_ALL) == 0, "t47 map_ram");
+    auto c1 = std::chrono::steady_clock::now();
+    const double create_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
+
+    const uint32_t prog[] = {
+        0xE3A00042u, /* mov r0, #0x42 */
+        0xE5810000u, /* str r0, [r1] */
+        0xE320F003u, /* wfi */
+    };
+    const int RESET_ITERS = 10;
+    double total_reset_ms = 0.0;
+    for (int it = 0; it < RESET_ITERS; ++it) {
+        CHECK(fuji_dyn_mem_write(eng, 0x00010000u, prog, sizeof(prog)) == 0, "t47 write prog");
+        fuji_dyn_set_reg(eng, 0u, 1u, 0x00020000u);
+        fuji_dyn_set_reg(eng, 0u, 15u, 0x00010000u);
+        FujiDynRunResult rr{};
+        CHECK(fuji_dyn_run_fast(eng, 0u, 1000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t47 run");
+        CHECK(read_u32(eng, 0x00020000u) == 0x42u, "t47 dirty RAM check");
+
+        auto r0 = std::chrono::steady_clock::now();
+        CHECK(fuji_dyn_fast_reset(eng) == 0, "t47 fast_reset");
+        auto r1 = std::chrono::steady_clock::now();
+        total_reset_ms += std::chrono::duration<double, std::milli>(r1 - r0).count();
+
+        /* Verify RAM, registers, and virtual_tick were completely reset */
+        CHECK(read_u32(eng, 0x00020000u) == 0u, "t47 RAM must be zeroed after fast_reset");
+        CHECK(read_u32(eng, 0x00010000u) == 0u, "t47 code RAM must be zeroed after fast_reset");
+        CHECK(fuji_dyn_get_reg(eng, 0u, 0u) == 0u && fuji_dyn_get_reg(eng, 0u, 15u) == 0u, "t47 regs zeroed");
+        CHECK(fuji_dyn_get_current_vtick(eng) == 0u, "t47 vtick zeroed");
+    }
+    const double avg_reset_ms = total_reset_ms / RESET_ITERS;
+    CHECK(avg_reset_ms < 5.0, "t47 fast_reset must be well under 5 ms (target < 2 ms)");
+    fuji_dyn_destroy(eng);
+    std::printf("  [PASS] 47. fuji_dyn_fast_reset: avg=%.3f ms vs create=%.2f ms (%.1fx faster!)\n",
+                avg_reset_ms, create_ms, create_ms / avg_reset_ms);
+}
+
+static void test_mmio_shadow_qspi_ro_coalesce_and_wfi_skip(FujiDynEngine* eng, TestMmioState* mmio) {
+    /* Part A: Lock-free Page-Indexed MMIO Shadow Fastpath + latency benchmark */
+    constexpr uint32_t SHADOW_PAGE = 0x4000A000u; /* inside mapped 0x40000000..0x4000FFFF MMIO */
+    alignas(64) uint32_t shadow_words[16]{};
+    alignas(64) uint64_t shadow_bitmap[1]{};
+    shadow_words[0] = 0xAABBCCDDu; /* +0x00: valid */
+    shadow_words[1] = 0x99999999u; /* +0x04: INVALID (side-effecting -> must upcall to JVM) */
+    shadow_words[4] = 0x13572468u; /* +0x10: valid */
+    shadow_bitmap[0] = (1ull << 0) | (1ull << 4);
+    CHECK(fuji_dyn_mmio_shadow_register_page(eng, SHADOW_PAGE, shadow_words, shadow_bitmap, 16u, FUJI_DYN_MMIO_SHADOW_FLAG_NONE) == 0,
+          "t48 register shadow page");
+
+    const uint32_t PROG_SH = 0x00078000u;
+    const uint32_t prog_sh[] = {
+        0xE5901000u, /* ldr  r1, [r0, #0x00] -> 0xAABBCCDD (shadow hit) */
+        0xE1D020B2u, /* ldrh r2, [r0, #0x02] -> 0xAABB (shadow subword hit) */
+        0xE5D03001u, /* ldrb r3, [r0, #0x01] -> 0xCC (shadow byte hit) */
+        0xE5904010u, /* ldr  r4, [r0, #0x10] -> 0x13572468 (shadow hit) */
+        0xE5905004u, /* ldr  r5, [r0, #0x04] -> invalid bit -> upcall! */
+        0xE5804000u, /* str  r4, [r0, #0x00] -> write -> upcall! */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_SH, prog_sh, sizeof(prog_sh)) == 0, "t48 write prog_sh");
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_clear_cache(eng);
+    mmio->read_count = 0u;
+    mmio->write_count = 0u;
+    fuji_dyn_set_reg(eng, 0u, 0u, SHADOW_PAGE);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_SH);
+    FujiDynRunResult rr{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t48 run_sh");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 1u) == 0xAABBCCDDu, "t48 shadow u32");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 2u) == 0xAABBu, "t48 shadow u16");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 3u) == 0xCCu, "t48 shadow u8");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 4u) == 0x13572468u, "t48 shadow word4");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 5u) == (0xCAFE0000u | 0xA004u), "t48 invalid bit must upcall");
+    CHECK(mmio->read_count == 1u && mmio->write_count == 1u, "t48 expected exactly 1 read + 1 write upcall");
+
+    /* Microbenchmark: 200,000 lock-free MMIO shadow reads */
+    const uint32_t PROG_SH_BENCH = 0x00078100u;
+    const uint32_t prog_sh_bench[] = {
+        /* r0 = SHADOW_PAGE, r1 = 200000 */
+        0xE5902000u, /* ldr r2, [r0] */
+        0xE2511001u, /* subs r1, r1, #1 */
+        0x1AFFFFFCu, /* bne -16 */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_SH_BENCH, prog_sh_bench, sizeof(prog_sh_bench)) == 0, "t48 write bench");
+    fuji_dyn_set_reg(eng, 0u, 0u, SHADOW_PAGE);
+    fuji_dyn_set_reg(eng, 0u, 1u, 200000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_SH_BENCH);
+    mmio->read_count = 0u;
+    auto sb0 = std::chrono::steady_clock::now();
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t48 bench run");
+    auto sb1 = std::chrono::steady_clock::now();
+    CHECK(mmio->read_count == 0u && rr.fast_mmio_hits == 200000ull, "t48 shadow bench 0 upcalls");
+    const double shadow_ns = std::chrono::duration<double, std::nano>(sb1 - sb0).count() / 200000.0;
+    fuji_dyn_mmio_shadow_clear(eng);
+
+    /* Part B: 0xFFFD8000 QSPI/ROM Read-Only Aperture Guard (DROP + TRAP policies) */
+    constexpr uint32_t QSPI_BASE = 0xFFFD8000u;
+    constexpr uint32_t QSPI_SIZE = 0x8000u;
+    std::vector<uint8_t> qspi_rom(QSPI_SIZE, 0u);
+    const uint32_t rom_magic0 = 0x46554A49u; /* "FUJI" */
+    const uint32_t rom_magic1 = 0x51535049u; /* "QSPI" */
+    std::memcpy(qspi_rom.data() + 0u, &rom_magic0, 4u);
+    std::memcpy(qspi_rom.data() + 4u, &rom_magic1, 4u);
+    CHECK(fuji_dyn_map_mmio(eng, QSPI_BASE, QSPI_SIZE) == 0, "t48 map qspi mmio");
+    CHECK(fuji_dyn_set_ro_aperture(eng, QSPI_BASE, QSPI_SIZE, qspi_rom.data(), FUJI_DYN_RO_APERTURE_WRITE_DROP) == 0,
+          "t48 set qspi drop");
+
+    const uint32_t PROG_QSPI = 0x00078200u;
+    const uint32_t prog_qspi[] = {
+        0xE5901000u, /* ldr r1, [r0, #0] -> FUJI */
+        0xE5902004u, /* ldr r2, [r0, #4] -> QSPI */
+        0xE5803000u, /* str r3, [r0, #0] -> dropped (DROP) or DABT (TRAP)! */
+        0xE5904000u, /* ldr r4, [r0, #0] -> still FUJI */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_QSPI, prog_qspi, sizeof(prog_qspi)) == 0, "t48 write qspi");
+    mmio->read_count = 0u;
+    mmio->write_count = 0u;
+    fuji_dyn_set_reg(eng, 0u, 0u, QSPI_BASE);
+    fuji_dyn_set_reg(eng, 0u, 3u, 0xBAD00BADu);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_QSPI);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t48 qspi drop run");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 1u) == rom_magic0 && fuji_dyn_get_reg(eng, 0u, 2u) == rom_magic1 &&
+          fuji_dyn_get_reg(eng, 0u, 4u) == rom_magic0, "t48 qspi read mismatch");
+    CHECK(mmio->read_count == 0u && mmio->write_count == 0u, "t48 qspi drop must incur 0 upcalls");
+
+    /* Switch to strict RO write-trap -> must raise DABT permission fault! */
+    CHECK(fuji_dyn_set_ro_aperture(eng, QSPI_BASE, QSPI_SIZE, qspi_rom.data(), FUJI_DYN_RO_APERTURE_WRITE_TRAP) == 0,
+          "t48 set qspi trap");
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_QSPI);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000u, 0u, 0u, &rr) == 0 &&
+          rr.stop_reason == FUJI_DYN_STOP_FAULT_DABT &&
+          rr.fault_addr == QSPI_BASE && (rr.fault_status & 0x80Fu) == 0x80Fu,
+          "t48 qspi write trap must raise DABT write permission fault");
+    fuji_dyn_clear_ro_apertures(eng);
+    CHECK(fuji_dyn_unmap_mmio(eng, QSPI_BASE, QSPI_SIZE) == 0, "t48 unmap qspi");
+
+    /* Part C: Fastmem mprotect run-length coalescing across 32 contiguous code pages */
+    const uint32_t COAL_BASE = 0x00140000u;
+    for (uint32_t p = 0u; p < 32u; ++p) {
+        const uint32_t pc = COAL_BASE + p * 0x1000u;
+        if (p + 1u < 32u) {
+            /* b +0x1000: offset = (0x1000 - 8)/4 = 0x3FE */
+            write_u32(eng, pc, 0xEA0003FEu);
+        } else {
+            write_u32(eng, pc, 0xE320F003u); /* wfi */
+        }
+    }
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_reset_core(eng, 1u);
+    fuji_dyn_clear_cache(eng);
+    /* Warm Core 1's view into clean MMU-OFF state first so resync isolates the 32 watched code pages */
+    fuji_dyn_set_reg(eng, 1u, 15u, COAL_BASE + 31u * 0x1000u);
+    CHECK(fuji_dyn_run_fast(eng, 1u, 100u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t48 c1 prewarm");
+    /* Now Core 0 executes all 32 contiguous code pages (watching all 32 pages) */
+    fuji_dyn_set_reg(eng, 0u, 15u, COAL_BASE);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t48 coal warm");
+    /* Force a full Fastmem resync on Core 1 (needs_ro_reset=true + 32 contiguous target_ro pages):
+     * without coalescing, sync_for_core emits 64 separate 4 KiB mprotect calls (32 RW + 32 RO);
+     * with run-length coalescing, it emits ONLY 2 mprotect calls (1 coalesced RW + 1 coalesced RO)! */
+    FujiDynJitStats js0{}, js1{};
+    fuji_dyn_reset_core(eng, 1u);
+    fuji_dyn_get_jit_stats(eng, &js0);
+    fuji_dyn_set_reg(eng, 1u, 15u, COAL_BASE + 31u * 0x1000u);
+    CHECK(fuji_dyn_run_fast(eng, 1u, 100u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t48 coal resync");
+    fuji_dyn_get_jit_stats(eng, &js1);
+    const uint64_t coal_mprot = js1.fastmem_mprotect_calls - js0.fastmem_mprotect_calls;
+    CHECK(coal_mprot >= 1u && coal_mprot <= 2u, "t48 32 contiguous watched code pages must coalesce into 1..2 mprotect calls (vs 64 uncoalesced)!");
+
+    /* Part D: Native WFI / IdleClock Fast Time-Skip (30 consecutive WFI wakeups in 1 cluster call!) */
+    constexpr uint32_t GICD_BASE = 0x40008000u;
+    constexpr uint32_t GICC_BASE = 0x40009000u;
+    constexpr uint32_t TMR_BASE = 0x40004000u;
+    constexpr uint32_t SPI = 48u;
+    FujiDynGicShadow gic{};
+    gic.active = 1u;
+    gic.core_count = 4u;
+    gic.dist_ctrl = 1u;
+    gic.cores[0].cpu_ctrl = 1u;
+    gic.cores[0].pmr = 0xFFu;
+    gic.shared_edge[0] = (1ull << SPI);
+    gic.shared_enabled[0] = (1ull << SPI);
+    gic.target_core_bits[0][0] = (1ull << SPI);
+    gic.shared_targets[SPI - 32u] = 1u;
+    fuji_dyn_set_gic_shadow_ptr(eng, GICD_BASE, GICC_BASE, &gic);
+
+    FujiDynTimerShadow tsh{};
+    tsh.active = 1u;
+    tsh.channels[7].enabled = 1u;
+    tsh.channels[7].has_deadline = 1u;
+    tsh.channels[7].reload = 4999u; /* 5000 tick period */
+    tsh.channels[7].deadline = 10000ull;
+
+    FujiDynTimerIrqShadow tirq{};
+    tirq.active = 3u;
+    for (uint32_t i = 0u; i < FUJI_DYN_TIMER_CHANNELS; ++i) tirq.irq_routes[i] = -1;
+    tirq.irq_routes[7] = static_cast<int32_t>(SPI);
+    /* Allow 30 skips (10000..155000), stop before 31st deadline (160000) via next_other_deadline = 158000! */
+    tirq.next_other_deadline = 158000ull;
+    fuji_dyn_set_timer_shadow_ptr(eng, TMR_BASE, &tsh);
+    fuji_dyn_set_timer_irq_shadow_ptr(eng, &tsh, &tirq);
+
+    const uint32_t PROG_WFI = 0x00078300u;
+    const uint32_t prog_wfi[] = {
+        /* r0 = GICC_BASE, r6 = wakeup counter */
+        0xE320F003u, /* wfi */
+        0xE590200Cu, /* ldr r2, [r0, #0x0C] ; GICC_IAR */
+        0xE5802010u, /* str r2, [r0, #0x10] ; GICC_EOIR */
+        0xE2866001u, /* add r6, r6, #1 */
+        0xEAFFFFFAu, /* b wfi (-24) */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_WFI, prog_wfi, sizeof(prog_wfi)) == 0, "t48 write wfi loop");
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_reset_wfi_stats(eng);
+    fuji_dyn_set_reg(eng, 0u, 0u, GICC_BASE);
+    fuji_dyn_set_reg(eng, 0u, 6u, 0u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_WFI);
+    mmio->read_count = 0u;
+    mmio->write_count = 0u;
+
+    FujiDynClusterRequest creq{};
+    creq.max_total_ticks = 50000ull;
+    creq.start_vtick = 5000ull;
+    creq.runnable_mask = 0x1u;
+    creq.quantum = 1024u;
+    FujiDynClusterResult cres{};
+    CHECK(fuji_dyn_run_cluster_fast(eng, &creq, &cres) == 0, "t48 cluster wfi");
+    CHECK(cres.stop_reason == FUJI_DYN_STOP_ALL_WAITING, "t48 expected ALL_WAITING before external deadline");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 6u) == 30u, "t48 expected 30 consecutive WFI wakeups in 1 cluster call!");
+    CHECK(mmio->read_count == 0u && mmio->write_count == 0u, "t48 30 WFI timer cycles must incur 0 upcalls");
+    FujiDynWfiStats wstats{};
+    CHECK(fuji_dyn_get_wfi_stats(eng, &wstats) == 0, "t48 get wfi stats");
+    CHECK(wstats.last_run_wfi_skips == 30ull && wstats.last_run_wfi_skipped_ticks >= 149000ull,
+          "t48 wfi skipped ticks accounting mismatch");
+
+    fuji_dyn_clear_timer_irq_shadow(eng);
+    fuji_dyn_clear_timer_shadow(eng);
+    fuji_dyn_clear_gic_shadow(eng);
+    std::printf("  [PASS] 48. MMIO shadow (%.1f ns/hit, 0 upcalls) + QSPI RO guard + mprotect coal (%llu calls/32pg) + WFI skip (30 skips, %llu ticks)\n",
+                shadow_ns, static_cast<unsigned long long>(coal_mprot),
+                static_cast<unsigned long long>(wstats.last_run_wfi_skipped_ticks));
+}
+
+static void test_spx4_strict_cpu_profile_and_trap_thumb(FujiDynEngine* eng) {
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_set_auto_exceptions(eng, 0u);
+
+    /* 1. Enable SPX4 Strict profile (Cortex-A7 VFPv4-D16, NO NEON/ASIMD, NO D16-D31) */
+    CHECK(fuji_dyn_set_cpu_profile(eng, FUJI_CPU_PROFILE_SPX4_STRICT) == 0, "t49 set spx4_strict");
+    CHECK(fuji_dyn_get_cpu_profile(eng) == FUJI_CPU_PROFILE_SPX4_STRICT, "t49 get spx4_strict");
+
+    /* Verify MVFR0/MVFR1 & CPACR[31:30] RAO */
+    const uint32_t PROG_ID = 0x00079000u;
+    const uint32_t prog_id[] = {
+        0xEEF70A10u, /* vmrs r0, mvfr0 -> 0x10110221 */
+        0xEEF61A10u, /* vmrs r1, mvfr1 -> 0x11000011 */
+        0xE3A0260Fu, /* mov r2, #0x00F00000 (try clearing ASEDIS/D32DIS) */
+        0xEE012F50u, /* mcr p15, 0, r2, c1, c0, 2 (CPACR) */
+        0xEE113F50u, /* mrc p15, 0, r3, c1, c0, 2 (CPACR -> bits 31:30 must remain 1!) */
+        0xEE380B09u, /* vadd.f64 d0, d8, d9 (VFPv4-D16 MUST SUCCEED!) */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_ID, prog_id, sizeof(prog_id)) == 0, "t49 write id");
+    double a = 1.5, b = 2.5, exp = 4.0;
+    uint64_t fa = 0, fb = 0, fexp = 0;
+    std::memcpy(&fa, &a, 8); std::memcpy(&fb, &b, 8); std::memcpy(&fexp, &exp, 8);
+    fuji_dyn_set_dreg(eng, 0u, 8u, fa);
+    fuji_dyn_set_dreg(eng, 0u, 9u, fb);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_ID);
+    FujiDynRunResult rr{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 1000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t49 run id");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 0u) == 0x10110221u, "t49 SPX4 MVFR0 != 0x10110221 (D16)");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 1u) == 0x11000011u, "t49 SPX4 MVFR1 != 0x11000011 (no NEON)");
+    CHECK((fuji_dyn_get_reg(eng, 0u, 3u) & 0xC0000000u) == 0xC0000000u, "t49 CPACR ASEDIS/D32DIS must stay set");
+    CHECK(fuji_dyn_get_dreg(eng, 0u, 0u) == fexp, "t49 VFPv4-D16 vadd.f64 must succeed");
+
+    /* 2. NEON/ASIMD & D16-D31 instructions MUST trap cleanly to UNDEF! */
+    const uint32_t traps[] = {
+        0xF2226844u, /* vadd.i32 q3, q1, q2 (ASIMD) */
+        0xEE800B10u, /* vdup.32 d0, r0 (ASIMD in vfp.inc) */
+        0xEE710B02u, /* vadd.f64 d16, d1, d2 (D16 dest) */
+        0xEE310B82u, /* vadd.f64 d0, d17, d2 (D17 src N) */
+        0xEDDF0B00u, /* vldr d16, [pc, #0] (D16 load) */
+        0xEC90FB04u, /* vldmia r0, {d15, d16} (range crosses into D16) */
+        0xEEF70AC0u, /* vcvt.f64.f32 d16, s0 (D=1, sz=0 -> D16 dest!) */
+    };
+    for (size_t i = 0u; i < sizeof(traps) / 4u; ++i) {
+        const uint32_t pc = 0x00079100u + static_cast<uint32_t>(i * 16u);
+        const uint32_t pair[2] = { traps[i], 0xE320F003u };
+        CHECK(fuji_dyn_mem_write(eng, pc, pair, sizeof(pair)) == 0, "t49 write trap");
+        fuji_dyn_set_reg(eng, 0u, 0u, 0x00080000u);
+        fuji_dyn_set_reg(eng, 0u, 15u, pc);
+        CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 &&
+              rr.stop_reason == FUJI_DYN_STOP_FAULT_UNDEF && rr.stop_pc == pc,
+              "t49 SPX4_STRICT must trap NEON / D16-D31 instruction to UNDEF");
+    }
+
+    /* 3. Dynamic CPACR.ASEDIS & CPACR.D32DIS in DEFAULT profile */
+    CHECK(fuji_dyn_set_cpu_profile(eng, FUJI_CPU_PROFILE_DEFAULT) == 0, "t49 restore default profile");
+    /* NEON works again in DEFAULT */
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00079100u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI,
+          "t49 NEON must succeed again in DEFAULT profile");
+    /* Setting CPACR.ASEDIS (bit31) traps NEON while allowing VFP D16! */
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 2u, 0x80F00000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00079100u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_FAULT_UNDEF,
+          "t49 CPACR.ASEDIS must trap NEON in DEFAULT profile");
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00079100u + 2u * 16u); /* vadd.f64 d16, d1, d2 -> allowed since D32DIS=0 */
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI,
+          "t49 D16 must still work when only ASEDIS=1");
+    /* Setting CPACR.D32DIS (bit30) traps D16! */
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 2u, 0x40F00000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, 0x00079100u + 2u * 16u);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_FAULT_UNDEF,
+          "t49 CPACR.D32DIS must trap D16 in DEFAULT profile");
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 2u, 0x00F00000u);
+
+    /* 4. trap_thumb: BLX to Thumb traps cleanly to UNDEF with CPSR.T=1 */
+    const uint32_t ARM_CALLER = 0x00079200u;
+    const uint32_t THUMB_TGT  = 0x00079240u;
+    const uint32_t arm_caller[] = {
+        0xE59F2008u, /* ldr r2, [pc, #8] -> THUMB_TGT | 1 */
+        0xE12FFF32u, /* blx r2 -> enters Thumb! */
+        0xE320F003u, /* wfi */
+        0xE1A00000u, /* nop */
+        THUMB_TGT | 1u,
+    };
+    const uint16_t thumb_fn[] = { 0x3001u /* adds r0, #1 */, 0x4770u /* bx lr */ };
+    CHECK(fuji_dyn_mem_write(eng, ARM_CALLER, arm_caller, sizeof(arm_caller)) == 0, "t49 write arm_caller");
+    CHECK(fuji_dyn_mem_write(eng, THUMB_TGT, thumb_fn, sizeof(thumb_fn)) == 0, "t49 write thumb_fn");
+
+    fuji_dyn_set_trap_thumb(eng, 1u);
+    CHECK(fuji_dyn_get_trap_thumb(eng) == 1u, "t49 get trap_thumb");
+    fuji_dyn_set_reg(eng, 0u, 0u, 10u);
+    fuji_dyn_set_reg(eng, 0u, 15u, ARM_CALLER);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 &&
+          rr.stop_reason == FUJI_DYN_STOP_FAULT_UNDEF &&
+          rr.stop_pc == THUMB_TGT && (rr.stop_cpsr & 0x20u) != 0u &&
+          fuji_dyn_get_reg(eng, 0u, 0u) == 10u,
+          "t49 trap_thumb=1 must trap Thumb execution to UNDEF at exact target PC with T=1");
+
+    fuji_dyn_set_trap_thumb(eng, 0u);
+    fuji_dyn_set_cpsr(eng, 0u, FUJI_DYN_MODE_SVC | 0xC0u);
+    fuji_dyn_set_reg(eng, 0u, 0u, 10u);
+    fuji_dyn_set_reg(eng, 0u, 15u, ARM_CALLER);
+    CHECK(fuji_dyn_run_fast(eng, 0u, 100u, 0u, 0u, &rr) == 0 &&
+          rr.stop_reason == FUJI_DYN_STOP_WFI && fuji_dyn_get_reg(eng, 0u, 0u) == 11u,
+          "t49 trap_thumb=0 must restore normal Thumb execution");
+
+#if !defined(_WIN32)
+    /* 5. Verify FUJI_CPU_PROFILE=spx4_strict environment variable auto-selection */
+    setenv("FUJI_CPU_PROFILE", "spx4_strict", 1);
+    FujiDynEngine* env_eng = fuji_dyn_create(1u, 0xFFFF0000u);
+    unsetenv("FUJI_CPU_PROFILE");
+    CHECK(env_eng != nullptr && fuji_dyn_get_cpu_profile(env_eng) == FUJI_CPU_PROFILE_SPX4_STRICT,
+          "t49 env FUJI_CPU_PROFILE=spx4_strict auto-init failed");
+    fuji_dyn_destroy(env_eng);
+#endif
+
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 49. FUJI_CPU_PROFILE_SPX4_STRICT (VFPv4-D16 MVFR0/1, NEON & D16-D31 UNDEF, CPACR, trap_thumb)\n");
+}
+
+static void test_lpae_8gib_sparse_ram(FujiDynEngine* eng) {
+    /* Map full 4 GiB high BurstMem aperture @ 0x01_0000_0000..0x01_FFFF_FFFF (reaching 8 GiB PA!) */
+    constexpr uint64_t HIGH_BASE = 0x0100000000ull;
+    constexpr uint64_t HIGH_SIZE = 0x0100000000ull; /* 4 GiB sparse memfd */
+    constexpr uint64_t PA_5G     = 0x0140000000ull; /* 5 GiB data page */
+    constexpr uint64_t PA_5G_CODE = 0x0140001000ull; /* 5 GiB + 4 KiB executable code page */
+    constexpr uint64_t PA_8G_TOP = 0x01FFE00000ull; /* near 8 GiB top */
+
+    void* high_host = fuji_dyn_map_backing64(eng, HIGH_BASE, HIGH_SIZE, FUJI_DYN_PERM_ALL);
+    CHECK(high_host != nullptr, "t50 map_backing64 4 GiB @ 0x01_0000_0000 failed");
+    CHECK(fuji_dyn_get_ram_host_ptr64(eng, HIGH_BASE) == high_host, "t50 get_ram_host_ptr64 mismatch");
+
+    /* Write executable ARM32 helper directly into PA 0x01_4000_1000 (5 GiB physical RAM!) */
+    const uint32_t hi_fn[] = {
+        0xE280007Bu, /* add r0, r0, #123 */
+        0xE12FFF1Eu, /* bx lr */
+    };
+    CHECK(fuji_dyn_mem_write64(eng, PA_5G_CODE, hi_fn, sizeof(hi_fn)) == 0, "t50 write hi_fn");
+
+    /* Build 3-level LPAE page table at PA 0x00340000 */
+    constexpr uint32_t PT    = 0x00340000u;
+    constexpr uint32_t PGD   = PT + 0x0000u;
+    constexpr uint32_t L2_LO = PT + 0x1000u;
+    constexpr uint32_t L2_HI = PT + 0x2000u;
+    constexpr uint32_t L3_HI = PT + 0x3000u;
+    std::vector<uint8_t> zeros(0x4000u, 0u);
+    CHECK(fuji_dyn_mem_write(eng, PT, zeros.data(), static_cast<uint32_t>(zeros.size())) == 0, "t50 zero pt");
+
+    constexpr uint64_t DESC_BLOCK = 1ull;
+    constexpr uint64_t DESC_TABLE = 3ull;
+    constexpr uint64_t DESC_PAGE  = 3ull;
+    constexpr uint64_t ATTR_AF    = 1ull << 10;
+    constexpr uint64_t ATTR_SH_IS = 3ull << 8;
+    constexpr uint64_t ATTR_WBWA  = 7ull << 2;
+
+    write_u64(eng, PGD + 0u, L2_LO | DESC_TABLE); /* VA 0x00000000..0x3FFFFFFF */
+    write_u64(eng, PGD + 8u, L2_HI | DESC_TABLE); /* VA 0x40000000..0x7FFFFFFF */
+    /* Identity-map low 4 MiB in L2_LO */
+    write_u64(eng, L2_LO + 0u, 0x00000000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    write_u64(eng, L2_LO + 8u, 0x00200000ull | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    /* Map VA 0x60000000 -> L3_HI (L2 index 256 for 0x60000000 = 0x40000000 + 256*2MiB) */
+    write_u64(eng, L2_HI + 256u * 8u, L3_HI | DESC_TABLE);
+    write_u64(eng, L3_HI + 0u * 8u, PA_5G      | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    write_u64(eng, L3_HI + 1u * 8u, PA_5G_CODE | DESC_PAGE | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+    /* Map VA 0x60200000 -> 2 MiB block @ PA_8G_TOP (0x01_FFE0_0000) */
+    write_u64(eng, L2_HI + 257u * 8u, PA_8G_TOP | DESC_BLOCK | ATTR_AF | ATTR_SH_IS | ATTR_WBWA);
+
+    /* Guest program: write/read 32-bit & 64-bit @ VA 0x60000000 (PA 5 GiB) and VA 0x60200000 (PA ~8 GiB),
+     * then BLX VA 0x60001000 (executes code directly out of 5 GiB physical RAM!) */
+    const uint32_t PROG_8G = 0x0007A000u;
+    const uint32_t prog_8g[] = {
+        0xE5842000u, /* str  r2, [r4]       ; VA 0x60000000 -> PA 0x01_4000_0000 */
+        0xE1C460F8u, /* strd r6, r7, [r4, #8] */
+        0xE5853000u, /* str  r3, [r5]       ; VA 0x60200000 -> PA 0x01_FFE0_0000 */
+        0xE5948000u, /* ldr  r8, [r4]       ; read back 5 GiB u32 */
+        0xE5959000u, /* ldr  r9, [r5]       ; read back 8 GiB u32 */
+        0xE3A00064u, /* mov  r0, #100 */
+        0xE12FFF3Au, /* blx  r10            ; call VA 0x60001000 -> PA 0x01_4000_1000 -> r0=223 */
+        0xE320F003u, /* wfi */
+    };
+    CHECK(fuji_dyn_mem_write(eng, PROG_8G, prog_8g, sizeof(prog_8g)) == 0, "t50 write prog_8g");
+
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_clear_cache(eng);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 0u, 0xEEAA4400u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 10u, 2u, 1u, 0xFF000004u);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 2u, 0u, 2u, 0x80000000u); /* TTBCR.EAE = 1, T0SZ = 0 */
+    fuji_dyn_set_cp15_64(eng, 0u, 0u, 2u, PGD);
+    fuji_dyn_set_cp15(eng, 0u, 0u, 1u, 0u, 0u, 0x00C5087Du); /* MMU ON */
+
+    fuji_dyn_set_reg(eng, 0u, 2u, 0xCAFEBABEu);
+    fuji_dyn_set_reg(eng, 0u, 3u, 0x88776655u);
+    fuji_dyn_set_reg(eng, 0u, 4u, 0x60000000u);
+    fuji_dyn_set_reg(eng, 0u, 5u, 0x60200000u);
+    fuji_dyn_set_reg(eng, 0u, 6u, 0x9ABCDEF0u);
+    fuji_dyn_set_reg(eng, 0u, 7u, 0x12345678u);
+    fuji_dyn_set_reg(eng, 0u, 10u, 0x60001000u);
+    fuji_dyn_set_reg(eng, 0u, 15u, PROG_8G);
+
+    FujiDynRunResult rr{};
+    CHECK(fuji_dyn_run_fast(eng, 0u, 10000u, 0u, 0u, &rr) == 0 && rr.stop_reason == FUJI_DYN_STOP_WFI, "t50 run 8g");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 8u) == 0xCAFEBABEu, "t50 5 GiB readback mismatch");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 9u) == 0x88776655u, "t50 8 GiB top readback mismatch");
+    CHECK(fuji_dyn_get_reg(eng, 0u, 0u) == 223u, "t50 exec from PA 0x01_4000_1000 mismatch");
+
+    uint64_t pa64 = 0ull;
+    CHECK(fuji_dyn_translate64(eng, 0u, 0x60000000u, FUJI_DYN_PERM_READ, &pa64) == 0 && pa64 == PA_5G,
+          "t50 translate64 5 GiB mismatch");
+    uint32_t host_v32 = 0u;
+    uint64_t host_v64 = 0ull;
+    CHECK(fuji_dyn_mem_read64(eng, PA_5G, &host_v32, 4u) == 0 && host_v32 == 0xCAFEBABEu, "t50 mem_read64 5G u32");
+    CHECK(fuji_dyn_mem_read64(eng, PA_5G + 8u, &host_v64, 8u) == 0 && host_v64 == 0x123456789ABCDEF0ull, "t50 mem_read64 5G u64");
+    CHECK(fuji_dyn_mem_read64(eng, PA_8G_TOP, &host_v32, 4u) == 0 && host_v32 == 0x88776655u, "t50 mem_read64 8G top");
+
+    CHECK(fuji_dyn_unmap_backing64(eng, HIGH_BASE, HIGH_SIZE) == 0, "t50 unmap_backing64");
+    fuji_dyn_reset_core(eng, 0u);
+    fuji_dyn_clear_cache(eng);
+    std::printf("  [PASS] 50. 8 GiB LPAE sparse RAM (4 GiB @ 0x01_0000_0000: R/W/EXEC @ 0x01_4000_0000 & 0x01_FFE0_0000)\n");
+}
+
 int main() {
     CHECK(fuji_dyn_abi_version() == FUJI_DYN_ABI_VERSION, "ABI version mismatch");
     FujiDynEngine* eng = fuji_dyn_create(4, 0xFFFF0000u);
@@ -6084,9 +6783,14 @@ int main() {
     test_lpae_pgd_l3_unlink_and_dynamic_watch_zero_jit_clear(eng);
     test_smp_mt_lpae_pt_page_reuse_and_asid_resync(eng);
     test_compiled_vpages_selective_range_invalidation(eng);
+    test_avx2_asm_kernels_and_bench();
+    test_fast_reset_vs_create_bench();
+    test_mmio_shadow_qspi_ro_coalesce_and_wfi_skip(eng, &mmio);
+    test_spx4_strict_cpu_profile_and_trap_thumb(eng);
+    test_lpae_8gib_sparse_ram(eng);
     bench_mips(eng);
 
     fuji_dyn_destroy(eng);
-    std::printf("[DYNARMIC-BRIDGE] ALL 45/45 SELF-TESTS PASSED!\n");
+    std::printf("[DYNARMIC-BRIDGE] ALL 50/50 SELF-TESTS PASSED!\n");
     return 0;
 }

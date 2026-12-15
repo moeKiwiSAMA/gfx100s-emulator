@@ -61,9 +61,19 @@ internal object IspCoreOffsets {
             listOf(0xd00)
         ).toIntArray()
 
-    val BANK_68000_OFFSETS: IntArray = (
+    val LEGACY_BANK_68000_V2_OFFSETS: IntArray = (
         LEGACY_BANK_68000_OFFSETS.toList() +
             rangeSteps(0xb00, 0xb2c)
+        ).sorted().toIntArray()
+
+    /**
+     * Real-silicon S-MV ISP Bank `0xFFF68000..0xFFF68D04`:
+     * Adds `0x100` (`OB_R/G`: `[12:0]=OB_R`, `[28:16]=OB_G`) and `0x104` (`OB_B`: `[12:0]=OB_B`)
+     * optical black subtraction registers (S4 `0x011cde28`, Linux `fuji-spx4-camera.c`).
+     */
+    val BANK_68000_OFFSETS: IntArray = (
+        LEGACY_BANK_68000_V2_OFFSETS.toList() +
+            listOf(0x100, 0x104)
         ).sorted().toIntArray()
     val BANK_68000_INDEX: Map<Int, Int> = BANK_68000_OFFSETS.withIndex().associate { (i, o) -> o to i }
 

@@ -111,6 +111,7 @@ class IspSetupFactory : ComponentFactory {
         private val ctrl0HighWords = LongArray(2)
         private val ctrl1LowWords = LongArray(5)
         private val ctrl1HighWords = LongArray(2)
+        private val ctrlStatus24 = LongArray(2)
         private var pollPosition = 0
         private val i2sAudio: DualI2sAudioEngine? =
             if (active && i2sAudioProfile == I2S_AUDIO_PROFILE) {
@@ -163,7 +164,8 @@ class IspSetupFactory : ComponentFactory {
                         "$name requires aligned 32-bit word within [0, $LOW_SIZE)"
                     }
                     val slot = LOW_SLOTS[offset] ?: error("$name refused offset 0x${offset.toString(16)}")
-                    require(if (write) slot.canWrite else slot.canRead) {
+                    val canRead = slot.canRead || i2sAudio != null
+                    require(if (write) slot.canWrite else canRead) {
                         "$name refused ${if (write) "write" else "read"} at offset 0x${offset.toString(16)}"
                     }
                     return slot
@@ -188,20 +190,31 @@ class IspSetupFactory : ComponentFactory {
                     require(size == 4 && offset >= 0L && offset < HIGH_SIZE && offset % 4L == 0L) {
                         "$name requires aligned 32-bit word within [0, $HIGH_SIZE)"
                     }
+                    if (offset == 0x04L && i2sAudio != null) {
+                        return Slot(index = -1, canRead = true, canWrite = true)
+                    }
                     val slot = HIGH_SLOTS[offset] ?: error("$name refused hole at offset 0x${offset.toString(16)}")
-                    require(if (write) slot.canWrite else slot.canRead) {
+                    val canRead = slot.canRead || i2sAudio != null
+                    require(if (write) slot.canWrite else canRead) {
                         "$name refused ${if (write) "write" else "read"} at offset 0x${offset.toString(16)}"
                     }
                     return slot
                 }
 
-                override fun read(offset: Long, size: Int): Long = words[resolve(offset, size, write = false).index]
+                override fun read(offset: Long, size: Int): Long {
+                    val slot = resolve(offset, size, write = false)
+                    return if (slot.index < 0) ctrlStatus24[channelIndex] else words[slot.index]
+                }
 
                 override fun write(offset: Long, size: Int, value: Long) {
                     val slot = resolve(offset, size, write = true)
                     require(value in 0L..0xffffffffL) { "$name write value outside u32" }
-                    words[slot.index] = value
-                    i2sAudio?.onHighRegisterWrite(channelIndex, offset, value)
+                    if (slot.index < 0) {
+                        ctrlStatus24[channelIndex] = value
+                    } else {
+                        words[slot.index] = value
+                        i2sAudio?.onHighRegisterWrite(channelIndex, offset, value)
+                    }
                 }
             })
         }

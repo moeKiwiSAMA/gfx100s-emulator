@@ -21,6 +21,7 @@ class DynarmicCluster(
         private set
     private var used: Long = 0L
     private val attempts = LongArray(4)
+    private var totalAttempts: Long = 0L
     private val firstTicks = LongArray(4) { -1L }
     private val waiting = arrayOfNulls<String>(4)
     private val event = BooleanArray(4)
@@ -65,10 +66,11 @@ class DynarmicCluster(
     fun canRunNativeBatch(maxTotalTicks: Long): Boolean {
         if (!dyn.supportsClusterFast() || maxTotalTicks <= 0L) return false
         if (waiting[current] != null) return false
-        val totalEnd = attempts.sum() + maxTotalTicks
+        val sched = reset ?: return true
+        val totalEnd = totalAttempts + maxTotalTicks
         for (c in 0..3) {
             if (waiting[c] == "reset") {
-                val threshold = checkNotNull(reset).threshold(c)
+                val threshold = sched.threshold(c)
                 if (threshold <= totalEnd) return false
             }
         }
@@ -128,7 +130,7 @@ class DynarmicCluster(
         }
         val needPostIrqCheck = res.wfiEnteredMask != 0 || res.wfeEnteredMask != 0
         val postPendingMask = if (needPostIrqCheck) (fastPendingIrqMaskProvider?.invoke() ?: -1) else -1
-        var runningTotal = attempts.sum()
+        var runningTotal = totalAttempts
         for (c in 0..3) {
             val delta = res.coreExecuted[c]
             if (delta > 0L) {
@@ -184,6 +186,7 @@ class DynarmicCluster(
                 }
             }
         }
+        totalAttempts = runningTotal
         current = res.activeCore
         used = res.activeUsed.toLong().coerceIn(0L, 1024L)
         interrupts.selectCore(current)
@@ -193,11 +196,12 @@ class DynarmicCluster(
 
     fun account(count: Long) {
         if (count <= 0L) return
-        if (firstTicks[current] < 0L) firstTicks[current] = attempts.sum() + 1L
+        if (firstTicks[current] < 0L) firstTicks[current] = totalAttempts + 1L
         // Dynarmic exits at basic-block boundaries and may slightly overshoot 1024;
         // clamp to 1024 so needsSwitch() always yields the quantum to other runnable cores.
         used = if (used + count >= 1024L) 1024L else used + count
         attempts[current] += count
+        totalAttempts += count
     }
 
     /**
@@ -208,18 +212,21 @@ class DynarmicCluster(
         val rem = remaining()
         if (maxAllowed <= rem || waiting[current] != null) return minOf(maxAllowed, rem)
         var limit = maxAllowed
-        val total = attempts.sum()
+        val total = totalAttempts
         val qEnd = total + rem
+        val fastMask = fastPendingIrqMaskProvider?.invoke() ?: -1
         for (other in 0..3) {
             if (other == current) continue
             when (waiting[other]) {
                 null -> return rem
                 "wfe" -> {
                     if (event[other]) return rem
-                    if (coreHasPendingIrq(other)) return rem
+                    val hasIrq = if (fastMask >= 0) (fastMask and (1 shl other)) != 0 else coreHasPendingIrq(other)
+                    if (hasIrq) return rem
                 }
                 "wfi" -> {
-                    if (coreHasPendingIrq(other)) return rem
+                    val hasIrq = if (fastMask >= 0) (fastMask and (1 shl other)) != 0 else coreHasPendingIrq(other)
+                    if (hasIrq) return rem
                 }
                 "reset" -> {
                     val threshold = checkNotNull(reset).threshold(other)
@@ -278,12 +285,14 @@ class DynarmicCluster(
 
     /** Returns true if at least one core other than [current] is immediately runnable. */
     fun hasAnotherRunnableCore(): Boolean {
+        val fastMask = fastPendingIrqMaskProvider?.invoke() ?: -1
         for (other in 0..3) {
             if (other == current) continue
             val w = waiting[other]
             if (w == null) return true
-            if (w == "wfi" && coreHasPendingIrq(other)) return true
-            if (w == "wfe" && (event[other] || coreHasPendingIrq(other))) return true
+            val hasIrq = if (fastMask >= 0) (fastMask and (1 shl other)) != 0 else coreHasPendingIrq(other)
+            if (w == "wfi" && hasIrq) return true
+            if (w == "wfe" && (event[other] || hasIrq)) return true
         }
         return false
     }
@@ -357,7 +366,7 @@ class DynarmicCluster(
         for (delta in 1..4) {
             val next = (current + delta) % 4
             if (waiting[next] == "reset") {
-                val tick = attempts.sum()
+                val tick = totalAttempts
                 val schedule = checkNotNull(reset)
                 if (!schedule.release(next, tick)) continue
                 waiting[next] = null
@@ -490,6 +499,7 @@ class DynarmicCluster(
         current = targetCurrent
         used = targetUsed
         nextAttempts.copyInto(attempts)
+        totalAttempts = attempts[0] + attempts[1] + attempts[2] + attempts[3]
         nextFirstTicks.copyInto(firstTicks)
         for (i in 0..3) {
             waiting[i] = nextWaiting[i]

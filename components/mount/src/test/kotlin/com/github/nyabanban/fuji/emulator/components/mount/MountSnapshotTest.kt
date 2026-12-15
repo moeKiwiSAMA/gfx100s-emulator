@@ -1108,4 +1108,76 @@ class MountSnapshotTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun perLensFocusMaxPosAndStrict056StagingUntil0ffCommit() {
+        val harness = MountTestHarness()
+        val commands = mutableListOf<Pair<Int, Int>>()
+        var enc = 0x1000
+        val lensPort = object : LensPort, ElectronicLensPort, ModularLensPort {
+            override fun parameters() = harness.syntheticLens
+            override val electronicContacts = true
+            override val activeLensId = "gf110"
+            override val activeAdapterId: String? = null
+            override val communicationMode = LensCommunicationMode.GENERIC_SIMULATED
+            override val controlContract = LensControlContract.GenericSimulated(LenscomIdentitySpec(shortId = "GF110F2", modelAscii = "GF110mmF2"))
+            override val lenscomIdentity = LenscomIdentitySpec(shortId = "GF110F2", modelAscii = "GF110mmF2")
+            override val realFirmwarePayload: ByteArray? = null
+            override val focusMotorBusy = false
+            override val focusEncoderPosition get() = enc
+            override fun commandFocusEncoder(targetEncoder: Int) {
+                commandFocusEncoder(targetEncoder, 0)
+            }
+            override fun commandFocusEncoder(targetEncoder: Int, speedPulsesPerSec: Int) {
+                enc = targetEncoder
+                commands += targetEncoder to speedPulsesPerSec
+            }
+            override fun commandApertureThirdStopIndex(avThirds: Int) {}
+        }
+        harness.context.ports.register("lens", "lens", LensPort::class.java, lensPort)
+        val mount = MountFactory().create(
+            harness.context,
+            mapOf(
+                "attached" to true,
+                "lensPort" to "lens",
+                "protocolProfile" to MountFactory.LENSCOM_FRAME32_PROFILE,
+                "focusMaxPos" to 0x6200L,
+                "strictFocusCommit" to true,
+            ),
+        )
+        val contact = requireNotNull(harness.context.ports.find("mount.contacts", ContactBus::class.java))
+        fun frame(cmdId: Long, frameType: Long, payload16: Long = 0L): Long {
+            val base = ((payload16 and 0xffffL) shl 16) or ((frameType and 1L) shl 15) or ((cmdId and 0x1ffL) shl 6)
+            return base or (MountFactory.checksum32(base) shl 1)
+        }
+        fun sendCmd(cmdId: Long, payload: Long) {
+            for (word in listOf(frame(cmdId, 0L, payload), frame(cmdId, 1L, 0L))) {
+                val req = java.nio.ByteBuffer.allocate(4).putInt(word.toInt()).flip()
+                val resp = java.nio.ByteBuffer.allocate(4)
+                assertEquals(4, contact.exchange(req, resp))
+            }
+        }
+        // Continuous near sweep uses custom focusMaxPos=0x6200 and stages on 0x056 without driving yet
+        sendCmd(0x054L, 0x7FFFL)
+        sendCmd(0x055L, 0x0001L)
+        sendCmd(0x056L, 0x7FFFL)
+        assertTrue(commands.isEmpty(), "strictFocusCommit must stage 0x056 until trailing 0x0FF(0)")
+
+        // Trailing 0x0FF(0) commits the staged target=0x6200
+        sendCmd(0x0FFL, 0x0000L)
+        assertEquals(listOf(0x6200 to 0), commands)
+
+        // Learned STM end-stop updates when a higher explicit position (0x6800) is commanded
+        sendCmd(0x054L, 0x1000L)
+        sendCmd(0x055L, 0x0201L)
+        sendCmd(0x056L, 0x6800L)
+        sendCmd(0x0FFL, 0x0000L)
+        assertEquals(0x6800 to 0x1000, commands.last())
+        sendCmd(0x054L, 0x7FFFL)
+        sendCmd(0x055L, 0x0001L)
+        sendCmd(0x056L, 0x7FFFL)
+        sendCmd(0x0FFL, 0x0000L)
+        assertEquals(0x6800 to 0, commands.last())
+        mount.close()
+    }
 }

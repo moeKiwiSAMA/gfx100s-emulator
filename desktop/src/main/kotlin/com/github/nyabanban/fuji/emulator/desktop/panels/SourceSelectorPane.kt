@@ -275,6 +275,22 @@ data class CmosSourceStatus(
                 loop = true,
                 subtitleKey = "source.preset.bokeh_city.subtitle",
             ),
+            SourcePresetChip(
+                labelKey = "source.preset.dark_field.label",
+                category = InputSourceCategory.OPTICAL_SCENE,
+                sourceKind = "optical-scene",
+                sourceFile = "scene://dark-field",
+                loop = true,
+                subtitleKey = "source.preset.dark_field.subtitle",
+            ),
+            SourcePresetChip(
+                labelKey = "source.preset.flat_field.label",
+                category = InputSourceCategory.OPTICAL_SCENE,
+                sourceKind = "optical-scene",
+                sourceFile = "scene://flat-field",
+                loop = true,
+                subtitleKey = "source.preset.flat_field.subtitle",
+            ),
         )
 
         val PRESET_CHIPS_2D: List<SourcePresetChip> = emptyList()

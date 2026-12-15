@@ -57,6 +57,11 @@ interface DisplayPort {
     /** Count of bit-identical frames whose pixel copy/publish was skipped. */
     val skippedIdenticalFrames: Long get() = 0L
     fun copyArgb(target: IntArray): Boolean
+    /**
+     * Non-blocking snapshot copy of the most recently committed front buffer without waiting for
+     * any asynchronous compositor fence. Defaults to [copyArgb] for ports without async scanout.
+     */
+    fun copyLatestArgbNonBlocking(target: IntArray): Boolean = copyArgb(target)
     fun presentArgb(pixels: IntArray, width: Int, height: Int)
 }
 data class LensParameters(
@@ -157,6 +162,8 @@ class LiveViewIspFusionRequest(
     val statsRequest: LiveViewIspStatsRequest? = null,
     val outStatsWords: IntArray? = null,
     val asyncAllowed: Boolean = false,
+    val colorPipelineSignature: Long = 0L,
+    val blackLevel12: Int = 0,
 ) {
     @JvmField
     var statsProduced: Boolean = false

@@ -37,7 +37,7 @@ class ShutterFactory : ComponentFactory {
                     100.0,
                     50_000.0,
                     live = true,
-                    description = "Mechanical focal-plane curtain transit duration in microseconds (default 4000 us for GFX100S 44x33mm shutter).",
+                    description = "Mechanical focal-plane curtain transit duration in microseconds (default 5430 us / 5.43 ms for GFX100S 44x33mm shutter).",
                 ),
                 Setting(
                     "rollingReadoutUs",

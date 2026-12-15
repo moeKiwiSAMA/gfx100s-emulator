@@ -6,6 +6,7 @@ import java.util.ArrayDeque
 /** FW-007/MD-006. Counts follow pinned descriptors; board metadata alone owns bases. */
 class ConfigurationFactory : ComponentFactory {
     companion object {
+        const val CLK8600_PORT = "soc-configuration.clk8600"
         private val DESCRIPTOR = ComponentDescriptor("soc-configuration", "0.0.1", settings = listOf(
             Setting("profile", ValueKind.TEXT, "configuration-command2-experimental-v1", choices = listOf("configuration-command2-experimental-v1", PairReconfigurationState.PROFILE), live = false),
             Setting("initialValue", ValueKind.INTEGER, 0L, 0.0, 511.0, live = false),
@@ -50,8 +51,9 @@ class ConfigurationFactory : ComponentFactory {
         private val staged = counts.map { LongArray(it) { initial } }
         private val applied = counts.map { LongArray(it) { initial } }
         private val written = BooleanArray(counts.size)
-        private data class Pending(val deadline: Long, val values: LongArray)
+        private class Pending(var deadline: Long, val values: LongArray)
         private val pending = arrayOfNulls<Pending>(counts.size)
+        private val pendingPool = Array(counts.size) { Pending(0L, LongArray(counts[it])) }
         private val groupNextInterested = LongArray(counts.size) { Long.MAX_VALUE }
         private val groupArmedAt = LongArray(counts.size)
         private val activeDeadlineCountCell = IntArray(1)
@@ -143,6 +145,7 @@ class ConfigurationFactory : ComponentFactory {
         private var eventCount = 0L
         private val base: BaseParameterState?
         private val reconfiguration: PairReconfigurationState?
+        private var clk8600Reg: Long = 0L
         private val groupMirrors = arrayOfNulls<MmioMirrorHandle>(counts.size)
         private val baseStatusMirrors = arrayOfNulls<MmioMirrorHandle>(BaseParameterState.groups.size)
 
@@ -382,6 +385,9 @@ class ConfigurationFactory : ComponentFactory {
                     override fun read(offset: Long, size: Int) = access(group, offset, size, false, 0)
                     override fun write(offset: Long, size: Int, value: Long) { access(group, offset, size, true, value) }
                     override fun beforeInstruction(tick: Long) { advanceGroup(group, tick) }
+                    /** Side-effect-free query of applied PLL0 CLK9 (`0xFF701448`, group 2 slot 2) for LCDC1 VSYNC gating. */
+                    @Suppress("unused")
+                    fun appliedPll0Clk9(): Long = applied[2][2]
                 })
             }
             if(base!=null)BaseParameterState.groups.indices.forEach {index->
@@ -441,11 +447,14 @@ class ConfigurationFactory : ComponentFactory {
             if (existing != null) {
                 events.addReissue(group, now, existing.deadline); eventCount++; return 0
             }
-            val deadline = Math.addExact(now, delay); val snapshot = staged[group].copyOf()
-            pending[group] = Pending(deadline, snapshot)
+            val deadline = Math.addExact(now, delay)
+            val slot = pendingPool[group]
+            slot.deadline = deadline
+            staged[group].copyInto(slot.values)
+            pending[group] = slot
             groupArmedAt[group] = now
             refreshGroupDeadline(group); syncGroupMirror(group)
-            events.addSubmit(group, now, deadline, snapshot); eventCount++
+            events.addSubmit(group, now, deadline, slot.values); eventCount++
             return 0
         }
         private fun advanceGroup(group: Int, tick: Long) {
@@ -464,6 +473,40 @@ class ConfigurationFactory : ComponentFactory {
         override fun additionalMmioPorts()=if(base==null)emptyList()else BaseParameterState.groups.indices.map {"$id.base-status$it"}
         fun clockTreeState(): Map<String, Any?> = Spx4ClockTree.toStateMap()
         fun basePllLabels(): List<String> = base?.pllLabels().orEmpty()
+
+        /** Returns the currently applied PLL0 CLK9 (`0xFF701448`, group 2 slot 2) divider word. */
+        fun pll0Clk9Applied(): Long {
+            pullDirtyStagedFromMirror(2)
+            return applied[2][2]
+        }
+
+        /** Returns true when PLL0 CLK9 (`0xFF701448`) is programmed to illegal 600 MHz (`0x101`), stalling LCDC1 VSYNC. */
+        fun isLcdc1VsyncStalledByPll0Clk9(): Boolean = pll0Clk9Applied() == Spx4ClockTree.PLL0_CLK9_ILLEGAL_600MHZ
+
+        /** Tracks `0xFFF48600` (`clk8600`) register value (`[7:4] = 0x50` selects PLL1 mux for `T[5]`). */
+        fun writeClk8600(value: Long) {
+            require(value in 0L..0xFFFF_FFFFL) { "clk8600 value exceeds u32" }
+            clk8600Reg = value
+        }
+
+        fun readClk8600(): Long = clk8600Reg
+
+        /** Returns true when `0xFFF48600` `[7:4] == 0x50` (PLL1 mux selected for high-speed `T[5]`). */
+        fun isT5Pll1MuxSelected(): Boolean =
+            (clk8600Reg and Spx4ClockTree.CLK8600_PLL1_MUX_MASK) == Spx4ClockTree.CLK8600_PLL1_T5_MUX_VALUE
+
+        /** Creates a live MMIO view backed by this component's `0xFFF48600` (`clk8600`) register. */
+        fun clk8600Device(): MmioDevice = object : MmioDevice {
+            override val clockOrder = 40
+            override fun read(offset: Long, size: Int): Long {
+                require(offset == 0L && size == 4) { "clk8600 requires aligned u32 at offset 0" }
+                return clk8600Reg
+            }
+            override fun write(offset: Long, size: Int, value: Long) {
+                require(offset == 0L && size == 4) { "clk8600 requires aligned u32 at offset 0" }
+                writeClk8600(value)
+            }
+        }
 
         override fun state(): Map<String, Any?> {
             pullAllDirtyMirrors()

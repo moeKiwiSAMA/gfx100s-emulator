@@ -1316,7 +1316,802 @@ int main(void) {
     if (test_movie_pipeline_kernels() != 0) return 1;
     if (test_h264_4k_400mbps_parity_and_bench() != 0) return 1;
     if (test_p0_y0l2_scale_and_bayer_ae_cdaf() != 0) return 1;
+    /* Wave 2 A2: EV Bayer U16 scaler exhaustive 65536-code cross-ISA parity + 1024x576 bench */
+    {
+        const int32_t N = 65536;
+        uint8_t* src = (uint8_t*)malloc((size_t)N * 2u);
+        uint8_t* ref = (uint8_t*)malloc((size_t)N * 2u);
+        uint8_t* cur = (uint8_t*)malloc((size_t)N * 2u);
+        for (int32_t i = 0; i < N; ++i) {
+            uint16_t s = (uint16_t)((i * 31337) & 0xFFFF);
+            memcpy(src + (size_t)i * 2u, &s, 2u);
+        }
+        const int32_t scales[] = {0, 16384, 54159, 65536, 131072, 16777216};
+        const int32_t max_adus[] = {4095, 16383, 65535};
+        const char* tiers[] = {"scalar", "sse2", "avx2", "avx512"};
+        for (size_t mi = 0; mi < sizeof(max_adus) / sizeof(max_adus[0]); ++mi) {
+            int32_t max_adu = max_adus[mi];
+            int32_t black = max_adu / 10;
+            for (size_t si = 0; si < sizeof(scales) / sizeof(scales[0]); ++si) {
+                int32_t sc = scales[si];
+                for (int32_t i = 0; i < N; ++i) {
+                    uint16_t s;
+                    memcpy(&s, src + (size_t)i * 2u, 2u);
+                    int64_t v = (int64_t)black + ((((int64_t)s - (int64_t)black) * (int64_t)sc + 32768LL) >> 16);
+                    if (v < 0) v = 0;
+                    else if (v > max_adu) v = max_adu;
+                    uint16_t u = (uint16_t)v;
+                    memcpy(ref + (size_t)i * 2u, &u, 2u);
+                }
+                for (int ti = 0; ti < 4; ++ti) {
+                    setenv("FUJI_ISP_SIMD_MAX", tiers[ti], 1);
+                    if (fuji_isp_scale_bayer_u16_ev(src, cur, N, sc, black, max_adu) != 0 ||
+                        memcmp(ref, cur, (size_t)N * 2u) != 0) {
+                        fprintf(stderr, "FAIL: fuji_isp_scale_bayer_u16_ev mismatch tier=%s sc=%d max=%d\n",
+                                tiers[ti], sc, max_adu);
+                        unsetenv("FUJI_ISP_SIMD_MAX");
+                        return 1;
+                    }
+                }
+            }
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+        const int32_t lv_n = 1024 * 576;
+        uint8_t* lv_src = (uint8_t*)malloc((size_t)lv_n * 2u);
+        uint8_t* lv_dst = (uint8_t*)malloc((size_t)lv_n * 2u);
+        for (int32_t i = 0; i < lv_n; ++i) {
+            uint16_t s = (uint16_t)((i * 73) & 0x3FFF);
+            memcpy(lv_src + (size_t)i * 2u, &s, 2u);
+        }
+        double t0 = now_ms();
+        for (int it = 0; it < 200; ++it) {
+            fuji_isp_scale_bayer_u16_ev(lv_src, lv_dst, lv_n, 98304, 512, 16383);
+        }
+        double dt = (now_ms() - t0) / 200.0;
+        printf("PASS: Wave 2 A2 fuji_isp_scale_bayer_u16_ev (all 65536 codes x 4 ISA tiers exact) | 1024x576=%.4f ms\n", dt);
+        free(src); free(ref); free(cur); free(lv_src); free(lv_dst);
+    }
+    /* Wave 2 S1: 102MP Still Bayer & YYUV422 MT+NT upscaler cross-ISA parity + 102MP bench */
+    {
+        const int32_t sw = 1024, sh = 576;
+        const int32_t dw = 11648, dh = 8736;
+        const int32_t dstride = dw * 2 + 64;
+        uint8_t* bayer_src = (uint8_t*)malloc((size_t)sw * (size_t)sh * 2u);
+        uint8_t* uyvy_src  = (uint8_t*)malloc((size_t)sw * (size_t)sh * 2u);
+        for (int32_t i = 0; i < sw * sh * 2; ++i) {
+            bayer_src[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+            uyvy_src[i]  = (uint8_t)((i * 53 + 29) & 0xFF);
+        }
+        /* Cross-ISA exact parity on strip (11648x64, padded stride, 14-bit & 8-bit) */
+        const int32_t test_rows = 64;
+        const size_t strip_sz = (size_t)(test_rows - 1) * (size_t)dstride + (size_t)dw * 2u;
+        uint8_t* b_ref = (uint8_t*)malloc(strip_sz);
+        uint8_t* b_cur = (uint8_t*)malloc(strip_sz);
+        uint8_t* u_ref = (uint8_t*)malloc(strip_sz);
+        uint8_t* u_cur = (uint8_t*)malloc(strip_sz);
+        const char* tiers[] = {"scalar", "sse2", "avx2", "avx512"};
+        for (int ti = 0; ti < 4; ++ti) {
+            setenv("FUJI_ISP_SIMD_MAX", tiers[ti], 1);
+            memset(ti == 0 ? b_ref : b_cur, 0xA5, strip_sz);
+            memset(ti == 0 ? u_ref : u_cur, 0x5A, strip_sz);
+            int rc1 = fuji_isp_upscale_bayer_strip_mt(
+                bayer_src, sw, sh, 1, 128, 0, 768, 576,
+                ti == 0 ? b_ref : b_cur, dw, dh, 13, test_rows, dstride, 14, 0);
+            int rc2 = fuji_isp_upscale_yyuv422_strip_mt(
+                uyvy_src, sw, sh, sw * 2, 128, 0, 768, 576,
+                ti == 0 ? u_ref : u_cur, dw, test_rows, dstride, 13, dh, 0);
+            if (rc1 != 0 || rc2 != 0) {
+                fprintf(stderr, "FAIL: S1 rc=%d/%d tier=%s\n", rc1, rc2, tiers[ti]);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                return 1;
+            }
+            if (ti > 0 && (memcmp(b_ref, b_cur, strip_sz) != 0 || memcmp(u_ref, u_cur, strip_sz) != 0)) {
+                fprintf(stderr, "FAIL: S1 cross-ISA mismatch tier=%s\n", tiers[ti]);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                return 1;
+            }
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+        free(b_ref); free(b_cur); free(u_ref); free(u_cur);
+
+        /* Full 102MP (11648x8736 = 203.5 MiB) benchmark */
+        const size_t full_sz = (size_t)dh * (size_t)(dw * 2);
+        uint8_t* full_dst = (uint8_t*)malloc(full_sz);
+        if (full_dst) {
+            fuji_isp_upscale_bayer_strip_mt(bayer_src, sw, sh, 1, 128, 0, 768, 576, full_dst, dw, dh, 0, dh, dw * 2, 14, 0);
+            double t0 = now_ms();
+            for (int it = 0; it < 3; ++it) {
+                fuji_isp_upscale_bayer_strip_mt(bayer_src, sw, sh, 1, 128, 0, 768, 576, full_dst, dw, dh, 0, dh, dw * 2, 14, 0);
+            }
+            double bayer_ms = (now_ms() - t0) / 3.0;
+            fuji_isp_upscale_yyuv422_strip_mt(uyvy_src, sw, sh, sw * 2, 128, 0, 768, 576, full_dst, dw, dh, dw * 2, 0, dh, 0);
+            double t1 = now_ms();
+            for (int it = 0; it < 3; ++it) {
+                fuji_isp_upscale_yyuv422_strip_mt(uyvy_src, sw, sh, sw * 2, 128, 0, 768, 576, full_dst, dw, dh, dw * 2, 0, dh, 0);
+            }
+            double uyvy_ms = (now_ms() - t1) / 3.0;
+            printf("PASS: Wave 2 S1 102MP still upscale (11648x8736=203.5MiB x 4 ISA exact) | Bayer=%.2f ms | YYUV422=%.2f ms\n",
+                   bayer_ms, uyvy_ms);
+            free(full_dst);
+        }
+        free(bayer_src); free(uyvy_src);
+    }
     run_bench_res(1024, 576, 30);
     run_bench_res(2048, 1536, 10);
+
+    /* Wave 3: SSE4.1 dispatch + RETCH + Depth Bokeh + Warp + Mosaic Readout parity & bench */
+    {
+        setenv("FUJI_ISP_SIMD_MAX", "sse4.1", 1);
+        if (fuji_isp_simd_has_sse41() != 1 || strcmp(fuji_isp_simd_backend_name(), "sse4.1-mt") != 0) {
+            fprintf(stderr, "FAIL: SSE4.1 dispatch check got has=%d name=%s\n", fuji_isp_simd_has_sse41(), fuji_isp_simd_backend_name());
+            return 1;
+        }
+        setenv("FUJI_ISP_SIMD_MAX", "sse2", 1);
+        if (fuji_isp_simd_has_sse41() != 0 || strcmp(fuji_isp_simd_backend_name(), "sse2-mt") != 0) {
+            fprintf(stderr, "FAIL: SSE2 cap check got has=%d name=%s\n", fuji_isp_simd_has_sse41(), fuji_isp_simd_backend_name());
+            return 1;
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+
+        /* RETCH tiled + linear cross-ISA 0-LSB parity + 1920x1080 -> 960x540 bench */
+        const int32_t rw = 640, rh = 360, rdw = 320, rdh = 180;
+        const size_t t_src_sz = (size_t)((rh + 1) / 2) * (size_t)(((rw + 1) / 2) * 8);
+        const size_t l_src_sz = (size_t)rh * (size_t)(rw * 2);
+        const size_t dst_sz   = (size_t)rdh * (size_t)(rdw * 2);
+        uint8_t* tsrc = (uint8_t*)malloc(t_src_sz);
+        uint8_t* lsrc = (uint8_t*)malloc(l_src_sz);
+        uint8_t* rref = (uint8_t*)malloc(dst_sz);
+        uint8_t* rcur = (uint8_t*)malloc(dst_sz);
+        for (size_t i = 0; i < t_src_sz; ++i) tsrc[i] = (uint8_t)((i * 73 + 19) & 0xFF);
+        for (size_t i = 0; i < l_src_sz; ++i) lsrc[i] = (uint8_t)((i * 41 + 7) & 0xFF);
+        const char* w3_tiers[] = {"scalar", "sse4.1", "avx2", "avx512"};
+        for (int tiled = 0; tiled <= 1; ++tiled) {
+            for (int ti = 0; ti < 4; ++ti) {
+                setenv("FUJI_ISP_SIMD_MAX", w3_tiers[ti], 1);
+                int rc = fuji_isp_retch_resample_mt(
+                    tiled ? tsrc : lsrc, ti == 0 ? rref : rcur, tiled,
+                    rw, rh, tiled ? ((rw + 1) / 2) * 8 : rw * 2,
+                    rdw, rdh, rdw * 2, 0x8000LL, 0x8000LL, 0x20000LL, 0x20000LL, 0
+                );
+                if (rc != 0 || (ti > 0 && memcmp(rref, rcur, dst_sz) != 0)) {
+                    fprintf(stderr, "FAIL: RETCH tiled=%d tier=%s rc=%d\n", tiled, w3_tiers[ti], rc);
+                    return 1;
+                }
+            }
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+        double t0 = now_ms();
+        for (int it = 0; it < 50; ++it) {
+            fuji_isp_retch_resample_mt(tsrc, rcur, 1, rw, rh, ((rw + 1) / 2) * 8, rdw, rdh, rdw * 2, 0x8000LL, 0x8000LL, 0x20000LL, 0x20000LL, 0);
+        }
+        double retch_ms = (now_ms() - t0) / 50.0;
+        free(tsrc); free(lsrc); free(rref); free(rcur);
+
+        /* Depth Bokeh cross-ISA parity (RGB + 1ch) + bench */
+        const int32_t bw = 256, bh = 144, bn = bw * bh;
+        float* ir = (float*)malloc((size_t)bn * sizeof(float));
+        float* ig = (float*)malloc((size_t)bn * sizeof(float));
+        float* ib = (float*)malloc((size_t)bn * sizeof(float));
+        float* dp = (float*)malloc((size_t)bn * sizeof(float));
+        float* cc = (float*)malloc((size_t)bn * sizeof(float));
+        float* or_ref = (float*)malloc((size_t)bn * sizeof(float));
+        float* og_ref = (float*)malloc((size_t)bn * sizeof(float));
+        float* ob_ref = (float*)malloc((size_t)bn * sizeof(float));
+        float* or_cur = (float*)malloc((size_t)bn * sizeof(float));
+        float* og_cur = (float*)malloc((size_t)bn * sizeof(float));
+        float* ob_cur = (float*)malloc((size_t)bn * sizeof(float));
+        const int32_t lrad = 32, lstr = 65;
+        float* dlut = (float*)malloc((size_t)(lstr * lstr) * sizeof(float));
+        for (int dy = -lrad; dy <= lrad; ++dy)
+            for (int dx = -lrad; dx <= lrad; ++dx)
+                dlut[(dy + lrad) * lstr + (dx + lrad)] = sqrtf((float)(dx * dx + dy * dy));
+        for (int i = 0; i < bn; ++i) {
+            ir[i] = (float)((i * 17) & 255) / 255.0f;
+            ig[i] = (float)((i * 31) & 255) / 255.0f;
+            ib[i] = (float)((i * 47) & 255) / 255.0f;
+            dp[i] = 1.0f + (float)(i % 5) * 2.0f;
+            cc[i] = (i % 7 == 0) ? 0.2f : (4.0f + (float)(i % 9));
+        }
+        for (int ti = 0; ti < 4; ++ti) {
+            setenv("FUJI_ISP_SIMD_MAX", w3_tiers[ti], 1);
+            int rc = fuji_optics_depth_bokeh_f32_mt(
+                ir, ig, ib, dp, cc, dlut, lrad, bw, bh, 0.5f,
+                ti == 0 ? or_ref : or_cur, ti == 0 ? og_ref : og_cur, ti == 0 ? ob_ref : ob_cur, 0
+            );
+            if (rc != 0) { fprintf(stderr, "FAIL: bokeh rc=%d\n", rc); return 1; }
+            if (ti > 0) {
+                for (int i = 0; i < bn; ++i) {
+                    if (fabsf(or_ref[i] - or_cur[i]) > 1e-4f || fabsf(og_ref[i] - og_cur[i]) > 1e-4f || fabsf(ob_ref[i] - ob_cur[i]) > 1e-4f) {
+                        fprintf(stderr, "FAIL: bokeh mismatch tier=%s idx=%d\n", w3_tiers[ti], i);
+                        return 1;
+                    }
+                }
+            }
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+        double tb = now_ms();
+        for (int it = 0; it < 10; ++it) {
+            fuji_optics_depth_bokeh_f32_mt(ir, ig, ib, dp, cc, dlut, lrad, bw, bh, 0.5f, or_cur, og_cur, ob_cur, 0);
+        }
+        double bokeh_ms = (now_ms() - tb) / 10.0;
+
+        /* Mosaic readout noiseless cross-ISA 0-LSB parity + noisy 1T==MT parity */
+        uint8_t* mref = (uint8_t*)malloc((size_t)bn * 2u);
+        uint8_t* mcur = (uint8_t*)malloc((size_t)bn * 2u);
+        for (int ti = 0; ti < 4; ++ti) {
+            setenv("FUJI_ISP_SIMD_MAX", w3_tiers[ti], 1);
+            int rc = fuji_optics_mosaic_readout_mt(ir, ig, ib, ti == 0 ? mref : mcur, bw, bh, 0, 2, 16383, 0, 0ULL, 65000.0, 65000.0, 0.248, 0.0, 256.0, 0);
+            if (rc != 0 || (ti > 0 && memcmp(mref, mcur, (size_t)bn * 2u) != 0)) {
+                fprintf(stderr, "FAIL: mosaic noiseless tier=%s rc=%d\n", w3_tiers[ti], rc);
+                return 1;
+            }
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+        fuji_optics_mosaic_readout_mt(ir, ig, ib, mref, bw, bh, 0, 2, 16383, 1, 0x123456789ABCDEF0ULL, 65000.0, 65000.0, 0.248, 0.87, 256.0, 1);
+        fuji_optics_mosaic_readout_mt(ir, ig, ib, mcur, bw, bh, 0, 2, 16383, 1, 0x123456789ABCDEF0ULL, 65000.0, 65000.0, 0.248, 0.87, 256.0, 4);
+        if (memcmp(mref, mcur, (size_t)bn * 2u) != 0) {
+            fprintf(stderr, "FAIL: mosaic noisy 1T vs 4T mismatch\n");
+            return 1;
+        }
+        printf("PASS: Wave 3 SSE4.1 + RETCH (0-LSB exact, %.3f ms) + DepthBokeh (4-ISA, %.3f ms) + Mosaic (0-LSB exact)\n",
+               retch_ms, bokeh_ms);
+        free(ir); free(ig); free(ib); free(dp); free(cc);
+        free(or_ref); free(og_ref); free(ob_ref); free(or_cur); free(og_cur); free(ob_cur);
+        free(dlut); free(mref); free(mcur);
+    }
+
+    /* Wave 6: Hand-Written x86-64 AVX2 GNU ASM 0-LSB Parity & 102MP / 4K / 1024x768 Benchmarks */
+    {
+        /* 1. YYUV422 downscale_row: 0-LSB parity (unaligned + odd tail) + 102MP 11648x8736 -> 1024x768 bench */
+        {
+            const int32_t sw = 11648, sh = 8736, dw = 1024, dh = 768;
+            const int32_t spairs = sw / 2, dpairs = dw / 2;
+            const int32_t s_stride = sw * 2, d_stride = dw * 2;
+            /* Parity check with odd pair count (519 pairs) and unaligned pointers (+1) */
+            const int32_t tp = 519;
+            uint8_t* r0 = (uint8_t*)malloc(4096u);
+            uint8_t* r1 = (uint8_t*)malloc(4096u);
+            uint8_t* d_asm = (uint8_t*)malloc(4096u);
+            uint8_t* d_ref = (uint8_t*)malloc(4096u);
+            int32_t* xoff = (int32_t*)malloc((size_t)tp * sizeof(int32_t));
+            uint32_t rng = 0x91827364u;
+            for (int i = 0; i < 4096; ++i) {
+                r0[i] = (uint8_t)(xorshift32(&rng) & 0xFFu);
+                r1[i] = (uint8_t)(xorshift32(&rng) & 0xFFu);
+            }
+            for (int i = 0; i < tp; ++i) xoff[i] = ((i * 3) % 900) * 4;
+            fuji_isp_avx2_yyuv422_downscale_row(r0 + 1, r1 + 3, d_asm + 1, tp, xoff);
+            for (int i = 0; i < tp; ++i) {
+                for (int k = 0; k < 4; ++k) {
+                    d_ref[1 + i * 4 + k] = (uint8_t)((r0[1 + xoff[i] + k] + r1[3 + xoff[i] + k] + 1) >> 1);
+                }
+            }
+            if (memcmp(d_asm + 1, d_ref + 1, (size_t)tp * 4u) != 0) {
+                fprintf(stderr, "FAIL: fuji_isp_avx2_yyuv422_downscale_row parity mismatch\n");
+                return 1;
+            }
+            free(r0); free(r1); free(d_asm); free(d_ref); free(xoff);
+
+            /* 102MP 11648x8736 -> 1024x768 benchmark */
+            uint8_t* src102 = (uint8_t*)malloc((size_t)sh * (size_t)s_stride);
+            uint8_t* dst_a  = (uint8_t*)malloc((size_t)dh * (size_t)d_stride);
+            uint8_t* dst_s  = (uint8_t*)malloc((size_t)dh * (size_t)d_stride);
+            int32_t* map102 = (int32_t*)malloc((size_t)dpairs * sizeof(int32_t));
+            if (!src102 || !dst_a || !dst_s || !map102) return 1;
+            /* Touch pages so fault time isn't measured */
+            for (int32_t y = 0; y < sh; y += 8) {
+                memset(src102 + (size_t)y * (size_t)s_stride, (int)(y & 0xFF), (size_t)s_stride);
+            }
+            for (int32_t p = 0; p < dpairs; ++p) {
+                map102[p] = (int32_t)(((int64_t)p * (spairs - 1)) / (dpairs - 1)) * 4;
+            }
+            /* Warmup & exact parity on 102MP frame */
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            fuji_isp_downscale_yyuv422_asm_mt(src102, sw, sh, s_stride, dst_s, dw, dh, d_stride, 1);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            fuji_isp_downscale_yyuv422_asm_mt(src102, sw, sh, s_stride, dst_a, dw, dh, d_stride, 0);
+            if (memcmp(dst_a, dst_s, (size_t)dh * (size_t)d_stride) != 0) {
+                fprintf(stderr, "FAIL: 102MP YYUV422 ASM MT vs scalar mismatch\n");
+                return 1;
+            }
+            const int iters = 20;
+            /* Scalar C reference (explicitly volatile-guarded against auto-vec) */
+            double t0 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                for (int32_t dy = 0; dy < dh; ++dy) {
+                    int32_t sy0 = (int32_t)(((int64_t)dy * (sh - 1)) / (dh - 1));
+                    int32_t sy1 = (sy0 + 1 < sh) ? (sy0 + 1) : (sh - 1);
+                    const uint8_t* sr0 = src102 + (size_t)sy0 * (size_t)s_stride;
+                    const uint8_t* sr1 = src102 + (size_t)sy1 * (size_t)s_stride;
+                    uint8_t* dr = dst_s + (size_t)dy * (size_t)d_stride;
+                    for (int32_t p = 0; p < dpairs; ++p) {
+                        int32_t off = map102[p];
+                        dr[p*4+0] = (uint8_t)((sr0[off+0] + sr1[off+0] + 1) >> 1);
+                        dr[p*4+1] = (uint8_t)((sr0[off+1] + sr1[off+1] + 1) >> 1);
+                        dr[p*4+2] = (uint8_t)((sr0[off+2] + sr1[off+2] + 1) >> 1);
+                        dr[p*4+3] = (uint8_t)((sr0[off+3] + sr1[off+3] + 1) >> 1);
+                        __asm__ __volatile__("" ::: "memory");
+                    }
+                }
+            }
+            double sc_ms = (now_ms() - t0) / (double)iters;
+            double t1 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_downscale_yyuv422_asm_mt(src102, sw, sh, s_stride, dst_a, dw, dh, d_stride, 1);
+            }
+            double asm1_ms = (now_ms() - t1) / (double)iters;
+            double t2 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_downscale_yyuv422_asm_mt(src102, sw, sh, s_stride, dst_a, dw, dh, d_stride, 0);
+            }
+            double asmmt_ms = (now_ms() - t2) / (double)iters;
+            printf("[BENCH ASM-1 YYUV422 Downscale 102MP 11648x8736->1024x768] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                   sc_ms, asm1_ms, sc_ms / asm1_ms, asmmt_ms, sc_ms / asmmt_ms);
+            free(src102); free(dst_a); free(dst_s); free(map102);
+        }
+
+        /* 2 & 3. NV12 bilinear Y + UV scaler: 0-LSB parity (incl. odd dims/tails) + 4K 3840x2160 -> 1024x768 bench */
+        {
+            const int32_t sw = 3840, sh = 2160, dw = 1024, dh = 768;
+            uint8_t* sy = (uint8_t*)malloc((size_t)sw * (size_t)sh);
+            uint8_t* suv = (uint8_t*)malloc((size_t)sw * (size_t)(sh / 2));
+            uint8_t* dy_a = (uint8_t*)malloc((size_t)dw * (size_t)dh);
+            uint8_t* duv_a = (uint8_t*)malloc((size_t)dw * (size_t)(dh / 2));
+            uint8_t* dy_s = (uint8_t*)malloc((size_t)dw * (size_t)dh);
+            uint8_t* duv_s = (uint8_t*)malloc((size_t)dw * (size_t)(dh / 2));
+            uint32_t rng = 0xABCDEF01u;
+            for (size_t i = 0; i < (size_t)sw * (size_t)sh; ++i) sy[i] = (uint8_t)(xorshift32(&rng) >> 24);
+            for (size_t i = 0; i < (size_t)sw * (size_t)(sh / 2); ++i) suv[i] = (uint8_t)(xorshift32(&rng) >> 24);
+
+            /* Parity on odd/edge width 517 -> 333 and full 4K -> 1024x768 */
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            fuji_isp_scale_nv12_mt(sy, suv, 517, 211, 517, 518, dy_s, duv_s, 333, 179, 333, 334, 1);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            fuji_isp_scale_nv12_mt(sy, suv, 517, 211, 517, 518, dy_a, duv_a, 333, 179, 333, 334, 0);
+            if (memcmp(dy_a, dy_s, 333u * 179u) != 0 || memcmp(duv_a, duv_s, 334u * 90u) != 0) {
+                fprintf(stderr, "FAIL: NV12 odd-size ASM vs scalar mismatch\n");
+                return 1;
+            }
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            fuji_isp_scale_nv12_mt(sy, suv, sw, sh, sw, sw, dy_s, duv_s, dw, dh, dw, dw, 1);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            fuji_isp_scale_nv12_mt(sy, suv, sw, sh, sw, sw, dy_a, duv_a, dw, dh, dw, dw, 0);
+            if (memcmp(dy_a, dy_s, (size_t)dw * (size_t)dh) != 0 || memcmp(duv_a, duv_s, (size_t)dw * (size_t)(dh / 2)) != 0) {
+                fprintf(stderr, "FAIL: NV12 4K->1024x768 ASM vs scalar mismatch\n");
+                return 1;
+            }
+            const int iters = 30;
+            double t0 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                uint64_t y_step = ((uint64_t)(sh - 1) << 16) / (uint64_t)(dh - 1);
+                uint64_t x_step = ((uint64_t)(sw - 1) << 16) / (uint64_t)(dw - 1);
+                for (int32_t dy = 0; dy < dh; ++dy) {
+                    uint64_t yp = (uint64_t)dy * y_step;
+                    int32_t sy0 = (int32_t)(yp >> 16), sy1 = (sy0 + 1 < sh) ? sy0 + 1 : sh - 1;
+                    int32_t wy = (int32_t)((yp >> 9) & 127ULL), cy = 128 - wy;
+                    const uint8_t* r0 = sy + (size_t)sy0 * (size_t)sw;
+                    const uint8_t* r1 = sy + (size_t)sy1 * (size_t)sw;
+                    uint8_t* d = dy_s + (size_t)dy * (size_t)dw;
+                    uint64_t xp = 0;
+                    for (int32_t dx = 0; dx < dw; ++dx) {
+                        int32_t x0 = (int32_t)(xp >> 16), x1 = (x0 + 1 < sw) ? x0 + 1 : sw - 1;
+                        int32_t wx = (int32_t)((xp >> 10) & 63ULL), cx = 64 - wx;
+                        int32_t h0 = (r0[x0] * cx + r0[x1] * wx + 32) >> 6;
+                        int32_t h1 = (r1[x0] * cx + r1[x1] * wx + 32) >> 6;
+                        d[dx] = (uint8_t)((h0 * cy + h1 * wy + 64) >> 7);
+                        xp += x_step;
+                        __asm__ __volatile__("" ::: "memory");
+                    }
+                }
+                int32_t suvh = sh / 2, duvh = dh / 2, suvp = sw / 2, duvp = dw / 2;
+                uint64_t uv_ystep = ((uint64_t)(suvh - 1) << 16) / (uint64_t)(duvh - 1);
+                uint64_t uv_xstep = ((uint64_t)(suvp - 1) << 16) / (uint64_t)(duvp - 1);
+                for (int32_t dy = 0; dy < duvh; ++dy) {
+                    uint64_t yp = (uint64_t)dy * uv_ystep;
+                    int32_t sy0 = (int32_t)(yp >> 16), sy1 = (sy0 + 1 < suvh) ? sy0 + 1 : suvh - 1;
+                    int32_t wy = (int32_t)((yp >> 9) & 127ULL), cy = 128 - wy;
+                    const uint8_t* r0 = suv + (size_t)sy0 * (size_t)sw;
+                    const uint8_t* r1 = suv + (size_t)sy1 * (size_t)sw;
+                    uint8_t* d = duv_s + (size_t)dy * (size_t)dw;
+                    uint64_t xp = 0;
+                    for (int32_t dx = 0; dx < duvp; ++dx) {
+                        int32_t x0 = (int32_t)(xp >> 16), x1 = (x0 + 1 < suvp) ? x0 + 1 : suvp - 1;
+                        int32_t wx = (int32_t)((xp >> 10) & 63ULL), cx = 64 - wx;
+                        int32_t hu0 = (r0[x0*2]*cx + r0[x1*2]*wx + 32) >> 6;
+                        int32_t hu1 = (r1[x0*2]*cx + r1[x1*2]*wx + 32) >> 6;
+                        int32_t hv0 = (r0[x0*2+1]*cx + r0[x1*2+1]*wx + 32) >> 6;
+                        int32_t hv1 = (r1[x0*2+1]*cx + r1[x1*2+1]*wx + 32) >> 6;
+                        d[dx*2]   = (uint8_t)((hu0 * cy + hu1 * wy + 64) >> 7);
+                        d[dx*2+1] = (uint8_t)((hv0 * cy + hv1 * wy + 64) >> 7);
+                        xp += uv_xstep;
+                        __asm__ __volatile__("" ::: "memory");
+                    }
+                }
+            }
+            double sc_ms = (now_ms() - t0) / (double)iters;
+            double t1 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_scale_nv12_mt(sy, suv, sw, sh, sw, sw, dy_a, duv_a, dw, dh, dw, dw, 1);
+            }
+            double asm1_ms = (now_ms() - t1) / (double)iters;
+            double t2 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_scale_nv12_mt(sy, suv, sw, sh, sw, sw, dy_a, duv_a, dw, dh, dw, dw, 0);
+            }
+            double asmmt_ms = (now_ms() - t2) / (double)iters;
+            printf("[BENCH ASM-2/3 NV12 Scale 4K 3840x2160->1024x768] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                   sc_ms, asm1_ms, sc_ms / asm1_ms, asmmt_ms, sc_ms / asmmt_ms);
+            free(sy); free(suv); free(dy_a); free(duv_a); free(dy_s); free(duv_s);
+        }
+
+        /* 4. Y0L2 unpack to NV12: 0-LSB parity + 4K 3840x2160 bench */
+        {
+            const int32_t w = 3840, h = 2160, tstride = (w / 2) * 8;
+            uint8_t* y0l2 = (uint8_t*)malloc((size_t)(h / 2) * (size_t)tstride);
+            uint8_t* ya = (uint8_t*)malloc((size_t)w * (size_t)h);
+            uint8_t* uva = (uint8_t*)malloc((size_t)w * (size_t)(h / 2));
+            uint8_t* ys = (uint8_t*)malloc((size_t)w * (size_t)h);
+            uint8_t* uvs = (uint8_t*)malloc((size_t)w * (size_t)(h / 2));
+            uint32_t rng = 0x55AA1234u;
+            for (size_t i = 0; i < (size_t)(h / 2) * (size_t)tstride; ++i) y0l2[i] = (uint8_t)(xorshift32(&rng) >> 24);
+            /* Odd tile count parity (19 tiles = 38px) */
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            fuji_isp_y0l2_to_nv12_mt(y0l2, tstride, ys, uvs, w, w, 38, 10, 1);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            fuji_isp_y0l2_to_nv12_mt(y0l2, tstride, ya, uva, w, w, 38, 10, 0);
+            if (memcmp(ya, ys, (size_t)w * 10u) != 0 || memcmp(uva, uvs, (size_t)w * 5u) != 0) {
+                fprintf(stderr, "FAIL: Y0L2->NV12 tail parity mismatch\n");
+                return 1;
+            }
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            fuji_isp_y0l2_to_nv12_mt(y0l2, tstride, ys, uvs, w, w, w, h, 1);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            fuji_isp_y0l2_to_nv12_mt(y0l2, tstride, ya, uva, w, w, w, h, 0);
+            if (memcmp(ya, ys, (size_t)w * (size_t)h) != 0 || memcmp(uva, uvs, (size_t)w * (size_t)(h / 2)) != 0) {
+                fprintf(stderr, "FAIL: Y0L2->NV12 4K parity mismatch\n");
+                return 1;
+            }
+            const int iters = 20;
+            double t0 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                for (int32_t tr = 0; tr < h / 2; ++tr) {
+                    const uint8_t* s = y0l2 + (size_t)tr * (size_t)tstride;
+                    uint8_t* dy0 = ys + (size_t)(tr * 2) * (size_t)w;
+                    uint8_t* dy1 = ys + (size_t)(tr * 2 + 1) * (size_t)w;
+                    uint8_t* duv = uvs + (size_t)tr * (size_t)w;
+                    for (int32_t t = 0; t < w / 2; ++t) {
+                        uint32_t w0, w1;
+                        memcpy(&w0, s + t * 8, 4);
+                        memcpy(&w1, s + t * 8 + 4, 4);
+                        dy0[t*2] = (uint8_t)((w0 >> 2) & 0xFFu);
+                        dy0[t*2+1] = (uint8_t)((w0 >> 22) & 0xFFu);
+                        dy1[t*2] = (uint8_t)((w1 >> 2) & 0xFFu);
+                        dy1[t*2+1] = (uint8_t)((w1 >> 22) & 0xFFu);
+                        duv[t*2] = (uint8_t)((w0 >> 12) & 0xFFu);
+                        duv[t*2+1] = (uint8_t)((w1 >> 12) & 0xFFu);
+                        __asm__ __volatile__("" ::: "memory");
+                    }
+                }
+            }
+            double sc_ms = (now_ms() - t0) / (double)iters;
+            double t1 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_y0l2_to_nv12_mt(y0l2, tstride, ya, uva, w, w, w, h, 1);
+            }
+            double asm1_ms = (now_ms() - t1) / (double)iters;
+            double t2 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_y0l2_to_nv12_mt(y0l2, tstride, ya, uva, w, w, w, h, 0);
+            }
+            double asmmt_ms = (now_ms() - t2) / (double)iters;
+            printf("[BENCH ASM-4 Y0L2->NV12 Unpack 4K 3840x2160] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                   sc_ms, asm1_ms, sc_ms / asm1_ms, asmmt_ms, sc_ms / asmmt_ms);
+            free(y0l2); free(ya); free(uva); free(ys); free(uvs);
+        }
+
+        /* 5. Bayer14 packed unpack: 0-LSB parity (incl. tail 1..15) + 102MP 11648x8736 bench */
+        {
+            const int32_t px102 = 11648 * 8736;
+            const size_t bytes102 = ((size_t)px102 * 14u + 7u) / 8u;
+            uint8_t* packed = (uint8_t*)malloc(bytes102 + 16u);
+            uint16_t* out_a = (uint16_t*)malloc((size_t)px102 * sizeof(uint16_t));
+            uint16_t* out_s = (uint16_t*)malloc((size_t)px102 * sizeof(uint16_t));
+            if (!packed || !out_a || !out_s) return 1;
+            for (size_t i = 0; i < bytes102; ++i) packed[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+            /* Tail parity tests across lengths 1..35 */
+            for (int32_t n = 1; n <= 35; ++n) {
+                setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+                fuji_isp_bayer14_unpack_mt(packed, out_s, n, 1);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                fuji_isp_bayer14_unpack_mt(packed, out_a, n, 1);
+                if (memcmp(out_a, out_s, (size_t)n * sizeof(uint16_t)) != 0) {
+                    fprintf(stderr, "FAIL: Bayer14 unpack tail mismatch n=%d\n", n);
+                    return 1;
+                }
+            }
+            /* Full 102MP parity + bench */
+            setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+            fuji_isp_bayer14_unpack_mt(packed, out_s, px102, 1);
+            unsetenv("FUJI_ISP_SIMD_MAX");
+            fuji_isp_bayer14_unpack_mt(packed, out_a, px102, 0);
+            if (memcmp(out_a, out_s, (size_t)px102 * sizeof(uint16_t)) != 0) {
+                fprintf(stderr, "FAIL: Bayer14 102MP unpack parity mismatch\n");
+                return 1;
+            }
+            const int iters = 5;
+            double t0 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                const uint8_t* s = packed;
+                for (int32_t i = 0; i < px102; i += 4, s += 7) {
+                    out_s[i+0] = (uint16_t)((s[0] | ((uint32_t)s[1] << 8)) & 0x3FFFu);
+                    out_s[i+1] = (uint16_t)(((s[1] >> 6) | ((uint32_t)s[2] << 2) | ((uint32_t)s[3] << 10)) & 0x3FFFu);
+                    out_s[i+2] = (uint16_t)(((s[3] >> 4) | ((uint32_t)s[4] << 4) | ((uint32_t)s[5] << 12)) & 0x3FFFu);
+                    out_s[i+3] = (uint16_t)(((s[5] >> 2) | ((uint32_t)s[6] << 6)) & 0x3FFFu);
+                    __asm__ __volatile__("" ::: "memory");
+                }
+            }
+            double sc_ms = (now_ms() - t0) / (double)iters;
+            double t1 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_bayer14_unpack_mt(packed, out_a, px102, 1);
+            }
+            double asm1_ms = (now_ms() - t1) / (double)iters;
+            double t2 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_bayer14_unpack_mt(packed, out_a, px102, 0);
+            }
+            double asmmt_ms = (now_ms() - t2) / (double)iters;
+            printf("[BENCH ASM-5 Bayer14 Unpack 102MP 11648x8736] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                   sc_ms, asm1_ms, sc_ms / asm1_ms, asmmt_ms, sc_ms / asmmt_ms);
+            free(packed); free(out_a); free(out_s);
+        }
+
+        /* 6 & 7. YYUV422 & NV12 -> XRGB8888 (BT.601 & BT.709): 0-LSB parity + 1024x768 & 4K bench */
+        {
+            const int32_t w = 1024, h = 768;
+            uint8_t* yyuv = (uint8_t*)malloc((size_t)w * (size_t)h * 2u);
+            uint8_t* ny   = (uint8_t*)malloc((size_t)w * (size_t)h);
+            uint8_t* nuv  = (uint8_t*)malloc((size_t)w * (size_t)(h / 2));
+            uint32_t* rgb_a = (uint32_t*)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+            uint32_t* rgb_s = (uint32_t*)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+            uint32_t rng = 0xDEADBEEFu;
+            for (size_t i = 0; i < (size_t)w * (size_t)h * 2u; ++i) yyuv[i] = (uint8_t)(xorshift32(&rng) >> 24);
+            for (size_t i = 0; i < (size_t)w * (size_t)h; ++i) ny[i] = (uint8_t)(xorshift32(&rng) >> 24);
+            for (size_t i = 0; i < (size_t)w * (size_t)(h / 2); ++i) nuv[i] = (uint8_t)(xorshift32(&rng) >> 24);
+
+            for (int bt709 = 0; bt709 <= 1; ++bt709) {
+                /* Tail width 34 (2x16 + 2) & 35 (NV12 odd width) + full 1024x768 */
+                setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv, w * 2, rgb_s, w, 34, 16, bt709, 1);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv, w * 2, rgb_a, w, 34, 16, bt709, 1);
+                if (memcmp(rgb_a, rgb_s, (size_t)w * 16u * sizeof(uint32_t)) != 0) {
+                    fprintf(stderr, "FAIL: YYUV422->XRGB8888 tail parity mismatch bt709=%d\n", bt709);
+                    return 1;
+                }
+                setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv, w * 2, rgb_s, w, w, h, bt709, 1);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv, w * 2, rgb_a, w, w, h, bt709, 0);
+                if (memcmp(rgb_a, rgb_s, (size_t)w * (size_t)h * sizeof(uint32_t)) != 0) {
+                    fprintf(stderr, "FAIL: YYUV422->XRGB8888 1024x768 parity mismatch bt709=%d\n", bt709);
+                    return 1;
+                }
+
+                setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+                fuji_isp_nv12_to_xrgb8888_mt(ny, nuv, w, w, rgb_s, w, 35, 16, bt709, 1);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                fuji_isp_nv12_to_xrgb8888_mt(ny, nuv, w, w, rgb_a, w, 35, 16, bt709, 1);
+                if (memcmp(rgb_a, rgb_s, (size_t)w * 16u * sizeof(uint32_t)) != 0) {
+                    fprintf(stderr, "FAIL: NV12->XRGB8888 tail parity mismatch bt709=%d\n", bt709);
+                    return 1;
+                }
+                setenv("FUJI_ISP_SIMD_MAX", "scalar", 1);
+                fuji_isp_nv12_to_xrgb8888_mt(ny, nuv, w, w, rgb_s, w, w, h, bt709, 1);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                fuji_isp_nv12_to_xrgb8888_mt(ny, nuv, w, w, rgb_a, w, w, h, bt709, 0);
+                if (memcmp(rgb_a, rgb_s, (size_t)w * (size_t)h * sizeof(uint32_t)) != 0) {
+                    fprintf(stderr, "FAIL: NV12->XRGB8888 1024x768 parity mismatch bt709=%d\n", bt709);
+                    return 1;
+                }
+            }
+
+            const int iters = 60;
+            /* YYUV422 -> XRGB8888 bench */
+            double t0 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                for (int32_t y = 0; y < h; ++y) {
+                    const uint8_t* s = yyuv + (size_t)y * (size_t)(w * 2);
+                    uint32_t* d = rgb_s + (size_t)y * (size_t)w;
+                    for (int32_t p = 0; p < w / 2; ++p) {
+                        int32_t y0 = (s[p*4] << 6) + 32, y1 = (s[p*4+1] << 6) + 32;
+                        int32_t cb = (int32_t)s[p*4+2] - 128, cr = (int32_t)s[p*4+3] - 128;
+                        int32_t rd = cr * 90, gd = cb * -22 + cr * -46, bd = cb * 113;
+                        int32_t r0 = (y0+rd)>>6; r0 = r0<0?0:(r0>255?255:r0);
+                        int32_t g0 = (y0+gd)>>6; g0 = g0<0?0:(g0>255?255:g0);
+                        int32_t b0 = (y0+bd)>>6; b0 = b0<0?0:(b0>255?255:b0);
+                        int32_t r1 = (y1+rd)>>6; r1 = r1<0?0:(r1>255?255:r1);
+                        int32_t g1 = (y1+gd)>>6; g1 = g1<0?0:(g1>255?255:g1);
+                        int32_t b1 = (y1+bd)>>6; b1 = b1<0?0:(b1>255?255:b1);
+                        d[p*2]   = 0xFF000000u | ((uint32_t)r0<<16) | ((uint32_t)g0<<8) | (uint32_t)b0;
+                        d[p*2+1] = 0xFF000000u | ((uint32_t)r1<<16) | ((uint32_t)g1<<8) | (uint32_t)b1;
+                        __asm__ __volatile__("" ::: "memory");
+                    }
+                }
+            }
+            double sc_yyuv = (now_ms() - t0) / (double)iters;
+            double t1 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv, w * 2, rgb_a, w, w, h, 0, 1);
+            }
+            double a1_yyuv = (now_ms() - t1) / (double)iters;
+            double t2 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv, w * 2, rgb_a, w, w, h, 0, 0);
+            }
+            double amt_yyuv = (now_ms() - t2) / (double)iters;
+            printf("[BENCH ASM-6 YYUV422->XRGB8888 1024x768] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                   sc_yyuv, a1_yyuv, sc_yyuv / a1_yyuv, amt_yyuv, sc_yyuv / amt_yyuv);
+
+            /* NV12 -> XRGB8888 bench */
+            double t3 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                for (int32_t y = 0; y < h; ++y) {
+                    const uint8_t* sy = ny + (size_t)y * (size_t)w;
+                    const uint8_t* suv = nuv + (size_t)(y >> 1) * (size_t)w;
+                    uint32_t* d = rgb_s + (size_t)y * (size_t)w;
+                    for (int32_t x = 0; x < w; ++x) {
+                        int32_t y64 = ((int32_t)sy[x] << 6) + 32;
+                        int32_t cb = (int32_t)suv[x & ~1] - 128, cr = (int32_t)suv[(x & ~1) + 1] - 128;
+                        int32_t r = (y64 + cr * 90) >> 6; r = r<0?0:(r>255?255:r);
+                        int32_t g = (y64 + cb * -22 + cr * -46) >> 6; g = g<0?0:(g>255?255:g);
+                        int32_t b = (y64 + cb * 113) >> 6; b = b<0?0:(b>255?255:b);
+                        d[x] = 0xFF000000u | ((uint32_t)r<<16) | ((uint32_t)g<<8) | (uint32_t)b;
+                        __asm__ __volatile__("" ::: "memory");
+                    }
+                }
+            }
+            double sc_nv12 = (now_ms() - t3) / (double)iters;
+            double t4 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_nv12_to_xrgb8888_mt(ny, nuv, w, w, rgb_a, w, w, h, 0, 1);
+            }
+            double a1_nv12 = (now_ms() - t4) / (double)iters;
+            double t5 = now_ms();
+            for (int it = 0; it < iters; ++it) {
+                fuji_isp_nv12_to_xrgb8888_mt(ny, nuv, w, w, rgb_a, w, w, h, 0, 0);
+            }
+            double amt_nv12 = (now_ms() - t5) / (double)iters;
+            printf("[BENCH ASM-7 NV12->XRGB8888 1024x768] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                   sc_nv12, a1_nv12, sc_nv12 / a1_nv12, amt_nv12, sc_nv12 / amt_nv12);
+
+            free(yyuv); free(ny); free(nuv); free(rgb_a); free(rgb_s);
+
+            /* Also benchmark 4K 3840x2160 YUV->XRGB8888 scanout */
+            const int32_t w4 = 3840, h4 = 2160;
+            uint8_t* yyuv4 = (uint8_t*)malloc((size_t)w4 * (size_t)h4 * 2u);
+            uint8_t* ny4   = (uint8_t*)malloc((size_t)w4 * (size_t)h4);
+            uint8_t* nuv4  = (uint8_t*)malloc((size_t)w4 * (size_t)(h4 / 2));
+            uint32_t* rgb4 = (uint32_t*)malloc((size_t)w4 * (size_t)h4 * sizeof(uint32_t));
+            if (yyuv4 && ny4 && nuv4 && rgb4) {
+                memset(yyuv4, 0x80, (size_t)w4 * (size_t)h4 * 2u);
+                memset(ny4, 0x80, (size_t)w4 * (size_t)h4);
+                memset(nuv4, 0x80, (size_t)w4 * (size_t)(h4 / 2));
+                const int it4 = 10;
+                double s0 = now_ms();
+                for (int it = 0; it < it4; ++it) {
+                    for (int32_t y = 0; y < h4; ++y) {
+                        const uint8_t* s = yyuv4 + (size_t)y * (size_t)(w4 * 2);
+                        uint32_t* d = rgb4 + (size_t)y * (size_t)w4;
+                        for (int32_t p = 0; p < w4 / 2; ++p) {
+                            int32_t y0 = (s[p*4] << 6) + 32, y1 = (s[p*4+1] << 6) + 32;
+                            int32_t cb = (int32_t)s[p*4+2] - 128, cr = (int32_t)s[p*4+3] - 128;
+                            int32_t rd = cr * 90, gd = cb * -22 + cr * -46, bd = cb * 113;
+                            int32_t r0 = (y0+rd)>>6; r0 = r0<0?0:(r0>255?255:r0);
+                            int32_t g0 = (y0+gd)>>6; g0 = g0<0?0:(g0>255?255:g0);
+                            int32_t b0 = (y0+bd)>>6; b0 = b0<0?0:(b0>255?255:b0);
+                            int32_t r1 = (y1+rd)>>6; r1 = r1<0?0:(r1>255?255:r1);
+                            int32_t g1 = (y1+gd)>>6; g1 = g1<0?0:(g1>255?255:g1);
+                            int32_t b1 = (y1+bd)>>6; b1 = b1<0?0:(b1>255?255:b1);
+                            d[p*2]   = 0xFF000000u | ((uint32_t)r0<<16) | ((uint32_t)g0<<8) | (uint32_t)b0;
+                            d[p*2+1] = 0xFF000000u | ((uint32_t)r1<<16) | ((uint32_t)g1<<8) | (uint32_t)b1;
+                            __asm__ __volatile__("" ::: "memory");
+                        }
+                    }
+                }
+                double sc4_y = (now_ms() - s0) / (double)it4;
+                fuji_isp_yyuv422_to_xrgb8888_mt(yyuv4, w4 * 2, rgb4, w4, w4, h4, 0, 0);
+                double s1 = now_ms();
+                for (int it = 0; it < it4; ++it) fuji_isp_yyuv422_to_xrgb8888_mt(yyuv4, w4 * 2, rgb4, w4, w4, h4, 0, 1);
+                double a1_4y = (now_ms() - s1) / (double)it4;
+                double s2 = now_ms();
+                for (int it = 0; it < it4; ++it) fuji_isp_yyuv422_to_xrgb8888_mt(yyuv4, w4 * 2, rgb4, w4, w4, h4, 0, 0);
+                double amt_4y = (now_ms() - s2) / (double)it4;
+                printf("[BENCH ASM-6 YYUV422->XRGB8888 4K 3840x2160] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                       sc4_y, a1_4y, sc4_y / a1_4y, amt_4y, sc4_y / amt_4y);
+
+                double s3 = now_ms();
+                for (int it = 0; it < it4; ++it) {
+                    for (int32_t y = 0; y < h4; ++y) {
+                        const uint8_t* sy = ny4 + (size_t)y * (size_t)w4;
+                        const uint8_t* suv = nuv4 + (size_t)(y >> 1) * (size_t)w4;
+                        uint32_t* d = rgb4 + (size_t)y * (size_t)w4;
+                        for (int32_t x = 0; x < w4; ++x) {
+                            int32_t y64 = ((int32_t)sy[x] << 6) + 32;
+                            int32_t cb = (int32_t)suv[x & ~1] - 128, cr = (int32_t)suv[(x & ~1) + 1] - 128;
+                            int32_t r = (y64 + cr * 90) >> 6; r = r<0?0:(r>255?255:r);
+                            int32_t g = (y64 + cb * -22 + cr * -46) >> 6; g = g<0?0:(g>255?255:g);
+                            int32_t b = (y64 + cb * 113) >> 6; b = b<0?0:(b>255?255:b);
+                            d[x] = 0xFF000000u | ((uint32_t)r<<16) | ((uint32_t)g<<8) | (uint32_t)b;
+                            __asm__ __volatile__("" ::: "memory");
+                        }
+                    }
+                }
+                double sc4_n = (now_ms() - s3) / (double)it4;
+                fuji_isp_nv12_to_xrgb8888_mt(ny4, nuv4, w4, w4, rgb4, w4, w4, h4, 0, 0);
+                double s4 = now_ms();
+                for (int it = 0; it < it4; ++it) fuji_isp_nv12_to_xrgb8888_mt(ny4, nuv4, w4, w4, rgb4, w4, w4, h4, 0, 1);
+                double a1_4n = (now_ms() - s4) / (double)it4;
+                double s5 = now_ms();
+                for (int it = 0; it < it4; ++it) fuji_isp_nv12_to_xrgb8888_mt(ny4, nuv4, w4, w4, rgb4, w4, w4, h4, 0, 0);
+                double amt_4n = (now_ms() - s5) / (double)it4;
+                printf("[BENCH ASM-7 NV12->XRGB8888 4K 3840x2160] Scalar=%.3f ms | AVX2-ASM-1T=%.3f ms (%.1fx) | AVX2-ASM-MT=%.3f ms (%.1fx)\n",
+                       sc4_n, a1_4n, sc4_n / a1_4n, amt_4n, sc4_n / amt_4n);
+            }
+            free(yyuv4); free(ny4); free(nuv4); free(rgb4);
+        }
+        printf("PASS: Wave 6 Hand-Written AVX2 ASM (all 7 kernels 0-LSB exact parity + 102MP/4K/1024x768 benches)\n");
+    }
+
+    /* Black-level subtraction + white-level normalization 0-LSB cross-ISA parity (blackLevel16=4096 -> bl12=256) */
+    {
+        const int32_t bw = 128, bh = 64;
+        uint8_t* raw16 = (uint8_t*)malloc((size_t)bw * (size_t)bh * 2u);
+        uint8_t* out_ref = (uint8_t*)malloc((size_t)bw * (size_t)bh * 2u);
+        uint8_t* out_cur = (uint8_t*)malloc((size_t)bw * (size_t)bh * 2u);
+        int32_t* xmap = (int32_t*)malloc((size_t)bw * sizeof(int32_t));
+        int32_t* lut = (int32_t*)malloc(4096u * sizeof(int32_t));
+        for (int32_t x = 0; x < bw; ++x) xmap[x] = x;
+        for (int32_t i = 0; i < 4096; ++i) lut[i] = (i * 255 + 2047) / 4095;
+        /* Left half = pure black pedestal (4096), middle = ramp, right = peak white (65535) */
+        for (int32_t y = 0; y < bh; ++y) {
+            for (int32_t x = 0; x < bw; ++x) {
+                uint16_t v = (x < 32) ? 4096u : (x >= 96 ? 65535u : (uint16_t)(4096u + ((uint32_t)(x - 32) * 61439u) / 64u));
+                size_t off = ((size_t)y * (size_t)bw + (size_t)x) * 2u;
+                raw16[off] = (uint8_t)(v & 0xFFu);
+                raw16[off + 1] = (uint8_t)(v >> 8);
+            }
+        }
+        int32_t cfg[20] = {
+            bw, bh, 1, bw, bh, bw * 2, 0, 0,
+            0, 0, bw, bh, 1208, 1208, 1208,
+            FUJI_ISP_FLAG_YYUV422 | (256 << FUJI_ISP_FLAG_BLACK_LEVEL_SHIFT),
+            10, 0, 0, 0
+        };
+        const char* bl_tiers[] = {"scalar", "sse2", "avx2", "avx512"};
+        for (int ti = 0; ti < 4; ++ti) {
+            setenv("FUJI_ISP_SIMD_MAX", bl_tiers[ti], 1);
+            int32_t rc = fuji_isp_demosaic_yuv_mt(
+                raw16, ti == 0 ? out_ref : out_cur, NULL, xmap, NULL,
+                lut, lut, lut, NULL, NULL, NULL, NULL, cfg
+            );
+            if (rc < 0 || (ti > 0 && memcmp(out_ref, out_cur, (size_t)bw * (size_t)bh * 2u) != 0)) {
+                fprintf(stderr, "FAIL: blackLevel12=256 parity mismatch tier=%s rc=%d\n", bl_tiers[ti], rc);
+                unsetenv("FUJI_ISP_SIMD_MAX");
+                return 1;
+            }
+        }
+        unsetenv("FUJI_ISP_SIMD_MAX");
+        /* Pure black pedestal (x=10) must map to Y=0, peak white (x=110) must map to Y=255 */
+        uint8_t y_black = out_ref[(16 * bw + 10) * 2];
+        uint8_t y_white = out_ref[(16 * bw + 110) * 2];
+        if (y_black != 0 || y_white != 255) {
+            fprintf(stderr, "FAIL: blackLevel12=256 endpoints expected Y=(0,255) got (%u,%u)\n", y_black, y_white);
+            return 1;
+        }
+        printf("PASS: ISP blackLevel12=256 subtraction + white normalization (4-ISA 0-LSB exact, Y_black=%u Y_white=%u)\n",
+               y_black, y_white);
+        free(raw16); free(out_ref); free(out_cur); free(xmap); free(lut);
+    }
     return 0;
 }

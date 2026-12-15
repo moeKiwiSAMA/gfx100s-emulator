@@ -47,6 +47,8 @@ class Method4Factory : ComponentFactory {
         private var streamDigestValid = false
         private var readbackScratch = ByteArray(0)
         private var inputScratch = ByteArray(0)
+        private val outputScratch = ScratchOutput()
+        private val nativeM4State = IntArray(6)
         // Explicit finite P207 caller geometry; all other streams retain the linear v1 law.
         private fun ring(base:Long)=values["profile"]=="method4-ring-input-experimental-v2" && base==0x1c08000L
         private fun expectedSource(base:Long,consumed:Int)=base+if(ring(base))consumed%0x40000 else consumed
@@ -147,31 +149,30 @@ class Method4Factory : ComponentFactory {
         private fun decode() {
             require(configured && r[16]==0L) { "method-4 stream not configured in mode zero" }
             require(r[10] and 1==0L) { "method-4 completion must be acknowledged" }
-            val next=stream.copy(); val source=r[2]; val destination=r[4]
+            val source=r[2]; val destination=r[4]
             val memory = memory()
-            val startingFresh = next.header == null
-            if(startingFresh) {
-                require(source>=20) { "method-4 header address underflow" }
-                val b=ByteBuffer.wrap(readRam(source-20,20)).order(ByteOrder.LITTLE_ENDIAN)
-                val h=List(5) { b.getInt(it*4).toLong() and 0xffffffffL }
-                require(h[4]==4L && h[3]==0x4000L && h[0] in 1..0x4000000L && h[1] in 20..0x4000000L &&
-                    h[2]==(h[1]+0x3fff)/0x4000 && r[5]==h[0] && r[6]==20L && r[7]==h[2]) { "inconsistent or unsupported method-4 header" }
-                memory.check(destination,h[0],true)
-                memory.check(destination,h[0],false)
-                require(destination+h[0]<=source-20 || source-20+h[1]<=destination) { "method-4 source and destination overlap unqualified" }
-                next.header=h.map { it.toInt() }; next.sourceBase=source-20; next.destination=destination
-            }
-            val h=checkNotNull(next.header)
-            require(next.page<h[2] && source==expectedSource(next.sourceBase,next.consumed) && destination==next.destination) { "method-4 source/destination/page order differs" }
-            val expected=minOf(h[1]-next.page*0x4000,0x4000)
-            require(r[3]==expected.toLong()) { "method-4 page length differs" }
-            val count=expected-if(next.page==0) 20 else 0
-            val offset=next.produced
-            val input: ByteArray
-            val output: ByteArray
             if (strictVerification) {
-                input = if (count == 0) ByteArray(0) else readRam(source, count)
-                output = next.feed(input) // validate entire page before any output mutation
+                val next=stream.copy()
+                val startingFresh = next.header == null
+                if(startingFresh) {
+                    require(source>=20) { "method-4 header address underflow" }
+                    val b=ByteBuffer.wrap(readRam(source-20,20)).order(ByteOrder.LITTLE_ENDIAN)
+                    val h=List(5) { b.getInt(it*4).toLong() and 0xffffffffL }
+                    require(h[4]==4L && h[3]==0x4000L && h[0] in 1..0x4000000L && h[1] in 20..0x4000000L &&
+                        h[2]==(h[1]+0x3fff)/0x4000 && r[5]==h[0] && r[6]==20L && r[7]==h[2]) { "inconsistent or unsupported method-4 header" }
+                    memory.check(destination,h[0],true)
+                    memory.check(destination,h[0],false)
+                    require(destination+h[0]<=source-20 || source-20+h[1]<=destination) { "method-4 source and destination overlap unqualified" }
+                    next.header=h.map { it.toInt() }; next.sourceBase=source-20; next.destination=destination
+                }
+                val h=checkNotNull(next.header)
+                require(next.page<h[2] && source==expectedSource(next.sourceBase,next.consumed) && destination==next.destination) { "method-4 source/destination/page order differs" }
+                val expected=minOf(h[1]-next.page*0x4000,0x4000)
+                require(r[3]==expected.toLong()) { "method-4 page length differs" }
+                val count=expected-if(next.page==0) 20 else 0
+                val offset=next.produced
+                val input = if (count == 0) ByteArray(0) else readRam(source, count)
+                val output = next.feed(input) // validate entire page before any output mutation
                 if (output.isNotEmpty()) {
                     val b = ByteBuffer.wrap(output)
                     memory.check(destination + offset, output.size.toLong(), true)
@@ -201,24 +202,107 @@ class Method4Factory : ComponentFactory {
                     "page" to next.page,"consumed" to next.consumed,"produced" to next.produced,"inputSha256" to hash(input),"outputSha256" to hash(output),"completedSha256" to finalHash))
                 eventCount++
             } else {
+                val cur = stream
+                val startingFresh = cur.header == null
+                val h: List<Int>
+                val srcBase: Long
+                val dstBase: Long
+                if (startingFresh) {
+                    require(source>=20) { "method-4 header address underflow" }
+                    val b=ByteBuffer.wrap(readRam(source-20,20)).order(ByteOrder.LITTLE_ENDIAN)
+                    val hLong=List(5) { b.getInt(it*4).toLong() and 0xffffffffL }
+                    require(hLong[4]==4L && hLong[3]==0x4000L && hLong[0] in 1..0x4000000L && hLong[1] in 20..0x4000000L &&
+                        hLong[2]==(hLong[1]+0x3fff)/0x4000 && r[5]==hLong[0] && r[6]==20L && r[7]==hLong[2]) { "inconsistent or unsupported method-4 header" }
+                    memory.check(destination,hLong[0],true)
+                    memory.check(destination,hLong[0],false)
+                    require(destination+hLong[0]<=source-20 || source-20+hLong[1]<=destination) { "method-4 source and destination overlap unqualified" }
+                    h=hLong.map { it.toInt() }; srcBase=source-20; dstBase=destination
+                } else {
+                    h=checkNotNull(cur.header); srcBase=cur.sourceBase; dstBase=cur.destination
+                }
+                require(cur.page<h[2] && source==expectedSource(srcBase,cur.consumed) && destination==dstBase) { "method-4 source/destination/page order differs" }
+                val expected=minOf(h[1]-cur.page*0x4000,0x4000)
+                require(r[3]==expected.toLong()) { "method-4 page length differs" }
+                val count=expected-if(cur.page==0) 20 else 0
+                val offset=cur.produced
+                val directRam = memory as? DirectGuestRamPort
+                val directSrc = if (count > 0 && directRam != null) directRam.sliceDirect(source, count.toLong(), false) else null
+                val remOut = h[0] - offset
+                val directDst = if (remOut > 0 && directRam != null) directRam.sliceDirect(destination + offset, remOut.toLong(), true) else null
+                if (directRam != null && directDst != null && (count == 0 || directSrc != null) && NativeCodecBridge.hasMethod4Decode) {
+                    if (startingFresh) {
+                        cur.header = h; cur.sourceBase = srcBase; cur.destination = dstBase
+                    }
+                    val st = nativeM4State
+                    st[0] = h[0]
+                    st[1] = h[1]
+                    st[2] = cur.consumed
+                    st[3] = cur.produced
+                    st[4] = cur.literal
+                    st[5] = cur.matchFirst ?: -1
+                    val rc = NativeCodecBridge.method4Decode(
+                        src = directSrc ?: MemorySegment.NULL,
+                        srcLen = count,
+                        dst = directDst,
+                        dstCap = remOut,
+                        history = cur.history,
+                        state = st,
+                    )
+                    if (rc >= 0) {
+                        cur.consumed = st[2]
+                        cur.produced = st[3]
+                        cur.literal = st[4]
+                        cur.matchFirst = if (st[5] >= 0) st[5] else null
+                        if (rc > 0) {
+                            directRam.notifyDirectWrite(destination + offset, rc.toLong())
+                        }
+                        cur.page++
+                        r[10] = r[10] or 1; pending = true; completedSha = null
+                        eventCount++
+                        return
+                    }
+                    if (startingFresh) {
+                        cur.header = null; cur.sourceBase = 0L; cur.destination = 0L
+                    }
+                    when (rc) {
+                        -10 -> throw IllegalArgumentException("method-4 input exceeds declared stream")
+                        -11 -> throw IllegalArgumentException("LZ output exceeds declared size")
+                        -12 -> throw IllegalArgumentException("invalid LZ back reference")
+                        -13 -> throw IllegalStateException("zero LZ literal run")
+                        -14 -> throw IllegalArgumentException("truncated LZ token or decoded size mismatch")
+                    }
+                }
                 val srcArr = if (count == 0) EMPTY_BYTES else readRamIntoScratch(memory, source, count)
-                output = next.feed(srcArr, count)
-                if (output.isNotEmpty()) {
+                if (startingFresh) {
+                    cur.header = h; cur.sourceBase = srcBase; cur.destination = dstBase
+                }
+                try {
+                    cur.feedInto(srcArr, count, outputScratch)
+                } catch (t: Throwable) {
+                    if (startingFresh) {
+                        cur.header = null; cur.sourceBase = 0L; cur.destination = 0L
+                    }
+                    throw t
+                }
+                val outLen = outputScratch.length
+                if (outLen > 0) {
+                    val outBuf = outputScratch.buffer
+                    val outOff = outputScratch.offset
                     val dstAddr = destination + offset
-                    val dstLen = output.size.toLong()
+                    val dstLen = outLen.toLong()
                     memory.check(dstAddr, dstLen, true)
                     val directDst = (memory as? DirectGuestRamPort)?.sliceDirect(dstAddr, dstLen, true)
                     if (directDst != null) {
-                        MemorySegment.copy(output, 0, directDst, ValueLayout.JAVA_BYTE, 0L, output.size)
+                        MemorySegment.copy(outBuf, outOff, directDst, ValueLayout.JAVA_BYTE, 0L, outLen)
                         memory.notifyDirectWrite(dstAddr, dstLen)
                     } else {
-                        val b = ByteBuffer.wrap(output)
+                        val b = ByteBuffer.wrap(outBuf, outOff, outLen)
                         memory.write(dstAddr, b)
                         require(!b.hasRemaining()) { "short method-4 RAM peer write" }
                     }
                 }
-                next.page++
-                stream = next; r[10] = r[10] or 1; pending = true; completedSha = null
+                cur.page++
+                r[10] = r[10] or 1; pending = true; completedSha = null
                 eventCount++
             }
         }

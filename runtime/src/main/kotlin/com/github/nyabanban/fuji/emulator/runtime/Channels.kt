@@ -117,6 +117,7 @@ class MmioRouter(
     private val highPageFirstIdx = IntArray(4096)
     private val highPageLastIdx = IntArray(4096)
     private var lastWindowIdx = 0
+    private var prevWindowIdx = 0
     private var lastMissBase = 0L
     private var lastMissEnd = 0L
     private val clocked = this.windows.map { it.port }.let { ports ->
@@ -130,10 +131,42 @@ class MmioRouter(
     }.toTypedArray()
     private val tickAwareDevices: Array<TickAwareMmioDevice> = clocked.filterIsInstance<TickAwareMmioDevice>()
         .filter { !it.requiresEveryTick() }.toTypedArray()
-    private val awareIndexByDevice: java.util.IdentityHashMap<TickAwareMmioDevice, Int> =
-        java.util.IdentityHashMap<TickAwareMmioDevice, Int>(tickAwareDevices.size * 2).apply {
-            for (i in tickAwareDevices.indices) put(tickAwareDevices[i], i)
+    // Zero-boxing primitive open-addressed identity lookup table for TickAwareMmioDevice -> index.
+    private val awareTableMask: Int = run {
+        var cap = 16
+        while (cap < tickAwareDevices.size * 4) cap = cap shl 1
+        cap - 1
+    }
+    private val awareTableKeys = arrayOfNulls<TickAwareMmioDevice>(awareTableMask + 1)
+    private val awareTableVals = IntArray(awareTableMask + 1) { -1 }.also { vals ->
+        val mask = awareTableMask
+        for (i in tickAwareDevices.indices) {
+            val dev = tickAwareDevices[i]
+            var slot = (System.identityHashCode(dev) * -1640531527) and mask
+            while (awareTableKeys[slot] != null) slot = (slot + 1) and mask
+            awareTableKeys[slot] = dev
+            vals[slot] = i
         }
+    }
+    private var lastLookupDevice: TickAwareMmioDevice? = null
+    private var lastLookupIdx: Int = -1
+    private fun awareIndexOf(device: TickAwareMmioDevice?): Int {
+        if (device == null) return -1
+        if (device === lastLookupDevice) return lastLookupIdx
+        val keys = awareTableKeys
+        val mask = awareTableMask
+        var slot = (System.identityHashCode(device) * -1640531527) and mask
+        while (true) {
+            val k = keys[slot] ?: return -1
+            if (k === device) {
+                val idx = awareTableVals[slot]
+                lastLookupDevice = device
+                lastLookupIdx = idx
+                return idx
+            }
+            slot = (slot + 1) and mask
+        }
+    }
     private fun deviceDebugLabel(dev: Any): String {
         val simple = dev.javaClass.simpleName
         return if (simple.isNotEmpty()) simple else dev.javaClass.name.removePrefix("com.github.nyabanban.fuji.emulator.")
@@ -203,8 +236,8 @@ class MmioRouter(
         discoveryDirty = true
     }
     fun markDeviceDirty(device: TickAwareMmioDevice?) {
-        if (device == null) return
-        val devIdx = awareIndexByDevice[device] ?: return
+        val devIdx = awareIndexOf(device)
+        if (devIdx < 0) return
         if (awareCount <= 128) {
             if (devIdx < 64) dirtyMaskLo = dirtyMaskLo or (1L shl devIdx)
             else dirtyMaskHi = dirtyMaskHi or (1L shl (devIdx - 64))
@@ -273,7 +306,7 @@ class MmioRouter(
 
     private fun flushDirtySchedule(excluded: TickAwareMmioDevice? = null) {
         val aware = tickAwareDevices
-        val excludedIdx = if (excluded != null) (awareIndexByDevice[excluded] ?: -1) else -1
+        val excludedIdx = awareIndexOf(excluded)
         if (allDirty) {
             if (excludedIdx >= 0 && awareCount <= 128) {
                 for (i in 0 until awareCount) {
@@ -644,24 +677,34 @@ class MmioRouter(
         if (address >= lastMissBase && address <= lastMissEnd - size) {
             return -1
         }
-        val n = windowBases.size
+        val bases = windowBases
+        val ends = windowEnds
+        val n = bases.size
         if (n > 0) {
             val cached = lastWindowIdx
-            if (address >= windowBases[cached] && address < windowEnds[cached]) {
-                require(size.toLong() <= windowEnds[cached] - address) { "cross-window MMIO" }
+            if (address >= bases[cached] && address < ends[cached]) {
+                require(size.toLong() <= ends[cached] - address) { "cross-window MMIO" }
                 return cached
+            }
+            val prev = prevWindowIdx
+            if (prev != cached && address >= bases[prev] && address < ends[prev]) {
+                require(size.toLong() <= ends[prev] - address) { "cross-window MMIO" }
+                prevWindowIdx = cached
+                lastWindowIdx = prev
+                return prev
             }
         }
         var low = 0; var high = n - 1
         while (low <= high) {
             val mid = (low + high) ushr 1
-            val base = windowBases[mid]
-            val end = windowEnds[mid]
+            val base = bases[mid]
+            val end = ends[mid]
             when {
                 address < base -> high = mid - 1
                 address >= end -> low = mid + 1
                 else -> {
                     require(size.toLong() <= end - address) { "cross-window MMIO" }
+                    prevWindowIdx = lastWindowIdx
                     lastWindowIdx = mid
                     return mid
                 }
@@ -848,7 +891,7 @@ class MmioRouter(
         val n = awareCount
         val aware = tickAwareDevices
         val ticks = deviceNextTicks
-        val excludedIdx = if (excluded != null) (awareIndexByDevice[excluded] ?: -1) else -1
+        val excludedIdx = awareIndexOf(excluded)
         if (n <= 128) {
             var dueMaskLo = 0L
             var dueMaskHi = 0L

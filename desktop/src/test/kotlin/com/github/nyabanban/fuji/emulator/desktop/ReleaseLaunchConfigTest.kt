@@ -265,7 +265,7 @@ class ReleaseLaunchConfigTest {
                         assertEquals(true, shutter["enabled"])
                         assertEquals("IDLE", shutter["mode"])
                         assertEquals(0L, (shutter["curtainPulses"] as Number).toLong())
-                        assertEquals(4000L, (shutter["curtainTravelUs"] as Number).toLong())
+                        assertEquals(5430L, (shutter["curtainTravelUs"] as Number).toLong())
                         assertEquals(125000L, (shutter["rollingReadoutUs"] as Number).toLong())
                         val display = states.getValue("display")
                         assertEquals(1024L, (display["width"] as Number).toLong())

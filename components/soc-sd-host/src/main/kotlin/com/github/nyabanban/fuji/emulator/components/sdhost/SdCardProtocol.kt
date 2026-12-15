@@ -143,14 +143,18 @@ private const val R1_WP_VIOLATION = 1L shl 26
  */
 internal class SdCardProtocol(
     val identity: SdCardIdentity,
+    private val uhsEnabled: Boolean = false,
     private val liveReadOnly: () -> Boolean = { identity.readOnly },
 ) {
+    private var voltageSwitched18v = false
+
     private fun effectiveReadOnly(): Boolean = liveReadOnly()
 
     fun resetToIdle() {
         state = State.IDLE
         app = false
         interfaceAccepted = false
+        voltageSwitched18v = false
         busWidth = 1
         functions = IntArray(6)
         pending = null
@@ -228,17 +232,16 @@ internal class SdCardProtocol(
                     val query = voltage == 0L
                     // Physical9.10 §4.2.3.1: OCR queries ignore the supported high request bits.
                     // XPC does not select SDSC/SDHC power (Table3-6). SDXC starts at C_SIZE
-                    // FFFFh (§5.3.3); its XPC power/Speed Class behavior is not modeled.
-                    require(query || argument and 0x10000000L == 0L || !identity.highCapacity || identity.capacitySize < 0xffff) {
+                    // FFFFh (§5.3.3); its XPC power/Speed Class behavior requires UHS mode.
+                    require(uhsEnabled || query || argument and 0x10000000L == 0L || !identity.highCapacity || identity.capacitySize < 0xffff) {
                         "SDXC XPC power and Speed Class selection is outside this card model"
                     }
                     require(query || voltage and identity.ocrVoltageWindow != 0L) { "incompatible ACMD41 voltage is outside this card model" }
                     val ready = voltage and identity.ocrVoltageWindow != 0L &&
                         (!identity.highCapacity || (argument and 0x40000000 != 0L && interfaceAccepted))
-                    // Recognize S18R without accepting a voltage switch: this non-UHS model
-                    // keeps S18A=0 (§4.2.4.1), independently of 3.3V High Speed support.
+                    val s18a = if (uhsEnabled && ready && (argument and 0x01000000L) != 0L) 0x01000000L else 0L
                     response[0] = identity.ocrVoltageWindow or (if (ready) 0x80000000L else 0L) or
-                        (if (ready && identity.highCapacity) 0x40000000L else 0L)
+                        (if (ready && identity.highCapacity) 0x40000000L else 0L) or s18a
                     onAccept = { if (ready) state = State.READY }
                 }
                 6 -> {
@@ -252,11 +255,21 @@ internal class SdCardProtocol(
         } else when (index) {
             0 -> {
                 zero(); kind = SdResponseKind.NONE; response = LongArray(4)
-                onAccept = { state = State.IDLE; app = false; interfaceAccepted = false; busWidth = 1; functions = IntArray(6); pending = null }
+                onAccept = { state = State.IDLE; app = false; interfaceAccepted = false; voltageSwitched18v = false; busWidth = 1; functions = IntArray(6); pending = null }
             }
             8 -> {
                 inState(State.IDLE); require(argument and 0xfffff000L == 0L && argument and 0xf00L == 0x100L)
                 response[0] = argument; onAccept = { interfaceAccepted = true }
+            }
+            11 -> {
+                check(uhsEnabled) { "unsupported CMD11" }
+                inState(State.READY); zero()
+                onAccept = { voltageSwitched18v = true }
+            }
+            19 -> {
+                check(uhsEnabled) { "unsupported CMD19" }
+                inState(State.TRANSFER); zero()
+                small(SD_TUNING_BLOCK_64.copyOf())
             }
             55 -> {
                 inState(State.IDLE, State.STANDBY, State.TRANSFER)
@@ -470,17 +483,45 @@ internal class SdCardProtocol(
         )
     }
 
-    private fun supported(group: Int, function: Int) = function == 0 || function == 15 || (group == 0 && function == 1 && identity.supportsHighSpeed)
+    private fun supported(group: Int, function: Int): Boolean {
+        if (function == 0 || function == 15) return true
+        if (group == 0 && identity.supportsHighSpeed) {
+            return if (uhsEnabled) function in 1..4 else function == 1
+        }
+        // SD Spec Group 4 (0-based index 3 = Power Limit): functions 0..4 (up to 2.88W) in UHS mode
+        if (uhsEnabled && group == 3 && function in 1..4) return true
+        return false
+    }
     private fun scr() = ByteArray(8).also { bits(it, 59, 56, 2); bits(it, 51, 48, 5) }
     private fun sdStatus() = ByteArray(64).also { bits(it, 511, 510, if (busWidth == 4) 2 else 0) }
     private fun switchStatus(selected: IntArray, valid: Boolean) = ByteArray(64).also { data ->
         // HYP: 100 mA maximum card consumption, no function-busy interval after data.
         bits(data, 511, 496, if (valid) 100 else 0)
         for (group in 0..5) {
-            bits(data, 415 + group * 16, 400 + group * 16, if (group == 0 && identity.supportsHighSpeed) 0x8003 else 0x8001)
+            val mask = when {
+                group == 0 && identity.supportsHighSpeed && uhsEnabled -> 0x801f
+                group == 0 && identity.supportsHighSpeed -> 0x8003
+                group == 3 && uhsEnabled -> 0x801f
+                else -> 0x8001
+            }
+            bits(data, 415 + group * 16, 400 + group * 16, mask)
             bits(data, 379 + group * 4, 376 + group * 4, selected[group])
         }
         bits(data, 375, 368, 1)
+    }
+
+    companion object {
+        // SD Physical Layer Spec v3.01 Table 4-2 standard 64-byte CMD19 tuning block pattern
+        val SD_TUNING_BLOCK_64: ByteArray = byteArrayOf(
+            0xFF.toByte(), 0x0F, 0xFF.toByte(), 0x00, 0xFF.toByte(), 0xCC.toByte(), 0xC3.toByte(), 0xCC.toByte(),
+            0xC3.toByte(), 0x3C, 0xCC.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xFF.toByte(), 0xFE.toByte(), 0xEF.toByte(),
+            0xFF.toByte(), 0xDF.toByte(), 0xFF.toByte(), 0xDD.toByte(), 0xFF.toByte(), 0xFB.toByte(), 0xFF.toByte(), 0xFB.toByte(),
+            0xBF.toByte(), 0xFF.toByte(), 0x7F, 0xFF.toByte(), 0x77, 0xF7.toByte(), 0xBD.toByte(), 0xEF.toByte(),
+            0xFF.toByte(), 0xF0.toByte(), 0xFF.toByte(), 0xF0.toByte(), 0x0F, 0xFC.toByte(), 0xCC.toByte(), 0x3C,
+            0xCC.toByte(), 0x33, 0xCC.toByte(), 0xCF.toByte(), 0xFF.toByte(), 0xEF.toByte(), 0xFF.toByte(), 0xEE.toByte(),
+            0xFF.toByte(), 0xFD.toByte(), 0xFF.toByte(), 0xFD.toByte(), 0xDF.toByte(), 0xFF.toByte(), 0xBF.toByte(), 0xFF.toByte(),
+            0xBB.toByte(), 0xFF.toByte(), 0xF7.toByte(), 0xFF.toByte(), 0xF7.toByte(), 0x7F, 0x7B, 0xDE.toByte(),
+        )
     }
     private fun csd() = ByteArray(16).also { data ->
         bits(data, 127, 126, if (identity.highCapacity) 1 else 0)

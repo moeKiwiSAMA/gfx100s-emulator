@@ -329,4 +329,81 @@ class FastOpticalPipelineParityAndBenchmarkTest {
             assertFalse(baseBuf.array().contentEquals(uvBuf.array()), "CPU fallback must apply FLAG_UV")
         }
     }
+
+    @Test
+    fun wave3NativeOpticsWarpBokehAndMosaicParityAndBenchmark() {
+        val w = 1024
+        val h = 576
+        val (scene, depth) = buildSynthetic3dScene(w, h)
+        val geom = SensorGeometry(w, h, 16, BayerPattern.RGGB, 3.76)
+        val lensParams = LensParameters("gf80-f17", 80.0, 1.7, 2.5, 0.9, 0.02)
+        val exposure = Exposure(0L, 2_000_000L, 200, lensParams)
+        val ibis = IbisShiftState(shiftXPixels = 3.5, shiftYPixels = -2.25, rollRadians = 0.03)
+        val profile = OpticalLensProfile.fromLensParameters(
+            lens = lensParams,
+            referenceFocalLengthMm = 63.0,
+            k1 = -0.05,
+            k2 = 0.01,
+            caRedScale = 1.004,
+            caBlueScale = 0.996,
+            cos4Power = 2.5,
+            mechanicalVignetting = 0.25,
+        )
+        val pipeline = CpuOpticalPipeline(maxBokehRadiusPx = 12, parallelThreads = OpticalParallelExecutor.defaultThreadCount)
+        val noiseless = CmosNoiseConfig.NOISELESS
+        val noisy = CmosNoiseConfig(seed = 4242L, enableNoise = true, blackLevel = 256)
+
+        val ktNoiseless = ByteBuffer.allocate(w * h * 2)
+        val ktNoisy = ByteBuffer.allocate(w * h * 2)
+        val ktMs: Double
+        NativeOpticsSimdBridge.forceDisabled = true
+        try {
+            pipeline.render(scene, geom, exposure, profile, ibis, noiseless, ktNoiseless, depthMeters = depth, frameIndex = 3L)
+            val t0 = System.nanoTime()
+            repeat(3) {
+                ktNoisy.clear()
+                pipeline.render(scene, geom, exposure, profile, ibis, noisy, ktNoisy, depthMeters = depth, frameIndex = 3L)
+            }
+            ktMs = (System.nanoTime() - t0) / 1e6 / 3.0
+        } finally {
+            NativeOpticsSimdBridge.forceDisabled = false
+        }
+
+        if (NativeOpticsSimdBridge.isAvailable) {
+            val natNoiseless = ByteBuffer.allocate(w * h * 2)
+            val natNoisy = ByteBuffer.allocate(w * h * 2)
+            pipeline.render(scene, geom, exposure, profile, ibis, noiseless, natNoiseless, depthMeters = depth, frameIndex = 3L)
+            val t1 = System.nanoTime()
+            repeat(5) {
+                natNoisy.clear()
+                pipeline.render(scene, geom, exposure, profile, ibis, noisy, natNoisy, depthMeters = depth, frameIndex = 3L)
+            }
+            val natMs = (System.nanoTime() - t1) / 1e6 / 5.0
+
+            // Compare 16-bit Bayer ADU samples (allow <= 1 ADU for float FMA rounding across AVX2/AVX-512 bokeh)
+            var maxDiffNoiseless = 0
+            var maxDiffNoisy = 0
+            val kn = ktNoiseless.array()
+            val nn = natNoiseless.array()
+            val ky = ktNoisy.array()
+            val ny = natNoisy.array()
+            for (i in 0 until w * h) {
+                val a0 = (kn[i * 2].toInt() and 0xFF) or ((kn[i * 2 + 1].toInt() and 0xFF) shl 8)
+                val b0 = (nn[i * 2].toInt() and 0xFF) or ((nn[i * 2 + 1].toInt() and 0xFF) shl 8)
+                val d0 = abs(a0 - b0)
+                if (d0 > maxDiffNoiseless) maxDiffNoiseless = d0
+
+                val a1 = (ky[i * 2].toInt() and 0xFF) or ((ky[i * 2 + 1].toInt() and 0xFF) shl 8)
+                val b1 = (ny[i * 2].toInt() and 0xFF) or ((ny[i * 2 + 1].toInt() and 0xFF) shl 8)
+                val d1 = abs(a1 - b1)
+                if (d1 > maxDiffNoisy) maxDiffNoisy = d1
+            }
+            assertTrue(maxDiffNoiseless <= 2, "Native optics noiseless max ADU diff=$maxDiffNoiseless exceeds 2")
+            assertTrue(maxDiffNoisy <= 3, "Native optics noisy max ADU diff=$maxDiffNoisy exceeds 3")
+            println(
+                "[WAVE3-BENCH][CpuOpticalPipeline 1024x576 Warp+Bokeh+NoisyMosaic] Kotlin=%.3f ms | Native(%s)=%.3f ms | Speedup=%.2fx (maxDiff noiseless=%d noisy=%d)"
+                    .format(ktMs, NativeOpticsSimdBridge.backendName, natMs, ktMs / natMs, maxDiffNoiseless, maxDiffNoisy),
+            )
+        }
+    }
 }

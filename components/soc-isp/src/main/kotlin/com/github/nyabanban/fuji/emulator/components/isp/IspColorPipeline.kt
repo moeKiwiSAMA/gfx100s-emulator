@@ -22,6 +22,9 @@ internal class IspColorPipeline {
     val toneLutR = IntArray(4096)
     val toneLutG = IntArray(4096)
     val toneLutB = IntArray(4096)
+    val preCcmLutR = IntArray(4096)
+    val preCcmLutG = IntArray(4096)
+    val preCcmLutB = IntArray(4096)
     val knotsR = IntArray(TONE_KNOTS)
     val knotsG = IntArray(TONE_KNOTS)
     val knotsB = IntArray(TONE_KNOTS)
@@ -37,6 +40,20 @@ internal class IspColorPipeline {
     var hasDrGainCurve: Boolean = false
         private set
     var hasYuvMatrix: Boolean = false
+        private set
+    var hasObPivot: Boolean = false
+        private set
+    var obR: Int = 0
+        private set
+    var obG: Int = 0
+        private set
+    var obB: Int = 0
+        private set
+    var wbGainQ9R: Int = 512
+        private set
+    var wbGainQ9G: Int = 512
+        private set
+    var wbGainQ9B: Int = 512
         private set
     var monochromeMode: Boolean = false
         private set
@@ -74,8 +91,47 @@ internal class IspColorPipeline {
         for (i in YUV_500_INDICES) {
             sig = mix64(sig, words[i])
         }
+        val w100 = words[OB_100_INDEX]
+        val w104 = words[OB_104_INDEX]
+        val w108 = words[WB_108_INDEX]
+        val w10c = words[WB_10C_INDEX]
+        val obActive = w100 != 0L || w104 != 0L
+        if (obActive) {
+            sig = mix64(sig, w100)
+            sig = mix64(sig, w104)
+            sig = mix64(sig, w108)
+            sig = mix64(sig, w10c)
+        }
         if (sig == signature && signature != 0L) return
         signature = sig
+
+        // -1. 0xFFF68100/0xFFF68104 Optical Black (13-bit per channel) + 0xFFF68108/0xFFF6810C +1024 WB Pivot:
+        //     When OB is programmed (w100 != 0 || w104 != 0), pre-bake exact real-silicon OB subtraction +
+        //     +1024 WB pivot (`gain_q9 * (x_sub - 1024) / 512 + 1024`) into O(1) 4096-entry pre-CCM LUTs.
+        //     When w100 == 0 && w104 == 0 (stock FW 2.13), keep hasObPivot=false for bit-identical stock output.
+        if (obActive) {
+            obR = (w100 and 0x1FFFL).toInt()
+            obG = ((w100 ushr 16) and 0x1FFFL).toInt()
+            obB = (w104 and 0x1FFFL).toInt()
+            val rawR = (w108 and 0x7FFFL).toInt()
+            val rawG = ((w108 ushr 16) and 0x7FFFL).toInt()
+            val rawB = (w10c and 0x7FFFL).toInt()
+            wbGainQ9R = if (rawR > 0) rawR else 512
+            wbGainQ9G = if (rawG > 0) rawG else 512
+            wbGainQ9B = if (rawB > 0) rawB else 512
+            buildObWbPivotLut(obR, wbGainQ9R, preCcmLutR)
+            buildObWbPivotLut(obG, wbGainQ9G, preCcmLutG)
+            buildObWbPivotLut(obB, wbGainQ9B, preCcmLutB)
+            hasObPivot = true
+        } else {
+            obR = 0
+            obG = 0
+            obB = 0
+            wbGainQ9R = 512
+            wbGainQ9G = 512
+            wbGainQ9B = 512
+            hasObPivot = false
+        }
 
         // 0. 0xFFF68010 bit 4 (0x10): Real-silicon ISP Monochrome Base Enable
         //    (0x11 = ACROS / MONOCHROME / SEPIA; 0x01 = Color Nostalgic Neg. / ETERNA BLEACH BYPASS; 0x00 = PROVIA..ETERNA).
@@ -507,6 +563,13 @@ internal class IspColorPipeline {
         hasToneLut = false
         hasDrGainCurve = false
         hasYuvMatrix = false
+        hasObPivot = false
+        obR = 0
+        obG = 0
+        obB = 0
+        wbGainQ9R = 512
+        wbGainQ9G = 512
+        wbGainQ9B = 512
         monochromeMode = false
         monoToneDeltaCb = 0
         monoToneDeltaCr = 0
@@ -538,6 +601,10 @@ internal class IspColorPipeline {
         private const val FNV_PRIME = 1099511628211L
 
         private val MONO_CTRL_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x010)
+        private val OB_100_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x100)
+        private val OB_104_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x104)
+        private val WB_108_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x108)
+        private val WB_10C_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x10c)
         private val CHROMA_534_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x534)
         private val CHROMA_538_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0x538)
         private val MONO_TONE_CTRL_INDEX = IspCoreOffsets.BANK_68000_INDEX.getValue(0xc00)
@@ -576,6 +643,25 @@ internal class IspColorPipeline {
             IspCoreOffsets.BANK_68000_INDEX.getValue(0x510),
             IspCoreOffsets.BANK_68000_INDEX.getValue(0x514),
         )
+
+        /**
+         * Real GFX100S S-MV ISP (`0xFFF68100/104` OB + `0xFFF68108/10C` WB) `+1024` pivot law:
+         * `out = clamp(gain_q9 * (max(0, x - ob) - 1024) / 512 + 1024, 0, maxVal)`.
+         * Matches proven real silicon where non-unity WB on `0xFFF68108/10C` crushes dim channels `< 1024`
+         * toward 0 after OB subtraction, while unity `512` passes `max(0, x - ob)` unchanged.
+         */
+        internal fun applyObAndWbPivot(x: Int, ob13: Int, wbGainQ9: Int, maxVal: Int = 4095): Int {
+            val sub = (x - ob13).coerceAtLeast(0)
+            if (wbGainQ9 == 512) return sub.coerceIn(0, maxVal)
+            val pivoted = (wbGainQ9.toLong() * (sub - 1024L)) / 512L + 1024L
+            return pivoted.toInt().coerceIn(0, maxVal)
+        }
+
+        private fun buildObWbPivotLut(ob13: Int, wbGainQ9: Int, dst4096: IntArray) {
+            for (x in 0 until 4096) {
+                dst4096[x] = applyObAndWbPivot(x, ob13, wbGainQ9, 4095)
+            }
+        }
 
         private fun mix64(acc: Long, value: Long): Long = (acc xor value) * FNV_PRIME
 

@@ -187,4 +187,93 @@ class RearTouchFactoryTest {
 
         comp.close()
     }
+
+    @Test
+    fun realSiliconActiveLowResetAndTwoFingerOneBasedMtLiftSemantics() {
+        val ports = FakePorts()
+        val bus = FakeI2cBus()
+        val gpio = FakeGpioOutputs()
+        val gic = FakeEdgeGic()
+        ports.register("i2c-bus", "i2c-bus.bus2", I2cBusPort::class.java, bus)
+        ports.register("soc-gpio", "soc-gpio.outputs", GpioOutputPort::class.java, gpio)
+        ports.register("soc-gic", "soc-gic.lines", InterruptSink::class.java, gic)
+
+        val comp = RearTouchFactory().create(
+            context(ports),
+            mapOf("enabled" to true, "touchEnabled" to true, "resetActiveLow" to true),
+        ) as StatefulComponent
+        comp.start()
+
+        val dev = assertNotNull(bus.slaves[0x55])
+        val touchPort = assertNotNull(ports.find(RearTouchPort.PORT_NAME, RearTouchPort::class.java))
+
+        // Warm IC responds before any GPIO(7,2) write (matches fuji-spx4-touch.c fast probe path)
+        assertEquals(10, readReg(dev, 0x20, 10).size)
+
+        // Two-finger MT with real-silicon 1-based finger IDs (1 -> 0x81, 2 -> 0x82)
+        gic.transitions.clear()
+        touchPort.updateTwoTouch(
+            enabled = true,
+            pressed0 = true, x0 = 200, y0 = 150,
+            pressed1 = true, x1 = 800, y1 = 600,
+        )
+        assertTrue(gic.transitions.any { it.first == 153 && it.second })
+        assertContentEquals(intArrayOf(2, 0), readReg(dev, 0x10, 2))
+        val slot0 = readReg(dev, 0x11, 7)
+        val slot1 = readReg(dev, 0x11, 7)
+        assertEquals(0x81, slot0[0])
+        assertEquals(200, slot0[1] or (slot0[2] shl 8))
+        assertEquals(150, slot0[3] or (slot0[4] shl 8))
+        assertEquals(0x82, slot1[0])
+        assertEquals(800, slot1[1] or (slot1[2] shl 8))
+        assertEquals(600, slot1[3] or (slot1[4] shl 8))
+
+        // Lift finger 1 while finger 2 stays pressed: count=1, slot0 inactive (0x00), slot1 keeps ID 2 (0x82)
+        touchPort.updateTwoTouch(
+            enabled = true,
+            pressed0 = false, x0 = 200, y0 = 150,
+            pressed1 = true, x1 = 820, y1 = 610,
+        )
+        assertContentEquals(intArrayOf(1, 0), readReg(dev, 0x10, 2))
+        val afterLift0 = readReg(dev, 0x11, 7)
+        val afterLift1 = readReg(dev, 0x11, 7)
+        assertEquals(0x00, afterLift0[0])
+        assertEquals(0x82, afterLift1[0])
+        assertEquals(820, afterLift1[1] or (afterLift1[2] shl 8))
+        assertEquals(610, afterLift1[3] or (afterLift1[4] shl 8))
+
+        // Active-LOW GPIO(7,2) reset: driving 0 NACKs 0x55 and clears contacts; driving 1 releases reset & pulses IRQ 153
+        gic.transitions.clear()
+        gpio.drive(7, 2, false)
+        assertFalse(dev.address(0x55 shl 1), "Active-LOW GPIO(7,2)=0 must hold touch IC in reset and NACK 0x55")
+        gpio.drive(7, 2, true)
+        assertTrue(gic.transitions.any { it.first == 153 && it.second }, "Releasing active-LOW reset (0->1) must pulse IRQ 153")
+        assertContentEquals(intArrayOf(0, 0), readReg(dev, 0x10, 2))
+
+        // Restoring an active-HIGH legacy snapshot (omitting resetActiveLow -> defaults false) into an active-LOW instance must fail fast
+        val snap = comp.saveSnapshot().toMutableMap()
+        @Suppress("UNCHECKED_CAST")
+        val legacyScalars = (snap["scalars"] as Map<String, Any?>).toMutableMap().apply { remove("resetActiveLow") }
+        snap["scalars"] = legacyScalars
+        var rejected = false
+        try {
+            comp.restoreSnapshot(snap)
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue(rejected, "Restoring legacy active-HIGH snapshot into active-LOW rear-touch-ic must reject polarity mismatch")
+
+        // Restoring a legacy active-HIGH snapshot into an active-HIGH instance succeeds cleanly
+        val legacyPorts = FakePorts()
+        legacyPorts.register("i2c-bus", "i2c-bus.bus2", I2cBusPort::class.java, FakeI2cBus())
+        val legacyComp = RearTouchFactory().create(
+            context(legacyPorts),
+            mapOf("enabled" to true, "touchEnabled" to true, "resetActiveLow" to false),
+        ) as StatefulComponent
+        legacyComp.start()
+        legacyComp.restoreSnapshot(snap)
+        assertEquals(false, legacyComp.state()["resetActiveLow"])
+        legacyComp.close()
+        comp.close()
+    }
 }

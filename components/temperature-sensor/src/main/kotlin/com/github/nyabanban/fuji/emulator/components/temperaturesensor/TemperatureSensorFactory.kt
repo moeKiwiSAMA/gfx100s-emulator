@@ -5,11 +5,29 @@ import com.github.nyabanban.fuji.emulator.api.*
 /** Independent live-configurable stimulus; no physical temperature calibration is asserted. */
 class TemperatureSensorFactory : ComponentFactory {
     companion object {
+        /** Realistic SPX4 `soc_die` idle raw sample (`288 * 0.125 = 36.0 C`). */
+        const val SILICON_DEFAULT_SOC_DIE_RAW = 288
         private val SNAPSHOT_KEYS = setOf("schema", "componentId", "scalarValues")
+
+        /** Helper config map seeding realistic `soc_die` raw sample (~36.0 C) for real-silicon mode. */
+        fun siliconConfig(rawSample: Int = SILICON_DEFAULT_SOC_DIE_RAW): Map<String, Any> {
+            require(rawSample in -1..4095) { "rawSample out of -1..4095: $rawSample" }
+            return mapOf("rawSample" to rawSample)
+        }
+
+        /** Converts unsigned12 raw sample (or `-1` absent) via DAT `signed12 * 0.125 C` scale. */
+        fun rawToCelsius(raw: Int): Double? = if (raw < 0) null else ((raw shl 20) shr 20) * 0.125
     }
     override val descriptor=ComponentDescriptor("temperature-sensor","0.0.1",settings=listOf(
         Setting("rawSample",ValueKind.INTEGER,-1,minimum=-1.0,maximum=4095.0,description="Explicit unsigned12 raw sample; -1 is absent. DAT arithmetic rawSigned*125 is not physical calibration.")))
-    override fun create(context:ComponentContext,config:Map<String,Any>):HardwareComponent=Sensor(context,config,descriptor)
+    override fun create(context:ComponentContext,config:Map<String,Any>):HardwareComponent {
+        val effectiveConfig = if ("rawSample" !in config && context.relaxedMode) {
+            config + ("rawSample" to SILICON_DEFAULT_SOC_DIE_RAW)
+        } else {
+            config
+        }
+        return Sensor(context, effectiveConfig, descriptor)
+    }
     private class Sensor(
         context: ComponentContext,
         config: Map<String, Any>,

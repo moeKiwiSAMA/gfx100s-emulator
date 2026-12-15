@@ -496,4 +496,35 @@ class Imx461ExposureLatchTest {
         // 6. BOOST 85fps EVF (MDSEL=0xAF) ignores frameRows and preserves 1052-unit period / 361.0 nominal.
         assertEquals(1052L, Imx461ExposurePort.liveViewBaseFramePeriodUnits(0xAF, 1804))
     }
+
+    @Test
+    fun realSiliconDualChannelDgainShiftScalesIsoAbove6400AndRoundTripsSnapshots() {
+        val latch = Imx461ExposureLatch()
+        // ISO 6400 analog baseline on IMX461 HCG=1: sub = (203000 * 3) / 6400 = 95 -> PGC = 4001
+        latch.observe(shr15 = 727, svr12 = 0, vmax12 = 0, pgc12 = 4001, hcgEnabled = true, dgainShift = 0)
+        val basePort = object : Imx461ExposurePort by FakeExposurePort() {
+            override val hasExposureRegs = true
+            override val effectiveExposureState get() = latch.latchedState!!
+        }
+        val iso6400 = Imx461ExposurePort.computeEffectiveExposure(basePort).iso
+        assertTrue(iso6400 in 6000..6800, "Expected ~ISO 6400 at PGC=4001 HCG=1 dgain=0, got $iso6400")
+
+        // dgainShift=1..3 (0x003A/0x003C = 1..3) doubles ISO cleanly up to 51200
+        latch.observe(shr15 = 727, svr12 = 0, vmax12 = 0, pgc12 = 4001, hcgEnabled = true, dgainShift = 1)
+        val iso12800 = Imx461ExposurePort.computeEffectiveExposure(basePort).iso
+        assertTrue(iso12800 in 12000..13600, "Expected ~ISO 12800 at dgainShift=1, got $iso12800")
+
+        latch.observe(shr15 = 727, svr12 = 0, vmax12 = 0, pgc12 = 4001, hcgEnabled = true, dgainShift = 3)
+        val iso51200 = Imx461ExposurePort.computeEffectiveExposure(basePort).iso
+        assertEquals(51_200, iso51200, "Expected ISO 51200 cap at dgainShift=3, got $iso51200")
+
+        // Snapshot round-trip preserves dgainShift and still restores legacy snapshots without dgainShift
+        val snap = assertNotNull(latch.snapshot())
+        assertEquals(3L, snap["dgainShift"])
+        val restored = Imx461ExposureLatch().apply { restore(snap) }
+        assertEquals(3, restored.latchedState?.dgainShift)
+        val legacySnap = snap.filterKeys { it != "dgainShift" }
+        val restoredLegacy = Imx461ExposureLatch().apply { restore(legacySnap) }
+        assertEquals(0, restoredLegacy.latchedState?.dgainShift)
+    }
 }

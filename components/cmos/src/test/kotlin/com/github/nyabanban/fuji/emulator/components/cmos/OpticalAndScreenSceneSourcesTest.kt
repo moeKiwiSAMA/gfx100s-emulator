@@ -186,13 +186,19 @@ class OpticalAndScreenSceneSourcesTest {
                 assertEquals(1024 * 576 * 2, hPlain.sensorPort.expose(defaultExposure, out1))
                 assertEquals(1024 * 576 * 2, hPlain.sensorPort.expose(defaultExposure, out2))
                 assertContentEquals(out1.array(), out2.array())
-                assertTrue(out1.array().toSet().size > 16, "Preset ${preset.uri} should contain rich radiance contrast")
+                if (preset != OpticalScenePreset.DARK_FIELD && preset != OpticalScenePreset.FLAT_FIELD) {
+                    assertTrue(out1.array().toSet().size > 16, "Preset ${preset.uri} should contain rich radiance contrast")
+                }
 
                 // Verify finite scene-linear RGB (including HDR emitters) and the expected metric depth distribution.
                 val direct = ProceduralOpticsSceneSource(preset = preset, width = 320, height = 180, loop = true)
                 val linear = direct.latestLinearRgbFrame()
                 val distinctPlanes = ProceduralOpticsSceneSource.distinctDepthPlanes(linear)
                 when (preset) {
+                    OpticalScenePreset.DARK_FIELD,
+                    OpticalScenePreset.FLAT_FIELD -> {
+                        assertEquals(setOf(ProceduralOpticsSceneSource.MIDGROUND_DEPTH_M), distinctPlanes, "Calibration scene ${preset.uri} depth plane")
+                    }
                     OpticalScenePreset.QR_BALL -> {
                         assertTrue(distinctPlanes.size > 32, "QR_BALL must provide continuous 3D ray-traced depth (got ${distinctPlanes.size})")
                         assertTrue(distinctPlanes.min() in 0.75f..0.95f, "QR_BALL min depth should be near foreground sphere (got ${distinctPlanes.min()})")
@@ -240,7 +246,13 @@ class OpticalAndScreenSceneSourcesTest {
                 // OpticalSceneFilter receives accurate depth buffer cleanly
                 val optOut = ByteBuffer.allocate(1024 * 576 * 2)
                 hOptics.sensorPort.expose(defaultExposure, optOut)
-                if (preset == OpticalScenePreset.QR_BALL || preset == OpticalScenePreset.MONA_LISA || preset == OpticalScenePreset.MILK_FROG || preset == OpticalScenePreset.STAR_BOKEH) {
+                if (preset == OpticalScenePreset.DARK_FIELD || preset == OpticalScenePreset.FLAT_FIELD) {
+                    assertEquals(
+                        setOf(ProceduralOpticsSceneSource.MIDGROUND_DEPTH_M),
+                        lastDepthPlanes,
+                        "OpticalSceneFilter must receive uniform calibration plane depth for ${preset.uri}",
+                    )
+                } else if (preset == OpticalScenePreset.QR_BALL || preset == OpticalScenePreset.MONA_LISA || preset == OpticalScenePreset.MILK_FROG || preset == OpticalScenePreset.STAR_BOKEH) {
                     assertTrue(lastDepthPlanes.size > 16, "OpticalSceneFilter must receive continuous 3D depth for ${preset.uri}")
                 } else {
                     assertEquals(expectedPlanes, lastDepthPlanes, "OpticalSceneFilter must receive all 3 depth planes for ${preset.uri}")

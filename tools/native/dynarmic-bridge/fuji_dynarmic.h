@@ -436,6 +436,60 @@ FUJI_DYN_EXPORT int32_t  fuji_dyn_notify_other_deadline(FujiDynEngine* engine, u
 /* Snapshot of cumulative JIT-cache / Fastmem invalidation counters (returns 0, or -1 on null args). */
 FUJI_DYN_EXPORT int32_t  fuji_dyn_get_jit_stats(FujiDynEngine* engine, FujiDynJitStats* out);
 
+/* ---- Hand-Written x86-64 AVX2/BMI2 ASM Kernel Exports (ABI v1 backward-compatible extension) ---- */
+FUJI_DYN_EXPORT void     fuji_dyn_avx2_tlb_flush_all_u64(uint64_t* entries, size_t count);
+FUJI_DYN_EXPORT void     fuji_dyn_avx2_tlb_flush_asid(uint64_t* tags, uint64_t* vals, size_t count, uint64_t asid_mask, uint64_t asid_match);
+FUJI_DYN_EXPORT void*    fuji_dyn_avx2_memcpy(void* dst, const void* src, size_t n);
+FUJI_DYN_EXPORT void*    fuji_dyn_avx2_memset32(void* dst, uint32_t val, size_t count);
+FUJI_DYN_EXPORT void     fuji_dyn_avx2_copy2d(void* dst, size_t dst_stride, const void* src, size_t src_stride, size_t row_bytes, size_t rows);
+FUJI_DYN_EXPORT int32_t  fuji_dyn_avx2_memeq(const void* a, const void* b, size_t n);
+
+/* ---- Fast Engine Reset (< 1 ms without recreating mmap arenas or JIT pools) ---- */
+FUJI_DYN_EXPORT int32_t  fuji_dyn_fast_reset(FujiDynEngine* engine);
+
+/* ---- Native WFI / IdleClock Fast Time-Skip Telemetry ---- */
+typedef struct FujiDynWfiStats {
+    uint64_t wfi_skips_total;
+    uint64_t wfi_skipped_ticks_total;
+    uint64_t last_run_wfi_skips;
+    uint64_t last_run_wfi_skipped_ticks;
+} FujiDynWfiStats;
+
+FUJI_DYN_EXPORT int32_t  fuji_dyn_get_wfi_stats(FujiDynEngine* engine, FujiDynWfiStats* out);
+FUJI_DYN_EXPORT void     fuji_dyn_reset_wfi_stats(FujiDynEngine* engine);
+
+/* ---- Lock-Free Page-Indexed MMIO Shadow Fastpaths & QSPI/ROM RO Aperture Guard ---- */
+#define FUJI_DYN_MMIO_SHADOW_FLAG_NONE        0u
+#define FUJI_DYN_MMIO_SHADOW_FLAG_WRITE_DROP  1u /* drop writes silently in C++ */
+#define FUJI_DYN_MMIO_SHADOW_FLAG_WRITE_TRAP  2u /* raise DABT permission fault on writes */
+
+#define FUJI_DYN_RO_APERTURE_WRITE_DROP       0u /* QSPI/ROM NOR XIP read-only silent write drop */
+#define FUJI_DYN_RO_APERTURE_WRITE_TRAP       1u /* Strict RO write trap -> ARM DABT permission fault */
+#define FUJI_DYN_RO_APERTURE_WRITE_UPCALL     2u /* Fast RO read from backing, forward writes to JVM */
+
+FUJI_DYN_EXPORT int32_t  fuji_dyn_mmio_shadow_register_page(FujiDynEngine* engine, uint32_t phys_page_base, const uint32_t* words_buf, const uint64_t* read_valid_bitmap, uint32_t word_count, uint32_t flags);
+FUJI_DYN_EXPORT int32_t  fuji_dyn_mmio_shadow_update_word(FujiDynEngine* engine, uint32_t phys_addr, uint32_t value, uint32_t valid);
+FUJI_DYN_EXPORT int32_t  fuji_dyn_mmio_shadow_unregister_page(FujiDynEngine* engine, uint32_t phys_page_base);
+FUJI_DYN_EXPORT void     fuji_dyn_mmio_shadow_clear(FujiDynEngine* engine);
+
+FUJI_DYN_EXPORT int32_t  fuji_dyn_set_ro_aperture(FujiDynEngine* engine, uint32_t phys_base, uint32_t size, const uint8_t* backing_ptr, uint32_t write_policy);
+FUJI_DYN_EXPORT void     fuji_dyn_clear_ro_apertures(FujiDynEngine* engine);
+
+/* ---- Opt-In Real-Silicon SPX4 Strict CPU Profile & Thumb Execution Trap ---- */
+#define FUJI_CPU_PROFILE_DEFAULT     0u
+#define FUJI_CPU_PROFILE_SPX4_STRICT 1u
+
+FUJI_DYN_EXPORT int32_t  fuji_dyn_set_cpu_profile(FujiDynEngine* engine, uint32_t profile);
+FUJI_DYN_EXPORT uint32_t fuji_dyn_get_cpu_profile(FujiDynEngine* engine);
+FUJI_DYN_EXPORT void     fuji_dyn_set_trap_thumb(FujiDynEngine* engine, uint32_t enabled);
+FUJI_DYN_EXPORT uint32_t fuji_dyn_get_trap_thumb(FujiDynEngine* engine);
+
+/* ---- 8 GiB LPAE Sparse Physical Backing API (preserves legacy 32-bit fuji_dyn_map_ram ABI) ---- */
+FUJI_DYN_EXPORT void*    fuji_dyn_map_backing(FujiDynEngine* engine, uint32_t phys_addr, uint32_t size, uint32_t perms);
+FUJI_DYN_EXPORT void*    fuji_dyn_map_backing64(FujiDynEngine* engine, uint64_t phys_addr, uint64_t size, uint32_t perms);
+FUJI_DYN_EXPORT int32_t  fuji_dyn_unmap_backing64(FujiDynEngine* engine, uint64_t phys_addr, uint64_t size);
+FUJI_DYN_EXPORT void*    fuji_dyn_get_ram_host_ptr64(FujiDynEngine* engine, uint64_t phys_base);
+
 
 
 #ifdef __cplusplus

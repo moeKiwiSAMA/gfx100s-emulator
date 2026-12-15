@@ -609,6 +609,7 @@ typedef struct {
     int  (*read_header)(void*, fj_boolean);
     fj_boolean (*start_decompress)(void*);
     fj_JDIMENSION (*read_scanlines)(void*, fj_JSAMPARRAY, fj_JDIMENSION);
+    fj_JDIMENSION (*read_raw_data)(void*, fj_JSAMPIMAGE, fj_JDIMENSION);
     fj_boolean (*finish_decompress)(void*);
 
     /* TurboJPEG function pointers (optional, preferred on Windows when turbojpeg.dll present) */
@@ -624,6 +625,8 @@ typedef struct {
                                  int*, int*, int*, int*);
     int (*tj_decompress2)(tjhandle, const unsigned char*, unsigned long,
                           unsigned char*, int, int, int, int, int);
+    int (*tj_decompress_to_yuv_planes)(tjhandle, const unsigned char*, unsigned long,
+                                       unsigned char**, int, int*, int, int);
 } fuji_codec_runtime_t;
 
 static fuji_codec_runtime_t g_rt;
@@ -685,6 +688,7 @@ static void clear_libjpeg_syms(void) {
     g_rt.read_header = NULL;
     g_rt.start_decompress = NULL;
     g_rt.read_scanlines = NULL;
+    g_rt.read_raw_data = NULL;
     g_rt.finish_decompress = NULL;
 }
 
@@ -710,6 +714,7 @@ static int try_load_libjpeg_abi(const char* libname, int want_version) {
     g_rt.read_header        = (int (*)(void*, fj_boolean))load_sym(h, "jpeg_read_header");
     g_rt.start_decompress   = (fj_boolean (*)(void*))load_sym(h, "jpeg_start_decompress");
     g_rt.read_scanlines     = (fj_JDIMENSION (*)(void*, fj_JSAMPARRAY, fj_JDIMENSION))load_sym(h, "jpeg_read_scanlines");
+    g_rt.read_raw_data      = (fj_JDIMENSION (*)(void*, fj_JSAMPIMAGE, fj_JDIMENSION))load_sym(h, "jpeg_read_raw_data");
     g_rt.finish_decompress  = (fj_boolean (*)(void*))load_sym(h, "jpeg_finish_decompress");
 
     if (!g_rt.std_error || !g_rt.create_compress || !g_rt.destroy_compress || !g_rt.mem_dest ||
@@ -814,6 +819,8 @@ static int try_load_turbojpeg(const char* libname) {
                                           int*, int*, int*, int*))load_sym(h, "tjDecompressHeader3");
     g_rt.tj_decompress2     = (int (*)(tjhandle, const unsigned char*, unsigned long,
                                        unsigned char*, int, int, int, int, int))load_sym(h, "tjDecompress2");
+    g_rt.tj_decompress_to_yuv_planes = (int (*)(tjhandle, const unsigned char*, unsigned long,
+                                                unsigned char**, int, int*, int, int))load_sym(h, "tjDecompressToYUVPlanes");
 
     if (!g_rt.tj_init_compress || !g_rt.tj_init_decompress || !g_rt.tj_destroy || !g_rt.tj_free ||
         !g_rt.tj_compress2 || !g_rt.tj_compress_from_yuv_planes ||
@@ -826,6 +833,7 @@ static int try_load_turbojpeg(const char* libname) {
         g_rt.tj_compress_from_yuv_planes = NULL;
         g_rt.tj_decompress_header3 = NULL;
         g_rt.tj_decompress2 = NULL;
+        g_rt.tj_decompress_to_yuv_planes = NULL;
         close_dyn_lib(h);
         return 0;
     }
@@ -1078,13 +1086,17 @@ static inline int64_t lsraw_align_output_size(
     int64_t raw_size, int32_t blocks_x, int32_t blocks_y, int32_t lossy_compressed
 ) {
     int64_t hdr_bytes = (int64_t)lsraw_header_bytes(blocks_x);
-    int64_t base_offset;
     if (!lossy_compressed) {
-        base_offset = hdr_bytes;
-    } else {
-        int32_t by_m1 = (blocks_y - 1 > 0) ? (blocks_y - 1) : 0;
-        base_offset = hdr_bytes + (int64_t)((by_m1 >> 4) + 1) * ((int64_t)blocks_x << 4);
+        /* Real GFX100S lossless Bayer streams keep every strip (0..15) strictly 16-byte aligned
+         * with zero extra tail padding stuffed into the last strip (verified byte-for-byte
+         * against real GFX100S DSCF4081.RAF). */
+        int64_t min_req = (raw_size > hdr_bytes + 16LL) ? raw_size : (hdr_bytes + 16LL);
+        int64_t delta = min_req - hdr_bytes;
+        int64_t aligned_delta = (delta + 15LL) & ~15LL;
+        return hdr_bytes + aligned_delta;
     }
+    int32_t by_m1 = (blocks_y - 1 > 0) ? (blocks_y - 1) : 0;
+    int64_t base_offset = hdr_bytes + (int64_t)((by_m1 >> 4) + 1) * ((int64_t)blocks_x << 4);
     int64_t min_req = (raw_size > base_offset + 256LL) ? raw_size : (base_offset + 256LL);
     int64_t delta = min_req - base_offset;
     int64_t aligned_delta = (delta + 255LL) & ~255LL;
@@ -1203,151 +1215,475 @@ static inline uint32_t lsraw_get_bits(lsraw_bits_t *io, int count) {
 }
 
 static inline int lsraw_gradient_bin(int diff) {
-    int magnitude = abs(diff);
+    int magnitude = diff < 0 ? -diff : diff;
     int bin = (magnitude > 0) + (magnitude >= 18) + (magnitude >= 67) + (magnitude >= 276);
     return diff < 0 ? -bin : bin;
 }
 
-static inline int lsraw_bayer_sample(lsraw_bits_t *io, int depth, int odd, int x,
-        uint16_t *current, const uint16_t *previous, const uint16_t *older,
-        lsraw_context_t *contexts, int value) {
-    int center = previous[x], left = previous[x - 1], right = previous[x + 1];
-    int prediction, gradient;
-    if (odd) {
-        int sides = current[x - 1] + current[x + 1];
-        prediction = ((center > left && center > right) || (center < left && center < right))
-            ? (sides + 2 * center) / 4 : sides / 2;
-        gradient = 9 * lsraw_gradient_bin(center - left) + lsraw_gradient_bin(left - current[x - 1]);
-    } else {
-        int up = older[x], dl = abs(left - center), dr = abs(right - center), du = abs(up - center);
-        int sides = dl > du && dl > dr ? up + right : dr > dl && dr > du ? up + left : left + right;
-        prediction = (2 * center + sides) / 4;
-        gradient = 9 * lsraw_gradient_bin(center - up) + lsraw_gradient_bin(left - center);
+typedef struct {
+    uint8_t* ptr;
+    uint64_t bits;
+    int      avail;
+} lsraw_enc_bw_t;
+
+static inline void lsraw_bw_flush32(lsraw_enc_bw_t* bw) {
+    if (bw->avail >= 32) {
+        bw->avail -= 32;
+        uint32_t w = (uint32_t)(bw->bits >> bw->avail);
+        w = ((w & 0x000000FFu) << 24) | ((w & 0x0000FF00u) << 8) |
+            ((w & 0x00FF0000u) >> 8)  | ((w & 0xFF000000u) >> 24);
+        memcpy(bw->ptr, &w, 4);
+        bw->ptr += 4;
     }
-    lsraw_context_t *ctx = &contexts[abs(gradient)];
-    int k = lsraw_bit_diff(ctx->sum, ctx->count);
-    int escape = 3 * depth - 1, range = 1 << depth, mask = range - 1;
-    int residual;
-    if (io->output) {
-        int directed = gradient < 0 ? prediction - value : value - prediction;
-        residual = ((directed + range / 2) & mask) - range / 2;
-        uint32_t code = residual < 0 ? (uint32_t)(-2 * residual - 1) : (uint32_t)(2 * residual);
-        uint32_t quotient = code >> k;
-        if (quotient < (unsigned)escape) {
-            lsraw_put_bits(io, (int)quotient + 1, 1);
-            lsraw_put_bits(io, k, code & ((1u << k) - 1u));
+}
+
+static inline void lsraw_bw_put(lsraw_enc_bw_t* bw, int count, uint32_t value) {
+    if (count == 0) return;
+    if (bw->avail + count > 64) {
+        lsraw_bw_flush32(bw);
+        if (bw->avail + count > 64) {
+            while (bw->avail >= 8) {
+                bw->avail -= 8;
+                *bw->ptr++ = (uint8_t)(bw->bits >> bw->avail);
+            }
+        }
+    }
+    bw->bits = (bw->bits << count) | (uint64_t)value;
+    bw->avail += count;
+    lsraw_bw_flush32(bw);
+}
+
+static inline void lsraw_bw_put_unary_and_rem(
+    lsraw_enc_bw_t* bw, uint32_t quotient, int k, uint32_t code, int escape, int depth
+) {
+    if (__builtin_expect(quotient < (uint32_t)escape, 1)) {
+        int total = (int)quotient + 1 + k;
+        if (__builtin_expect(total <= 32, 1)) {
+            uint32_t rem = k ? (code & ((1u << k) - 1u)) : 0u;
+            uint32_t combined = (1u << k) | rem;
+            bw->bits = (bw->bits << total) | (uint64_t)combined;
+            bw->avail += total;
+            lsraw_bw_flush32(bw);
         } else {
-            lsraw_put_bits(io, escape + 1, 1);
-            lsraw_put_bits(io, depth, code - 1);
+            int q1 = (int)quotient + 1;
+            if (q1 > 32) {
+                lsraw_bw_put(bw, q1 - 32, 0u);
+                lsraw_bw_put(bw, 32, 1u);
+            } else {
+                lsraw_bw_put(bw, q1, 1u);
+            }
+            if (k) lsraw_bw_put(bw, k, code & ((1u << k) - 1u));
         }
     } else {
-        int zeros = 0;
-        while (!lsraw_get_bits(io, 1)) {
-            if (io->failed || ++zeros > escape) { io->failed = 1; return 0; }
+        int e1 = escape + 1;
+        if (e1 > 32) {
+            lsraw_bw_put(bw, e1 - 32, 0u);
+            lsraw_bw_put(bw, 32, 1u);
+        } else {
+            lsraw_bw_put(bw, e1, 1u);
         }
-        uint32_t code = zeros == escape ? lsraw_get_bits(io, depth) + 1
-            : ((uint32_t)zeros << k) | lsraw_get_bits(io, k);
-        if (code > (unsigned)mask) { io->failed = 1; return 0; }
-        residual = code & 1 ? -(int)(code / 2) - 1 : (int)(code / 2);
-        value = (prediction + (gradient < 0 ? -residual : residual)) & mask;
+        lsraw_bw_put(bw, depth, code - 1u);
     }
-    ctx->sum += abs(residual);
-    if (ctx->count == 64) { ctx->sum /= 2; ctx->count /= 2; }
+}
+
+static inline void lsraw_enc_sample_even(
+    lsraw_enc_bw_t* bw, int depth, int escape, int half_range, int mask, int x,
+    uint16_t* current, const uint16_t* previous, const uint16_t* older,
+    lsraw_context_t* contexts, int value
+) {
+    int center = previous[x], left = previous[x - 1], right = previous[x + 1], up = older[x];
+    int dl = left - center; if (dl < 0) dl = -dl;
+    int dr = right - center; if (dr < 0) dr = -dr;
+    int du = up - center; if (du < 0) du = -du;
+    int sides = (dl > du && dl > dr) ? (up + right) : ((dr > dl && dr > du) ? (up + left) : (left + right));
+    int prediction = (2 * center + sides) >> 2;
+    int gradient = 9 * lsraw_gradient_bin(center - up) + lsraw_gradient_bin(left - center);
+    int gabs = gradient < 0 ? -gradient : gradient;
+    lsraw_context_t* ctx = &contexts[gabs];
+    int k = lsraw_bit_diff(ctx->sum, ctx->count);
+    int directed = gradient < 0 ? (prediction - value) : (value - prediction);
+    int residual = ((directed + half_range) & mask) - half_range;
+    uint32_t code = residual < 0 ? (uint32_t)(-2 * residual - 1) : (uint32_t)(2 * residual);
+    lsraw_bw_put_unary_and_rem(bw, code >> k, k, code, escape, depth);
+    int rabs = residual < 0 ? -residual : residual;
+    ctx->sum += rabs;
+    if (ctx->count == 64) { ctx->sum >>= 1; ctx->count = 32; }
+    ++ctx->count;
+    current[x] = (uint16_t)value;
+}
+
+static inline void lsraw_enc_sample_odd(
+    lsraw_enc_bw_t* bw, int depth, int escape, int half_range, int mask, int x,
+    uint16_t* current, const uint16_t* previous,
+    lsraw_context_t* contexts, int value
+) {
+    int center = previous[x], left = previous[x - 1], right = previous[x + 1];
+    int cur_l = current[x - 1];
+    int sides = cur_l + current[x + 1];
+    int prediction = ((center > left && center > right) || (center < left && center < right))
+        ? ((sides + 2 * center) >> 2) : (sides >> 1);
+    int gradient = 9 * lsraw_gradient_bin(center - left) + lsraw_gradient_bin(left - cur_l);
+    int gabs = gradient < 0 ? -gradient : gradient;
+    lsraw_context_t* ctx = &contexts[gabs];
+    int k = lsraw_bit_diff(ctx->sum, ctx->count);
+    int directed = gradient < 0 ? (prediction - value) : (value - prediction);
+    int residual = ((directed + half_range) & mask) - half_range;
+    uint32_t code = residual < 0 ? (uint32_t)(-2 * residual - 1) : (uint32_t)(2 * residual);
+    lsraw_bw_put_unary_and_rem(bw, code >> k, k, code, escape, depth);
+    int rabs = residual < 0 ? -residual : residual;
+    ctx->sum += rabs;
+    if (ctx->count == 64) { ctx->sum >>= 1; ctx->count = 32; }
+    ++ctx->count;
+    current[x] = (uint16_t)value;
+}
+
+static int lsraw_encode_bayer_strip(
+    lsraw_strip_buf_t* sb, int depth, int lossy,
+    int strip_width, int strip_index, int bands, int width, int height, int stride,
+    const uint8_t* source
+) {
+    const int n = strip_width / 2;
+    if (strip_width < 4 || (strip_width % 4) != 0) return 0;
+    const int total_rows = bands * 6;
+    const int pitch = n + 2;
+    uint16_t* storage = (uint16_t*)calloc((size_t)9 * (size_t)pitch + (size_t)strip_width, sizeof(uint16_t));
+    if (!storage) return 0;
+    uint16_t* lines[3][3];
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r) lines[c][r] = storage + (3 * c + r) * pitch + 1;
+    uint16_t* row_in = storage + 9 * pitch;
+
+    lsraw_context_t contexts[2][3][41];
+    const int init_sum = (1 << depth) / 64;
+    for (int p = 0; p < 2; ++p)
+        for (int r = 0; r < 3; ++r)
+            for (int i = 0; i < 41; ++i) contexts[p][r][i] = (lsraw_context_t){init_sum, 1};
+
+    /* Pre-reserve estimated output capacity once to eliminate realloc churn */
+    size_t est_cap = (size_t)strip_width * (size_t)total_rows + (size_t)strip_width * 8 + 256;
+    if (!lsraw_strip_buf_reserve(sb, est_cap)) { free(storage); return 0; }
+
+    const int mask = ((1 << depth) - 1) & (lossy ? ~3 : ~0);
+    const int escape = 3 * depth - 1;
+    const int half_range = 1 << (depth - 1);
+    const int code_mask = (1 << depth) - 1;
+    const int x_base = strip_index * strip_width;
+    const int valid_in_strip = (x_base < width) ? ((width - x_base < strip_width) ? (width - x_base) : strip_width) : 0;
+
+    lsraw_enc_bw_t bw = { sb->data + sb->len, 0ULL, 0 };
+    int y_mod3 = 0;
+    for (int y = 0; y < total_rows; ++y) {
+        sb->len = (size_t)(bw.ptr - sb->data);
+        if (__builtin_expect(sb->len + (size_t)strip_width * 8 + 64 > sb->cap, 0)) {
+            if (!lsraw_strip_buf_reserve(sb, (size_t)strip_width * 8 + 64)) {
+                free(storage);
+                return 0;
+            }
+            bw.ptr = sb->data + sb->len;
+        }
+        const int first_color = y & 1;
+        uint16_t** l0 = lines[first_color];
+        uint16_t** l1 = lines[first_color + 1];
+        l0[2][-1] = l0[1][0];
+        l0[2][n]  = l0[1][n - 1];
+        l1[2][-1] = l1[1][0];
+        l1[2][n]  = l1[1][n - 1];
+
+        if (source && y < height) {
+            const uint8_t* src_row = source + (size_t)y * (size_t)stride;
+            if (valid_in_strip == strip_width) {
+                const uint16_t* sp = (const uint16_t*)(src_row + (size_t)x_base * 2u);
+                for (int i = 0; i < strip_width; ++i) {
+                    row_in[i] = (uint16_t)(sp[i] & mask);
+                }
+            } else {
+                for (int i = 0; i < strip_width; ++i) {
+                    int pixel = x_base + i;
+                    int p = i & 1;
+                    int v = 0;
+                    if (pixel < width) {
+                        v = (src_row[2 * pixel] | (src_row[2 * pixel + 1] << 8)) & mask;
+                    } else if (width - x_base >= 2) {
+                        int sx = width - 2 + p;
+                        v = (src_row[2 * sx] | (src_row[2 * sx + 1] << 8)) & mask;
+                    }
+                    row_in[i] = (uint16_t)v;
+                }
+            }
+        } else {
+            memset(row_in, 0, (size_t)strip_width * sizeof(uint16_t));
+        }
+
+        lsraw_context_t* ctx_even = contexts[0][y_mod3];
+        lsraw_context_t* ctx_odd  = contexts[1][y_mod3];
+        uint16_t *c0 = l0[2], *p0 = l0[1], *o0 = l0[0];
+        uint16_t *c1 = l1[2], *p1 = l1[1], *o1 = l1[0];
+
+        /* Lead-in: t = 0, 2, 4, 6 (only even x = t is in-bounds) */
+        const int lead_end = (n < 8) ? n : 8;
+        for (int t = 0; t < lead_end; t += 2) {
+            lsraw_enc_sample_even(&bw, depth, escape, half_range, code_mask, t, c0, p0, o0, ctx_even, row_in[t * 2]);
+            lsraw_enc_sample_even(&bw, depth, escape, half_range, code_mask, t, c1, p1, o1, ctx_even, row_in[t * 2 + 1]);
+        }
+        /* Steady-state interior: t = 8 .. n-2 (both even x = t and odd x = t - 7 are in-bounds!) */
+        for (int t = 8; t < n; t += 2) {
+            lsraw_enc_sample_even(&bw, depth, escape, half_range, code_mask, t, c0, p0, o0, ctx_even, row_in[t * 2]);
+            lsraw_enc_sample_even(&bw, depth, escape, half_range, code_mask, t, c1, p1, o1, ctx_even, row_in[t * 2 + 1]);
+            int xo = t - 7;
+            lsraw_enc_sample_odd(&bw, depth, escape, half_range, code_mask, xo, c0, p0, ctx_odd, row_in[xo * 2]);
+            lsraw_enc_sample_odd(&bw, depth, escape, half_range, code_mask, xo, c1, p1, ctx_odd, row_in[xo * 2 + 1]);
+        }
+        /* Tail: odd samples x = t - 7 for t in [max(8, n) .. n + 6] (and t = 8..n+6 when n < 8) */
+        int tail_t = (n > 8) ? n : 8;
+        if (tail_t & 1) ++tail_t;
+        for (int t = tail_t; t < n + 8; t += 2) {
+            int xo = t - 7;
+            if (xo >= 0 && xo < n) {
+                lsraw_enc_sample_odd(&bw, depth, escape, half_range, code_mask, xo, c0, p0, ctx_odd, row_in[xo * 2]);
+                lsraw_enc_sample_odd(&bw, depth, escape, half_range, code_mask, xo, c1, p1, ctx_odd, row_in[xo * 2 + 1]);
+            }
+        }
+
+        uint16_t* s0 = l0[0]; l0[0] = l0[1]; l0[1] = l0[2]; l0[2] = s0;
+        uint16_t* s1 = l1[0]; l1[0] = l1[1]; l1[1] = l1[2]; l1[2] = s1;
+        if (++y_mod3 == 3) y_mod3 = 0;
+    }
+
+    while (bw.avail >= 8) {
+        bw.avail -= 8;
+        *bw.ptr++ = (uint8_t)(bw.bits >> bw.avail);
+    }
+    if (bw.avail > 0) {
+        *bw.ptr++ = (uint8_t)(bw.bits << (8 - bw.avail));
+    }
+    sb->len = (size_t)(bw.ptr - sb->data);
+    while (sb->len & 15u) sb->data[sb->len++] = 0u;
+    free(storage);
+    return 1;
+}
+
+typedef struct {
+    const uint8_t* ptr;
+    const uint8_t* end;
+    uint64_t       bits;
+    int            avail;
+    int            failed;
+} lsraw_dec_br_t;
+
+static inline void lsraw_br_refill(lsraw_dec_br_t* br) {
+    if (__builtin_expect(br->avail <= 32 && br->ptr + 4 <= br->end, 1)) {
+        uint32_t w;
+        memcpy(&w, br->ptr, 4);
+        br->ptr += 4;
+        w = ((w & 0x000000FFu) << 24) | ((w & 0x0000FF00u) << 8) |
+            ((w & 0x00FF0000u) >> 8)  | ((w & 0xFF000000u) >> 24);
+        br->bits = (br->bits << 32) | (uint64_t)w;
+        br->avail += 32;
+    } else {
+        while (br->avail <= 56 && br->ptr < br->end) {
+            br->bits = (br->bits << 8) | (uint64_t)(*br->ptr++);
+            br->avail += 8;
+        }
+    }
+}
+
+static inline uint32_t lsraw_br_get(lsraw_dec_br_t* br, int count) {
+    if (count == 0) return 0u;
+    if (__builtin_expect(br->avail < count, 0)) {
+        lsraw_br_refill(br);
+        if (__builtin_expect(br->avail < count, 0)) {
+            br->failed = 1;
+            return 0u;
+        }
+    }
+    br->avail -= count;
+    return (uint32_t)(br->bits >> br->avail) & ((1u << count) - 1u);
+}
+
+static inline uint32_t lsraw_br_read_code(lsraw_dec_br_t* br, int k, int escape, int depth) {
+    int zeros = 0;
+    for (;;) {
+        if (__builtin_expect(br->avail < 32, 0)) lsraw_br_refill(br);
+        if (__builtin_expect(br->avail == 0, 0)) {
+            br->failed = 1;
+            return 0u;
+        }
+        uint64_t aligned = br->bits << (64 - br->avail);
+        if (__builtin_expect(aligned != 0ULL, 1)) {
+#if defined(__GNUC__) || defined(__clang__)
+            int lz = __builtin_clzll(aligned);
+#else
+            int lz = 0;
+            while ((aligned & (1ULL << 63)) == 0ULL) { aligned <<= 1; ++lz; }
+#endif
+            zeros += lz;
+            if (__builtin_expect(zeros > escape, 0)) {
+                br->failed = 1;
+                return 0u;
+            }
+            br->avail -= (lz + 1);
+            break;
+        }
+        zeros += br->avail;
+        br->avail = 0;
+        if (zeros > escape) {
+            br->failed = 1;
+            return 0u;
+        }
+    }
+    if (__builtin_expect(zeros < escape, 1)) {
+        return ((uint32_t)zeros << k) | lsraw_br_get(br, k);
+    }
+    return lsraw_br_get(br, depth) + 1u;
+}
+
+static inline int lsraw_dec_sample_even(
+    lsraw_dec_br_t* br, int depth, int escape, int mask, int x,
+    uint16_t* current, const uint16_t* previous, const uint16_t* older,
+    lsraw_context_t* contexts
+) {
+    int center = previous[x], left = previous[x - 1], right = previous[x + 1], up = older[x];
+    int dl = left - center; if (dl < 0) dl = -dl;
+    int dr = right - center; if (dr < 0) dr = -dr;
+    int du = up - center; if (du < 0) du = -du;
+    int sides = (dl > du && dl > dr) ? (up + right) : ((dr > dl && dr > du) ? (up + left) : (left + right));
+    int prediction = (2 * center + sides) >> 2;
+    int gradient = 9 * lsraw_gradient_bin(center - up) + lsraw_gradient_bin(left - center);
+    int gabs = gradient < 0 ? -gradient : gradient;
+    lsraw_context_t* ctx = &contexts[gabs];
+    int k = lsraw_bit_diff(ctx->sum, ctx->count);
+    uint32_t code = lsraw_br_read_code(br, k, escape, depth);
+    if (__builtin_expect(br->failed || code > (uint32_t)mask, 0)) { br->failed = 1; return 0; }
+    int residual = (code & 1u) ? -(int)(code >> 1) - 1 : (int)(code >> 1);
+    int value = (prediction + (gradient < 0 ? -residual : residual)) & mask;
+    int rabs = residual < 0 ? -residual : residual;
+    ctx->sum += rabs;
+    if (ctx->count == 64) { ctx->sum >>= 1; ctx->count = 32; }
     ++ctx->count;
     current[x] = (uint16_t)value;
     return value;
 }
 
-static int lsraw_process_bayer_strip(lsraw_bits_t *io, int depth, int lossy,
-        int strip_width, int strip_index, int bands, int width, int height, int stride,
-        const uint8_t *source, uint8_t *destination) {
+static inline int lsraw_dec_sample_odd(
+    lsraw_dec_br_t* br, int depth, int escape, int mask, int x,
+    uint16_t* current, const uint16_t* previous,
+    lsraw_context_t* contexts
+) {
+    int center = previous[x], left = previous[x - 1], right = previous[x + 1];
+    int cur_l = current[x - 1];
+    int sides = cur_l + current[x + 1];
+    int prediction = ((center > left && center > right) || (center < left && center < right))
+        ? ((sides + 2 * center) >> 2) : (sides >> 1);
+    int gradient = 9 * lsraw_gradient_bin(center - left) + lsraw_gradient_bin(left - cur_l);
+    int gabs = gradient < 0 ? -gradient : gradient;
+    lsraw_context_t* ctx = &contexts[gabs];
+    int k = lsraw_bit_diff(ctx->sum, ctx->count);
+    uint32_t code = lsraw_br_read_code(br, k, escape, depth);
+    if (__builtin_expect(br->failed || code > (uint32_t)mask, 0)) { br->failed = 1; return 0; }
+    int residual = (code & 1u) ? -(int)(code >> 1) - 1 : (int)(code >> 1);
+    int value = (prediction + (gradient < 0 ? -residual : residual)) & mask;
+    int rabs = residual < 0 ? -residual : residual;
+    ctx->sum += rabs;
+    if (ctx->count == 64) { ctx->sum >>= 1; ctx->count = 32; }
+    ++ctx->count;
+    current[x] = (uint16_t)value;
+    return value;
+}
+
+static int lsraw_decode_bayer_strip(
+    const uint8_t* input, size_t input_size, int depth,
+    int strip_width, int strip_index, int bands, int width, int height, int stride,
+    uint8_t* destination
+) {
     const int n = strip_width / 2;
     if (strip_width < 4 || (strip_width % 4) != 0) return 0;
-    int pitch = n + 2;
-    uint16_t *storage = (uint16_t*)calloc((size_t)9 * pitch, sizeof(uint16_t));
+    const int total_rows = bands * 6;
+    const int pitch = n + 2;
+    uint16_t* storage = (uint16_t*)calloc((size_t)9 * (size_t)pitch + (size_t)strip_width, sizeof(uint16_t));
     if (!storage) return 0;
-    uint16_t *lines[3][3];
+    uint16_t* lines[3][3];
     for (int c = 0; c < 3; ++c)
         for (int r = 0; r < 3; ++r) lines[c][r] = storage + (3 * c + r) * pitch + 1;
+    uint16_t* row_out = storage + 9 * pitch;
+
     lsraw_context_t contexts[2][3][41];
+    const int init_sum = (1 << depth) / 64;
     for (int p = 0; p < 2; ++p)
         for (int r = 0; r < 3; ++r)
-            for (int i = 0; i < 41; ++i) contexts[p][r][i] = (lsraw_context_t){(1 << depth) / 64, 1};
-    const int mask = ((1 << depth) - 1) & (lossy ? ~3 : ~0);
-    int x_base = strip_index * strip_width;
-    for (int y = 0; y < bands * 6 && !io->failed; ++y) {
-        /* Maximum of 4*depth bits/pixel including the escape prefix. */
-        if (io->output && !lsraw_strip_buf_reserve(io->output, (size_t)strip_width * 8 + 32)) {
-            io->failed = 1; break;
+            for (int i = 0; i < 41; ++i) contexts[p][r][i] = (lsraw_context_t){init_sum, 1};
+
+    const int escape = 3 * depth - 1;
+    const int mask = (1 << depth) - 1;
+    const int x_base = strip_index * strip_width;
+    const int copy_pixels = (x_base < width) ? ((width - x_base < strip_width) ? (width - x_base) : strip_width) : 0;
+
+    lsraw_dec_br_t br = { input, input + input_size, 0ULL, 0, 0 };
+    lsraw_br_refill(&br);
+    int y_mod3 = 0;
+    for (int y = 0; y < total_rows && !br.failed; ++y) {
+        const int first_color = y & 1;
+        uint16_t** l0 = lines[first_color];
+        uint16_t** l1 = lines[first_color + 1];
+        l0[2][-1] = l0[1][0];
+        l0[2][n]  = l0[1][n - 1];
+        l1[2][-1] = l1[1][0];
+        l1[2][n]  = l1[1][n - 1];
+
+        lsraw_context_t* ctx_even = contexts[0][y_mod3];
+        lsraw_context_t* ctx_odd  = contexts[1][y_mod3];
+        uint16_t *c0 = l0[2], *p0 = l0[1], *o0 = l0[0];
+        uint16_t *c1 = l1[2], *p1 = l1[1], *o1 = l1[0];
+
+        const int lead_end = (n < 8) ? n : 8;
+        for (int t = 0; t < lead_end; t += 2) {
+            row_out[t * 2]     = (uint16_t)lsraw_dec_sample_even(&br, depth, escape, mask, t, c0, p0, o0, ctx_even);
+            row_out[t * 2 + 1] = (uint16_t)lsraw_dec_sample_even(&br, depth, escape, mask, t, c1, p1, o1, ctx_even);
         }
-        int first_color = y & 1;
-        for (int p = 0; p < 2; ++p) {
-            uint16_t **l = lines[first_color + p];
-            l[2][-1] = l[1][0];
-            l[2][n] = l[1][n - 1];
+        for (int t = 8; t < n; t += 2) {
+            row_out[t * 2]     = (uint16_t)lsraw_dec_sample_even(&br, depth, escape, mask, t, c0, p0, o0, ctx_even);
+            row_out[t * 2 + 1] = (uint16_t)lsraw_dec_sample_even(&br, depth, escape, mask, t, c1, p1, o1, ctx_even);
+            int xo = t - 7;
+            row_out[xo * 2]     = (uint16_t)lsraw_dec_sample_odd(&br, depth, escape, mask, xo, c0, p0, ctx_odd);
+            row_out[xo * 2 + 1] = (uint16_t)lsraw_dec_sample_odd(&br, depth, escape, mask, xo, c1, p1, ctx_odd);
         }
-        const uint8_t *src_row = source && y < height ? source + (size_t)y * stride : NULL;
-        uint8_t *dst_row = destination && y < height ? destination + (size_t)y * stride : NULL;
-        for (int t = 0; t < n + 8; t += 2) {
-            for (int odd = 0; odd <= 1; ++odd) {
-                int x = odd ? t - 7 : t;
-                if (x < 0 || x >= n) continue;
-                for (int p = 0; p < 2; ++p) {
-                    int pixel = x_base + x * 2 + p, input = 0;
-                    if (src_row) {
-                        int sx = pixel < width ? pixel : width - 2 + p;
-                        if (pixel < width || width - x_base >= 2) {
-                            input = (src_row[2*sx] | (src_row[2*sx+1] << 8)) & mask;
-                        }
-                    }
-                    uint16_t **l = lines[first_color + p];
-                    int out = lsraw_bayer_sample(io, depth, odd, x, l[2], l[1], l[0],
-                        contexts[odd][y % 3], input);
-                    if (dst_row && pixel < width) {
-                        dst_row[2*pixel] = (uint8_t)out;
-                        dst_row[2*pixel+1] = (uint8_t)(out >> 8);
-                    }
-                }
+        int tail_t = (n > 8) ? n : 8;
+        if (tail_t & 1) ++tail_t;
+        for (int t = tail_t; t < n + 8; t += 2) {
+            int xo = t - 7;
+            if (xo >= 0 && xo < n) {
+                row_out[xo * 2]     = (uint16_t)lsraw_dec_sample_odd(&br, depth, escape, mask, xo, c0, p0, ctx_odd);
+                row_out[xo * 2 + 1] = (uint16_t)lsraw_dec_sample_odd(&br, depth, escape, mask, xo, c1, p1, ctx_odd);
             }
         }
-        for (int p = 0; p < 2; ++p) {
-            uint16_t **l = lines[first_color + p];
-            uint16_t *spare = l[0]; l[0] = l[1]; l[1] = l[2]; l[2] = spare;
+
+        if (destination && y < height && copy_pixels > 0 && !br.failed) {
+            memcpy(destination + (size_t)y * (size_t)stride + (size_t)x_base * 2u,
+                   row_out, (size_t)copy_pixels * sizeof(uint16_t));
         }
+        uint16_t* s0 = l0[0]; l0[0] = l0[1]; l0[1] = l0[2]; l0[2] = s0;
+        uint16_t* s1 = l1[0]; l1[0] = l1[1]; l1[1] = l1[2]; l1[2] = s1;
+        if (++y_mod3 == 3) y_mod3 = 0;
     }
-    if (io->output && !io->failed) {
-        if (io->available) lsraw_put_bits(io, 8 - io->available, 0);
-        while (io->output->len % 16) io->output->data[io->output->len++] = 0;
-    }
+
     free(storage);
-    return !io->failed;
+    return !br.failed;
 }
+
+typedef void (*fj_pool_fn_t)(void* ctx, int32_t tid);
+static void fj_jpeg_pool_run_locked(int32_t n_threads, fj_pool_fn_t fn, void* ctx);
 
 static void lsraw_encode_one_strip(const lsraw_enc_job_t* job, int32_t strip_idx) {
-    lsraw_bits_t io = {0};
-    io.output = &job->strips[strip_idx];
-    if (!lsraw_process_bayer_strip(&io, job->raw_bits, job->lossy_compressed, job->strip_pixels,
+    if (!lsraw_encode_bayer_strip(&job->strips[strip_idx], job->raw_bits, job->lossy_compressed, job->strip_pixels,
             strip_idx, job->blocks_y, job->active_width, job->active_height, job->src_stride_bytes,
-            job->src_raw_le16, NULL)) io.output->oom = 1;
+            job->src_raw_le16)) job->strips[strip_idx].oom = 1;
 }
 
-#if defined(_WIN32)
-static unsigned __stdcall lsraw_enc_worker_fn(void* arg) {
-    lsraw_enc_worker_arg_t* w = (lsraw_enc_worker_arg_t*)arg;
-    for (int32_t s = w->thread_idx; s < w->job->blocks_x; s += w->job->num_threads) {
-        lsraw_encode_one_strip(w->job, s);
+static void lsraw_enc_pool_task(void* ctx, int32_t tid) {
+    const lsraw_enc_job_t* job = (const lsraw_enc_job_t*)ctx;
+    for (int32_t s = tid; s < job->blocks_x; s += job->num_threads) {
+        lsraw_encode_one_strip(job, s);
     }
-    return 0;
 }
-#else
-static void* lsraw_enc_worker_fn(void* arg) {
-    lsraw_enc_worker_arg_t* w = (lsraw_enc_worker_arg_t*)arg;
-    for (int32_t s = w->thread_idx; s < w->job->blocks_x; s += w->job->num_threads) {
-        lsraw_encode_one_strip(w->job, s);
-    }
-    return NULL;
-}
-#endif
 
 FUJI_CODEC_EXPORT int32_t fuji_lsraw_encode_bayer(
     const uint8_t* src_raw_le16,
@@ -1405,48 +1741,7 @@ FUJI_CODEC_EXPORT int32_t fuji_lsraw_encode_bayer(
             lsraw_encode_one_strip(&job, s);
         }
     } else {
-        lsraw_enc_worker_arg_t args[LSRAW_MAX_THREADS];
-#if defined(_WIN32)
-        HANDLE threads[LSRAW_MAX_THREADS];
-        int spawned = 0;
-        for (int32_t t = 1; t < n_threads; ++t) {
-            args[t].job = &job;
-            args[t].thread_idx = t;
-            uintptr_t h = _beginthreadex(NULL, 0, lsraw_enc_worker_fn, &args[t], 0, NULL);
-            if (h != 0) {
-                threads[spawned++] = (HANDLE)h;
-            } else {
-                /* Fallback: execute on main thread */
-                lsraw_enc_worker_fn(&args[t]);
-            }
-        }
-        args[0].job = &job;
-        args[0].thread_idx = 0;
-        lsraw_enc_worker_fn(&args[0]);
-        if (spawned > 0) {
-            WaitForMultipleObjects((DWORD)spawned, threads, TRUE, INFINITE);
-            for (int i = 0; i < spawned; ++i) CloseHandle(threads[i]);
-        }
-#else
-        pthread_t threads[LSRAW_MAX_THREADS];
-        int spawned[LSRAW_MAX_THREADS];
-        memset(spawned, 0, sizeof(spawned));
-        for (int32_t t = 1; t < n_threads; ++t) {
-            args[t].job = &job;
-            args[t].thread_idx = t;
-            if (pthread_create(&threads[t], NULL, lsraw_enc_worker_fn, &args[t]) == 0) {
-                spawned[t] = 1;
-            } else {
-                lsraw_enc_worker_fn(&args[t]);
-            }
-        }
-        args[0].job = &job;
-        args[0].thread_idx = 0;
-        lsraw_enc_worker_fn(&args[0]);
-        for (int32_t t = 1; t < n_threads; ++t) {
-            if (spawned[t]) pthread_join(threads[t], NULL);
-        }
-#endif
+        fj_jpeg_pool_run_locked(n_threads, lsraw_enc_pool_task, &job);
     }
 
     int32_t hdr_bytes = lsraw_header_bytes(blocks_x);
@@ -1481,7 +1776,7 @@ FUJI_CODEC_EXPORT int32_t fuji_lsraw_encode_bayer(
         return FUJI_CODEC_ERR_OVERFLOW;
     }
 
-    /* Assemble container header + strip table + concatenated strips + 256-byte tail pad */
+    /* Assemble container header + strip table + concatenated strips */
     memset(dst_stream, 0, (size_t)data_start);
     dst_stream[0] = (uint8_t)'I';
     dst_stream[1] = (uint8_t)'S';
@@ -1498,7 +1793,7 @@ FUJI_CODEC_EXPORT int32_t fuji_lsraw_encode_bayer(
     int32_t cursor = data_start;
     for (int32_t s = 0; s < blocks_x; ++s) {
         int32_t slen = (int32_t)strips[s].len;
-        int32_t reported_len = s == blocks_x - 1 ? final_size - cursor : slen;
+        int32_t reported_len = (lossy_compressed && s == blocks_x - 1) ? (final_size - cursor) : slen;
         write_u32_be(dst_stream + 16 + s * 4, (uint32_t)reported_len);
         memcpy(dst_stream + cursor, strips[s].data, (size_t)slen);
         cursor += slen;
@@ -1728,31 +2023,22 @@ static void lsraw_decode_one_strip(lsraw_dec_job_t* job, int32_t strip_idx) {
         lsraw_decode_legacy_strip(job, strip_idx);
         return;
     }
-    lsraw_bits_t io = {0};
-    io.input = job->src_stream + job->strip_offsets[strip_idx];
-    io.input_size = (size_t)job->strip_lengths[strip_idx];
-    if (!lsraw_process_bayer_strip(&io, job->raw_bits, job->lossy_compressed, job->strip_pixels,
-            strip_idx, job->blocks_y, job->active_width, job->active_height, job->dst_stride_bytes,
-            NULL, job->dst_raw_le16)) job->strip_errors[strip_idx] = 1;
+    if (!lsraw_decode_bayer_strip(
+            job->src_stream + job->strip_offsets[strip_idx],
+            (size_t)job->strip_lengths[strip_idx],
+            job->raw_bits, job->strip_pixels, strip_idx, job->blocks_y,
+            job->active_width, job->active_height, job->dst_stride_bytes,
+            job->dst_raw_le16)) {
+        job->strip_errors[strip_idx] = 1;
+    }
 }
 
-#if defined(_WIN32)
-static unsigned __stdcall lsraw_dec_worker_fn(void* arg) {
-    lsraw_dec_worker_arg_t* w = (lsraw_dec_worker_arg_t*)arg;
-    for (int32_t s = w->thread_idx; s < w->job->blocks_x; s += w->job->num_threads) {
-        lsraw_decode_one_strip(w->job, s);
+static void lsraw_dec_pool_task(void* ctx, int32_t tid) {
+    lsraw_dec_job_t* job = (lsraw_dec_job_t*)ctx;
+    for (int32_t s = tid; s < job->blocks_x; s += job->num_threads) {
+        lsraw_decode_one_strip(job, s);
     }
-    return 0;
 }
-#else
-static void* lsraw_dec_worker_fn(void* arg) {
-    lsraw_dec_worker_arg_t* w = (lsraw_dec_worker_arg_t*)arg;
-    for (int32_t s = w->thread_idx; s < w->job->blocks_x; s += w->job->num_threads) {
-        lsraw_decode_one_strip(w->job, s);
-    }
-    return NULL;
-}
-#endif
 
 FUJI_CODEC_EXPORT int32_t fuji_lsraw_decode_bayer(
     const uint8_t* src_stream,
@@ -1858,47 +2144,7 @@ FUJI_CODEC_EXPORT int32_t fuji_lsraw_decode_bayer(
             lsraw_decode_one_strip(&job, s);
         }
     } else {
-        lsraw_dec_worker_arg_t args[LSRAW_MAX_THREADS];
-#if defined(_WIN32)
-        HANDLE threads[LSRAW_MAX_THREADS];
-        int spawned = 0;
-        for (int32_t t = 1; t < n_threads; ++t) {
-            args[t].job = &job;
-            args[t].thread_idx = t;
-            uintptr_t h = _beginthreadex(NULL, 0, lsraw_dec_worker_fn, &args[t], 0, NULL);
-            if (h != 0) {
-                threads[spawned++] = (HANDLE)h;
-            } else {
-                lsraw_dec_worker_fn(&args[t]);
-            }
-        }
-        args[0].job = &job;
-        args[0].thread_idx = 0;
-        lsraw_dec_worker_fn(&args[0]);
-        if (spawned > 0) {
-            WaitForMultipleObjects((DWORD)spawned, threads, TRUE, INFINITE);
-            for (int i = 0; i < spawned; ++i) CloseHandle(threads[i]);
-        }
-#else
-        pthread_t threads[LSRAW_MAX_THREADS];
-        int spawned[LSRAW_MAX_THREADS];
-        memset(spawned, 0, sizeof(spawned));
-        for (int32_t t = 1; t < n_threads; ++t) {
-            args[t].job = &job;
-            args[t].thread_idx = t;
-            if (pthread_create(&threads[t], NULL, lsraw_dec_worker_fn, &args[t]) == 0) {
-                spawned[t] = 1;
-            } else {
-                lsraw_dec_worker_fn(&args[t]);
-            }
-        }
-        args[0].job = &job;
-        args[0].thread_idx = 0;
-        lsraw_dec_worker_fn(&args[0]);
-        for (int32_t t = 1; t < n_threads; ++t) {
-            if (spawned[t]) pthread_join(threads[t], NULL);
-        }
-#endif
+        fj_jpeg_pool_run_locked(n_threads, lsraw_dec_pool_task, &job);
     }
 
     for (int32_t s = 0; s < blocks_x; ++s) {
@@ -2135,26 +2381,176 @@ static inline void rgb_pair_to_422(
     store_422_pair(dst4, (uint8_t)y0, (uint8_t)y1, (uint8_t)u, (uint8_t)v, is_yyuv);
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static void pack_ycbcr_row_step1_avx2(
+    const uint8_t* s, int32_t pairs, uint8_t* d, int is_yyuv
+) {
+    /* Shuffle masks for 2 pairs (12 bytes: [y0,cb0,cr0, y1,cb1,cr1, y2,cb2,cr2, y3,cb3,cr3]) per 128-bit lane */
+    const __m256i shuf_y   = _mm256_setr_epi8(
+        0, 3, 6, 9, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        0, 3, 6, 9, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    );
+    const __m256i shuf_uv0 = _mm256_setr_epi8(
+        1, 2, 7, 8, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        1, 2, 7, 8, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    );
+    const __m256i shuf_uv1 = _mm256_setr_epi8(
+        4, 5, 10, 11, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        4, 5, 10, 11, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    );
+    int32_t p = 0;
+    /* Keep 4-byte read safety margin for _mm_loadu_si128(s + 12) */
+    for (; p + 5 <= pairs; p += 4) {
+        __m128i lo = _mm_loadu_si128((const __m128i*)s);
+        __m128i hi = _mm_loadu_si128((const __m128i*)(s + 12));
+        __m256i v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        __m256i yv = _mm256_shuffle_epi8(v, shuf_y);
+        __m256i uv0 = _mm256_shuffle_epi8(v, shuf_uv0);
+        __m256i uv1 = _mm256_shuffle_epi8(v, shuf_uv1);
+        __m256i uv = _mm256_avg_epu8(uv0, uv1);
+        __m256i packed = is_yyuv
+            ? _mm256_unpacklo_epi16(yv, uv)
+            : _mm256_unpacklo_epi8(uv, yv);
+        __m128i out_lo = _mm256_castsi256_si128(packed);
+        __m128i out_hi = _mm256_extracti128_si256(packed, 1);
+        _mm_storel_epi64((__m128i*)d, out_lo);
+        _mm_storel_epi64((__m128i*)(d + 8), out_hi);
+        s += 24;
+        d += 16;
+    }
+    for (; p < pairs; ++p) {
+        uint8_t y0  = s[0], cb0 = s[1], cr0 = s[2];
+        uint8_t y1  = s[3], cb1 = s[4], cr1 = s[5];
+        uint8_t u = (uint8_t)(((int32_t)cb0 + (int32_t)cb1 + 1) >> 1);
+        uint8_t v = (uint8_t)(((int32_t)cr0 + (int32_t)cr1 + 1) >> 1);
+        store_422_pair(d, y0, y1, u, v, is_yyuv);
+        s += 6;
+        d += 4;
+    }
+}
+
+__attribute__((target("avx2")))
+static void pack_yuv_planes_row_avx2(
+    const uint8_t* yp, const uint8_t* cbp, const uint8_t* crp,
+    int32_t pairs, uint8_t* d, int is_yyuv
+) {
+    int32_t p = 0;
+    for (; p + 16 <= pairs; p += 16) {
+        __m256i y = _mm256_loadu_si256((const __m256i*)yp);
+        __m128i u = _mm_loadu_si128((const __m128i*)cbp);
+        __m128i v = _mm_loadu_si128((const __m128i*)crp);
+        __m128i uv_lo = _mm_unpacklo_epi8(u, v);
+        __m128i uv_hi = _mm_unpackhi_epi8(u, v);
+        __m256i uv = _mm256_inserti128_si256(_mm256_castsi128_si256(uv_lo), uv_hi, 1);
+        __m256i p0 = is_yyuv ? _mm256_unpacklo_epi16(y, uv) : _mm256_unpacklo_epi8(uv, y);
+        __m256i p1 = is_yyuv ? _mm256_unpackhi_epi16(y, uv) : _mm256_unpackhi_epi8(uv, y);
+        __m256i o0 = _mm256_permute2x128_si256(p0, p1, 0x20);
+        __m256i o1 = _mm256_permute2x128_si256(p0, p1, 0x31);
+        _mm256_storeu_si256((__m256i*)d, o0);
+        _mm256_storeu_si256((__m256i*)(d + 32), o1);
+        yp += 32; cbp += 16; crp += 16; d += 64;
+    }
+    for (; p + 8 <= pairs; p += 8) {
+        __m128i y = _mm_loadu_si128((const __m128i*)yp);
+        __m128i u = _mm_loadl_epi64((const __m128i*)cbp);
+        __m128i v = _mm_loadl_epi64((const __m128i*)crp);
+        __m128i uv = _mm_unpacklo_epi8(u, v);
+        __m128i o0 = is_yyuv ? _mm_unpacklo_epi16(y, uv) : _mm_unpacklo_epi8(uv, y);
+        __m128i o1 = is_yyuv ? _mm_unpackhi_epi16(y, uv) : _mm_unpackhi_epi8(uv, y);
+        _mm_storeu_si128((__m128i*)d, o0);
+        _mm_storeu_si128((__m128i*)(d + 16), o1);
+        yp += 16; cbp += 8; crp += 8; d += 32;
+    }
+    for (; p < pairs; ++p) {
+        store_422_pair(d, yp[0], yp[1], cbp[0], crp[0], is_yyuv);
+        yp += 2; cbp += 1; crp += 1; d += 4;
+    }
+}
+
+static void pack_yuv_planes_row_sse2(
+    const uint8_t* yp, const uint8_t* cbp, const uint8_t* crp,
+    int32_t pairs, uint8_t* d, int is_yyuv
+) {
+    int32_t p = 0;
+    for (; p + 8 <= pairs; p += 8) {
+        __m128i y = _mm_loadu_si128((const __m128i*)yp);
+        __m128i u = _mm_loadl_epi64((const __m128i*)cbp);
+        __m128i v = _mm_loadl_epi64((const __m128i*)crp);
+        __m128i uv = _mm_unpacklo_epi8(u, v);
+        __m128i o0 = is_yyuv ? _mm_unpacklo_epi16(y, uv) : _mm_unpacklo_epi8(uv, y);
+        __m128i o1 = is_yyuv ? _mm_unpackhi_epi16(y, uv) : _mm_unpackhi_epi8(uv, y);
+        _mm_storeu_si128((__m128i*)d, o0);
+        _mm_storeu_si128((__m128i*)(d + 16), o1);
+        yp += 16; cbp += 8; crp += 8; d += 32;
+    }
+    for (; p < pairs; ++p) {
+        store_422_pair(d, yp[0], yp[1], cbp[0], crp[0], is_yyuv);
+        yp += 2; cbp += 1; crp += 1; d += 4;
+    }
+}
+#endif
+
+static void pack_yuv_planes_row_to_422(
+    const uint8_t* y_row, const uint8_t* cb_row, const uint8_t* cr_row,
+    int32_t x_start, int32_t out_w, int32_t aligned_w,
+    uint8_t* dst_row, int is_yyuv
+) {
+    int32_t pairs = out_w >> 1;
+    const uint8_t* yp = y_row + x_start;
+    const uint8_t* cbp = cb_row + (x_start >> 1);
+    const uint8_t* crp = cr_row + (x_start >> 1);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (g_rt.simd_caps & FUJI_CODEC_CAP_SIMD_AVX2) {
+        pack_yuv_planes_row_avx2(yp, cbp, crp, pairs, dst_row, is_yyuv);
+    } else {
+        pack_yuv_planes_row_sse2(yp, cbp, crp, pairs, dst_row, is_yyuv);
+    }
+#else
+    uint8_t* d = dst_row;
+    for (int32_t p = 0; p < pairs; ++p) {
+        store_422_pair(d, yp[0], yp[1], cbp[0], crp[0], is_yyuv);
+        yp += 2; cbp += 1; crp += 1; d += 4;
+    }
+#endif
+    if (out_w & 1) {
+        int32_t lx = x_start + out_w - 1;
+        store_422_pair(dst_row + pairs * 4, y_row[lx], 0, cb_row[lx >> 1], cr_row[lx >> 1], is_yyuv);
+        pairs++;
+    }
+    if (aligned_w > pairs * 2) {
+        fill_neutral_422_span(dst_row + pairs * 4, (aligned_w - pairs * 2) >> 1, is_yyuv);
+    }
+}
+
 static void pack_ycbcr_scanline_to_422(
     const uint8_t* src_ycc, int32_t src_w,
     int32_t x_start, int32_t x_step, int32_t out_w, int32_t aligned_w,
     uint8_t* dst_row, int is_yyuv
 ) {
-    if (x_step == 1 && x_start == 0) {
+    if (x_step == 1 && x_start >= 0 && x_start + out_w <= src_w) {
         int32_t pairs = out_w >> 1;
-        const uint8_t* s = src_ycc;
+        const uint8_t* s = src_ycc + (size_t)x_start * 3u;
         uint8_t* d = dst_row;
-        for (int32_t p = 0; p < pairs; ++p) {
-            uint8_t y0  = s[0], cb0 = s[1], cr0 = s[2];
-            uint8_t y1  = s[3], cb1 = s[4], cr1 = s[5];
-            uint8_t u = (uint8_t)(((int32_t)cb0 + (int32_t)cb1 + 1) >> 1);
-            uint8_t v = (uint8_t)(((int32_t)cr0 + (int32_t)cr1 + 1) >> 1);
-            store_422_pair(d, y0, y1, u, v, is_yyuv);
-            s += 6;
-            d += 4;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (g_rt.simd_caps & FUJI_CODEC_CAP_SIMD_AVX2) {
+            pack_ycbcr_row_step1_avx2(s, pairs, d, is_yyuv);
+            d += (size_t)pairs * 4u;
+        } else
+#endif
+        {
+            for (int32_t p = 0; p < pairs; ++p) {
+                uint8_t y0  = s[0], cb0 = s[1], cr0 = s[2];
+                uint8_t y1  = s[3], cb1 = s[4], cr1 = s[5];
+                uint8_t u = (uint8_t)(((int32_t)cb0 + (int32_t)cb1 + 1) >> 1);
+                uint8_t v = (uint8_t)(((int32_t)cr0 + (int32_t)cr1 + 1) >> 1);
+                store_422_pair(d, y0, y1, u, v, is_yyuv);
+                s += 6;
+                d += 4;
+            }
         }
         if (out_w & 1) {
-            int32_t idx = (out_w - 1) * 3;
+            int32_t idx = (x_start + out_w - 1) * 3;
             store_422_pair(d, src_ycc[idx + 0], 0, src_ycc[idx + 1], src_ycc[idx + 2], is_yyuv);
             pairs++;
         }
@@ -2341,7 +2737,235 @@ FUJI_CODEC_EXPORT int32_t fuji_jpeg_probe_header(
     return 0;
 }
 
-static int32_t jpeg_decode_to_422(
+static int32_t jpeg_decode_to_422_single_libjpeg8(
+    const uint8_t* src_jpeg,
+    int32_t src_jpeg_len,
+    int32_t downscale_shift,
+    int32_t crop_enabled,
+    int32_t crop_x0,
+    int32_t crop_x1,
+    int32_t crop_y0,
+    int32_t crop_y1,
+    uint8_t* dst_422,
+    int32_t dst_capacity,
+    int32_t* out_meta,
+    int is_yyuv
+);
+
+typedef struct {
+    const uint8_t* src_jpeg;
+    int32_t sos_end;
+    int32_t sof0_pos;
+    int32_t src_w;
+    int32_t src_h;
+    int32_t rows_per_iv;
+    int32_t num_ivs;
+    int32_t scale_factor;
+    int32_t downscale_shift;
+    int32_t stride;
+    int32_t is_yyuv;
+    int32_t n_threads;
+    const int32_t* iv_starts;
+    const int32_t* iv_ends;
+    uint8_t* dst_422;
+    int32_t dst_capacity;
+    int32_t errors[LSRAW_MAX_THREADS];
+} fj_dri_dec_job_t;
+
+static void fj_dri_dec_worker(void* ctx, int32_t tid) {
+    fj_dri_dec_job_t* job = (fj_dri_dec_job_t*)ctx;
+    int32_t iv0 = (int32_t)(((int64_t)tid * job->num_ivs) / job->n_threads);
+    int32_t iv1 = (int32_t)(((int64_t)(tid + 1) * job->num_ivs) / job->n_threads);
+    if (iv0 >= iv1) return;
+
+    int32_t y_src_start = iv0 * job->rows_per_iv;
+    int32_t y_src_end = iv1 * job->rows_per_iv;
+    if (y_src_end > job->src_h) y_src_end = job->src_h;
+    int32_t chunk_src_h = y_src_end - y_src_start;
+    if (chunk_src_h <= 0) return;
+
+    int32_t scan_start = job->iv_starts[iv0];
+    int32_t scan_end = job->iv_ends[iv1 - 1];
+    int32_t scan_len = scan_end - scan_start;
+    if (scan_len <= 0) { job->errors[tid] = 1; return; }
+
+    size_t chunk_len = (size_t)job->sos_end + (size_t)scan_len + 2u;
+    uint8_t* chunk_buf = (uint8_t*)malloc(chunk_len);
+    if (!chunk_buf) { job->errors[tid] = 1; return; }
+
+    memcpy(chunk_buf, job->src_jpeg, (size_t)job->sos_end);
+    /* Patch SOF0 height to exact chunk_src_h */
+    chunk_buf[job->sof0_pos + 5] = (uint8_t)((chunk_src_h >> 8) & 0xFF);
+    chunk_buf[job->sof0_pos + 6] = (uint8_t)(chunk_src_h & 0xFF);
+
+    memcpy(chunk_buf + job->sos_end, job->src_jpeg + scan_start, (size_t)scan_len);
+    /* Renumber internal RST markers inside this chunk starting at RST0 (0xFFD0) */
+    for (int32_t k = iv0; k < iv1 - 1; ++k) {
+        int32_t rel = job->iv_ends[k] - scan_start;
+        if (rel >= 0 && rel + 1 < scan_len && chunk_buf[job->sos_end + rel] == 0xFFu) {
+            chunk_buf[job->sos_end + rel + 1] = (uint8_t)(0xD0u + ((uint32_t)(k - iv0) & 7u));
+        }
+    }
+    chunk_buf[job->sos_end + scan_len]     = 0xFFu;
+    chunk_buf[job->sos_end + scan_len + 1] = 0xD9u;
+
+    int32_t dst_y0 = y_src_start / job->scale_factor;
+    size_t dst_off = (size_t)dst_y0 * (size_t)job->stride;
+    int32_t rc = jpeg_decode_to_422_single_libjpeg8(
+        chunk_buf, (int32_t)chunk_len, job->downscale_shift,
+        0, 0, 0, 0, 0,
+        job->dst_422 + dst_off, (int32_t)((size_t)job->dst_capacity - dst_off),
+        NULL, job->is_yyuv
+    );
+    free(chunk_buf);
+    if (rc < 0) job->errors[tid] = 1;
+}
+
+static int32_t try_jpeg_decode_dri_mt(
+    const uint8_t* src_jpeg,
+    int32_t src_jpeg_len,
+    int32_t downscale_shift,
+    uint8_t* dst_422,
+    int32_t dst_capacity,
+    int32_t* out_meta,
+    int is_yyuv
+) {
+    if (!g_rt.has_libjpeg8 || src_jpeg_len < 64 || src_jpeg[0] != 0xFFu || src_jpeg[1] != 0xD8u) {
+        return 0;
+    }
+    int32_t n_threads = fuji_codec_default_threads();
+    if (n_threads < 2) return 0;
+    if (n_threads > LSRAW_MAX_THREADS) n_threads = LSRAW_MAX_THREADS;
+
+    int32_t sof0_pos = -1, dri_val = 0, sos_end = -1;
+    int32_t src_w = 0, src_h = 0, h0 = 0, v0 = 0, is_420 = 0;
+    int32_t pos = 2;
+    while (pos + 4 <= src_jpeg_len) {
+        if (src_jpeg[pos] != 0xFFu) return 0;
+        while (pos < src_jpeg_len && src_jpeg[pos] == 0xFFu) pos++;
+        if (pos >= src_jpeg_len) return 0;
+        uint8_t m = src_jpeg[pos++];
+        if (m == 0xD9u) return 0;
+        if (m == 0x01u || (m >= 0xD0u && m <= 0xD8u)) continue;
+        if (pos + 2 > src_jpeg_len) return 0;
+        int32_t seg_len = ((int32_t)src_jpeg[pos] << 8) | (int32_t)src_jpeg[pos + 1];
+        if (seg_len < 2 || pos + seg_len > src_jpeg_len) return 0;
+        if (m == 0xC0u) {
+            if (sof0_pos >= 0 || seg_len < 17) return 0;
+            if (src_jpeg[pos + 2] != 8u || src_jpeg[pos + 7] != 3u) return 0;
+            src_h = ((int32_t)src_jpeg[pos + 3] << 8) | (int32_t)src_jpeg[pos + 4];
+            src_w = ((int32_t)src_jpeg[pos + 5] << 8) | (int32_t)src_jpeg[pos + 6];
+            int32_t samp0 = src_jpeg[pos + 9];
+            int32_t samp1 = src_jpeg[pos + 12];
+            int32_t samp2 = src_jpeg[pos + 15];
+            h0 = samp0 >> 4; v0 = samp0 & 0xF;
+            if (h0 != 2 || (v0 != 1 && v0 != 2) || samp1 != 0x11 || samp2 != 0x11) return 0;
+            is_420 = (v0 == 2) ? 1 : 0;
+            sof0_pos = pos - 2;
+        } else if (m == 0xC1u || m == 0xC2u || m == 0xC3u || m == 0xC9u || m == 0xCAu) {
+            return 0; /* non-baseline */
+        } else if (m == 0xDDu) {
+            if (seg_len != 4) return 0;
+            dri_val = ((int32_t)src_jpeg[pos + 2] << 8) | (int32_t)src_jpeg[pos + 3];
+        } else if (m == 0xDAu) {
+            sos_end = pos + seg_len;
+            break;
+        }
+        pos += seg_len;
+    }
+
+    if (sof0_pos < 0 || dri_val <= 0 || sos_end < 0 || src_w <= 0 || src_h <= 0) return 0;
+    if ((int64_t)src_w * (int64_t)src_h < 262144LL) return 0;
+
+    int32_t rx0, ry0, scale_factor, out_w, out_h, aligned_w, aligned_h, stride;
+    int64_t total_bytes;
+    if (!compute_decode_geometry(
+            src_w, src_h, is_420, downscale_shift, 0, 0, 0, 0, 0,
+            &rx0, &ry0, &scale_factor, &out_w, &out_h, &aligned_w, &aligned_h, &stride, &total_bytes)) {
+        return 0;
+    }
+    if (out_meta) {
+        out_meta[0] = out_w; out_meta[1] = out_h; out_meta[2] = stride;
+        out_meta[3] = (total_bytes <= (int64_t)INT32_MAX) ? (int32_t)total_bytes : INT32_MAX;
+        out_meta[4] = is_420;
+    }
+    if (total_bytes <= 0 || total_bytes > (int64_t)dst_capacity) return FUJI_CODEC_ERR_OVERFLOW;
+
+    int32_t mcu_w = h0 * 8;
+    int32_t mcu_h = v0 * 8;
+    int32_t mcu_cols = (src_w + mcu_w - 1) / mcu_w;
+    if (mcu_cols <= 0 || (dri_val % mcu_cols) != 0) return 0;
+    int32_t rows_per_iv = (dri_val / mcu_cols) * mcu_h;
+    if (rows_per_iv <= 0 || (rows_per_iv % scale_factor) != 0) return 0;
+    int32_t expected_ivs = (src_h + rows_per_iv - 1) / rows_per_iv;
+    if (expected_ivs < 2 || expected_ivs > 2048) return 0;
+
+    int32_t iv_starts[2048], iv_ends[2048];
+    int32_t cur_iv = 0;
+    iv_starts[0] = sos_end;
+    const uint8_t* p = src_jpeg + sos_end;
+    const uint8_t* end = src_jpeg + src_jpeg_len;
+    int found_eoi = 0;
+    while (p < end) {
+        const uint8_t* ff = (const uint8_t*)memchr(p, 0xFF, (size_t)(end - p));
+        if (!ff || ff + 1 >= end) break;
+        uint8_t next = ff[1];
+        if (next == 0x00u) {
+            p = ff + 2;
+            continue;
+        }
+        if (next >= 0xD0u && next <= 0xD7u) {
+            if ((int32_t)(next - 0xD0u) != (cur_iv & 7) || cur_iv + 1 >= expected_ivs) return 0;
+            iv_ends[cur_iv] = (int32_t)(ff - src_jpeg);
+            cur_iv++;
+            iv_starts[cur_iv] = (int32_t)(ff + 2 - src_jpeg);
+            p = ff + 2;
+            continue;
+        }
+        if (next == 0xD9u) {
+            iv_ends[cur_iv] = (int32_t)(ff - src_jpeg);
+            found_eoi = 1;
+            break;
+        }
+        if (next == 0xFFu) {
+            p = ff + 1;
+            continue;
+        }
+        return 0;
+    }
+    if (!found_eoi || cur_iv + 1 != expected_ivs) return 0;
+
+    if (n_threads > expected_ivs) n_threads = expected_ivs;
+    fj_dri_dec_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.src_jpeg = src_jpeg;
+    job.sos_end = sos_end;
+    job.sof0_pos = sof0_pos;
+    job.src_w = src_w;
+    job.src_h = src_h;
+    job.rows_per_iv = rows_per_iv;
+    job.num_ivs = expected_ivs;
+    job.scale_factor = scale_factor;
+    job.downscale_shift = downscale_shift;
+    job.stride = stride;
+    job.is_yyuv = is_yyuv;
+    job.n_threads = n_threads;
+    job.iv_starts = iv_starts;
+    job.iv_ends = iv_ends;
+    job.dst_422 = dst_422;
+    job.dst_capacity = dst_capacity;
+
+    fj_jpeg_pool_run_locked(n_threads, fj_dri_dec_worker, &job);
+    for (int32_t t = 0; t < n_threads; ++t) {
+        if (job.errors[t]) return 0; /* fall back safely to single-threaded libjpeg8 */
+    }
+    for (int32_t y = out_h; y < aligned_h; ++y) {
+        fill_neutral_422_span(dst_422 + (size_t)y * (size_t)stride, aligned_w >> 1, is_yyuv);
+    }
+    return (int32_t)total_bytes;
+}
+
+static int32_t jpeg_decode_to_422_single_libjpeg8(
     const uint8_t* src_jpeg,
     int32_t src_jpeg_len,
     int32_t downscale_shift,
@@ -2355,94 +2979,135 @@ static int32_t jpeg_decode_to_422(
     int32_t* out_meta,
     int is_yyuv
 ) {
-    if (!src_jpeg || src_jpeg_len < 4 || !dst_422 || dst_capacity <= 0) {
+    struct fj_jpeg_decompress_struct dinfo;
+    struct fj_err_ctx jerr;
+    uint8_t* volatile scanline = NULL;
+    memset(&dinfo, 0, sizeof(dinfo));
+    dinfo.err = g_rt.std_error(&jerr.pub);
+    jerr.pub.error_exit = fj_jpeg_error_exit;
+    jerr.pub.emit_message = fj_jpeg_emit_message;
+
+    if (setjmp(jerr.env) != 0) {
+        free(scanline);
+        g_rt.destroy_decompress(&dinfo);
+        return FUJI_CODEC_ERR_CODEC;
+    }
+
+    g_rt.create_decompress(&dinfo, FJ_JPEG_LIB_VERSION, sizeof(dinfo));
+    g_rt.mem_src(&dinfo, src_jpeg, (unsigned long)src_jpeg_len);
+    if (g_rt.read_header(&dinfo, 1) != 1) {
+        g_rt.destroy_decompress(&dinfo);
+        return FUJI_CODEC_ERR_CODEC;
+    }
+
+    int32_t src_w = (int32_t)dinfo.image_width;
+    int32_t src_h = (int32_t)dinfo.image_height;
+    int32_t is_420 = (dinfo.num_components >= 3 && dinfo.comp_info != NULL &&
+                      dinfo.comp_info[0].v_samp_factor > dinfo.comp_info[1].v_samp_factor) ? 1 : 0;
+
+    int32_t rx0, ry0, scale_factor, out_w, out_h, aligned_w, aligned_h, stride;
+    int64_t total_bytes;
+    if (!compute_decode_geometry(
+        src_w, src_h, is_420, downscale_shift, crop_enabled, crop_x0, crop_x1, crop_y0, crop_y1,
+        &rx0, &ry0, &scale_factor, &out_w, &out_h, &aligned_w, &aligned_h, &stride, &total_bytes
+    )) {
+        g_rt.destroy_decompress(&dinfo);
         return FUJI_CODEC_ERR_INVALID_ARGS;
     }
-    ensure_runtime_init();
 
-    if (g_rt.has_libjpeg8) {
-        struct fj_jpeg_decompress_struct dinfo;
-        struct fj_err_ctx jerr;
-        uint8_t* volatile scanline = NULL;
-        memset(&dinfo, 0, sizeof(dinfo));
-        dinfo.err = g_rt.std_error(&jerr.pub);
-        jerr.pub.error_exit = fj_jpeg_error_exit;
-        jerr.pub.emit_message = fj_jpeg_emit_message;
+    if (out_meta) {
+        out_meta[0] = out_w;
+        out_meta[1] = out_h;
+        out_meta[2] = stride;
+        out_meta[3] = (total_bytes <= (int64_t)INT32_MAX) ? (int32_t)total_bytes : INT32_MAX;
+        out_meta[4] = is_420;
+    }
+    if (total_bytes <= 0 || total_bytes > (int64_t)dst_capacity) {
+        g_rt.destroy_decompress(&dinfo);
+        return FUJI_CODEC_ERR_OVERFLOW;
+    }
 
-        if (setjmp(jerr.env) != 0) {
-            free(scanline);
+    int mode = 0;
+    if (dinfo.jpeg_color_space == FJ_JCS_YCbCr) {
+        dinfo.out_color_space = FJ_JCS_YCbCr;
+        mode = 0;
+    } else if (dinfo.jpeg_color_space == FJ_JCS_GRAYSCALE) {
+        dinfo.out_color_space = FJ_JCS_GRAYSCALE;
+        mode = 1;
+    } else {
+        dinfo.out_color_space = FJ_JCS_RGB;
+        mode = 2;
+    }
+    dinfo.dct_method = FJ_JDCT_ISLOW;
+    dinfo.do_fancy_upsampling = 0;
+
+    int32_t x_start = rx0;
+    int32_t y_start = ry0;
+    int32_t step    = scale_factor;
+    if (scale_factor > 1 && (!crop_enabled || ((rx0 % scale_factor) == 0 && (ry0 % scale_factor) == 0))) {
+        dinfo.scale_num   = 1;
+        dinfo.scale_denom = (unsigned int)scale_factor;
+        x_start = rx0 / scale_factor;
+        y_start = ry0 / scale_factor;
+        step    = 1;
+    }
+
+    int use_raw_planar = 0;
+    if (g_rt.read_raw_data && mode == 0 && scale_factor == 1 && (rx0 & 1) == 0 &&
+        dinfo.num_components == 3 && dinfo.comp_info != NULL &&
+        dinfo.comp_info[0].h_samp_factor == 2 &&
+        (dinfo.comp_info[0].v_samp_factor == 1 || dinfo.comp_info[0].v_samp_factor == 2) &&
+        dinfo.comp_info[1].h_samp_factor == 1 && dinfo.comp_info[1].v_samp_factor == 1 &&
+        dinfo.comp_info[2].h_samp_factor == 1 && dinfo.comp_info[2].v_samp_factor == 1) {
+        dinfo.raw_data_out = 1;
+        use_raw_planar = 1;
+    }
+
+    g_rt.start_decompress(&dinfo);
+
+    int32_t dec_w = (int32_t)dinfo.output_width;
+    int32_t dec_h = (int32_t)dinfo.output_height;
+    int32_t comps = dinfo.output_components;
+
+    int32_t target_y = 0;
+    if (use_raw_planar) {
+        int32_t v0 = dinfo.comp_info[0].v_samp_factor;
+        int32_t imcu_h = v0 * 8;
+        size_t y_buf_w = (size_t)((dec_w + 15) & ~15);
+        size_t c_buf_w = (size_t)((((dec_w + 1) >> 1) + 7) & ~7);
+        size_t y_plane_sz = y_buf_w * (size_t)imcu_h;
+        size_t c_plane_sz = c_buf_w * 8u;
+        scanline = (uint8_t*)malloc(y_plane_sz + 2u * c_plane_sz);
+        if (!scanline) {
             g_rt.destroy_decompress(&dinfo);
             return FUJI_CODEC_ERR_CODEC;
         }
-
-        g_rt.create_decompress(&dinfo, FJ_JPEG_LIB_VERSION, sizeof(dinfo));
-        g_rt.mem_src(&dinfo, src_jpeg, (unsigned long)src_jpeg_len);
-        if (g_rt.read_header(&dinfo, 1) != 1) {
-            g_rt.destroy_decompress(&dinfo);
-            return FUJI_CODEC_ERR_CODEC;
+        fj_JSAMPROW y_rows[16], cb_rows[8], cr_rows[8];
+        uint8_t* cb_base = scanline + y_plane_sz;
+        uint8_t* cr_base = cb_base + c_plane_sz;
+        for (int32_t i = 0; i < imcu_h; ++i) y_rows[i] = scanline + (size_t)i * y_buf_w;
+        for (int32_t i = 0; i < 8; ++i) {
+            cb_rows[i] = cb_base + (size_t)i * c_buf_w;
+            cr_rows[i] = cr_base + (size_t)i * c_buf_w;
         }
-
-        int32_t src_w = (int32_t)dinfo.image_width;
-        int32_t src_h = (int32_t)dinfo.image_height;
-        int32_t is_420 = (dinfo.num_components >= 3 && dinfo.comp_info != NULL &&
-                          dinfo.comp_info[0].v_samp_factor > dinfo.comp_info[1].v_samp_factor) ? 1 : 0;
-
-        int32_t rx0, ry0, scale_factor, out_w, out_h, aligned_w, aligned_h, stride;
-        int64_t total_bytes;
-        if (!compute_decode_geometry(
-            src_w, src_h, is_420, downscale_shift, crop_enabled, crop_x0, crop_x1, crop_y0, crop_y1,
-            &rx0, &ry0, &scale_factor, &out_w, &out_h, &aligned_w, &aligned_h, &stride, &total_bytes
-        )) {
-            g_rt.destroy_decompress(&dinfo);
-            return FUJI_CODEC_ERR_INVALID_ARGS;
+        fj_JSAMPARRAY planes[3] = { y_rows, cb_rows, cr_rows };
+        while ((int32_t)dinfo.output_scanline < dec_h && target_y < out_h) {
+            int32_t cur_base_y = (int32_t)dinfo.output_scanline;
+            fj_JDIMENSION got = g_rt.read_raw_data(&dinfo, planes, (fj_JDIMENSION)imcu_h);
+            if (got == 0) break;
+            int32_t valid = (int32_t)got;
+            if (cur_base_y + valid > dec_h) valid = dec_h - cur_base_y;
+            for (int32_t bi = 0; bi < valid && target_y < out_h; ++bi) {
+                int32_t cur_y = cur_base_y + bi;
+                if (cur_y >= ry0) {
+                    int32_t cy = (v0 == 2) ? (bi >> 1) : bi;
+                    uint8_t* dst_row = dst_422 + (size_t)target_y * (size_t)stride;
+                    pack_yuv_planes_row_to_422(y_rows[bi], cb_rows[cy], cr_rows[cy], rx0, out_w, aligned_w, dst_row, is_yyuv);
+                    target_y++;
+                }
+            }
         }
-
-        if (out_meta) {
-            out_meta[0] = out_w;
-            out_meta[1] = out_h;
-            out_meta[2] = stride;
-            out_meta[3] = (total_bytes <= (int64_t)INT32_MAX) ? (int32_t)total_bytes : INT32_MAX;
-            out_meta[4] = is_420;
-        }
-        if (total_bytes <= 0 || total_bytes > (int64_t)dst_capacity) {
-            g_rt.destroy_decompress(&dinfo);
-            return FUJI_CODEC_ERR_OVERFLOW;
-        }
-
-        /* Choose direct color space: JCS_YCbCr avoids RGB round-trip completely! */
-        int mode = 0; /* 0 = YCbCr, 1 = Grayscale, 2 = RGB fallback */
-        if (dinfo.jpeg_color_space == FJ_JCS_YCbCr) {
-            dinfo.out_color_space = FJ_JCS_YCbCr;
-            mode = 0;
-        } else if (dinfo.jpeg_color_space == FJ_JCS_GRAYSCALE) {
-            dinfo.out_color_space = FJ_JCS_GRAYSCALE;
-            mode = 1;
-        } else {
-            dinfo.out_color_space = FJ_JCS_RGB;
-            mode = 2;
-        }
-        dinfo.dct_method = FJ_JDCT_ISLOW;
-        /* Avoid redundant triangle chroma upsampling when packing directly back to UYVY422 */
-        dinfo.do_fancy_upsampling = 0;
-
-        /* Use hardware libjpeg IDCT 1/2, 1/4, 1/8 downscaling whenever crop origin aligns cleanly */
-        int32_t x_start = rx0;
-        int32_t y_start = ry0;
-        int32_t step    = scale_factor;
-        if (scale_factor > 1 && (!crop_enabled || ((rx0 % scale_factor) == 0 && (ry0 % scale_factor) == 0))) {
-            dinfo.scale_num   = 1;
-            dinfo.scale_denom = (unsigned int)scale_factor;
-            x_start = rx0 / scale_factor;
-            y_start = ry0 / scale_factor;
-            step    = 1;
-        }
-
-        g_rt.start_decompress(&dinfo);
-
-        int32_t dec_w = (int32_t)dinfo.output_width;
-        int32_t dec_h = (int32_t)dinfo.output_height;
-        int32_t comps = dinfo.output_components;
-
+    } else {
         const int32_t batch_cap = 16;
         size_t row_bytes = (size_t)dec_w * (size_t)comps;
         scanline = (uint8_t*)malloc(row_bytes * (size_t)batch_cap);
@@ -2455,7 +3120,6 @@ static int32_t jpeg_decode_to_422(
             row_ptrs[i] = scanline + (size_t)i * row_bytes;
         }
 
-        int32_t target_y = 0;
         int32_t next_src_y = y_start;
         while ((int32_t)dinfo.output_scanline < dec_h && target_y < out_h) {
             int32_t cur_base_y = (int32_t)dinfo.output_scanline;
@@ -2481,25 +3145,55 @@ static int32_t jpeg_decode_to_422(
                 }
             }
         }
+    }
 
-        /* Drain remaining scanlines only if needed, or destroy directly (jpeg_destroy_decompress safely aborts) */
-        if ((int32_t)dinfo.output_scanline >= dec_h) {
-            g_rt.finish_decompress(&dinfo);
+    if ((int32_t)dinfo.output_scanline >= dec_h) {
+        g_rt.finish_decompress(&dinfo);
+    }
+    g_rt.destroy_decompress(&dinfo);
+    free(scanline);
+
+    if (target_y < out_h) {
+        return FUJI_CODEC_ERR_CODEC;
+    }
+
+    for (int32_t y = out_h; y < aligned_h; ++y) {
+        fill_neutral_422_span(dst_422 + (size_t)y * (size_t)stride, aligned_w >> 1, is_yyuv);
+    }
+
+    return (int32_t)total_bytes;
+}
+
+static int32_t jpeg_decode_to_422(
+    const uint8_t* src_jpeg,
+    int32_t src_jpeg_len,
+    int32_t downscale_shift,
+    int32_t crop_enabled,
+    int32_t crop_x0,
+    int32_t crop_x1,
+    int32_t crop_y0,
+    int32_t crop_y1,
+    uint8_t* dst_422,
+    int32_t dst_capacity,
+    int32_t* out_meta,
+    int is_yyuv
+) {
+    if (!src_jpeg || src_jpeg_len < 4 || !dst_422 || dst_capacity <= 0) {
+        return FUJI_CODEC_ERR_INVALID_ARGS;
+    }
+    ensure_runtime_init();
+
+    if (g_rt.has_libjpeg8) {
+        if (!crop_enabled) {
+            int32_t mt_rc = try_jpeg_decode_dri_mt(
+                src_jpeg, src_jpeg_len, downscale_shift, dst_422, dst_capacity, out_meta, is_yyuv
+            );
+            if (mt_rc != 0) return mt_rc;
         }
-        g_rt.destroy_decompress(&dinfo);
-        free(scanline);
-
-        if (target_y < out_h) {
-            /* Corrupt/truncated JPEG did not produce requested lines */
-            return FUJI_CODEC_ERR_CODEC;
-        }
-
-        /* Fill bottom alignment padding rows with neutral packed 4:2:2 black */
-        for (int32_t y = out_h; y < aligned_h; ++y) {
-            fill_neutral_422_span(dst_422 + (size_t)y * (size_t)stride, aligned_w >> 1, is_yyuv);
-        }
-
-        return (int32_t)total_bytes;
+        return jpeg_decode_to_422_single_libjpeg8(
+            src_jpeg, src_jpeg_len, downscale_shift, crop_enabled,
+            crop_x0, crop_x1, crop_y0, crop_y1, dst_422, dst_capacity, out_meta, is_yyuv
+        );
     }
 
     if (g_rt.has_libjpeg62) {
@@ -2576,47 +3270,98 @@ static int32_t jpeg_decode_to_422(
             step    = 1;
         }
 
+        /* Use raw_data_out = TRUE planar fastpath for 1:1 4:2:2 / 4:2:0 YCbCr (zero chroma upsampling/interleave!) */
+        int use_raw_planar = 0;
+        if (g_rt.read_raw_data && mode == 0 && scale_factor == 1 && (rx0 & 1) == 0 &&
+            dinfo.num_components == 3 && dinfo.comp_info != NULL &&
+            dinfo.comp_info[0].h_samp_factor == 2 &&
+            (dinfo.comp_info[0].v_samp_factor == 1 || dinfo.comp_info[0].v_samp_factor == 2) &&
+            dinfo.comp_info[1].h_samp_factor == 1 && dinfo.comp_info[1].v_samp_factor == 1 &&
+            dinfo.comp_info[2].h_samp_factor == 1 && dinfo.comp_info[2].v_samp_factor == 1) {
+            dinfo.raw_data_out = 1;
+            use_raw_planar = 1;
+        }
+
         g_rt.start_decompress(&dinfo);
 
         int32_t dec_w = (int32_t)dinfo.output_width;
         int32_t dec_h = (int32_t)dinfo.output_height;
         int32_t comps = dinfo.output_components;
 
-        const int32_t batch_cap = 16;
-        size_t row_bytes = (size_t)dec_w * (size_t)comps;
-        scanline = (uint8_t*)malloc(row_bytes * (size_t)batch_cap);
-        if (!scanline) {
-            g_rt.destroy_decompress(&dinfo);
-            return FUJI_CODEC_ERR_CODEC;
-        }
-        fj_JSAMPROW row_ptrs[16];
-        for (int32_t i = 0; i < batch_cap; ++i) {
-            row_ptrs[i] = scanline + (size_t)i * row_bytes;
-        }
-
         int32_t target_y = 0;
-        int32_t next_src_y = y_start;
-        while ((int32_t)dinfo.output_scanline < dec_h && target_y < out_h) {
-            int32_t cur_base_y = (int32_t)dinfo.output_scanline;
-            int32_t want = dec_h - cur_base_y;
-            if (want > batch_cap) want = batch_cap;
-            fj_JDIMENSION got = g_rt.read_scanlines(&dinfo, row_ptrs, (fj_JDIMENSION)want);
-            if (got == 0) break;
-            for (int32_t bi = 0; bi < (int32_t)got && target_y < out_h; ++bi) {
-                int32_t cur_y = cur_base_y + bi;
-                const uint8_t* line = row_ptrs[bi];
-                while (target_y < out_h && cur_y == next_src_y) {
-                    uint8_t* dst_row = dst_422 + (size_t)target_y * (size_t)stride;
-                    if (mode == 0) {
-                        pack_ycbcr_scanline_to_422(line, dec_w, x_start, step, out_w, aligned_w, dst_row, is_yyuv);
-                    } else if (mode == 1) {
-                        pack_gray_scanline_to_422(line, dec_w, x_start, step, out_w, aligned_w, dst_row, is_yyuv);
-                    } else {
-                        pack_rgb_scanline_to_422(line, dec_w, x_start, step, out_w, aligned_w, dst_row, is_yyuv);
+        if (use_raw_planar) {
+            int32_t v0 = dinfo.comp_info[0].v_samp_factor;
+            int32_t imcu_h = v0 * 8;
+            size_t y_buf_w = (size_t)((dec_w + 15) & ~15);
+            size_t c_buf_w = (size_t)((((dec_w + 1) >> 1) + 7) & ~7);
+            size_t y_plane_sz = y_buf_w * (size_t)imcu_h;
+            size_t c_plane_sz = c_buf_w * 8u;
+            scanline = (uint8_t*)malloc(y_plane_sz + 2u * c_plane_sz);
+            if (!scanline) {
+                g_rt.destroy_decompress(&dinfo);
+                return FUJI_CODEC_ERR_CODEC;
+            }
+            fj_JSAMPROW y_rows[16], cb_rows[8], cr_rows[8];
+            uint8_t* cb_base = scanline + y_plane_sz;
+            uint8_t* cr_base = cb_base + c_plane_sz;
+            for (int32_t i = 0; i < imcu_h; ++i) y_rows[i] = scanline + (size_t)i * y_buf_w;
+            for (int32_t i = 0; i < 8; ++i) {
+                cb_rows[i] = cb_base + (size_t)i * c_buf_w;
+                cr_rows[i] = cr_base + (size_t)i * c_buf_w;
+            }
+            fj_JSAMPARRAY planes[3] = { y_rows, cb_rows, cr_rows };
+            while ((int32_t)dinfo.output_scanline < dec_h && target_y < out_h) {
+                int32_t cur_base_y = (int32_t)dinfo.output_scanline;
+                fj_JDIMENSION got = g_rt.read_raw_data(&dinfo, planes, (fj_JDIMENSION)imcu_h);
+                if (got == 0) break;
+                int32_t valid = (int32_t)got;
+                if (cur_base_y + valid > dec_h) valid = dec_h - cur_base_y;
+                for (int32_t bi = 0; bi < valid && target_y < out_h; ++bi) {
+                    int32_t cur_y = cur_base_y + bi;
+                    if (cur_y >= ry0) {
+                        int32_t cy = (v0 == 2) ? (bi >> 1) : bi;
+                        uint8_t* dst_row = dst_422 + (size_t)target_y * (size_t)stride;
+                        pack_yuv_planes_row_to_422(y_rows[bi], cb_rows[cy], cr_rows[cy], rx0, out_w, aligned_w, dst_row, is_yyuv);
+                        target_y++;
                     }
-                    target_y++;
-                    next_src_y = y_start + target_y * step;
-                    if (next_src_y >= dec_h) next_src_y = dec_h - 1;
+                }
+            }
+        } else {
+            const int32_t batch_cap = 16;
+            size_t row_bytes = (size_t)dec_w * (size_t)comps;
+            scanline = (uint8_t*)malloc(row_bytes * (size_t)batch_cap);
+            if (!scanline) {
+                g_rt.destroy_decompress(&dinfo);
+                return FUJI_CODEC_ERR_CODEC;
+            }
+            fj_JSAMPROW row_ptrs[16];
+            for (int32_t i = 0; i < batch_cap; ++i) {
+                row_ptrs[i] = scanline + (size_t)i * row_bytes;
+            }
+
+            int32_t next_src_y = y_start;
+            while ((int32_t)dinfo.output_scanline < dec_h && target_y < out_h) {
+                int32_t cur_base_y = (int32_t)dinfo.output_scanline;
+                int32_t want = dec_h - cur_base_y;
+                if (want > batch_cap) want = batch_cap;
+                fj_JDIMENSION got = g_rt.read_scanlines(&dinfo, row_ptrs, (fj_JDIMENSION)want);
+                if (got == 0) break;
+                for (int32_t bi = 0; bi < (int32_t)got && target_y < out_h; ++bi) {
+                    int32_t cur_y = cur_base_y + bi;
+                    const uint8_t* line = row_ptrs[bi];
+                    while (target_y < out_h && cur_y == next_src_y) {
+                        uint8_t* dst_row = dst_422 + (size_t)target_y * (size_t)stride;
+                        if (mode == 0) {
+                            pack_ycbcr_scanline_to_422(line, dec_w, x_start, step, out_w, aligned_w, dst_row, is_yyuv);
+                        } else if (mode == 1) {
+                            pack_gray_scanline_to_422(line, dec_w, x_start, step, out_w, aligned_w, dst_row, is_yyuv);
+                        } else {
+                            pack_rgb_scanline_to_422(line, dec_w, x_start, step, out_w, aligned_w, dst_row, is_yyuv);
+                        }
+                        target_y++;
+                        next_src_y = y_start + target_y * step;
+                        if (next_src_y >= dec_h) next_src_y = dec_h - 1;
+                    }
                 }
             }
         }
@@ -2670,6 +3415,64 @@ static int32_t jpeg_decode_to_422(
         }
 
         int is_gray = (subsamp == FJ_TJSAMP_GRAY);
+        if (!is_gray && g_rt.tj_decompress_to_yuv_planes &&
+            (subsamp == FJ_TJSAMP_422 || subsamp == FJ_TJSAMP_420)) {
+            int32_t cw = (w + 1) >> 1;
+            int32_t ch = (subsamp == FJ_TJSAMP_420) ? ((h + 1) >> 1) : h;
+            size_t y_sz = (size_t)w * (size_t)h;
+            size_t c_sz = (size_t)cw * (size_t)ch;
+            uint8_t* yuv = (uint8_t*)malloc(y_sz + 2u * c_sz);
+            if (!yuv) {
+                g_rt.tj_destroy(tj);
+                return FUJI_CODEC_ERR_CODEC;
+            }
+            unsigned char* planes[3] = { yuv, yuv + y_sz, yuv + y_sz + c_sz };
+            int strides[3] = { w, cw, cw };
+            int rc = g_rt.tj_decompress_to_yuv_planes(
+                tj, src_jpeg, (unsigned long)src_jpeg_len, planes, w, strides, h, 0
+            );
+            g_rt.tj_destroy(tj);
+            if (rc != 0) {
+                free(yuv);
+                return FUJI_CODEC_ERR_CODEC;
+            }
+            for (int32_t y = 0; y < out_h; ++y) {
+                int32_t sy = clamp_i32(ry0 + y * scale_factor, 0, h - 1);
+                int32_t cy = (subsamp == FJ_TJSAMP_420) ? (sy >> 1) : sy;
+                const uint8_t* y_row  = planes[0] + (size_t)sy * (size_t)w;
+                const uint8_t* cb_row = planes[1] + (size_t)cy * (size_t)cw;
+                const uint8_t* cr_row = planes[2] + (size_t)cy * (size_t)cw;
+                uint8_t* dst_row = dst_422 + (size_t)y * (size_t)stride;
+                if (scale_factor == 1 && (rx0 & 1) == 0) {
+                    pack_yuv_planes_row_to_422(y_row, cb_row, cr_row, rx0, out_w, aligned_w, dst_row, is_yyuv);
+                } else {
+                    int32_t pairs = out_w >> 1;
+                    uint8_t* d = dst_row;
+                    for (int32_t p = 0; p < pairs; ++p) {
+                        int32_t sx0 = clamp_i32(rx0 + (p * 2) * scale_factor, 0, w - 1);
+                        int32_t sx1 = clamp_i32(rx0 + (p * 2 + 1) * scale_factor, 0, w - 1);
+                        uint8_t u = (uint8_t)(((int32_t)cb_row[sx0 >> 1] + (int32_t)cb_row[sx1 >> 1] + 1) >> 1);
+                        uint8_t v = (uint8_t)(((int32_t)cr_row[sx0 >> 1] + (int32_t)cr_row[sx1 >> 1] + 1) >> 1);
+                        store_422_pair(d, y_row[sx0], y_row[sx1], u, v, is_yyuv);
+                        d += 4;
+                    }
+                    if (out_w & 1) {
+                        int32_t sx = clamp_i32(rx0 + (out_w - 1) * scale_factor, 0, w - 1);
+                        store_422_pair(d, y_row[sx], 0, cb_row[sx >> 1], cr_row[sx >> 1], is_yyuv);
+                        pairs++;
+                    }
+                    if (aligned_w > pairs * 2) {
+                        fill_neutral_422_span(dst_row + pairs * 4, (aligned_w - pairs * 2) >> 1, is_yyuv);
+                    }
+                }
+            }
+            for (int32_t y = out_h; y < aligned_h; ++y) {
+                fill_neutral_422_span(dst_422 + (size_t)y * (size_t)stride, aligned_w >> 1, is_yyuv);
+            }
+            free(yuv);
+            return (int32_t)total_bytes;
+        }
+
         int pf = is_gray ? FJ_TJPF_GRAY : FJ_TJPF_RGB;
         int bpp = is_gray ? 1 : 3;
         uint8_t* rgb = (uint8_t*)malloc((size_t)w * (size_t)h * (size_t)bpp);
@@ -4467,8 +5270,6 @@ static void fj_builtin_stitch_worker(void* ctx, int32_t tid) {
  * on CH burst and 102MP still encodes (strictly KERNEL32.dll + msvcrt.dll on Win64).
  * ============================================================================ */
 
-typedef void (*fj_pool_fn_t)(void* ctx, int32_t tid);
-
 typedef struct {
     int initialized;
     int num_workers; /* background workers: 1 .. num_workers (tid 0 runs on caller) */
@@ -4640,6 +5441,19 @@ static void fj_jpeg_pool_run(int32_t n_threads, fj_pool_fn_t fn, void* ctx) {
     pthread_mutex_unlock(&g_jpeg_pool.work_lock);
 }
 #endif
+
+static void fj_jpeg_pool_run_locked(int32_t n_threads, fj_pool_fn_t fn, void* ctx) {
+    fj_jpeg_pool_ensure_init();
+#if defined(_WIN32)
+    EnterCriticalSection(&g_jpeg_pool.call_lock);
+    fj_jpeg_pool_run(n_threads, fn, ctx);
+    LeaveCriticalSection(&g_jpeg_pool.call_lock);
+#else
+    pthread_mutex_lock(&g_jpeg_pool.call_lock);
+    fj_jpeg_pool_run(n_threads, fn, ctx);
+    pthread_mutex_unlock(&g_jpeg_pool.call_lock);
+#endif
+}
 
 static int32_t fj_write_dht_marker(uint8_t* dst, uint8_t tc_th, const uint8_t bits[16], const uint8_t* vals, int32_t nvals) {
     int32_t pos = 0;
@@ -4839,14 +5653,8 @@ static int32_t fj_builtin_jpeg_encode_core(
 
     uint8_t hdr[768];
     int32_t hpos = 0;
-    /* SOI */
+    /* SOI (no APP0 JFIF — firmware wraps SOI with EXIF APP1, and EXIF 2.32 forbids JFIF after APP1) */
     hdr[hpos++] = 0xFF; hdr[hpos++] = 0xD8;
-    /* APP0 JFIF 1.01 */
-    static const uint8_t kApp0[18] = {
-        0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00,
-        0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00
-    };
-    memcpy(hdr + hpos, kApp0, sizeof(kApp0)); hpos += (int32_t)sizeof(kApp0);
 
     /* DQT luma + chroma in zigzag order */
     hdr[hpos++] = 0xFF; hdr[hpos++] = 0xDB; hdr[hpos++] = 0x00; hdr[hpos++] = 0x43; hdr[hpos++] = 0x00;
@@ -5046,6 +5854,7 @@ static int32_t jpeg_encode_422_alloc(
         cinfo.in_color_space   = FJ_JCS_YCbCr;
 
         g_rt.set_defaults(&cinfo);
+        cinfo.write_JFIF_header = 0;
         g_rt.set_quality(&cinfo, q, 1);
         cinfo.dct_method = FJ_JDCT_ISLOW;
         /* Explicit 4:2:2 horizontal subsampling matching MemYc UYVY422 (1x8 iMCU row = 8 scanlines) */
@@ -5142,6 +5951,7 @@ static int32_t jpeg_encode_422_alloc(
         cinfo.in_color_space   = FJ_JCS_YCbCr;
 
         g_rt.set_defaults(&cinfo);
+        cinfo.write_JFIF_header = 0;
         g_rt.set_quality(&cinfo, q, 1);
         cinfo.dct_method = FJ_JDCT_ISLOW;
         cinfo.comp_info[0].h_samp_factor = 2;
@@ -5355,6 +6165,7 @@ FUJI_CODEC_EXPORT int32_t fuji_jpeg_encode_bgr24_alloc(
         cinfo.in_color_space   = FJ_JCS_EXT_BGR;
 
         g_rt.set_defaults(&cinfo);
+        cinfo.write_JFIF_header = 0;
         g_rt.set_quality(&cinfo, q, 1);
         cinfo.dct_method = FJ_JDCT_ISLOW;
         /* 4:2:2 subsampling for photographic fidelity */
@@ -5425,6 +6236,7 @@ FUJI_CODEC_EXPORT int32_t fuji_jpeg_encode_bgr24_alloc(
         cinfo.in_color_space   = FJ_JCS_RGB;
 
         g_rt.set_defaults(&cinfo);
+        cinfo.write_JFIF_header = 0;
         g_rt.set_quality(&cinfo, q, 1);
         cinfo.dct_method = FJ_JDCT_ISLOW;
         cinfo.comp_info[0].h_samp_factor = 2;
@@ -5638,6 +6450,7 @@ FUJI_CODEC_EXPORT int32_t fuji_codec_jpeg_encode_scaled_bgr24(
         cinfo.in_color_space   = FJ_JCS_EXT_BGR;
 
         g_rt.set_defaults(&cinfo);
+        cinfo.write_JFIF_header = 0;
         g_rt.set_quality(&cinfo, q, 1);
         cinfo.dct_method = FJ_JDCT_ISLOW;
         cinfo.comp_info[0].h_samp_factor = 2;
@@ -5719,6 +6532,7 @@ FUJI_CODEC_EXPORT int32_t fuji_codec_jpeg_encode_scaled_bgr24(
         cinfo.in_color_space   = FJ_JCS_RGB;
 
         g_rt.set_defaults(&cinfo);
+        cinfo.write_JFIF_header = 0;
         g_rt.set_quality(&cinfo, q, 1);
         cinfo.dct_method = FJ_JDCT_ISLOW;
         cinfo.comp_info[0].h_samp_factor = 2;
@@ -5770,4 +6584,174 @@ FUJI_CODEC_EXPORT int32_t fuji_codec_jpeg_encode_scaled_bgr24(
         free(mem_buf);
         return actual;
     }
+}
+
+/* ========================================================================= */
+/* Wave 4: Atomic Native C Method-4 LZSS Page Decoder                        */
+/* ========================================================================= */
+
+FUJI_CODEC_EXPORT int32_t fuji_codec_method4_decode(
+    const uint8_t* src,
+    int32_t src_len,
+    uint8_t* dst,
+    int32_t dst_cap,
+    uint8_t* history,
+    int32_t* state
+) {
+    if (!state || !history || src_len < 0 || (src_len > 0 && !src) || dst_cap < 0) {
+        return FUJI_CODEC_ERR_INVALID_ARGS;
+    }
+    const int32_t total_output = state[0];
+    const int32_t total_packed = state[1];
+    int32_t cons = state[2];
+    const int32_t start_prod = state[3];
+    int32_t lit = state[4];
+    int32_t mf  = state[5];
+
+    if (total_output < 0 || total_packed < 0 || start_prod < 0 || start_prod > total_output || cons < 0) {
+        return FUJI_CODEC_ERR_INVALID_ARGS;
+    }
+    if (src_len > total_packed - cons) {
+        return -10;
+    }
+
+    const int32_t remaining_out = total_output - start_prod;
+    const int32_t prefix_len = (start_prod < 2048) ? start_prod : 2048;
+    const int32_t max_work_size = prefix_len + remaining_out;
+
+    uint8_t stack_work[133120]; /* 2048 prefix + 128 KiB output: zero malloc for >99.9% of pages */
+    uint8_t* heap_work = NULL;
+    uint8_t* work = stack_work;
+    int32_t work_cap = (int32_t)sizeof(stack_work);
+
+    if (prefix_len > 0) {
+        if (start_prod < 2048) {
+            memcpy(work, history, (size_t)prefix_len);
+        } else {
+            const int32_t tail_start = start_prod & 2047;
+            const int32_t first = 2048 - tail_start;
+            memcpy(work, history + tail_start, (size_t)first);
+            if (tail_start > 0) {
+                memcpy(work + first, history, (size_t)tail_start);
+            }
+        }
+    }
+
+    int32_t pos = prefix_len;
+    int32_t prod = start_prod;
+    int32_t i = 0;
+    int32_t rc = 0;
+
+    #define M4_ENSURE_CAP(need_end) do { \
+        if (__builtin_expect((need_end) > work_cap, 0)) { \
+            int32_t next_cap = work_cap * 2; \
+            if (next_cap < (need_end) + 4096) next_cap = (need_end) + 4096; \
+            if (next_cap > max_work_size) next_cap = max_work_size; \
+            uint8_t* nb = (uint8_t*)malloc((size_t)next_cap); \
+            if (!nb) { rc = FUJI_CODEC_ERR_CODEC; goto fail; } \
+            memcpy(nb, work, (size_t)pos); \
+            free(heap_work); \
+            heap_work = nb; \
+            work = nb; \
+            work_cap = next_cap; \
+        } \
+    } while (0)
+
+    while (i < src_len) {
+        if (lit > 0) {
+            int32_t chunk = (lit < src_len - i) ? lit : (src_len - i);
+            if (__builtin_expect(prod + chunk > total_output, 0)) { rc = -11; goto fail; }
+            M4_ENSURE_CAP(pos + chunk);
+            memcpy(work + pos, src + i, (size_t)chunk);
+            pos += chunk;
+            prod += chunk;
+            lit -= chunk;
+            i += chunk;
+            cons += chunk;
+            continue;
+        }
+        uint32_t v = src[i++];
+        cons++;
+        if (mf >= 0) {
+            int32_t dist = ((mf & 127) << 4) | (int32_t)(v >> 4);
+            int32_t cnt  = (int32_t)(v & 15u);
+            if (__builtin_expect(dist < 1 || dist > prod || cnt <= 0, 0)) { rc = -12; goto fail; }
+            if (__builtin_expect(prod + cnt > total_output, 0)) { rc = -11; goto fail; }
+            mf = -1;
+            M4_ENSURE_CAP(pos + cnt);
+            uint8_t* dp = work + pos;
+            const uint8_t* sp = dp - dist;
+            if (dist >= cnt) {
+                memcpy(dp, sp, (size_t)cnt);
+            } else if (dist == 1) {
+                memset(dp, sp[0], (size_t)cnt);
+            } else {
+                for (int32_t k = 0; k < cnt; ++k) dp[k] = sp[k];
+            }
+            pos += cnt;
+            prod += cnt;
+        } else if (v == 0u) {
+            rc = -13;
+            goto fail;
+        } else if (v < 128u) {
+            lit = (int32_t)v;
+        } else {
+            mf = (int32_t)v;
+            if (__builtin_expect(i < src_len, 1)) {
+                uint32_t v2 = src[i++];
+                cons++;
+                int32_t dist = ((mf & 127) << 4) | (int32_t)(v2 >> 4);
+                int32_t cnt  = (int32_t)(v2 & 15u);
+                if (__builtin_expect(dist < 1 || dist > prod || cnt <= 0, 0)) { rc = -12; goto fail; }
+                if (__builtin_expect(prod + cnt > total_output, 0)) { rc = -11; goto fail; }
+                mf = -1;
+                M4_ENSURE_CAP(pos + cnt);
+                uint8_t* dp = work + pos;
+                const uint8_t* sp = dp - dist;
+                if (dist >= cnt) {
+                    memcpy(dp, sp, (size_t)cnt);
+                } else if (dist == 1) {
+                    memset(dp, sp[0], (size_t)cnt);
+                } else {
+                    for (int32_t k = 0; k < cnt; ++k) dp[k] = sp[k];
+                }
+                pos += cnt;
+                prod += cnt;
+            }
+        }
+    }
+    #undef M4_ENSURE_CAP
+
+    if (cons == total_packed && (lit != 0 || mf >= 0 || prod != total_output)) {
+        rc = -14;
+        goto fail;
+    }
+
+    const int32_t out_len = pos - prefix_len;
+    if (out_len > dst_cap) {
+        rc = FUJI_CODEC_ERR_OVERFLOW;
+        goto fail;
+    }
+    if (out_len > 0) {
+        if (!dst) { rc = FUJI_CODEC_ERR_INVALID_ARGS; goto fail; }
+        memcpy(dst, work + prefix_len, (size_t)out_len);
+        const int32_t to_copy = (out_len < 2048) ? out_len : 2048;
+        const int32_t h_start = (prod - to_copy) & 2047;
+        const int32_t first = (to_copy < 2048 - h_start) ? to_copy : (2048 - h_start);
+        memcpy(history + h_start, work + pos - to_copy, (size_t)first);
+        const int32_t rem = to_copy - first;
+        if (rem > 0) {
+            memcpy(history, work + pos - to_copy + first, (size_t)rem);
+        }
+    }
+    state[2] = cons;
+    state[3] = prod;
+    state[4] = lit;
+    state[5] = mf;
+    free(heap_work);
+    return out_len;
+
+fail:
+    free(heap_work);
+    return rc;
 }

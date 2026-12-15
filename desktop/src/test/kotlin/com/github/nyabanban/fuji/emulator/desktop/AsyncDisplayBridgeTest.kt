@@ -95,6 +95,41 @@ class AsyncDisplayBridgeTest {
         }
     }
 
+    @Test fun publishIfChangedIsNonBlockingWhilePublishAllAndCopyArgbAwaitHook() {
+        val bridge = AsyncDisplayBridge(listOf("display.main"))
+        val fb = ArgbFrameBuffer(4, 4)
+        var hookCalls = 0
+        fb.beforeCopyHook = { hookCalls++ }
+        val frame1 = IntArray(16) { 0xFF123456.toInt() + it }
+        fb.presentArgb(frame1, 4, 4)
+
+        assertTrue(bridge.publishIfChanged("display.main", fb))
+        assertEquals(0, hookCalls, "publishIfChanged must read committed front buffer without blocking on beforeCopyHook")
+        assertTrue(
+            bridge.consumeLatest("display.main") { w, h, seq, px ->
+                assertEquals(4 to 4, w to h)
+                assertEquals(1L, seq)
+                assertContentEquals(frame1, px)
+            },
+        )
+
+        val directTarget = IntArray(16)
+        assertTrue(fb.copyArgb(directTarget))
+        assertEquals(1, hookCalls, "copyArgb must continue invoking beforeCopyHook for deterministic callers")
+        assertContentEquals(frame1, directTarget)
+
+        val frame2 = IntArray(16) { 0xFF654321.toInt() + it }
+        fb.presentArgb(frame2, 4, 4)
+        val ports = object : Ports {
+            override fun <T : Any> register(owner: String, name: String, type: Class<T>, port: T) = error("unused")
+            override fun removeOwner(owner: String) = error("unused")
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : Any> find(name: String, type: Class<T>): T? = if (name == "display.main") fb as? T else null
+        }
+        assertEquals(1, bridge.publishAll(ports))
+        assertEquals(2, hookCalls, "publishAll must continue invoking beforeCopyHook for deterministic screenshot flushes")
+    }
+
     @Test fun publishAllCachesResolvedPortsAndRebindsOnPortsChange() {
         val bridge = AsyncDisplayBridge(listOf("display.main", "display.evf"))
         val mainPort = ArgbFrameBuffer(4, 4)

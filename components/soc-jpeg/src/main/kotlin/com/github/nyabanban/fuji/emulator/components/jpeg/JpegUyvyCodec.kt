@@ -849,7 +849,7 @@ internal object JpegUyvyCodec {
             } finally {
                 writer.dispose()
             }
-            val encoded = baos.toByteArray()
+            val encoded = stripApp0Jfif(baos.toByteArray())
             if (maxBytes > 0L && encoded.size.toLong() > maxBytes) {
                 EncodeResult.Overflow(encoded.size, maxBytes)
             } else {
@@ -858,6 +858,20 @@ internal object JpegUyvyCodec {
         } catch (e: Exception) {
             EncodeResult.Error(e.message ?: e::class.java.simpleName)
         }
+    }
+
+    /** Strips any leading APP0 JFIF (`FF E0`) marker after SOI (`FF D8`) so firmware EXIF wrapping stays compliant. */
+    private fun stripApp0Jfif(jpeg: ByteArray): ByteArray {
+        if (jpeg.size < 20 || jpeg[0] != 0xFF.toByte() || jpeg[1] != 0xD8.toByte()) return jpeg
+        if (jpeg[2] != 0xFF.toByte() || jpeg[3] != 0xE0.toByte()) return jpeg
+        val segLen = ((jpeg[4].toInt() and 0xFF) shl 8) or (jpeg[5].toInt() and 0xFF)
+        val afterSeg = 2 + 2 + segLen
+        if (segLen < 2 || afterSeg > jpeg.size) return jpeg
+        val out = ByteArray(jpeg.size - (2 + segLen))
+        out[0] = 0xFF.toByte()
+        out[1] = 0xD8.toByte()
+        System.arraycopy(jpeg, afterSeg, out, 2, jpeg.size - afterSeg)
+        return out
     }
 
     internal fun qualityFromQscale(qscale: Int): Float {
@@ -1215,7 +1229,7 @@ internal object JpegUyvyCodec {
             } finally {
                 writer.dispose()
             }
-            val encoded = baos.toByteArray()
+            val encoded = stripApp0Jfif(baos.toByteArray())
             if (maxBytes > 0L && encoded.size.toLong() > maxBytes) {
                 EncodeResult.Overflow(encoded.size, maxBytes)
             } else {

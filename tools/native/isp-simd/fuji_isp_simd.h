@@ -40,6 +40,11 @@ extern "C" {
 #define FUJI_ISP_FLAG_HAS_LUT3D   (1 << 4)
 #define FUJI_ISP_FLAG_YYUV422     (1 << 5)
 #define FUJI_ISP_FLAG_AF_CONTRAST (1 << 6)
+/* Optional 12-bit optical black level pedestal packed in cfg[15] bits [27:16] (0..4094).
+ * When > 0 on 16-bit Bayer input, demosaiced 12-bit RGB is black-subtracted and white-normalized
+ * to [0..4095] before WB gain, CCM, and 1D Tone LUT. Zero preserves bit-exact legacy behavior. */
+#define FUJI_ISP_FLAG_BLACK_LEVEL_SHIFT 16
+#define FUJI_ISP_FLAG_BLACK_LEVEL_MASK  0x0FFF0000
 
 /* Returns FUJI_ISP_SIMD_ABI_VERSION (1). */
 FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_simd_abi_version(void);
@@ -52,6 +57,9 @@ FUJI_ISP_SIMD_EXPORT const char* fuji_isp_simd_backend_name(void);
 
 /* Returns default worker thread count used when threads == 0. */
 FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_simd_default_threads(void);
+
+/* Returns 1 if runtime SSE4.1 SIMD tier is enabled (0 otherwise). */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_simd_has_sse41(void);
 
 /*
  * Multi-threaded SIMD Bayer RGGB -> YUV ISP pipeline.
@@ -322,6 +330,51 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_encode_h264_slice_y0l2(
     uint8_t* out_nal
 );
 
+/*
+ * Mali-V61 H.265 / HEVC (Main / Main 10 CABAC + I_PCM + Skip) slice encoder directly over Y0L2 page pointers.
+ * 100% bit-exact (0-byte diff) match to MaliV61BitstreamEncoder.buildH265Picture + HevcIntraSlice + MvePcmTileSource.
+ *
+ * cfg[0..12]:
+ *   [0]  width
+ *   [1]  height
+ *   [2]  picture_order_count
+ *   [3]  bit_depth_10      (1 = 10-bit Main 10, 0 = 8-bit Main)
+ *   [4]  predictive        (1 = TRAIL_R P-slice with prev_* ref, 0 = IDR_W_RADL)
+ *   [5]  target_bytes
+ *   [6]  constant_rate     (1 = CBR, 0 = VBR)
+ *   [7]  pcm_enabled       (1 = SPS enabled PCM -> emit pcm_flag termination bin; 0 = disabled)
+ *   [8]  y0l2_page_count   (0 if UNAVAILABLE_PCM / no Y0L2 reads; >0 if Y0L2 pages provided)
+ *   [9]  y0l2_va_base_off  (yPlaneVa & 0xFFF)
+ *   [10] y0l2_stride
+ *   [11] cur_pcm_slab_cap  (in int16_t elements; 0 if no cur PCM tracking)
+ *   [12] out_nal_cap       (in bytes)
+ *
+ * Returns encoded NAL byte length (> 0) on success,
+ *         -2 if out_nal_cap too small,
+ *         -3 if cur_pcm_slab_cap too small,
+ *         -1 on invalid arguments / unmapped Y0L2 page.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_encode_hevc_slice_y0l2(
+    const int32_t* cfg,
+    const uint8_t* mb_y,
+    const uint8_t* mb_cb,
+    const uint8_t* mb_cr,
+    const uint8_t* fine_luma,
+    const uint8_t* prev_y,
+    const uint8_t* prev_cb,
+    const uint8_t* prev_cr,
+    const uint8_t* prev_fine,
+    const int16_t* prev_borders,
+    const int32_t* prev_pcm_offsets,
+    const int16_t* prev_pcm_slab,
+    int16_t* cur_borders,
+    int32_t* cur_pcm_offsets,
+    int16_t* cur_pcm_slab,
+    int32_t* out_cur_pcm_used,
+    const uint64_t* y0l2_page_ptrs,
+    uint8_t* out_nal
+);
+
 /* Scatter-copy encoded bitstream bytes into pre-resolved contiguous guest physical RAM runs (thread-safe). */
 FUJI_ISP_SIMD_EXPORT int32_t fuji_mve_write_runs(
     const uint8_t* src,
@@ -498,6 +551,422 @@ FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_bayer_ae_cdaf_hist_mt(
     int32_t* out_af_cnt_g,
     int64_t* out_af_edge,
     int64_t* out_af_bands
+);
+
+/*
+ * Single-pass AVX-512 / AVX2 / Scalar black-level-relative EV scaling for 16-bit LE Bayer samples:
+ *   dst[i] = clamp(black + (((int64_t)(src[i] - black) * scale_q16 + 32768LL) >> 16), 0, max_adu)
+ * 100% bit-exact (0-LSB) match to ExposureBayerScaler.copy for depth in 9..16 and ratio in [0, 256].
+ * Supports in-place aliasing (src == dst) and arbitrary byte alignment.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_scale_bayer_u16_ev(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t sample_count,
+    int32_t scale_q16,
+    int32_t black,
+    int32_t max_adu
+);
+
+/*
+ * Multi-threaded AVX-512 / AVX2 / Scalar 102MP still Bayer strip upscaler writing directly into
+ * guest RAM with non-temporal streaming stores (zero staging copy, zero L3 cache eviction).
+ * Preserves dst padding bytes [dst_w*2 .. dst_stride).
+ * 100% bit-exact (0-LSB) match to LiveViewDmaEngine.renderStillBayerStrip.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_upscale_bayer_strip_mt(
+    const uint8_t* src,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t is_16bit,
+    int32_t crop_x,
+    int32_t crop_y,
+    int32_t crop_w,
+    int32_t crop_h,
+    uint8_t* dst,
+    int32_t dst_w,
+    int32_t frame_h,
+    int32_t first_row,
+    int32_t rows,
+    int32_t dst_stride,
+    int32_t dst_bits,
+    int32_t threads
+);
+
+/*
+ * Multi-threaded AVX-512 / AVX2 / Scalar 102MP still UYVY422/YYUV422 strip upscaler writing
+ * directly into guest RAM with non-temporal streaming stores (zero staging copy, zero L3 eviction).
+ * Zero-pads [dst_w*2 .. dst_stride) on rows 0..dst_h-2 and writes exact dst_w*2 bytes on row dst_h-1.
+ * 100% bit-exact (0-LSB) match to LiveViewDmaEngine.upscaleUyvyToDma.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_upscale_yyuv422_strip_mt(
+    const uint8_t* src,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t src_stride,
+    int32_t crop_off_x,
+    int32_t crop_off_y,
+    int32_t crop_w,
+    int32_t crop_h,
+    uint8_t* dst,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t dst_stride,
+    int32_t first_row,
+    int32_t frame_h,
+    int32_t threads
+);
+
+/*
+ * Multi-threaded AVX-512 / AVX2 / SSE4.1 / Scalar RETCH bilinear resampler operating directly on
+ * guest RAM (both 10-bit packed 2x2 Y0L2 tiled and linear YYUV422 inputs -> linear YYUV422 output).
+ * 100% bit-exact (0-LSB) match to RetchResampler.execute.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_retch_resample_mt(
+    const uint8_t* src,
+    uint8_t* dst,
+    int32_t tiled,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t src_stride,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t dst_stride,
+    int64_t origin_x,
+    int64_t origin_y,
+    int64_t step_x,
+    int64_t step_y,
+    int32_t threads
+);
+
+/*
+ * Multi-threaded AVX-512 / AVX2+FMA / SSE4.1 / Scalar depth-aware circular disk bokeh convolution
+ * for CpuOpticalPipeline (pass in_g == NULL for single-channel mode).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_optics_depth_bokeh_f32_mt(
+    const float* in_r,
+    const float* in_g,
+    const float* in_b,
+    const float* depth,
+    const float* coc_map,
+    const float* dist_lut,
+    int32_t dist_lut_radius,
+    int32_t width,
+    int32_t height,
+    float min_bokeh_radius,
+    float* out_r,
+    float* out_g,
+    float* out_b,
+    int32_t threads
+);
+
+/*
+ * Multi-threaded optical warp pass (IBIS shift+roll, Brown-Conrady distortion, lateral CA,
+ * bilinear sampling, cos4/mechanical/image-circle vignetting, and optional nearest depth warp).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_optics_warp_f32_mt(
+    const float* src_r,
+    const float* src_g,
+    const float* src_b,
+    const float* src_depth,
+    int32_t src_w,
+    int32_t src_h,
+    float* out_r,
+    float* out_g,
+    float* out_b,
+    float* out_depth,
+    int32_t dst_w,
+    int32_t dst_h,
+    const double* params,
+    int32_t flags,
+    int32_t threads
+);
+
+/*
+ * Multi-threaded AVX-512 / AVX2 / SSE4.1 / Scalar CMOS CFA mosaicking + physical shot/read noise
+ * readout (bit-exact SplitMix64 + Box-Muller + Knuth Poisson + noiseless SIMD fastpath).
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_optics_mosaic_readout_mt(
+    const float* red,
+    const float* green,
+    const float* blue,
+    uint8_t* dst,
+    int32_t width,
+    int32_t height,
+    int32_t bayer_pattern,
+    int32_t bytes_per_sample,
+    int32_t max_code,
+    int32_t enable_noise,
+    uint64_t seed_frame_key,
+    double rad_to_electrons,
+    double full_well,
+    double electron_to_adu,
+    double read_noise_adu_scale,
+    double black_level,
+    int32_t threads
+);
+
+/*
+ * Fused Face Detection (0xFFF7C000) Steps 1-3: letterbox detection + 4x4 integral tables (kept
+ * completely native with zero 468 KB JVM copy) + full multi-scale upright & portrait +-90 deg
+ * Haar candidate scan.
+ * out_active_bounds[0]=activeTop, [1]=activeBot.
+ * out_cand_geom[i*3 + 0..2] = (cx, cy, side).
+ * out_cand_meta[i*2 + 0..1] = (scaleIdx, orientRollIdx).
+ * out_cand_scores[i] = score.
+ * Returns candidate count >= 0 on success (0 if blank/no faces), < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_face_detect_candidates_yyuv422(
+    const uint8_t* frame,
+    int32_t frame_len,
+    int32_t width,
+    int32_t height,
+    int32_t stride_bytes,
+    const float* skin_norm_lut,
+    const float* skin_high_lut,
+    const float* luma_w_lut,
+    const int32_t* half_size_q7,
+    int32_t scale_count,
+    int32_t scale_enable_mask,
+    int32_t* out_active_bounds,
+    float* out_cand_geom,
+    int32_t* out_cand_meta,
+    double* out_cand_scores,
+    int32_t max_candidates
+);
+
+/*
+ * Wave 4: Shaped / Sparse Pupil-Mask Depth Bokeh (AVX-512 / AVX2+FMA / Scalar MT).
+ * Supports both non-LoCA (is_loca=0: coc_map is pixel CoC) and fused LoCA (is_loca=1:
+ * coc_map is baseCoC, per-channel radius = clamp(baseCoC * scale_{r,g,b}, 0, max_r)).
+ * Flattened bin table: bin b in [0..num_bins-1] has tap_count=bin_counts[b] taps starting at
+ * bin_starts[b] with integer radius bin_rads[b].
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_optics_sparse_pupil_bokeh_f32_mt(
+    const float* in_r,
+    const float* in_g,
+    const float* in_b,
+    const float* depth,
+    const float* coc_map,
+    const int32_t* bin_starts,
+    const int32_t* bin_counts,
+    const int32_t* bin_rads,
+    int32_t num_bins,
+    const int32_t* tap_off,
+    const int32_t* tap_dx,
+    const int32_t* tap_dy,
+    const float* tap_dist,
+    const float* tap_w,
+    int32_t width,
+    int32_t height,
+    float scale_r,
+    float scale_g,
+    float scale_b,
+    float max_r,
+    float min_bokeh_radius,
+    float cats_eye_eff,
+    int32_t is_loca,
+    float* out_r,
+    float* out_g,
+    float* out_b,
+    int32_t threads
+);
+
+/*
+ * Wave 4: Continuous Shaped Depth Bokeh (polygonal blades, cat's-eye, radial rim/onion LUT,
+ * and optional fused LoCA) with contiguous AVX-512 / AVX2+FMA / Scalar MT kernels.
+ * poly_scale_lut and radial_lut may be NULL.
+ * Returns 0 on success, < 0 on invalid arguments.
+ */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_optics_shaped_bokeh_f32_mt(
+    const float* in_r,
+    const float* in_g,
+    const float* in_b,
+    const float* depth,
+    const float* coc_base,
+    const float* dist_lut,
+    int32_t dist_lut_radius,
+    const float* poly_scale_lut,
+    const float* radial_lut,
+    int32_t radial_mod_steps,
+    int32_t width,
+    int32_t height,
+    float scale_r,
+    float scale_g,
+    float scale_b,
+    float max_r,
+    float min_bokeh_radius,
+    float cats_eye_eff,
+    int32_t is_loca,
+    float* out_r,
+    float* out_g,
+    float* out_b,
+    int32_t threads
+);
+
+/* ========================================================================= */
+/* Wave 6: Hand-Written x86-64 AVX2 GNU Assembly ISP / UniResz0 / Scanout    */
+/* ========================================================================= */
+
+/*
+ * AVX2 ASM horizontal+vertical decimation for YYUV422 [Y0,Y1,Cb,Cr] rows
+ * (UniResz0 102MP 11648x8736 -> 1024x768 preview; 16 macropixels/iter via vpgatherdd + vpavgb).
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_yyuv422_downscale_row(
+    const uint8_t* src_row0,
+    const uint8_t* src_row1,
+    uint8_t* dst_row,
+    int32_t dst_pairs,
+    const int32_t* x_pair_off
+);
+
+/*
+ * AVX2 ASM Q16.16 bilinear scaler for NV12 luma (Y) rows (16 pixels/iter via vpgatherdd + vpmaddubsw).
+ * wy_q7 is in [0..128].
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_nv12_scale_y_row(
+    const uint8_t* src_y0,
+    const uint8_t* src_y1,
+    uint8_t* dst_y,
+    int32_t src_w,
+    int32_t dst_w,
+    int32_t wy_q7
+);
+
+/*
+ * AVX2 ASM Q16.16 bilinear scaler for NV12 interleaved chroma (UV) rows (8 UV pairs = 16 px/iter).
+ * wy_q7 is in [0..128].
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_nv12_scale_uv_row(
+    const uint8_t* src_uv0,
+    const uint8_t* src_uv1,
+    uint8_t* dst_uv,
+    int32_t src_uv_pairs,
+    int32_t dst_uv_pairs,
+    int32_t wy_q7
+);
+
+/*
+ * AVX2 ASM unpacker for RECC_S / Mali-V61 10-bit 2x2 Y0L2 tiles -> NV12 (8 tiles = 32 px/iter).
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_y0l2_unpack_to_nv12(
+    const uint8_t* src_y0l2,
+    uint8_t* dst_y0,
+    uint8_t* dst_y1,
+    uint8_t* dst_uv,
+    int32_t tile_count
+);
+
+/*
+ * AVX2 ASM unpacker for IMX461 14-bit LE packed Bayer -> uint16_t [0..16383] (16 pixels/iter).
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_bayer14_unpack(
+    const uint8_t* src_packed14,
+    uint16_t* dst_u16,
+    int32_t pixel_count
+);
+
+/*
+ * AVX2 ASM integer Q6 fixed-point BT.601/BT.709 YYUV422 -> XRGB8888 (0xFFRRGGBB) scanout
+ * (16 pixels/iter with saturating vpackuswb).
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_yyuv422_to_xrgb8888(
+    const uint8_t* src_yyuv,
+    uint32_t* dst_xrgb,
+    int32_t pixel_count,
+    int32_t bt709
+);
+
+/*
+ * AVX2 ASM integer Q6 fixed-point BT.601/BT.709 NV12 -> XRGB8888 (0xFFRRGGBB) scanout
+ * (16 pixels/iter with vpmovzxbw + vpshufb + saturating vpackuswb).
+ */
+FUJI_ISP_SIMD_EXPORT void fuji_isp_avx2_nv12_to_xrgb8888(
+    const uint8_t* src_y,
+    const uint8_t* src_uv,
+    uint32_t* dst_xrgb,
+    int32_t pixel_count,
+    int32_t bt709
+);
+
+/* Multi-threaded frame wrappers dispatching to hand-written AVX2 ASM (with scalar fallback). */
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_downscale_yyuv422_asm_mt(
+    const uint8_t* src,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t src_stride,
+    uint8_t* dst,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t dst_stride,
+    int32_t threads
+);
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_scale_nv12_mt(
+    const uint8_t* src_y,
+    const uint8_t* src_uv,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t src_y_stride,
+    int32_t src_uv_stride,
+    uint8_t* dst_y,
+    uint8_t* dst_uv,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t dst_y_stride,
+    int32_t dst_uv_stride,
+    int32_t threads
+);
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_y0l2_to_nv12_mt(
+    const uint8_t* src_y0l2,
+    int32_t src_stride,
+    uint8_t* dst_y,
+    uint8_t* dst_uv,
+    int32_t dst_y_stride,
+    int32_t dst_uv_stride,
+    int32_t width,
+    int32_t height,
+    int32_t threads
+);
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_bayer14_unpack_mt(
+    const uint8_t* src_packed14,
+    uint16_t* dst_u16,
+    int32_t pixel_count,
+    int32_t threads
+);
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_yyuv422_to_xrgb8888_mt(
+    const uint8_t* src_yyuv,
+    int32_t src_stride,
+    uint32_t* dst_xrgb,
+    int32_t dst_stride_px,
+    int32_t width,
+    int32_t height,
+    int32_t bt709,
+    int32_t threads
+);
+
+FUJI_ISP_SIMD_EXPORT int32_t fuji_isp_nv12_to_xrgb8888_mt(
+    const uint8_t* src_y,
+    const uint8_t* src_uv,
+    int32_t src_y_stride,
+    int32_t src_uv_stride,
+    uint32_t* dst_xrgb,
+    int32_t dst_stride_px,
+    int32_t width,
+    int32_t height,
+    int32_t bt709,
+    int32_t threads
 );
 
 #ifdef __cplusplus

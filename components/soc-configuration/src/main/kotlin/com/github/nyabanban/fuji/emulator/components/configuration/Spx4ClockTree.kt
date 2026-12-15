@@ -20,6 +20,18 @@ object Spx4ClockTree {
     const val TOTAL_DIVIDER_COUNT: Int = 54
     const val TIMER_REFERENCE_HZ: Long = 54_000_000L
 
+    /** PLL0 CLK9 (`0xFF701448`, group 2 slot 2): EVF/LCDC1 display clock divider. */
+    const val PLL0_CLK9_MMIO: Long = 0xFF70_1448L
+    /** Illegal 600 MHz EVF overclock (div 2) that stalls LCDC1 VSYNC on real GFX100S silicon. */
+    const val PLL0_CLK9_ILLEGAL_600MHZ: Long = 0x101L
+    /** FW 2.13 real-silicon EVF/LCDC1 clock (div 3, ~400 MHz) where LCDC1 VSYNC runs normally. */
+    const val PLL0_CLK9_EVF_400MHZ: Long = 0x102L
+
+    /** Clock mux register `0xFFF48600` (`clk8600`): `[7:4] = 0x50` selects PLL1 mux for high-speed `T[5]`. */
+    const val CLK8600_MUX_MMIO: Long = 0xFFF4_8600L
+    const val CLK8600_PLL1_MUX_MASK: Long = 0xF0L
+    const val CLK8600_PLL1_T5_MUX_VALUE: Long = 0x50L
+
     val PERIPHERAL_STEP_TABLE_HZ: List<Long> = listOf(
         48_000_000L,
         24_000_000L,
@@ -257,6 +269,7 @@ object Spx4ClockTree {
     private val NAMED_DIVIDERS: Map<Int, String> = mapOf(
         0 to "SYS",
         2 to "QSPI",
+        9 to "EVF/LCDC1 display clock",
         47 to "EVF/LCDC0",
         51 to "Rear LCD/LCDC1",
     )
@@ -319,6 +332,8 @@ object Spx4ClockTree {
         "keyDomains" to linkedMapOf(
             "clk[0]" to "SYS",
             "clk[2]" to "QSPI",
+            "clk[9]" to "PLL0 CLK9 EVF/LCDC1 (0xFF701448; 0x102=400MHz, 0x101=illegal 600MHz VSYNC stall)",
+            "clk8600" to "0xFFF48600 [7:4]=0x50 PLL1 mux for T[5]",
             "PLL10" to "EVF/LCDC0 (0xFF709000, clk[47])",
             "PLL12" to "Rear LCD/LCDC1 (0xFFFAE000, clk[51])",
         ),

@@ -17,6 +17,15 @@ endif()
 
 option(FUJI_DYNARMIC_BUILD_TESTS "Build standalone C++ self-test executable" ON)
 option(FUJI_DYNARMIC_ENABLE_LTO "Enable ThinLTO / GCC LTO for Release builds" ON)
+option(FUJI_DYNARMIC_ENABLE_AVX512 "Enable AVX-512 host ISA flags (optional, off by default for AVX2 portability)" OFF)
+
+set(FUJI_X86_64_ISA_FLAGS "")
+if (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    list(APPEND FUJI_X86_64_ISA_FLAGS -mavx2 -mbmi -mbmi2 -mfma -mpopcnt -mlzcnt)
+    if (FUJI_DYNARMIC_ENABLE_AVX512)
+        list(APPEND FUJI_X86_64_ISA_FLAGS -mavx512f -mavx512dq -mavx512cd -mavx512bw -mavx512vl)
+    endif()
+endif()
 
 if (FUJI_DYNARMIC_ENABLE_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
     include(CheckIPOSupported)
@@ -145,13 +154,25 @@ elseif(patched_matched_count LESS 13)
     message(FATAL_ERROR "Missing patched Dynarmic A32 frontend/IR C++ sources (matched ${patched_matched_count})")
 endif()
 
-add_library(fuji_dynarmic SHARED
+set(FUJI_DYNARMIC_SOURCES
     fuji_dynarmic.cpp
     fuji_dynarmic.h
     fuji_mmu_tlb.hpp
+    fuji_avx2_asm.h
 )
 
+set(FUJI_USE_AVX2_ASM OFF)
+if (UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    list(APPEND FUJI_DYNARMIC_SOURCES fuji_avx2_asm.S)
+    set(FUJI_USE_AVX2_ASM ON)
+endif()
+
+add_library(fuji_dynarmic SHARED ${FUJI_DYNARMIC_SOURCES})
+
 target_compile_definitions(fuji_dynarmic PRIVATE FUJI_DYNARMIC_BUILD_DLL=1)
+if (FUJI_USE_AVX2_ASM)
+    target_compile_definitions(fuji_dynarmic PRIVATE FUJI_HAVE_AVX2_ASM=1)
+endif()
 target_include_directories(fuji_dynarmic BEFORE PRIVATE "${overlay}")
 target_include_directories(fuji_dynarmic
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -162,7 +183,15 @@ target_include_directories(fuji_dynarmic
 target_link_libraries(fuji_dynarmic PRIVATE dynarmic::a32_sys dynarmic merry::mcl)
 
 if (NOT MSVC)
-    target_compile_options(fuji_dynarmic PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(fuji_dynarmic PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter ${FUJI_X86_64_ISA_FLAGS}>
+        $<$<COMPILE_LANGUAGE:C>:-O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter ${FUJI_X86_64_ISA_FLAGS}>
+    )
+    if (FUJI_X86_64_ISA_FLAGS AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        target_compile_options(dynarmic PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-O3 -DNDEBUG ${FUJI_X86_64_ISA_FLAGS}>
+        )
+    endif()
 endif()
 
 if (WIN32)

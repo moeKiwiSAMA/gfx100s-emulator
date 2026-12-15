@@ -5,20 +5,71 @@ import kotlin.math.abs
 /** Source samples and reconstructed borders needed by the next displayed HEVC picture. */
 internal class HevcReferenceFrame(
     val width: Int, val height: Int,
-    val y: ByteArray?, val cb: ByteArray?, val cr: ByteArray?, val fineLuma: ByteArray?,
-    val bitDepth10: Boolean, private val keepReference: Boolean = true,
+    y: ByteArray?, cb: ByteArray?, cr: ByteArray?, fineLuma: ByteArray?,
+    val bitDepth10: Boolean, private var keepReference: Boolean = true,
 ) {
+    var y: ByteArray? = y
+        internal set
+    var cb: ByteArray? = cb
+        internal set
+    var cr: ByteArray? = cr
+        internal set
+    var fineLuma: ByteArray? = fineLuma
+        internal set
     val cols = (width.coerceIn(16, 4096) + 15) / 16
     val rows = (height.coerceIn(16, 2160) + 15) / 16
     // Per CTU, store bottom and right edges of 16 luma and 8 samples per chroma plane.
     var borders: ShortArray? = null
-        private set
+        internal set
 
     var pcmBlocks: Array<ShortArray?>? = null
         private set
 
+    // Flat slab storage used by native C fuji_mve_encode_hevc_slice_y0l2 (zero per-CU ShortArray allocs)
+    var pcmOffsets: IntArray? = null
+        internal set
+    var pcmSlab: ShortArray? = null
+        internal set
+    var pcmSlabUsed: Int = 0
+        internal set
+
     init {
         require(fineLuma == null || fineLuma.size >= cols * rows * 16)
+    }
+
+    fun ensureNativeBuffers(keepRef: Boolean, withPcm: Boolean) {
+        keepReference = keepRef
+        borders = if (keepRef) borders ?: ShortArray(cols * rows * 64) else null
+        if (withPcm && keepRef) {
+            if (pcmOffsets == null) pcmOffsets = IntArray(cols * rows) { -1 }
+        } else {
+            pcmOffsets = null
+            pcmSlabUsed = 0
+        }
+        pcmBlocks = null
+    }
+
+    fun ensurePcmSlabCapacity(minShorts: Int): ShortArray {
+        val cur = pcmSlab
+        if (cur != null && cur.size >= minShorts) return cur
+        val nextCap = maxOf(minShorts, if (cur != null) cur.size * 2 else minShorts)
+        return ShortArray(nextCap).also { pcmSlab = it }
+    }
+
+    fun rebind(
+        newY: ByteArray?, newCb: ByteArray?, newCr: ByteArray?, newFineLuma: ByteArray?,
+        keepRef: Boolean, withPcm: Boolean,
+    ) {
+        y = newY
+        cb = newCb
+        cr = newCr
+        fineLuma = newFineLuma
+        pcmSlabUsed = 0
+        ensureNativeBuffers(keepRef, withPcm)
+    }
+
+    companion object {
+        const val PCM_BLOCK_SHORTS = 384
     }
 
     fun prepareBorders(previous: HevcReferenceFrame?, withPcm: Boolean): Boolean {
@@ -57,11 +108,12 @@ internal class HevcReferenceFrame(
         if (y?.getOrNull(index) != previous.y?.getOrNull(index) ||
             cb?.getOrNull(index) != previous.cb?.getOrNull(index) ||
             cr?.getOrNull(index) != previous.cr?.getOrNull(index)) return false
+        val curFine = fineLuma
         val priorFine = previous.fineLuma
-        if (fineLuma == null || priorFine == null) return fineLuma === priorFine
+        if (curFine == null || priorFine == null) return curFine === priorFine
         for (line in 0..3) {
             val start = origin + line * cols * 4
-            for (x in start until start + 4) if (fineLuma[x] != priorFine[x]) return false
+            for (x in start until start + 4) if (curFine[x] != priorFine[x]) return false
         }
         return true
     }

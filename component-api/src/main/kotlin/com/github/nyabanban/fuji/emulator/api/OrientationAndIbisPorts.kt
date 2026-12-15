@@ -49,6 +49,22 @@ interface RearTouchPort {
     val touchEnabled: Boolean
     fun updateSingleTouch(enabled: Boolean, pressed: Boolean, x: Int, y: Int)
 
+    /**
+     * Injects a 2-finger multi-touch frame onto the rear capacitive touch IC (`I2C2 @ 0x55`)
+     * using real-silicon 1-based hardware finger IDs (`1`, `2`) and independent contact/lift states.
+     */
+    fun updateTwoTouch(
+        enabled: Boolean,
+        pressed0: Boolean,
+        x0: Int,
+        y0: Int,
+        pressed1: Boolean,
+        x1: Int,
+        y1: Int,
+    ) {
+        updateSingleTouch(enabled, pressed0, x0, y0)
+    }
+
     companion object {
         const val PORT_NAME: String = "rear-touch-ic.touch"
     }

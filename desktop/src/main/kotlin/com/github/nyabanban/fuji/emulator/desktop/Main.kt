@@ -1154,6 +1154,7 @@ class EmulatorRuntime @JvmOverloads constructor(
         snapshot: Path? = null,
         paused: AtomicBoolean = AtomicBoolean(false),
         stopRequested: AtomicBoolean = AtomicBoolean(false),
+        publishDisplayBridge: Boolean = true,
     ): Map<String, Any?> {
         activeInteractiveStop = stopRequested
         activeInteractivePaused = paused
@@ -1264,48 +1265,50 @@ class EmulatorRuntime @JvmOverloads constructor(
                         if (isPacedNow && (telemetry.virtualTick - sliceStartTick) >= maxSliceVirtualTicks) break
                         if (System.nanoTime() - sliceStart >= sliceCapNanos) break
                     }
-                    if (cachedDisplayPortsRef !== host.ports || cachedHostReloadGen != hostReloadGeneration) {
-                        cachedDisplayPorts.fill(null)
-                        lastPublishedContentSeq.fill(-1L)
-                        lastPublishedDims.fill(-1L)
-                        cachedDisplayPortsRef = host.ports
-                        cachedHostReloadGen = hostReloadGeneration
-                    }
-                    for (i in displayPortNames.indices) {
-                        var port = cachedDisplayPorts[i]
-                        if (port == null) {
-                            port = host.ports.find(displayPortNames[i], com.github.nyabanban.fuji.emulator.api.DisplayPort::class.java)
-                            if (port != null) {
-                                cachedDisplayPorts[i] = port
-                                lastPublishedContentSeq[i] = -1L
-                                lastPublishedDims[i] = -1L
+                    if (publishDisplayBridge) {
+                        if (cachedDisplayPortsRef !== host.ports || cachedHostReloadGen != hostReloadGeneration) {
+                            cachedDisplayPorts.fill(null)
+                            lastPublishedContentSeq.fill(-1L)
+                            lastPublishedDims.fill(-1L)
+                            cachedDisplayPortsRef = host.ports
+                            cachedHostReloadGen = hostReloadGeneration
+                        }
+                        for (i in displayPortNames.indices) {
+                            var port = cachedDisplayPorts[i]
+                            if (port == null) {
+                                port = host.ports.find(displayPortNames[i], com.github.nyabanban.fuji.emulator.api.DisplayPort::class.java)
+                                if (port != null) {
+                                    cachedDisplayPorts[i] = port
+                                    lastPublishedContentSeq[i] = -1L
+                                    lastPublishedDims[i] = -1L
+                                }
                             }
-                        }
-                        if (port == null) continue
-                        val cseq: Long
-                        val dims: Long
-                        try {
-                            cseq = port.contentSequence
-                            dims = (port.width.toLong() shl 32) or (port.height.toLong() and 0xffff_ffffL)
-                        } catch (_: IllegalStateException) {
-                            // Port component closed concurrently (cold reset / hot-reload); drop stale handle cleanly.
-                            cachedDisplayPorts[i] = null
-                            lastPublishedContentSeq[i] = -1L
-                            lastPublishedDims[i] = -1L
-                            continue
-                        }
-                        if (cseq <= 0L) {
-                            lastPublishedContentSeq[i] = -1L
-                            lastPublishedDims[i] = -1L
-                        } else if (cseq != lastPublishedContentSeq[i] || dims != lastPublishedDims[i]) {
+                            if (port == null) continue
+                            val cseq: Long
+                            val dims: Long
                             try {
-                                displayBridge.publishIfChanged(displayPortNames[i], port)
-                                lastPublishedContentSeq[i] = cseq
-                                lastPublishedDims[i] = dims
+                                cseq = port.contentSequence
+                                dims = (port.width.toLong() shl 32) or (port.height.toLong() and 0xffff_ffffL)
                             } catch (_: IllegalStateException) {
+                                // Port component closed concurrently (cold reset / hot-reload); drop stale handle cleanly.
                                 cachedDisplayPorts[i] = null
                                 lastPublishedContentSeq[i] = -1L
                                 lastPublishedDims[i] = -1L
+                                continue
+                            }
+                            if (cseq <= 0L) {
+                                lastPublishedContentSeq[i] = -1L
+                                lastPublishedDims[i] = -1L
+                            } else if (cseq != lastPublishedContentSeq[i] || dims != lastPublishedDims[i]) {
+                                try {
+                                    displayBridge.publishIfChanged(displayPortNames[i], port)
+                                    lastPublishedContentSeq[i] = cseq
+                                    lastPublishedDims[i] = dims
+                                } catch (_: IllegalStateException) {
+                                    cachedDisplayPorts[i] = null
+                                    lastPublishedContentSeq[i] = -1L
+                                    lastPublishedDims[i] = -1L
+                                }
                             }
                         }
                     }
@@ -1960,7 +1963,7 @@ internal fun executeMain(
                         .start {
                             runCatching {
                                 if (runtime.catalog.mode == RelaxedPeripheralFallback.MODE) {
-                                    runtime.runInteractive(snapshot, paused, stopRequested)
+                                    runtime.runInteractive(snapshot, paused, stopRequested, publishDisplayBridge = false)
                                 } else {
                                     runtime.probe(snapshot)
                                 }

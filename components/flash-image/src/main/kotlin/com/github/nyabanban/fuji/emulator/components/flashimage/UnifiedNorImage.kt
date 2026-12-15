@@ -78,7 +78,12 @@ internal class UnifiedNorImage(
                 acquiredLock = openedLockChannel.tryLock() ?: error("Unified NOR flash image already leased: $path")
                 openedDataChannel = FileChannel.open(path, READ, WRITE)
             }
-            bytes = Files.readAllBytes(path)
+            val readChannel = openedDataChannel ?: FileChannel.open(path, READ)
+            try {
+                bytes = readNorImageFast(readChannel, NOR_SIZE_BYTES.toInt())
+            } finally {
+                if (openedDataChannel == null) runCatching { readChannel.close() }
+            }
             require(bytes.size.toLong() == NOR_SIZE_BYTES) { "Unified NOR flash size changed during read" }
             if (!relaxedMode) {
                 val initialSha = digestBytes(bytes, 0, bytes.size)
@@ -96,6 +101,54 @@ internal class UnifiedNorImage(
             runCatching { openedLockChannel?.close() }
             throw error
         }
+    }
+
+    private fun readNorImageFast(channel: FileChannel, totalBytes: Int): ByteArray {
+        val out = ByteArray(totalBytes)
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+        if (threads <= 1 || totalBytes < 4 * 1024 * 1024) {
+            val buf = ByteBuffer.wrap(out)
+            var pos = 0L
+            while (buf.hasRemaining()) {
+                val n = channel.read(buf, pos)
+                require(n >= 0) { "Unified NOR flash size changed during read" }
+                pos += n
+            }
+            return out
+        }
+        val chunkSize = (totalBytes + threads - 1) / threads
+        val errors = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val latch = java.util.concurrent.CountDownLatch(threads - 1)
+        fun readRange(start: Int, end: Int) {
+            val buf = ByteBuffer.wrap(out, start, end - start)
+            var pos = start.toLong()
+            while (buf.hasRemaining()) {
+                val n = channel.read(buf, pos)
+                if (n < 0) throw IllegalArgumentException("Unified NOR flash size changed during read")
+                pos += n
+            }
+        }
+        for (t in 1 until threads) {
+            val start = t * chunkSize
+            val end = minOf(totalBytes, start + chunkSize)
+            Thread({
+                try {
+                    if (start < end) readRange(start, end)
+                } catch (e: Throwable) {
+                    errors.compareAndSet(null, e)
+                } finally {
+                    latch.countDown()
+                }
+            }, "fuji-nor-read-$t").apply { isDaemon = true }.start()
+        }
+        try {
+            readRange(0, minOf(totalBytes, chunkSize))
+        } catch (e: Throwable) {
+            errors.compareAndSet(null, e)
+        }
+        latch.await()
+        errors.get()?.let { throw it }
+        return out
     }
 
     private fun digestBytes(data: ByteArray, offset: Int, length: Int): String {

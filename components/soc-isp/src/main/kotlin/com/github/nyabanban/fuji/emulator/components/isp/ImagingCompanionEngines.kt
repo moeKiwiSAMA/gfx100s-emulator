@@ -457,6 +457,15 @@ internal class ImagingCompanionEngines(
     internal val isp98000Regs: LongArray get() = isp98000Words
     private var isp82000PendingTick: Long? = null
     private var isp82000Completions = 0L
+    // Real-silicon RECC_S Pass 1A (0x490101) -> Pass 1B (0x490100) hardware reset gate tracker
+    var reccsPass1ADirty: Boolean = false
+        private set
+    var reccsResetGateViolationCount: Long = 0L
+        private set
+
+    fun notifyReccsHardwareReset() {
+        reccsPass1ADirty = false
+    }
     private var lastLsrawEncode: LsrawCodecEngine.EncodeResult? = null
 
     private val allIrqEngines = listOf(
@@ -645,10 +654,22 @@ internal class ImagingCompanionEngines(
             val off = offset.toInt()
             val stored = isp82000Words[off / 4]
             // 0xFFF82000 bit 0 == 1 signals reset/shadow-latch ready (S5 0x021EA8A4..0x021EA8C8).
-            // 0xFFF82094 polls (val & 0x111) == 0x111 (S5 0x021EB020..0x021EB030).
+            // 0xFFF82094 bits [0,4,8] mirror 0x88/8C/90 BIT(24) when programmed, else default 0x111.
             return when (off) {
                 0x000 -> stored or 1L
-                0x094 -> stored or 0x111L
+                0x094 -> {
+                    val w88 = isp82000Words[0x088 / 4]
+                    val w8c = isp82000Words[0x08c / 4]
+                    val w90 = isp82000Words[0x090 / 4]
+                    if (w88 != 0L || w8c != 0L || w90 != 0L) {
+                        val mirrored = ((w88 ushr 24) and 1L) or
+                            (((w8c ushr 24) and 1L) shl 4) or
+                            (((w90 ushr 24) and 1L) shl 8)
+                        stored or mirrored
+                    } else {
+                        stored or 0x111L
+                    }
+                }
                 else -> stored
             }
         }
@@ -661,7 +682,15 @@ internal class ImagingCompanionEngines(
             require(value in 0L..0xFFFF_FFFFL) { "$PORT_ISP_82000 value outside u32: $value" }
             val off = offset.toInt()
             isp82000Words[off / 4] = value
-            if (off == 0x004 && (value and 1L) != 0L) {
+            if (off == 0x000 && value == 0L) {
+                reccsPass1ADirty = false
+            } else if (off == 0x004 && (value and 1L) != 0L) {
+                val mode = isp82000Words[0x008 / 4]
+                if (mode == 0x490101L) {
+                    reccsPass1ADirty = true
+                } else if (mode == 0x490100L && reccsPass1ADirty) {
+                    reccsResetGateViolationCount++
+                }
                 isp82000PendingTick = clockProvider() + COMPLETION_DELAY_TICKS
             }
         }
@@ -770,6 +799,8 @@ internal class ImagingCompanionEngines(
             "irqLine" to IRQ_ISP_82000,
             "pendingTick" to isp82000PendingTick,
             "completions" to isp82000Completions,
+            "reccsPass1ADirty" to reccsPass1ADirty,
+            "reccsResetGateViolationCount" to reccsResetGateViolationCount,
         ),
     )
 

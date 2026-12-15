@@ -443,4 +443,45 @@ class ShutterExtIrqTest {
         assertEquals("shutter", mechState["delegatedTo"])
         gpio.close()
     }
+
+    @Test
+    fun bank10SdCardDetectBitsSyncDynamicallyWithHotPlugCardControlPort() {
+        var sd0Present = false
+        var sd1Present = true
+        val ctx = TestContext()
+        ctx.registeredPorts["sdcard-reader.hotplug"] = object : HotPlugCardControlPort {
+            override fun insertCard(slot: Int, readyDelayTicks: Long): SdSlotHotPlugStatus {
+                if (slot == 1) sd0Present = true else sd1Present = true
+                return slotHotPlugStatus(slot)
+            }
+            override fun ejectCard(slot: Int): SdSlotHotPlugStatus {
+                if (slot == 1) sd0Present = false else sd1Present = false
+                return slotHotPlugStatus(slot)
+            }
+            override fun slotHotPlugStatus(slot: Int): SdSlotHotPlugStatus {
+                val present = if (slot == 1) sd0Present else sd1Present
+                return SdSlotHotPlugStatus(slot = slot, cardDetectAsserted = present, mediaReady = present, insertedAtTick = 0L, readyAtTick = 0L, earlyAccessAttempts = 0L)
+            }
+            override fun isMediaReady(slot: Int): Boolean = if (slot == 1) sd0Present else sd1Present
+        }
+        val factory = GpioFactory()
+        val cfg = factory.descriptor.settings.associate { it.key to it.default }
+        val gpio = factory.create(ctx, cfg) as StatefulComponent
+        gpio.start()
+        val mmio = ctx.ports.find("soc-gpio", MmioDevice::class.java)!!
+        val bank10In = 10L * 64L + 20L
+
+        // Active-LOW: sd0 ejected -> bit4=1; sd1 inserted -> bit8=0
+        val v1 = mmio.read(bank10In, 4)
+        assertEquals(1L, (v1 ushr GpioFactory.SD_SLOT0_CARD_DET_PIN) and 1L)
+        assertEquals(0L, (v1 ushr GpioFactory.SD_SLOT1_CARD_DET_PIN) and 1L)
+
+        // Flip hot-plug states -> Bank 10 reflects live change immediately
+        sd0Present = true
+        sd1Present = false
+        val v2 = mmio.read(bank10In, 4)
+        assertEquals(0L, (v2 ushr GpioFactory.SD_SLOT0_CARD_DET_PIN) and 1L)
+        assertEquals(1L, (v2 ushr GpioFactory.SD_SLOT1_CARD_DET_PIN) and 1L)
+        gpio.close()
+    }
 }

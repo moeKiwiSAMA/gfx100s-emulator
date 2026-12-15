@@ -121,4 +121,43 @@ class Spx4ClockTreeTest {
         restored.restoreSnapshot(snap)
         assertEquals(primary.state(), restored.state())
     }
+
+    @Test
+    fun tracksPll0Clk9DisplayDividerAndClk8600Pll1MuxForT5() {
+        val ctx = StubContext()
+        val factory = ConfigurationFactory()
+        val config = mapOf<String, Any>(
+            "profile" to "configuration-command2-experimental-v1",
+            "initialValue" to 0L,
+            "completionTicks" to 4L,
+            "baseProfile" to "disabled",
+            "baseInputFile" to "",
+        )
+        val comp = assertIs<ConfigurationFactory.Configuration>(factory.create(ctx, config))
+        val grp2 = ctx.ports.find("soc-configuration.group2", MmioDevice::class.java)!!
+        assertEquals(0xFF70_1448L, Spx4ClockTree.divider(9).mmioAddress)
+
+        // Program PLL0 CLK9 (0xFF701448 = group2 +0x48) to illegal 600 MHz (0x101) -> VSYNC stalled
+        grp2.write(0x48L, 4, Spx4ClockTree.PLL0_CLK9_ILLEGAL_600MHZ)
+        grp2.write(0x80L, 4, 2L)
+        grp2.beforeInstruction(4L)
+        assertEquals(0x101L, comp.pll0Clk9Applied())
+        assertTrue(comp.isLcdc1VsyncStalledByPll0Clk9())
+
+        // Reprogram to FW 2.13 400 MHz (0x102) -> VSYNC resumes
+        grp2.write(0x48L, 4, Spx4ClockTree.PLL0_CLK9_EVF_400MHZ)
+        grp2.write(0x80L, 4, 2L)
+        grp2.beforeInstruction(8L)
+        assertEquals(0x102L, comp.pll0Clk9Applied())
+        assertFalse(comp.isLcdc1VsyncStalledByPll0Clk9())
+
+        // Track 0xFFF48600 (clk8600) [7:4] = 0x50 PLL1 mux for T[5]
+        val muxDev = comp.clk8600Device()
+        assertFalse(comp.isT5Pll1MuxSelected())
+        muxDev.write(0L, 4, 0x0000_0054L)
+        assertEquals(0x54L, muxDev.read(0L, 4))
+        assertTrue(comp.isT5Pll1MuxSelected())
+        muxDev.write(0L, 4, 0x0000_0004L)
+        assertFalse(comp.isT5Pll1MuxSelected())
+    }
 }

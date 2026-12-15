@@ -227,6 +227,41 @@ internal class LcdcFirstScanout(
                 }
             }
         }
+
+        internal fun resampleRgbaQ12(
+            src: ByteArray,
+            srcBase: Int,
+            srcW: Int,
+            srcH: Int,
+            srcStrideBytes: Int,
+            scaleX: Int,
+            scaleY: Int,
+            flipH: Boolean,
+            flipV: Boolean,
+            dst: ByteArray,
+            dstW: Int,
+            dstH: Int,
+        ) {
+            val maxSrcX = srcW - 1
+            val maxSrcY = srcH - 1
+            val dstStride = dstW * 4
+            for (dy in 0 until dstH) {
+                val rawSy = ((dy.toLong() * scaleY) ushr 12).toInt().coerceIn(0, maxSrcY)
+                val sy = if (flipV) (maxSrcY - rawSy) else rawSy
+                val srcRow = srcBase + sy * srcStrideBytes
+                val dstRow = dy * dstStride
+                for (dx in 0 until dstW) {
+                    val rawSx = ((dx.toLong() * scaleX) ushr 12).toInt().coerceIn(0, maxSrcX)
+                    val sx = if (flipH) (maxSrcX - rawSx) else rawSx
+                    val sOff = srcRow + (sx shl 2)
+                    val dOff = dstRow + (dx shl 2)
+                    dst[dOff] = src[sOff]
+                    dst[dOff + 1] = src[sOff + 1]
+                    dst[dOff + 2] = src[sOff + 2]
+                    dst[dOff + 3] = src[sOff + 3]
+                }
+            }
+        }
     }
 
     data class Cursor(val upper: Long? = null, val publishedAddress: Long? = null, val publishedFrames: Int = 0,
@@ -245,7 +280,7 @@ internal class LcdcFirstScanout(
     private val byteCount = if (profile == PROFILE) 640 * 480 * 2 else STRIDE * SOURCE_HEIGHT
     private fun validAddress(address: Long) = address in 1..(0x1_0000_0000L - byteCount) &&
         address % (if (profile == PROFILE) 2 else 4) == 0L
-    private fun validCompositeAddress(address: Long) = address in 1..(0x1_0000_0000L - 4L) && address % 4L == 0L
+    private fun validCompositeAddress(address: Long) = address in 1..(0x4_0000_0000L - 4L) && address % 4L == 0L
     private val raw by lazy { ByteBuffer.allocate(byteCount).order(ByteOrder.LITTLE_ENDIAN) }
     private var targetWidth = 640
     private var targetHeight = 480
@@ -258,6 +293,7 @@ internal class LcdcFirstScanout(
     private var lastCanvasHeight = SOURCE_HEIGHT
     private var osdScratch = ByteArray(0)
     private var osdFlipScratch = ByteArray(0)
+    private var osdScaledScratch = ByteArray(0)
     private var pic0Scratch = ByteArray(0)
     private var pic1Scratch = ByteArray(0)
     private var pic1ScaledScratch = ByteArray(0)
@@ -266,6 +302,7 @@ internal class LcdcFirstScanout(
     private var cachedBacklightPort: PanelBacklightPort? = null
     private var backlightPortLookedUp = false
     private val compositeCfgScratch = IntArray(20)
+    private val compositeExtCfgScratch = IntArray(24)
     private val colorMatrixScratch = IntArray(9)
     private var premulFallbackScratch = IntArray(0)
     private val picturePostProcessor = LcdcPicturePostProcessor()
@@ -294,6 +331,8 @@ internal class LcdcFirstScanout(
         private var jobSourceCols: IntArray = IntArray(0)
         private var jobColorMatrix: IntArray? = null
         private var jobCfg: IntArray = IntArray(0)
+        private var jobExtCfg: IntArray? = null
+        private var jobVaSnap: LcdcPicturePostProcessor.ViewAssistSnapshot? = null
         private var jobHasWindows = false
         private var jobWords: LongArray = LongArray(0)
         private var jobCanvasW = 0
@@ -321,6 +360,8 @@ internal class LcdcFirstScanout(
             sourceCols: IntArray,
             colorMatrix: IntArray?,
             cfg: IntArray,
+            extCfg: IntArray? = null,
+            vaSnap: LcdcPicturePostProcessor.ViewAssistSnapshot? = null,
             hasWindows: Boolean,
             wordsCopy: LongArray,
             canvasW: Int,
@@ -349,6 +390,8 @@ internal class LcdcFirstScanout(
                 jobSourceCols = sourceCols
                 jobColorMatrix = colorMatrix
                 jobCfg = cfg
+                jobExtCfg = extCfg
+                jobVaSnap = vaSnap
                 jobHasWindows = hasWindows
                 jobWords = wordsCopy
                 jobCanvasW = canvasW
@@ -402,6 +445,8 @@ internal class LcdcFirstScanout(
                 val cols: IntArray
                 val mat: IntArray?
                 val cfg: IntArray
+                val extCfg: IntArray?
+                val vaSnap: LcdcPicturePostProcessor.ViewAssistSnapshot?
                 val hasWin: Boolean
                 val words: LongArray
                 val cw: Int
@@ -432,6 +477,8 @@ internal class LcdcFirstScanout(
                     cols = jobSourceCols
                     mat = jobColorMatrix
                     cfg = jobCfg
+                    extCfg = jobExtCfg
+                    vaSnap = jobVaSnap
                     hasWin = jobHasWindows
                     words = jobWords
                     cw = jobCanvasW
@@ -451,16 +498,33 @@ internal class LcdcFirstScanout(
                     AsyncPipelineFences.awaitScalerF000Ticket(f000Ticket)
                     AsyncPipelineFences.awaitVglibTicket(vglibTicket)
                     main.presentInPlace(tw, th, detectIdentical = false) { outPixels ->
-                        NativeRenderBridge.compositePlanesWithMatrixDirect(
-                            osdSegment = osdSeg,
-                            pic0Segment = pic0Seg,
-                            pic1Segment = pic1Seg,
-                            sourceRows = rows,
-                            sourceCols = cols,
-                            colorMatrixQ10 = mat,
-                            cfg = cfg,
-                            output = outPixels,
-                        )
+                        if (extCfg != null) {
+                            NativeRenderBridge.compositeLcdcExtDirect(
+                                osdSegment = osdSeg,
+                                pic0Segment = pic0Seg,
+                                pic1Segment = pic1Seg,
+                                sourceRows = rows,
+                                sourceCols = cols,
+                                colorMatrixQ10 = mat,
+                                cfg = cfg,
+                                extCfg = extCfg,
+                                vaDegamma256 = vaSnap?.degamma256,
+                                vaMatrixQ10 = vaSnap?.matrixQ10,
+                                vaGamma1024 = vaSnap?.gamma1024,
+                                output = outPixels,
+                            )
+                        } else {
+                            NativeRenderBridge.compositePlanesWithMatrixDirect(
+                                osdSegment = osdSeg,
+                                pic0Segment = pic0Seg,
+                                pic1Segment = pic1Seg,
+                                sourceRows = rows,
+                                sourceCols = cols,
+                                colorMatrixQ10 = mat,
+                                cfg = cfg,
+                                output = outPixels,
+                            )
+                        }
                         if (hasWin) {
                             LcdcFrameOverlay.paint(
                                 words, cw, ch, tw, th, matScratch, matMode, java.nio.IntBuffer.wrap(outPixels),
@@ -718,7 +782,8 @@ internal class LcdcFirstScanout(
             }
             if (osdEnabled && (geometryOffsets.any { writeCounts[it / 4] == 0L } || writeCounts[0x060 / 4] == 0L)) return
             if (pic0Enabled && (writeCounts[0x138 / 4] == 0L || writeCounts[0x148 / 4] == 0L)) return
-            if (pic1Enabled && (writeCounts[0x16c / 4] == 0L || writeCounts[0x17c / 4] == 0L)) return
+            val pic1HasResetDefaultScale = writeCounts[0x000 / 4] > 0L && writeCounts[0x17c / 4] == 0L
+            if (pic1Enabled && (writeCounts[0x16c / 4] == 0L || (writeCounts[0x17c / 4] == 0L && !pic1HasResetDefaultScale))) return
             publishComposite(
                 words,
                 writeCounts,
@@ -778,6 +843,11 @@ internal class LcdcFirstScanout(
         awaitPendingComposite()
         var osdWidth = SOURCE_WIDTH
         var osdHeight = SOURCE_HEIGHT
+        var osdDstWidth = SOURCE_WIDTH
+        var osdDstHeight = SOURCE_HEIGHT
+        var osdScaleX = 0x1000
+        var osdScaleY = 0x1000
+        var osdIsScaled = false
         var osdStrideBytes = STRIDE
         var osdByteCount = byteCount.toLong()
         var osdFlipH = false
@@ -802,27 +872,35 @@ internal class LcdcFirstScanout(
                 osdWidth = (osdSrcWord and 0xFFFFL).toInt()
                 osdHeight = ((osdSrcWord ushr 16) and 0xFFFFL).toInt()
                 val osdDstWord = words[0x05C / 4]
-                val osdDstW = (osdDstWord and 0xFFFFL).toInt()
-                val osdDstH = ((osdDstWord ushr 16) and 0xFFFFL).toInt()
+                osdDstWidth = (osdDstWord and 0xFFFFL).toInt()
+                osdDstHeight = ((osdDstWord ushr 16) and 0xFFFFL).toInt()
+                val osdScaleWord = words[0x060 / 4]
+                osdScaleX = (osdScaleWord and 0xFFFFL).toInt()
+                osdScaleY = ((osdScaleWord ushr 16) and 0xFFFFL).toInt()
                 require(osdFormat == 1L && (word50 and 0xFC00_0000L) == 0L && osdPitchPixels in 2..2048) {
                     "Unsupported LCD OSD format or pitch"
                 }
                 require(osdWidth in 2..2048 && osdHeight in 1..2048 && osdPitchPixels >= osdWidth &&
-                    words[0x058 / 4] == 0L && osdDstW == osdWidth && osdDstH == osdHeight) {
+                    words[0x058 / 4] == 0L && osdDstWidth in 2..2048 && osdDstHeight in 1..2048) {
                     "Unsupported LCD OSD geometry or window"
                 }
-                require(words[0x060 / 4] == 0x10001000L) { "LCD OSD requires unit Q12 scale" }
+                // Real GFX100S LCDC1 OSD0 supports hardware Q12 scaling (e.g. +0x060 = 0x0CCC0CCC for
+                // 1024x768 -> 1280x960 1.25x EVF upscale, verified in fuji-spx4-drm.c:13).
+                require(osdScaleX in 0x0100..0x8000 && osdScaleY in 0x0100..0x8000) {
+                    "LCD OSD requires valid Q12 scale"
+                }
+                osdIsScaled = osdScaleWord != 0x10001000L || osdDstWidth != osdWidth || osdDstHeight != osdHeight
                 osdStrideBytes = osdPitchPixels * 4
                 osdByteCount = (osdHeight - 1).toLong() * osdStrideBytes + osdWidth.toLong() * 4L
-                require(words[0x040 / 4] == 0L && osdAddr in 1..(0x1_0000_0000L - osdByteCount) && osdAddr % 4L == 0L) {
+                require((words[0x040 / 4] and 3L.inv()) == 0L && osdAddr in 1..(0x4_0000_0000L - osdByteCount) && osdAddr % 4L == 0L) {
                     "LCD RGBA payload outside aligned physical RAM address space"
                 }
             }
-            lastCanvasWidth = osdWidth
-            lastCanvasHeight = osdHeight
+            lastCanvasWidth = osdDstWidth
+            lastCanvasHeight = osdDstHeight
         }
-        var canvasWidth = if (osdEnabled) osdWidth else lastCanvasWidth
-        var canvasHeight = if (osdEnabled) osdHeight else lastCanvasHeight
+        var canvasWidth = if (osdEnabled) osdDstWidth else lastCanvasWidth
+        var canvasHeight = if (osdEnabled) osdDstHeight else lastCanvasHeight
         var pic0Width = 0
         var pic0Height = 0
         var pic0X = 0
@@ -856,7 +934,7 @@ internal class LcdcFirstScanout(
                 }
             }
             pic0ByteCount = (pic0Height - 1).toLong() * pic0StrideBytes + pic0Width.toLong() * 2L
-            require(words[0x130 / 4] == 0L && pic0Addr in 1..(0x1_0000_0000L - pic0ByteCount) && pic0Addr % 4L == 0L) {
+            require((words[0x130 / 4] and 3L.inv()) == 0L && pic0Addr in 1..(0x4_0000_0000L - pic0ByteCount) && pic0Addr % 4L == 0L) {
                 "LCD PIC0 payload outside aligned physical RAM address space"
             }
         }
@@ -881,7 +959,7 @@ internal class LcdcFirstScanout(
             val pic1ExtentWord = words[0x170 / 4]
             val pic1ExtW = (pic1ExtentWord and 0xFFFFL).toInt()
             val pic1ExtH = ((pic1ExtentWord ushr 16) and 0xFFFFL).toInt()
-            val pic1ScaleWord = words[0x17C / 4]
+            val pic1ScaleWord = if (writeCounts[0x17c / 4] == 0L && writeCounts[0x000 / 4] > 0L) 0x10001000L else words[0x17C / 4]
             val pic1UnitScale = pic1ScaleWord == 0x10001000L
             if (pic1UnitScale) {
                 if (!osdEnabled && flexibleGeometry) {
@@ -941,7 +1019,7 @@ internal class LcdcFirstScanout(
                 require(pic1StrideBytes >= pic1SrcWidth * 2) { "Unsupported LCD PIC1 stride" }
                 pic1ByteCount = (pic1SrcHeight - 1).toLong() * pic1StrideBytes + pic1SrcWidth.toLong() * 2L
             }
-            require(words[0x164 / 4] == 0L && pic1Addr in 1..(0x1_0000_0000L - pic1ByteCount) && pic1Addr % 4L == 0L) {
+            require((words[0x164 / 4] and 3L.inv()) == 0L && pic1Addr in 1..(0x4_0000_0000L - pic1ByteCount) && pic1Addr % 4L == 0L) {
                 "LCD PIC1 payload outside aligned physical RAM address space"
             }
         }
@@ -968,15 +1046,49 @@ internal class LcdcFirstScanout(
 
         val directRam = memory as? DirectGuestRamPort
         val allowDirectNative = directRam != null && NativeRenderBridge.isAvailable
-        val pic0DirectSeg = if (allowDirectNative && pic0Enabled && !viewAssistActive && !pic0Zebra.enabled && checkReadable(pic0Addr, pic0ByteCount)) {
+        val allowExtDirect = allowDirectNative && NativeRenderBridge.hasLcdcExtComposite
+        val pic1IsScaled = pic1Enabled && (pic1ScaleX != 0x1000 || pic1ScaleY != 0x1000)
+        val hasExtFeatures = osdFlipH || osdFlipV || pic1IsScaled || viewAssistActive || pic0Zebra.enabled || pic1Zebra.enabled
+        val pic0DirectSeg = if (allowDirectNative && pic0Enabled && (allowExtDirect || (!viewAssistActive && !pic0Zebra.enabled)) && checkReadable(pic0Addr, pic0ByteCount)) {
             directRam.sliceDirect(pic0Addr, pic0ByteCount, write = false)
         } else null
-        val pic1DirectSeg = if (allowDirectNative && pic1Enabled && pic1ScaleX == 0x1000 && pic1ScaleY == 0x1000 && !viewAssistActive && !pic1Zebra.enabled && checkReadable(pic1Addr, pic1ByteCount)) {
+        var pic1DirectSeg = if (allowDirectNative && pic1Enabled && (allowExtDirect || (!pic1IsScaled && !viewAssistActive && !pic1Zebra.enabled)) && checkReadable(pic1Addr, pic1ByteCount)) {
             directRam.sliceDirect(pic1Addr, pic1ByteCount, write = false)
         } else null
-        val osdDirectSeg = if (allowDirectNative && osdEnabled && !osdFlipH && !osdFlipV && checkReadable(osdAddr, osdByteCount)) {
+        if (pic1DirectSeg != null && pic1IsScaled) {
+            val outW = minOf(pic1Width, canvasWidth - pic1X) and 1.inv()
+            val outH = minOf(pic1Height, canvasHeight - pic1Y)
+            if (outW >= 2 && outH >= 1) {
+                pic1Width = outW
+                pic1Height = outH
+            } else {
+                pic1DirectSeg = null
+            }
+        }
+        val osdDirectSeg = if (allowDirectNative && osdEnabled && !osdIsScaled && (allowExtDirect || (!osdFlipH && !osdFlipV)) && checkReadable(osdAddr, osdByteCount)) {
             directRam.sliceDirect(osdAddr, osdByteCount, write = false)
         } else null
+        val activeVaSnap = if (viewAssistActive) picturePostProcessor.activeViewAssistSnapshot() else null
+        val useNativeExt = hasExtFeatures && allowExtDirect && (pic0DirectSeg != null || pic1DirectSeg != null || osdDirectSeg != null)
+        fun fillExtCfg(dst: IntArray, toArgbPre: Boolean): IntArray {
+            dst[0] = (if (osdDirectSeg != null && osdFlipH) 1 else 0) or (if (osdDirectSeg != null && osdFlipV) 2 else 0)
+            dst[1] = osdWidth
+            dst[2] = osdHeight
+            dst[3] = pic1SrcWidth
+            dst[4] = pic1SrcHeight
+            dst[5] = if (pic1DirectSeg != null) pic1ScaleX else 0x1000
+            dst[6] = if (pic1DirectSeg != null) pic1ScaleY else 0x1000
+            dst[7] = if (viewAssistActive && (pic0DirectSeg != null || pic1DirectSeg != null)) 1 else 0
+            val p0z = if (pic0DirectSeg != null) pic0Zebra else LcdcPicturePostProcessor.ZebraConfig.OFF
+            dst[8] = p0z.mode; dst[9] = p0z.paramA; dst[10] = p0z.paramB; dst[11] = p0z.threshold8
+            dst[12] = p0z.stripeY; dst[13] = p0z.stripeU; dst[14] = p0z.stripeV
+            val p1z = if (pic1DirectSeg != null) pic1Zebra else LcdcPicturePostProcessor.ZebraConfig.OFF
+            dst[15] = p1z.mode; dst[16] = p1z.paramA; dst[17] = p1z.paramB; dst[18] = p1z.threshold8
+            dst[19] = p1z.stripeY; dst[20] = p1z.stripeU; dst[21] = p1z.stripeV
+            dst[22] = cursor.publishedFrames
+            dst[23] = if (toArgbPre) 1 else 0
+            return dst
+        }
 
         var pic0Bytes = if (pic0DirectSeg == null && pic0Enabled && checkReadable(pic0Addr, pic0ByteCount)) {
             val len = pic0ByteCount.toInt()
@@ -1038,7 +1150,27 @@ internal class LcdcFirstScanout(
         } else null
         var osdPayload: ByteBuffer?
         val effectiveOsdStrideBytes: Int
-        if (rawOsdPayload != null && (osdFlipH || osdFlipV)) {
+        if (rawOsdPayload != null && osdIsScaled) {
+            val scaledRowBytes = osdDstWidth * 4
+            val scaledTotalBytes = scaledRowBytes * osdDstHeight
+            if (osdScaledScratch.size < scaledTotalBytes) osdScaledScratch = ByteArray(scaledTotalBytes)
+            resampleRgbaQ12(
+                src = rawOsdPayload.array(),
+                srcBase = rawOsdPayload.arrayOffset(),
+                srcW = osdWidth,
+                srcH = osdHeight,
+                srcStrideBytes = osdStrideBytes,
+                scaleX = osdScaleX,
+                scaleY = osdScaleY,
+                flipH = osdFlipH,
+                flipV = osdFlipV,
+                dst = osdScaledScratch,
+                dstW = osdDstWidth,
+                dstH = osdDstHeight,
+            )
+            osdPayload = ByteBuffer.wrap(osdScaledScratch, 0, scaledTotalBytes).order(ByteOrder.LITTLE_ENDIAN)
+            effectiveOsdStrideBytes = scaledRowBytes
+        } else if (rawOsdPayload != null && (osdFlipH || osdFlipV)) {
             val flippedRowBytes = osdWidth * 4
             val flippedTotalBytes = flippedRowBytes * osdHeight
             if (osdFlipScratch.size < flippedTotalBytes) osdFlipScratch = ByteArray(flippedTotalBytes)
@@ -1127,16 +1259,33 @@ internal class LcdcFirstScanout(
                         pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
                         pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
                     )
-                    val nativeRes = NativeRenderBridge.compositeLcdcToArgbPreDirect(
-                        osdSegment = osdSeg,
-                        pic0Segment = pic0Seg,
-                        pic1Segment = pic1Seg,
-                        sourceRows = sourceRows,
-                        sourceCols = sourceCols,
-                        colorMatrixQ10 = activeMatrix,
-                        cfg = cfg,
-                        outputSegment = dstPreSeg,
-                    )
+                    val nativeRes = if (useNativeExt) {
+                        NativeRenderBridge.compositeLcdcExtDirect(
+                            osdSegment = osdSeg,
+                            pic0Segment = pic0Seg,
+                            pic1Segment = pic1Seg,
+                            sourceRows = sourceRows,
+                            sourceCols = sourceCols,
+                            colorMatrixQ10 = activeMatrix,
+                            cfg = cfg,
+                            extCfg = fillExtCfg(compositeExtCfgScratch, toArgbPre = true),
+                            vaDegamma256 = activeVaSnap?.degamma256,
+                            vaMatrixQ10 = activeVaSnap?.matrixQ10,
+                            vaGamma1024 = activeVaSnap?.gamma1024,
+                            outputSegment = dstPreSeg,
+                        )
+                    } else {
+                        NativeRenderBridge.compositeLcdcToArgbPreDirect(
+                            osdSegment = osdSeg,
+                            pic0Segment = pic0Seg,
+                            pic1Segment = pic1Seg,
+                            sourceRows = sourceRows,
+                            sourceCols = sourceCols,
+                            colorMatrixQ10 = activeMatrix,
+                            cfg = cfg,
+                            outputSegment = dstPreSeg,
+                        )
+                    }
                     if (nativeRes >= 0) {
                         if (hasWindows) paintWindows(dstPreSeg.asByteBuffer().order(ByteOrder.nativeOrder()).asIntBuffer())
                         return@sink
@@ -1213,6 +1362,8 @@ internal class LcdcFirstScanout(
                         sourceCols = sourceCols,
                         colorMatrix = activeMatrix,
                         cfg = cfg,
+                        extCfg = if (useNativeExt) fillExtCfg(IntArray(24), toArgbPre = false) else null,
+                        vaSnap = if (useNativeExt) activeVaSnap else null,
                         hasWindows = hasWindows,
                         wordsCopy = asyncWordsCopy,
                         canvasW = canvasWidth,
@@ -1240,16 +1391,33 @@ internal class LcdcFirstScanout(
                             pic1X, pic1Y, pic1Width, pic1Height, pic1StrideBytes,
                             pic1Alpha, opaqueOsdBackdrop, backdropArgb, matrixMode,
                         )
-                        compositedDirect = NativeRenderBridge.compositePlanesWithMatrixDirect(
-                            osdSegment = osdSeg,
-                            pic0Segment = pic0Seg,
-                            pic1Segment = pic1Seg,
-                            sourceRows = sourceRows,
-                            sourceCols = sourceCols,
-                            colorMatrixQ10 = activeMatrix,
-                            cfg = cfg,
-                            output = outPixels,
-                        )
+                        compositedDirect = if (useNativeExt) {
+                            NativeRenderBridge.compositeLcdcExtDirect(
+                                osdSegment = osdSeg,
+                                pic0Segment = pic0Seg,
+                                pic1Segment = pic1Seg,
+                                sourceRows = sourceRows,
+                                sourceCols = sourceCols,
+                                colorMatrixQ10 = activeMatrix,
+                                cfg = cfg,
+                                extCfg = fillExtCfg(compositeExtCfgScratch, toArgbPre = false),
+                                vaDegamma256 = activeVaSnap?.degamma256,
+                                vaMatrixQ10 = activeVaSnap?.matrixQ10,
+                                vaGamma1024 = activeVaSnap?.gamma1024,
+                                output = outPixels,
+                            ) >= 0
+                        } else {
+                            NativeRenderBridge.compositePlanesWithMatrixDirect(
+                                osdSegment = osdSeg,
+                                pic0Segment = pic0Seg,
+                                pic1Segment = pic1Seg,
+                                sourceRows = sourceRows,
+                                sourceCols = sourceCols,
+                                colorMatrixQ10 = activeMatrix,
+                                cfg = cfg,
+                                output = outPixels,
+                            )
+                        }
                     }
                     if (!compositedDirect) {
                         materializeDirectPlanesForScalarFallback()

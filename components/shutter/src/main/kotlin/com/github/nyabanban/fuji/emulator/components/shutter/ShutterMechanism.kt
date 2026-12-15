@@ -53,9 +53,20 @@ class ShutterMechanism(
         const val DEFAULT_CAM_CONTINUE_TICKS = 4_000_000L
         const val DEFAULT_CURTAIN_EDGE_TICKS = 80_000L
         const val CURTAIN_PULSE_EDGES = 6 // 3 full optical-gate pulses (0->1->0->1->0->1->0)
-        const val DEFAULT_CURTAIN_TRAVEL_US = 4_000L // ~4.0 ms GFX100S 44x33mm focal-plane transit
+        const val DEFAULT_CURTAIN_TRAVEL_US = 5_430L // 5.43 ms measured GFX100S 44x33mm focal-plane transit
         const val DEFAULT_ROLLING_READOUT_US = 125_000L // ~125 ms IMX461 102MP 14-bit rolling readout
         const val TICKS_PER_US = 54L // SPX4 54 MHz virtual timer clock
+        /** Real-silicon CCDTG Bank 0/1 28-bit delay counter ceiling (`0x0FFF_FFFF @ 72 MHz = 3,728,270 us`); longer MS/EFCS exposures require SW-timed hold-magnet release. */
+        const val CCDTG_MAX_DELAY_TICKS = 0x0FFF_FFFFL
+        const val CCDTG_MAX_DELAY_US = 3_728_270L
+        /** Real-silicon GFX100S measured burst recock (~142 ms), continuous M2 cycle (~37 ms), and H-bridge brake durations (8 ms burst / 35 ms single-shot). */
+        const val DEFAULT_BURST_RECOCK_US = 142_000L
+        const val DEFAULT_M2_CONTINUOUS_US = 37_000L
+        const val DEFAULT_BURST_BRAKE_MS = 8L
+        const val DEFAULT_SINGLE_BRAKE_MS = 35L
+
+        /** True when a mechanical/EFCS exposure exceeds the 28-bit 72 MHz CCDTG hardware delay counter and requires SW-timed hold-magnet release. */
+        fun requiresSwTimedLongExposure(exposureUs: Long): Boolean = exposureUs > CCDTG_MAX_DELAY_US
 
         private val SNAPSHOT_KEYS = setOf(
             "mode",
@@ -91,6 +102,7 @@ class ShutterMechanism(
         val motor1Running: Boolean,
         val motor2Running: Boolean,
         val motor2Direction: Int,
+        val motor2Braking: Boolean = false,
         val motor1Deadline: Long?,
         val motor2Deadline: Long?,
         val curtainEdgesRemaining: Int,
@@ -121,6 +133,8 @@ class ShutterMechanism(
     var motor2Running: Boolean = false
         private set
     var motor2Direction: Int = 0
+        private set
+    var motor2Braking: Boolean = false
         private set
 
     private var motor1Deadline: Long? = null
@@ -209,6 +223,7 @@ class ShutterMechanism(
 
     fun onMotor2HBridgeChanged(pin7High: Boolean, pin8High: Boolean, tick: Long) {
         val running = pin7High != pin8High
+        motor2Braking = pin7High && pin8High
         val direction = when {
             !running -> 0
             pin7High -> 1
@@ -339,6 +354,7 @@ class ShutterMechanism(
         motor1Running = false
         motor2Running = false
         motor2Direction = 0
+        motor2Braking = false
         motor1Deadline = null
         motor2Deadline = null
         curtainEdgesRemaining = 0
@@ -383,6 +399,8 @@ class ShutterMechanism(
             "motor1Running" to t.motor1Running,
             "motor2Running" to t.motor2Running,
             "motor2Direction" to t.motor2Direction,
+            "motor2Braking" to motor2Braking,
+            "ccdtgMaxDelayUs" to CCDTG_MAX_DELAY_US,
             "cam1Cycles" to t.cam1Cycles,
             "cam2Cycles" to t.cam2Cycles,
             "curtainPulses" to t.curtainPulses,
@@ -400,7 +418,7 @@ class ShutterMechanism(
         )
     }
 
-    fun saveSnapshot(): Map<String, Any?> = linkedMapOf(
+    fun saveSnapshot(): Map<String, Any?> = linkedMapOf<String, Any?>(
         "mode" to mode.name,
         "cam1High" to cam1High,
         "cam2High" to cam2High,
@@ -423,14 +441,21 @@ class ShutterMechanism(
         "motor2StrokesInWindow" to motor2StrokesInWindow,
         "lastActuationTick" to lastActuationTick,
         "readoutCompleteTick" to readoutCompleteTick,
-    )
+    ).apply {
+        if (motor2Braking) put("motor2Braking", true)
+    }
 
     fun parseSnapshot(raw: Any?): SnapshotState {
         val map = raw as? Map<*, *> ?: throw IllegalArgumentException("Invalid shutter mechanism snapshot")
-        require(map.keys == SNAPSHOT_KEYS) { "Unexpected or missing keys in shutter mechanism snapshot" }
+        require((map.keys - "motor2Braking") == SNAPSHOT_KEYS) { "Unexpected or missing keys in shutter mechanism snapshot" }
         val modeName = map["mode"] as? String ?: throw IllegalArgumentException("Invalid shutter mode")
         val parsedMode = runCatching { ShutterMode.valueOf(modeName) }
             .getOrElse { throw IllegalArgumentException("Unknown shutter mode: $modeName") }
+        val parsedBraking = if ("motor2Braking" in map) {
+            map["motor2Braking"] as? Boolean ?: throw IllegalArgumentException("Invalid motor2Braking")
+        } else {
+            false
+        }
         return SnapshotState(
             mode = parsedMode,
             cam1High = map["cam1High"] as? Boolean ?: throw IllegalArgumentException("Invalid cam1High"),
@@ -439,6 +464,7 @@ class ShutterMechanism(
             motor1Running = map["motor1Running"] as? Boolean ?: throw IllegalArgumentException("Invalid motor1Running"),
             motor2Running = map["motor2Running"] as? Boolean ?: throw IllegalArgumentException("Invalid motor2Running"),
             motor2Direction = parseInt(map["motor2Direction"], "motor2Direction", -1, 1),
+            motor2Braking = parsedBraking,
             motor1Deadline = map["motor1Deadline"]?.let { parseLong(it, "motor1Deadline", 0L, Long.MAX_VALUE) },
             motor2Deadline = map["motor2Deadline"]?.let { parseLong(it, "motor2Deadline", 0L, Long.MAX_VALUE) },
             curtainEdgesRemaining = parseInt(map["curtainEdgesRemaining"], "curtainEdgesRemaining", 0, 64),
@@ -465,6 +491,7 @@ class ShutterMechanism(
         motor1Running = state.motor1Running
         motor2Running = state.motor2Running
         motor2Direction = state.motor2Direction
+        motor2Braking = state.motor2Braking
         motor1Deadline = state.motor1Deadline
         motor2Deadline = state.motor2Deadline
         curtainEdgesRemaining = state.curtainEdgesRemaining

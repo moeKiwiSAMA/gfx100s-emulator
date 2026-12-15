@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <dynarmic/a32_sys/cp15.hpp>
+#include "fuji_avx2_asm.h"
 
 namespace Dynarmic::A32Sys {
 
@@ -136,7 +137,14 @@ public:
                 return -1;
             }
             reg.owned = std::make_unique<std::uint8_t[]>(static_cast<std::size_t>(size));
-            std::memset(reg.owned.get(), 0, static_cast<std::size_t>(size));
+            const std::size_t sz_bytes = static_cast<std::size_t>(size);
+            const std::size_t qwords = sz_bytes >> 3;
+            if (qwords > 0u) {
+                fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(reg.owned.get()), qwords);
+            }
+            if ((sz_bytes & 7u) != 0u) {
+                std::memset(reg.owned.get() + (qwords << 3), 0, sz_bytes & 7u);
+            }
             reg.ptr = reg.owned.get();
         }
         ram_regions_.push_back(std::move(reg));
@@ -281,12 +289,20 @@ public:
         if (pa >= PHYS_ADDR_LIMIT || size > (PHYS_ADDR_LIMIT - pa)) [[unlikely]] return -1;
         const std::uint64_t end = pa + size;
         if (primary_ram_host_ != nullptr && pa >= primary_ram_base_ && end <= primary_ram_end_) [[likely]] {
-            std::memcpy(dst, primary_ram_host_ + (pa - primary_ram_base_), size);
+            if (size >= 64u) {
+                fuji_avx2_memcpy(dst, primary_ram_host_ + (pa - primary_ram_base_), size);
+            } else {
+                std::memcpy(dst, primary_ram_host_ + (pa - primary_ram_base_), size);
+            }
             return 0;
         }
         const auto* r = find_ram(pa, size);
         if (!r) [[unlikely]] return -1;
-        std::memcpy(dst, r->ptr + (pa - r->base), size);
+        if (size >= 64u) {
+            fuji_avx2_memcpy(dst, r->ptr + (pa - r->base), size);
+        } else {
+            std::memcpy(dst, r->ptr + (pa - r->base), size);
+        }
         return 0;
     }
 
@@ -295,12 +311,20 @@ public:
         if (pa >= PHYS_ADDR_LIMIT || size > (PHYS_ADDR_LIMIT - pa)) [[unlikely]] return -1;
         const std::uint64_t end = pa + size;
         if (primary_ram_host_ != nullptr && pa >= primary_ram_base_ && end <= primary_ram_end_) [[likely]] {
-            std::memcpy(primary_ram_host_ + (pa - primary_ram_base_), src, size);
+            if (size >= 64u) {
+                fuji_avx2_memcpy(primary_ram_host_ + (pa - primary_ram_base_), src, size);
+            } else {
+                std::memcpy(primary_ram_host_ + (pa - primary_ram_base_), src, size);
+            }
             return 0;
         }
         const auto* r = find_ram(pa, size);
         if (!r) [[unlikely]] return -1;
-        std::memcpy(r->ptr + (pa - r->base), src, size);
+        if (size >= 64u) {
+            fuji_avx2_memcpy(r->ptr + (pa - r->base), src, size);
+        } else {
+            std::memcpy(r->ptr + (pa - r->base), src, size);
+        }
         return 0;
     }
 
@@ -425,8 +449,10 @@ public:
         : page_table_(std::make_unique<std::array<std::uint8_t*, PAGE_TABLE_SIZE>>()),
           read_page_table_(std::make_unique<std::array<std::uint8_t*, PAGE_TABLE_SIZE>>()),
           absolute_offset_page_table_(absolute_offset_pt) {
-        page_table_->fill(nullptr);
-        read_page_table_->fill(nullptr);
+        static_assert(sizeof(std::uint8_t*) == sizeof(std::uint64_t), "64-bit host pointers expected");
+        fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(page_table_->data()), PAGE_TABLE_SIZE);
+        fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(read_page_table_->data()), PAGE_TABLE_SIZE);
+        fuji_avx2_tlb_flush_all_u64(tlb_tags_.data(), TLB_ENTRIES);
         dirty_pages_.reserve(1024);
         watched_l2_pages_.reserve(64);
         watched_pt_list_.reserve(128);
@@ -468,8 +494,11 @@ public:
 
     void unpublish_phys_page(std::uint32_t ppage) {
         for (std::uint32_t vpage : dirty_pages_) {
-            const auto& e = tlb_[vpage & TLB_MASK];
-            if ((e.vpage_tag & 0xFFFFFu) != vpage || e.ppage == ppage) {
+            const std::uint32_t idx = vpage & TLB_MASK;
+            const std::uint64_t tag64 = tlb_tags_[idx];
+            if ((tag64 & (1ull << 21)) == 0ull ||
+                (static_cast<std::uint32_t>(tag64) & 0xFFFFFu) != vpage ||
+                tlb_[idx].ppage == ppage) {
                 (*page_table_)[vpage] = nullptr;
             }
         }
@@ -522,7 +551,7 @@ public:
 
     void clear_watched_code_pages() {
         if (watched_code_pages_) {
-            watched_code_pages_->fill(0ull);
+            fuji_avx2_tlb_flush_all_u64(watched_code_pages_->data(), watched_code_pages_->size());
         }
     }
 
@@ -537,14 +566,50 @@ public:
 
     void flush_tlb_mappings() {
         invalidate_mru();
-        for (std::uint32_t vpage : dirty_pages_) {
-            (*page_table_)[vpage] = nullptr;
-            (*read_page_table_)[vpage] = nullptr;
+        if (dirty_pages_.size() > 16384u) {
+            fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(page_table_->data()), PAGE_TABLE_SIZE);
+            fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(read_page_table_->data()), PAGE_TABLE_SIZE);
+        } else {
+            for (std::uint32_t vpage : dirty_pages_) {
+                (*page_table_)[vpage] = nullptr;
+                (*read_page_table_)[vpage] = nullptr;
+            }
         }
         dirty_pages_.clear();
-        for (auto& e : tlb_) {
-            e.vpage_tag = 0xFFFFFFFFu;
+        fuji_avx2_tlb_flush_all_u64(tlb_tags_.data(), TLB_ENTRIES);
+    }
+
+    /* Full AVX2 non-temporal clear of TLB tags, direct page tables, and watch bitmaps (for fast engine reset). */
+    void flush_full_avx2() {
+        invalidate_mru();
+        if (!dirty_pages_.empty()) {
+            if (dirty_pages_.size() > 16384u) {
+                fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(page_table_->data()), PAGE_TABLE_SIZE);
+                fuji_avx2_tlb_flush_all_u64(reinterpret_cast<std::uint64_t*>(read_page_table_->data()), PAGE_TABLE_SIZE);
+            } else {
+                for (std::uint32_t vpage : dirty_pages_) {
+                    (*page_table_)[vpage] = nullptr;
+                    (*read_page_table_)[vpage] = nullptr;
+                }
+            }
+            dirty_pages_.clear();
         }
+        fuji_avx2_tlb_flush_all_u64(tlb_tags_.data(), TLB_ENTRIES);
+        clear_watched_code_pages();
+        watched_l1_page_ = 0xFFFFFFFFu;
+        watched_l2_pages_.clear();
+        if (watched_pt_bitmap_ && !watched_pt_list_.empty()) {
+            for (std::uint32_t p : watched_pt_list_) {
+                (*watched_pt_bitmap_)[p >> 6] = 0ull;
+            }
+        }
+        watched_pt_list_.clear();
+        if (has_high_pt_pages_.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lk(high_pt_lock_);
+            watched_high_pt_pages_.clear();
+            has_high_pt_pages_.store(false, std::memory_order_release);
+        }
+        ctrl_synced_ = false;
     }
 
     void flush_tlb_preserving_pt_watch() {
@@ -611,8 +676,10 @@ public:
         std::size_t write_idx = 0u;
         for (std::size_t i = 0u; i < dirty_pages_.size(); ++i) {
             const std::uint32_t vpage = dirty_pages_[i];
-            const TlbEntry& e = tlb_[vpage & TLB_MASK];
-            if ((e.vpage_tag & 0xFFFFFu) == vpage && (e.flags & FLAG_GLOBAL) != 0u) {
+            const std::uint64_t tag64 = tlb_tags_[vpage & TLB_MASK];
+            if ((tag64 & (1ull << 21)) != 0ull &&
+                (static_cast<std::uint32_t>(tag64) & 0xFFFFFu) == vpage &&
+                (tag64 & (1ull << 22)) != 0ull) {
                 dirty_pages_[write_idx++] = vpage;
             } else {
                 (*page_table_)[vpage] = nullptr;
@@ -632,9 +699,9 @@ public:
         }
         (*page_table_)[vpage] = nullptr;
         (*read_page_table_)[vpage] = nullptr;
-        TlbEntry& e = tlb_[vpage & TLB_MASK];
-        if ((e.vpage_tag & 0xFFFFFu) == vpage) {
-            e.vpage_tag = 0xFFFFFFFFu;
+        const std::uint32_t idx = vpage & TLB_MASK;
+        if ((tlb_tags_[idx] & 0xFFFFFull) == vpage) {
+            tlb_tags_[idx] = 0ull;
         }
     }
 
@@ -648,18 +715,18 @@ public:
             mmio_mru_entry_.vpage_tag = 0xFFFFFFFFu;
         }
         for (std::uint32_t vpage : dirty_pages_) {
-            const TlbEntry& e = tlb_[vpage & TLB_MASK];
-            if ((e.vpage_tag & 0xFFFFFu) != vpage ||
-                ((e.flags & FLAG_GLOBAL) == 0u && e.asid == asid)) {
+            const std::uint64_t tag64 = tlb_tags_[vpage & TLB_MASK];
+            if ((tag64 & (1ull << 21)) == 0ull ||
+                (static_cast<std::uint32_t>(tag64) & 0xFFFFFu) != vpage ||
+                ((tag64 & (1ull << 22)) == 0ull && static_cast<std::uint8_t>(tag64 >> 24) == asid)) {
                 (*page_table_)[vpage] = nullptr;
                 (*read_page_table_)[vpage] = nullptr;
             }
         }
-        for (auto& e : tlb_) {
-            if (e.vpage_tag != 0xFFFFFFFFu && (e.flags & FLAG_GLOBAL) == 0u && e.asid == asid) {
-                e.vpage_tag = 0xFFFFFFFFu;
-            }
-        }
+        /* Branchless AVX2 masked ASID invalidation across all 4096 TLB entries (4 entries/vector). */
+        constexpr std::uint64_t ASID_MASK = (0xFFull << 24) | (1ull << 22) | (1ull << 21);
+        const std::uint64_t asid_match = (static_cast<std::uint64_t>(asid) << 24) | (1ull << 21);
+        fuji_avx2_tlb_flush_asid(tlb_tags_.data(), nullptr, TLB_ENTRIES, ASID_MASK, asid_match);
     }
 
     void sync_control_state(const FujiCp15State& cp15) {
@@ -930,9 +997,11 @@ public:
         }
 
         const std::uint32_t idx = vpage & TLB_MASK;
-        const TlbEntry& cached = tlb_[idx];
-        if (cached.vpage_tag == tag &&
-            ((cached.flags & FLAG_GLOBAL) != 0u || cached.asid == cur_asid)) [[likely]] {
+        const std::uint64_t tag64 = tlb_tags_[idx];
+        const std::uint64_t want_tag = static_cast<std::uint64_t>(tag) | (1ull << 21);
+        if ((tag64 & 0x3FFFFFull) == want_tag &&
+            ((tag64 & (1ull << 22)) != 0ull || static_cast<std::uint8_t>(tag64 >> 24) == cur_asid)) [[likely]] {
+            const TlbEntry& cached = tlb_[idx];
             if (access != 0u && (cached.flags & access) == access) [[likely]] {
                 if ((cached.flags & FLAG_MMIO) != 0u) {
                     mmio_mru_entry_ = cached;
@@ -1448,7 +1517,8 @@ private:
         const std::uint32_t vpage = va >> 12;
         const std::uint32_t ppage = static_cast<std::uint32_t>(pa >> 12);
         if (is_ram || is_mmio) [[likely]] {
-            TlbEntry& ent = tlb_[vpage & TLB_MASK];
+            const std::uint32_t idx = vpage & TLB_MASK;
+            TlbEntry& ent = tlb_[idx];
             ent.vpage_tag = vpage | (user_mode ? (1u << 20) : 0u);
             ent.ppage = ppage;
             ent.host_page_ptr = host_page_ptr;
@@ -1461,6 +1531,10 @@ private:
                 (device_or_so ? FLAG_DEVICE_SO : 0u) |
                 (is_global ? FLAG_GLOBAL : 0u));
             ent.asid = cur_asid;
+            tlb_tags_[idx] = static_cast<std::uint64_t>(ent.vpage_tag)
+                           | (1ull << 21)
+                           | (is_global ? (1ull << 22) : 0ull)
+                           | (static_cast<std::uint64_t>(cur_asid) << 24);
             if (is_mmio) {
                 mmio_mru_entry_ = ent;
             } else {
@@ -1519,6 +1593,7 @@ private:
 
     TlbEntry mru_entry_{};
     TlbEntry mmio_mru_entry_{};
+    alignas(32) std::array<std::uint64_t, TLB_ENTRIES> tlb_tags_{};
     std::array<TlbEntry, TLB_ENTRIES> tlb_{};
     std::unique_ptr<std::array<std::uint8_t*, PAGE_TABLE_SIZE>> page_table_;
     std::unique_ptr<std::array<std::uint8_t*, PAGE_TABLE_SIZE>> read_page_table_;

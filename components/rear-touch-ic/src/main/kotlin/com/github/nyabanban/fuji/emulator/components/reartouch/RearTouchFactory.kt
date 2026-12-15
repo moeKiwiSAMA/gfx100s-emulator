@@ -27,8 +27,9 @@ class RearTouchFactory : ComponentFactory {
                 Setting("busPort", ValueKind.TEXT, DEFAULT_BUS_PORT, live = false, description = "Target I2C bus port name (default i2c-bus.bus2)"),
                 Setting("address7", ValueKind.INTEGER, RearTouchDevice.DEFAULT_ADDRESS7.toLong(), 8.0, 119.0, live = false, description = "7-bit I2C slave address (0x55 = 85)"),
                 Setting("irqLine", ValueKind.INTEGER, RearTouchDevice.DEFAULT_IRQ_LINE.toLong(), 32.0, 1019.0, live = false, description = "GIC SPI IRQ line for touch/boot-ready interrupt (GFX100S DAT: 153 / EXTINT #2)"),
-                Setting("resetGpioBank", ValueKind.INTEGER, RearTouchDevice.DEFAULT_RESET_GPIO_BANK.toLong(), 0.0, 15.0, live = false, description = "GPIO output bank for active-HIGH reset (GFX100S DAT: bank 7)"),
-                Setting("resetGpioPin", ValueKind.INTEGER, RearTouchDevice.DEFAULT_RESET_GPIO_PIN.toLong(), 0.0, 15.0, live = false, description = "GPIO output pin for active-HIGH reset (GFX100S DAT: pin 2)"),
+                Setting("resetGpioBank", ValueKind.INTEGER, RearTouchDevice.DEFAULT_RESET_GPIO_BANK.toLong(), 0.0, 15.0, live = false, description = "GPIO output bank for touch IC reset (GFX100S DAT: bank 7)"),
+                Setting("resetGpioPin", ValueKind.INTEGER, RearTouchDevice.DEFAULT_RESET_GPIO_PIN.toLong(), 0.0, 15.0, live = false, description = "GPIO output pin for touch IC reset (GFX100S DAT: pin 2)"),
+                Setting("resetActiveLow", ValueKind.BOOLEAN, false, live = false, description = "Reset GPIO polarity (false=legacy active-HIGH 1=RESET/0=RUN, true=real GFX100S silicon active-LOW 0=RESET/1=RUN)"),
                 Setting("touchEnabled", ValueKind.BOOLEAN, true, live = true, description = "Enable active rear touchscreen input handling (true=enabled, false=detached/idle)"),
                 Setting("touchPressed", ValueKind.BOOLEAN, false, live = true, description = "Simulated primary finger contact state on rear touchscreen"),
                 Setting("touchX", ValueKind.INTEGER, 0L, 0.0, RearTouchDevice.MAX_COORD.toDouble(), live = true, description = "Simulated primary finger X coordinate (0..65535)"),
@@ -54,6 +55,7 @@ class RearTouchFactory : ComponentFactory {
         private val irqLine: Int = (config.getValue("irqLine") as Number).toInt()
         private val resetGpioBank: Int = (config.getValue("resetGpioBank") as Number).toInt()
         private val resetGpioPin: Int = (config.getValue("resetGpioPin") as Number).toInt()
+        private val resetActiveLow: Boolean = config.getValue("resetActiveLow") as Boolean
 
         private var attachedBus: I2cBusPort? = null
         private var slaveAttached: Boolean = false
@@ -64,6 +66,7 @@ class RearTouchFactory : ComponentFactory {
             irqLine = irqLine,
             resetGpioBank = resetGpioBank,
             resetGpioPin = resetGpioPin,
+            resetActiveLow = resetActiveLow,
             irqSinkProvider = { context.ports.find("soc-gic.lines", InterruptSink::class.java) },
             gpioOutputProvider = { context.ports.find("soc-gpio.outputs", GpioOutputPort::class.java) },
         )
@@ -93,6 +96,33 @@ class RearTouchFactory : ComponentFactory {
                     "touchY" to y.toLong(),
                 ),
             )
+        }
+
+        override fun updateTwoTouch(
+            enabled: Boolean,
+            pressed0: Boolean,
+            x0: Int,
+            y0: Int,
+            pressed1: Boolean,
+            x1: Int,
+            y1: Int,
+        ) {
+            check(!closed) { "rear-touch-ic closed" }
+            super.applySettings(
+                mapOf(
+                    "touchEnabled" to enabled,
+                    "touchPressed" to pressed0,
+                    "touchX" to x0.toLong(),
+                    "touchY" to y0.toLong(),
+                ),
+            )
+            if (!this.enabled) return
+            syncBusAttachment()
+            if (!enabled) {
+                device.releaseAndClearIrq()
+            } else {
+                device.setTwoTouch(pressed0, x0, y0, pressed1, x1, y1)
+            }
         }
 
         override fun interruptRoutes(): List<InterruptRoute> =
@@ -185,11 +215,23 @@ class RearTouchFactory : ComponentFactory {
             }
             require(data["componentId"] == id) { "Snapshot componentId mismatch for $id" }
             val scalarsRaw = data["scalars"] as? Map<*, *> ?: throw IllegalArgumentException("Missing scalars for $id")
+            val savedResetActiveLow = if ("resetActiveLow" in scalarsRaw) {
+                scalarsRaw["resetActiveLow"] as? Boolean
+                    ?: throw IllegalArgumentException("Invalid resetActiveLow scalar in snapshot for $id")
+            } else {
+                false
+            }
+            require(savedResetActiveLow == resetActiveLow) {
+                "Rear touch IC resetActiveLow polarity mismatch on snapshot restore (saved=$savedResetActiveLow live=$resetActiveLow)"
+            }
+            val effectiveScalars = LinkedHashMap<Any?, Any?>(scalarsRaw).apply {
+                if ("resetActiveLow" !in this) put("resetActiveLow", false)
+            }
             val parsedDevice = device.parseSnapshot(data["device"])
             restoreScalarValues(
-                scalarsRaw,
+                effectiveScalars,
                 DESCRIPTOR,
-                compatibleNonLiveKeys = setOf("enabled", "busPort", "address7", "irqLine", "resetGpioBank", "resetGpioPin"),
+                compatibleNonLiveKeys = setOf("enabled", "busPort", "address7", "irqLine", "resetGpioBank", "resetGpioPin", "resetActiveLow"),
             )
             device.applySnapshot(parsedDevice)
             syncBusAttachment()

@@ -1,5 +1,6 @@
 package com.github.nyabanban.fuji.emulator.components.wm8962
 
+import com.github.nyabanban.fuji.emulator.api.AudioInputRoute
 import com.github.nyabanban.fuji.emulator.api.AudioRouteHistory
 import com.github.nyabanban.fuji.emulator.api.CameraTimedAudioCodec
 import com.github.nyabanban.fuji.emulator.api.AudioOutputRoute
@@ -31,7 +32,7 @@ internal class Wm8962CodecDevice(
     }
 
     // Shared 16-bit register & DSP2 RAM map
-    private val registers = TreeMap<Int, Int>()
+    private val registers = TreeMap<Int, Int>().also { seedPorDefaults(it) }
     private val routes = AudioRouteHistory(outputRoute())
 
     @Synchronized
@@ -186,6 +187,7 @@ internal class Wm8962CodecDevice(
         val maskedVal = value and 0xFFFF
         if (maskedAddr == REG_SOFTWARE_RESET) {
             registers.clear()
+            seedPorDefaults(registers)
             resetCount++
         } else if (maskedVal == 0) {
             registers.remove(maskedAddr)
@@ -267,6 +269,59 @@ internal class Wm8962CodecDevice(
             effectiveLeftGain = leftGain,
             effectiveRightGain = rightGain,
             activeSink = activeSink,
+        )
+    }
+
+    @Synchronized
+    override fun inputRoute(): AudioInputRoute {
+        val pwr1 = registers[REG_PWR_MGMT_1] ?: 0
+        val adcDacCtrl1 = registers[REG_ADC_DAC_CTRL_1] ?: 0
+        val pgaLReg = registers[REG_SW_RESET_ALIAS] ?: POR_INPUT_VOL
+        val pgaRReg = registers[REG_RIGHT_INPUT_VOL] ?: POR_INPUT_VOL
+        val adcLReg = registers[REG_ADCL_VOL] ?: POR_ADC_VOL
+        val adcRReg = registers[REG_ADCR_VOL] ?: POR_ADC_VOL
+        val alc1 = registers[REG_ALC1] ?: POR_ALC1
+
+        val adcLeftEnabled = (pwr1 and 0x0008) != 0
+        val adcRightEnabled = (pwr1 and 0x0004) != 0
+        val inLeftEnabled = (pwr1 and 0x0020) != 0
+        val inRightEnabled = (pwr1 and 0x0010) != 0
+        val pgaMutedLeft = (pgaLReg and 0x0080) != 0
+        val pgaMutedRight = (pgaRReg and 0x0080) != 0
+        val hpfEnabled = (adcDacCtrl1 and 0x0001) == 0
+        val alcEnabled = (alc1 and 0x0180) != 0
+        val adcVolL = adcLReg and 0xFF
+        val adcVolR = adcRReg and 0xFF
+
+        val leftGain = if (!adcLeftEnabled || adcVolL == 0 || pgaMutedLeft) {
+            0.0f
+        } else {
+            val digital = adcVolumeCodeToLinearGain(adcVolL)
+            val analog = if (inLeftEnabled) pgaVolumeCodeToLinearGain(pgaLReg) else 1.0f
+            (digital * analog).coerceIn(0.0f, 4.0f)
+        }
+        val rightGain = if (!adcRightEnabled || adcVolR == 0 || pgaMutedRight) {
+            0.0f
+        } else {
+            val digital = adcVolumeCodeToLinearGain(adcVolR)
+            val analog = if (inRightEnabled) pgaVolumeCodeToLinearGain(pgaRReg) else 1.0f
+            (digital * analog).coerceIn(0.0f, 4.0f)
+        }
+        val configured = adcLeftEnabled || adcRightEnabled || inLeftEnabled || inRightEnabled
+        return AudioInputRoute(
+            adcLeftEnabled = adcLeftEnabled,
+            adcRightEnabled = adcRightEnabled,
+            inLeftEnabled = inLeftEnabled,
+            inRightEnabled = inRightEnabled,
+            adcVolumeLeft = adcVolL,
+            adcVolumeRight = adcVolR,
+            pgaMutedLeft = pgaMutedLeft,
+            pgaMutedRight = pgaMutedRight,
+            hpfEnabled = hpfEnabled,
+            alcEnabled = alcEnabled,
+            effectiveLeftGain = leftGain,
+            effectiveRightGain = rightGain,
+            configured = configured,
         )
     }
 
@@ -411,11 +466,15 @@ internal class Wm8962CodecDevice(
         const val CODEC_PORT_NAME = "wm8962.codec"
 
         const val REG_SW_RESET_ALIAS = 0x0000
+        const val REG_RIGHT_INPUT_VOL = 0x0001
         const val REG_HPOUTL_VOL = 0x0002
         const val REG_HPOUTR_VOL = 0x0003
         const val REG_ADC_DAC_CTRL_1 = 0x0005
         const val REG_CLOCKING_2 = 0x0008
         const val REG_SOFTWARE_RESET = 0x000F
+        const val REG_ALC1 = 0x0011
+        const val REG_ALC2 = 0x0012
+        const val REG_ALC3 = 0x0013
         const val REG_ADCL_VOL = 0x0015
         const val REG_ADCR_VOL = 0x0016
         const val REG_PWR_MGMT_1 = 0x0019
@@ -424,6 +483,12 @@ internal class Wm8962CodecDevice(
         const val REG_CLASS_D_CTRL_1 = 0x0031
         const val REG_CHARGE_PUMP_1 = 0x0048
         const val REG_DSP2_PWR_MGMT = 0x0300
+
+        // Wolfson WM8962 datasheet POR defaults for ADC/Input/ALC capture registers
+        const val POR_INPUT_VOL = 0x0017 // 0.0 dB PGA gain
+        const val POR_ADC_VOL = 0x00C0 // 0.0 dB ADC digital volume
+        const val POR_ALC1 = 0x007B
+        const val POR_ALC3 = 0x0032
 
         const val DSP2_PROG_START = 0x2000
         const val DSP2_PROG_END = 0x29FF
@@ -449,11 +514,35 @@ internal class Wm8962CodecDevice(
             "i2cReadCount", "i2cWriteCount", "registers",
         )
 
+        private fun seedPorDefaults(target: MutableMap<Int, Int>) {
+            target[REG_RIGHT_INPUT_VOL] = POR_INPUT_VOL
+            target[REG_ALC1] = POR_ALC1
+            target[REG_ALC3] = POR_ALC3
+            target[REG_ADCL_VOL] = POR_ADC_VOL
+            target[REG_ADCR_VOL] = POR_ADC_VOL
+        }
+
         internal fun volumeCodeToLinearGain(rawRegValue: Int): Float {
             val code = rawRegValue and VOL_MASK
             if (code <= VOL_MUTE_MAX) return 0.0f
             val db = (code - VOL_ZERO_DB).toDouble()
             return 10.0.pow(db / 20.0).toFloat().coerceIn(0.0f, 1.0f)
+        }
+
+        internal fun adcVolumeCodeToLinearGain(code8: Int): Float {
+            val code = code8 and 0xFF
+            if (code == 0) return 0.0f
+            // WM8962 ADCL/ADCR digital volume: 0xC0 = 0 dB, 0.375 dB/step (-71.625 dB .. +23.625 dB)
+            val db = (code - POR_ADC_VOL) * 0.375
+            return 10.0.pow(db / 20.0).toFloat().coerceIn(0.0f, 4.0f)
+        }
+
+        internal fun pgaVolumeCodeToLinearGain(rawRegValue: Int): Float {
+            if ((rawRegValue and 0x0080) != 0) return 0.0f
+            val code = rawRegValue and 0x3F
+            // WM8962 INPGAL/R: 0x17 = 0 dB, 0.75 dB/step (-23.25 dB .. +24.0 dB)
+            val db = (code - POR_INPUT_VOL) * 0.75
+            return 10.0.pow(db / 20.0).toFloat().coerceIn(0.0f, 4.0f)
         }
 
         private fun snapLong(raw: Any?, field: String): Long {

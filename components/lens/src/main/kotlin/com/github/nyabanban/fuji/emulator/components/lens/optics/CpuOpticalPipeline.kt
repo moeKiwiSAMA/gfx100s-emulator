@@ -107,6 +107,14 @@ class OpticalFrameWorkspace(initialPixels: Int = 0) {
     internal var sparsePupilRimBits: Long = 0L
     internal var sparsePupilOnionBits: Long = 0L
     internal var sparsePupilBins: Array<SparsePupilKernel?> = emptyArray()
+    internal var flatBinStarts: IntArray = IntArray(0)
+    internal var flatBinCounts: IntArray = IntArray(0)
+    internal var flatBinRads: IntArray = IntArray(0)
+    internal var flatTapOff: IntArray = IntArray(0)
+    internal var flatTapDx: IntArray = IntArray(0)
+    internal var flatTapDy: IntArray = IntArray(0)
+    internal var flatTapDist: FloatArray = FloatArray(0)
+    internal var flatTapW: FloatArray = FloatArray(0)
     internal var outputBayerBuffer: ByteArray = ByteArray(0)
 
     internal class SparsePupilKernel(
@@ -263,6 +271,46 @@ class OpticalFrameWorkspace(initialPixels: Int = 0) {
         sparsePupilRimBits = rimBits
         sparsePupilOnionBits = onionBits
         sparsePupilBins = bins
+        val numBins = maxBin + 1
+        val bStarts = IntArray(numBins)
+        val bCounts = IntArray(numBins)
+        val bRads = IntArray(numBins)
+        var totalTaps = 0
+        for (bin in 1..maxBin) {
+            val k = bins[bin]
+            if (k != null) {
+                bStarts[bin] = totalTaps
+                bCounts[bin] = k.count
+                bRads[bin] = k.radInt
+                totalTaps += k.count
+            }
+        }
+        val safeTotal = totalTaps.coerceAtLeast(1)
+        val fOff = IntArray(safeTotal)
+        val fDx = IntArray(safeTotal)
+        val fDy = IntArray(safeTotal)
+        val fDist = FloatArray(safeTotal)
+        val fW = FloatArray(safeTotal)
+        for (bin in 1..maxBin) {
+            val k = bins[bin] ?: continue
+            val st = bStarts[bin]
+            val cnt = k.count
+            if (cnt > 0) {
+                System.arraycopy(k.off, 0, fOff, st, cnt)
+                System.arraycopy(k.dx, 0, fDx, st, cnt)
+                System.arraycopy(k.dy, 0, fDy, st, cnt)
+                System.arraycopy(k.dist, 0, fDist, st, cnt)
+                System.arraycopy(k.weight, 0, fW, st, cnt)
+            }
+        }
+        flatBinStarts = bStarts
+        flatBinCounts = bCounts
+        flatBinRads = bRads
+        flatTapOff = fOff
+        flatTapDx = fDx
+        flatTapDy = fDy
+        flatTapDist = fDist
+        flatTapW = fW
         return bins
     }
 
@@ -309,6 +357,9 @@ class CpuOpticalPipeline(
 
     private fun effectiveThreads(pixelCount: Int): Int =
         if (parallelThreads > 1 && pixelCount >= PARALLEL_PIXEL_THRESHOLD) parallelThreads else 1
+
+    private fun nativeThreads(pixelCount: Int): Int =
+        if (parallelThreads > 1 && pixelCount >= PARALLEL_PIXEL_THRESHOLD) 0 else 1
 
     /**
      * Renders [source] through the optical model ([profile], [ibis], optional [depthMeters]) and
@@ -662,6 +713,35 @@ class CpuOpticalPipeline(
         val srcMaxXInt = srcW - 1
         val srcMaxYInt = srcH - 1
         val zoomNormToSrcPx = invZoom * normToSrcPx
+
+        if (lensHook == null && NativeOpticsSimdBridge.isAvailable) {
+            var warpFlags = 0
+            if (hasDistortion) warpFlags = warpFlags or NativeOpticsSimdBridge.WARP_FLAG_HAS_DISTORTION
+            if (hasLateralCa) warpFlags = warpFlags or NativeOpticsSimdBridge.WARP_FLAG_HAS_LATERAL_CA
+            if (hasVignetting) warpFlags = warpFlags or NativeOpticsSimdBridge.WARP_FLAG_HAS_VIGNETTING
+            if (useBicubic) warpFlags = warpFlags or NativeOpticsSimdBridge.WARP_FLAG_USE_BICUBIC
+            if (clampBorder) warpFlags = warpFlags or NativeOpticsSimdBridge.WARP_FLAG_CLAMP_BORDER
+            val params = doubleArrayOf(
+                dstCx, dstCy, srcCx, srcCy,
+                invDstHalfDiag, normToSrcPx, zoomNormToSrcPx, invZoom,
+                shiftX, shiftY, cosRoll, sinRoll,
+                k1, k2, p1, p2,
+                invCaRed, invCaBlue,
+                mmPerPx, icRadiusMm, onsetMm, invTransitionMm,
+                effFSq, invHalfDiagSq, profile.cos4Power, profile.mechanicalVignetting,
+            )
+            if (NativeOpticsSimdBridge.warpF32Mt(
+                    srcR = srcR, srcG = srcG, srcB = srcB, srcDepth = depthMeters,
+                    srcW = srcW, srcH = srcH,
+                    outR = outR, outG = outG, outB = outB, outDepth = outDepth,
+                    dstW = dstW, dstH = dstH,
+                    params = params, flags = warpFlags,
+                    threads = nativeThreads(dstW * dstH),
+                )
+            ) {
+                return
+            }
+        }
 
         OpticalParallelExecutor.parallelStripes(
             totalWork = dstH,
@@ -1159,6 +1239,30 @@ class CpuOpticalPipeline(
         if (!hasLoCa) {
             computeCocMap(depth, pixelCount, width, height, profile, baseF, maxR, cocMap, lensHook)
             if (sparsePupilBins != null) {
+                if (NativeOpticsSimdBridge.isSparsePupilBokehAvailable &&
+                    NativeOpticsSimdBridge.sparsePupilBokehF32Mt(
+                        inR = inR, inG = inG, inB = inB,
+                        depth = depth, cocMap = cocMap,
+                        binStarts = workspace.flatBinStarts,
+                        binCounts = workspace.flatBinCounts,
+                        binRads = workspace.flatBinRads,
+                        numBins = workspace.flatBinStarts.size,
+                        tapOff = workspace.flatTapOff,
+                        tapDx = workspace.flatTapDx,
+                        tapDy = workspace.flatTapDy,
+                        tapDist = workspace.flatTapDist,
+                        tapW = workspace.flatTapW,
+                        width = width, height = height,
+                        scaleR = 1f, scaleG = 1f, scaleB = 1f, maxR = maxR,
+                        minBokehRadius = MIN_BOKEH_RADIUS_PX,
+                        catsEyeEff = profile.effectiveCatsEyeStrength().toFloat(),
+                        isLoca = false,
+                        outR = outR, outG = outG, outB = outB,
+                        threads = nativeThreads(pixelCount),
+                    )
+                ) {
+                    return
+                }
                 applySparsePupilAllChannels(
                     inR = inR,
                     inG = inG,
@@ -1214,6 +1318,56 @@ class CpuOpticalPipeline(
         val fB = (baseF - effLoCa).coerceAtLeast(1e-3)
 
         if (sparsePupilBins != null) {
+            if (NativeOpticsSimdBridge.isSparsePupilBokehAvailable) {
+                val s1 = profile.focusDistanceM
+                val pxPerMmRadius = (width.toDouble() / profile.sensorWidthMm) * 0.5
+                fun scaleFor(focalMm: Double): Float {
+                    val fM = focalMm.coerceAtLeast(1e-3) * 0.001
+                    val denom = (s1 - fM).coerceAtLeast(1e-6)
+                    return (((fM * fM / profile.fNumber) * 1000.0 / denom) * pxPerMmRadius).toFloat()
+                }
+                val scaleRf = scaleFor(fR)
+                val scaleGf = scaleFor(fG)
+                val scaleBf = scaleFor(fB)
+                val threads = effectiveThreads(pixelCount)
+                OpticalParallelExecutor.parallelStripes(
+                    totalWork = pixelCount,
+                    threads = threads,
+                    minChunkSize = 4096,
+                ) { start, end ->
+                    for (i in start until end) {
+                        val d = depth[i].toDouble()
+                        cocMap[i] = when {
+                            d > 0.0 && d.isFinite() -> (abs(d - s1) / d).toFloat()
+                            d == Double.POSITIVE_INFINITY -> 1.0f
+                            else -> 0.0f
+                        }
+                    }
+                }
+                if (NativeOpticsSimdBridge.sparsePupilBokehF32Mt(
+                        inR = inR, inG = inG, inB = inB,
+                        depth = depth, cocMap = cocMap,
+                        binStarts = workspace.flatBinStarts,
+                        binCounts = workspace.flatBinCounts,
+                        binRads = workspace.flatBinRads,
+                        numBins = workspace.flatBinStarts.size,
+                        tapOff = workspace.flatTapOff,
+                        tapDx = workspace.flatTapDx,
+                        tapDy = workspace.flatTapDy,
+                        tapDist = workspace.flatTapDist,
+                        tapW = workspace.flatTapW,
+                        width = width, height = height,
+                        scaleR = scaleRf, scaleG = scaleGf, scaleB = scaleBf, maxR = maxR,
+                        minBokehRadius = MIN_BOKEH_RADIUS_PX,
+                        catsEyeEff = profile.effectiveCatsEyeStrength().toFloat(),
+                        isLoca = true,
+                        outR = outR, outG = outG, outB = outB,
+                        threads = nativeThreads(pixelCount),
+                    )
+                ) {
+                    return
+                }
+            }
             applySparsePupilLoCa(
                 inR = inR,
                 inG = inG,
@@ -1393,6 +1547,17 @@ class CpuOpticalPipeline(
         outB: FloatArray,
     ) {
         val distLut = DIST_LUT_FLOAT
+        if (NativeOpticsSimdBridge.depthBokehF32Mt(
+                inR = inR, inG = inG, inB = inB,
+                depth = depth, cocMap = cocMap,
+                distLut = distLut, distLutRadius = DIST_LUT_RADIUS,
+                width = width, height = height, minBokehRadius = MIN_BOKEH_RADIUS_PX,
+                outR = outR, outG = outG, outB = outB,
+                threads = nativeThreads(width * height),
+            )
+        ) {
+            return
+        }
         OpticalParallelExecutor.parallelStripes(
             totalWork = height,
             threads = effectiveThreads(width * height),
@@ -1500,6 +1665,17 @@ class CpuOpticalPipeline(
         output: FloatArray,
     ) {
         val distLut = DIST_LUT_FLOAT
+        if (NativeOpticsSimdBridge.depthBokehF32Mt(
+                inR = input, inG = null, inB = null,
+                depth = depth, cocMap = cocMap,
+                distLut = distLut, distLutRadius = DIST_LUT_RADIUS,
+                width = width, height = height, minBokehRadius = MIN_BOKEH_RADIUS_PX,
+                outR = output, outG = null, outB = null,
+                threads = nativeThreads(width * height),
+            )
+        ) {
+            return
+        }
         OpticalParallelExecutor.parallelStripes(
             totalWork = height,
             threads = effectiveThreads(width * height),
@@ -2218,6 +2394,28 @@ class CpuOpticalPipeline(
         val rimHighlight = profile.bokehRimHighlight
         val radialLut = buildRadialBokehModLut(rimHighlight, onionRing)
         val distLut = DIST_LUT_FLOAT
+        if (pupilMaskLut == null && lensHook == null && maxBokehRadiusPx <= DIST_LUT_RADIUS &&
+            (polyScaleLut != null || profile.effectiveBladePolygonStrength() <= MIN_EFFECT_EPSILON) &&
+            NativeOpticsSimdBridge.isShapedBokehAvailable
+        ) {
+            if (NativeOpticsSimdBridge.shapedBokehF32Mt(
+                    inR = inR, inG = inG, inB = inB,
+                    depth = depth, cocBase = cocMap,
+                    distLut = distLut, distLutRadius = DIST_LUT_RADIUS,
+                    polyScaleLut = polyScaleLut,
+                    radialLut = radialLut, radialModSteps = RADIAL_MOD_LUT_STEPS,
+                    width = width, height = height,
+                    scaleR = 1f, scaleG = 1f, scaleB = 1f, maxR = maxBokehRadiusPx.toFloat(),
+                    minBokehRadius = MIN_BOKEH_RADIUS_PX,
+                    catsEyeEff = catsEyeEff.toFloat(),
+                    isLoca = false,
+                    outR = outR, outG = outG, outB = outB,
+                    threads = nativeThreads(width * height),
+                )
+            ) {
+                return
+            }
+        }
         // Fast pure-Float LUT path for aperture pupil bokeh masks (STAR_5 / HEART / HEXAGON / RING),
         // including cat's-eye vignetting, rim-highlight / onion-ring radial LUT modulation, and
         // per-row active span culling (skips ~70-85% of opaque cutout pixels with zero trig calls).
@@ -2787,6 +2985,25 @@ class CpuOpticalPipeline(
         val hasAnyCatsEye = catsEyeEff > MIN_EFFECT_EPSILON
         val radialLut = buildRadialBokehModLut(profile.bokehRimHighlight, profile.bokehOnionRing)
         val distLut = DIST_LUT_FLOAT
+        if (pupilMaskLut == null && NativeOpticsSimdBridge.isShapedBokehAvailable) {
+            if (NativeOpticsSimdBridge.shapedBokehF32Mt(
+                    inR = inR, inG = inG, inB = inB,
+                    depth = depth, cocBase = cocBase,
+                    distLut = distLut, distLutRadius = DIST_LUT_RADIUS,
+                    polyScaleLut = polyScaleLut,
+                    radialLut = radialLut, radialModSteps = RADIAL_MOD_LUT_STEPS,
+                    width = width, height = height,
+                    scaleR = scaleRf, scaleG = scaleGf, scaleB = scaleBf, maxR = maxR,
+                    minBokehRadius = MIN_BOKEH_RADIUS_PX,
+                    catsEyeEff = catsEyeEff.toFloat(),
+                    isLoca = true,
+                    outR = outR, outG = outG, outB = outB,
+                    threads = nativeThreads(pixelCount),
+                )
+            ) {
+                return
+            }
+        }
         val hasPoly = polyScaleLut != null
         val hasPupil = pupilMaskLut != null
         val hasRowSpans = hasPupil && pupilRowMinLx != null && pupilRowMaxLx != null

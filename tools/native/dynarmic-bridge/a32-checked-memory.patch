@@ -1,6 +1,6 @@
 --- a/dynarmic/backend/arm64/a32_interface.cpp
 +++ b/dynarmic/backend/arm64/a32_interface.cpp
-@@ -118,6 +118,14 @@
+@@ -118,6 +118,42 @@
          current_state.SetFpscr(value);
      }
  
@@ -12,10 +12,38 @@
 +        current_state.SetFpexcEn(value);
 +    }
 +
++    bool AsimdDis() const {
++        return current_state.AsimdDis();
++    }
++
++    void SetAsimdDis(bool value) {
++        current_state.SetAsimdDis(value);
++    }
++
++    bool D32Dis() const {
++        return current_state.D32Dis();
++    }
++
++    void SetD32Dis(bool value) {
++        current_state.SetD32Dis(value);
++    }
++
++    bool TrapThumb() const {
++        return current_state.TrapThumb();
++    }
++
++    void SetTrapThumb(bool value) {
++        current_state.SetTrapThumb(value);
++    }
++
++    u64 CurrentRunTicks() const {
++        return 0;
++    }
++
      void ClearExclusiveState() {
          current_state.exclusive_state = false;
      }
-@@ -228,6 +236,14 @@
+@@ -228,6 +264,42 @@
      impl->SetFpscr(value);
  }
  
@@ -27,12 +55,40 @@
 +    impl->SetFpexcEn(value);
 +}
 +
++bool Jit::AsimdDis() const {
++    return impl->AsimdDis();
++}
++
++void Jit::SetAsimdDis(bool value) {
++    impl->SetAsimdDis(value);
++}
++
++bool Jit::D32Dis() const {
++    return impl->D32Dis();
++}
++
++void Jit::SetD32Dis(bool value) {
++    impl->SetD32Dis(value);
++}
++
++bool Jit::TrapThumb() const {
++    return impl->TrapThumb();
++}
++
++void Jit::SetTrapThumb(bool value) {
++    impl->SetTrapThumb(value);
++}
++
++std::uint64_t Jit::CurrentRunTicks() const {
++    return impl->CurrentRunTicks();
++}
++
  void Jit::ClearExclusiveState() {
      impl->ClearExclusiveState();
  }
 --- a/dynarmic/backend/arm64/a32_jitstate.cpp
 +++ b/dynarmic/backend/arm64/a32_jitstate.cpp
-@@ -62,13 +62,25 @@
+@@ -62,13 +62,61 @@
  constexpr u32 FPSR_MASK = 0x0800'009f;
  
  u32 A32JitState::Fpscr() const {
@@ -44,7 +100,7 @@
      fpsr_nzcv = fpscr & 0xf000'0000;
      fpsr = fpscr & FPSR_MASK;
 -    upper_location_descriptor = (upper_location_descriptor & 0x0000'ffff) | (fpscr & FPCR_MASK);
-+    upper_location_descriptor = (upper_location_descriptor & 0x4000'ffff) | (fpscr & FPCR_MASK);
++    upper_location_descriptor = (upper_location_descriptor & 0xf800'ffff) | (fpscr & FPCR_MASK);
 +}
 +
 +bool A32JitState::FpexcEn() const {
@@ -56,6 +112,42 @@
 +        upper_location_descriptor |= A32::LocationDescriptor::FPEXC_EN_MASK;
 +    } else {
 +        upper_location_descriptor &= ~A32::LocationDescriptor::FPEXC_EN_MASK;
++    }
++}
++
++bool A32JitState::AsimdDis() const {
++    return (upper_location_descriptor & A32::LocationDescriptor::ASIMD_DIS_MASK) != 0;
++}
++
++void A32JitState::SetAsimdDis(bool value) {
++    if (value) {
++        upper_location_descriptor |= A32::LocationDescriptor::ASIMD_DIS_MASK;
++    } else {
++        upper_location_descriptor &= ~A32::LocationDescriptor::ASIMD_DIS_MASK;
++    }
++}
++
++bool A32JitState::D32Dis() const {
++    return (upper_location_descriptor & A32::LocationDescriptor::D32_DIS_MASK) != 0;
++}
++
++void A32JitState::SetD32Dis(bool value) {
++    if (value) {
++        upper_location_descriptor |= A32::LocationDescriptor::D32_DIS_MASK;
++    } else {
++        upper_location_descriptor &= ~A32::LocationDescriptor::D32_DIS_MASK;
++    }
++}
++
++bool A32JitState::TrapThumb() const {
++    return (upper_location_descriptor & A32::LocationDescriptor::TRAP_THUMB_MASK) != 0;
++}
++
++void A32JitState::SetTrapThumb(bool value) {
++    if (value) {
++        upper_location_descriptor |= A32::LocationDescriptor::TRAP_THUMB_MASK;
++    } else {
++        upper_location_descriptor &= ~A32::LocationDescriptor::TRAP_THUMB_MASK;
 +    }
  }
  
@@ -71,12 +163,18 @@
  
      alignas(16) std::array<u32, 64> ext_regs{};
  
-@@ -36,6 +36,8 @@
+@@ -36,6 +36,14 @@
  
      u32 Fpscr() const;
      void SetFpscr(u32 fpscr);
 +    bool FpexcEn() const;
 +    void SetFpexcEn(bool value);
++    bool AsimdDis() const;
++    void SetAsimdDis(bool value);
++    bool D32Dis() const;
++    void SetD32Dis(bool value);
++    bool TrapThumb() const;
++    void SetTrapThumb(bool value);
  
      IR::LocationDescriptor GetLocationDescriptor() const {
          return IR::LocationDescriptor{regs[15] | (static_cast<u64>(upper_location_descriptor) << 32)};
@@ -621,7 +719,45 @@
      code.L(*end);
 --- a/dynarmic/backend/x64/a32_interface.cpp
 +++ b/dynarmic/backend/x64/a32_interface.cpp
-@@ -175,6 +175,14 @@
+@@ -17,9 +17,11 @@
+ #include "dynarmic/backend/x64/a32_emit_x64.h"
+ #include "dynarmic/backend/x64/a32_jitstate.h"
++#include "dynarmic/backend/x64/abi.h"
+ #include "dynarmic/backend/x64/block_of_code.h"
+ #include "dynarmic/backend/x64/callback.h"
+ #include "dynarmic/backend/x64/devirtualize.h"
+ #include "dynarmic/backend/x64/jitstate_info.h"
++#include "dynarmic/backend/x64/stack_layout.h"
+ #include "dynarmic/common/atomic.h"
+ #include "dynarmic/common/x64_disassemble.h"
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
+@@ -51,6 +53,11 @@
+         } else if (conf.read_page_table) {
+             code.mov(code.r13, mcl::bit_cast<u64>(conf.read_page_table));
+         }
++        if (conf.enable_cycle_counting) {
++            static_assert(offsetof(StackLayout, cycles_to_run) == offsetof(StackLayout, cycles_remaining) + sizeof(s64));
++            code.lea(code.rax, code.ptr[code.rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
++            code.mov(code.qword[code.r15 + offsetof(A32JitState, active_cycles_frame)], code.rax);
++        }
+     };
+ }
+
+@@ -78,5 +85,6 @@
+         jit_interface->is_executing = true;
+         SCOPE_EXIT {
++            jit_state.active_cycles_frame = nullptr;
+             jit_interface->is_executing = false;
+         };
+
+@@ -105,5 +113,6 @@
+         jit_interface->is_executing = true;
+         SCOPE_EXIT {
++            jit_state.active_cycles_frame = nullptr;
+             jit_interface->is_executing = false;
+         };
+
+@@ -175,6 +184,46 @@
          return jit_state.SetFpscr(value);
      }
  
@@ -633,10 +769,42 @@
 +        jit_state.SetFpexcEn(value);
 +    }
 +
++    bool AsimdDis() const {
++        return jit_state.AsimdDis();
++    }
++
++    void SetAsimdDis(bool value) {
++        jit_state.SetAsimdDis(value);
++    }
++
++    bool D32Dis() const {
++        return jit_state.D32Dis();
++    }
++
++    void SetD32Dis(bool value) {
++        jit_state.SetD32Dis(value);
++    }
++
++    bool TrapThumb() const {
++        return jit_state.TrapThumb();
++    }
++
++    void SetTrapThumb(bool value) {
++        jit_state.SetTrapThumb(value);
++    }
++
++    u64 CurrentRunTicks() const {
++        const volatile s64* frame = jit_state.active_cycles_frame;
++        if (!frame) return 0;
++        const s64 rem = frame[0];
++        const s64 to_run = frame[1];
++        return to_run > rem ? static_cast<u64>(to_run - rem) : 0;
++    }
++
      void DumpDisassembly() const {
          const size_t size = reinterpret_cast<const char*>(block_of_code.getCurr()) - reinterpret_cast<const char*>(block_of_code.GetCodeBegin());
          Common::DumpDisassembledX64(block_of_code.GetCodeBegin(), size);
-@@ -218,8 +226,11 @@
+@@ -218,16 +267,21 @@
          IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.enable_system_mode});
          Optimization::PolyfillPass(ir_block, polyfill_options);
          Optimization::NamingPass(ir_block);
@@ -650,7 +818,17 @@
              Optimization::DeadCodeElimination(ir_block);
          }
          if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
-@@ -334,6 +345,14 @@
+             Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
+             Optimization::ConstantPropagation(ir_block);
+             Optimization::DeadCodeElimination(ir_block);
+         }
+         Optimization::IdentityRemovalPass(ir_block);
++#ifndef NDEBUG
+         Optimization::VerificationPass(ir_block);
++#endif
+         return emitter.Emit(ir_block);
+     }
+@@ -334,6 +388,42 @@
      impl->SetFpscr(value);
  }
  
@@ -660,6 +838,34 @@
 +
 +void Jit::SetFpexcEn(bool value) {
 +    impl->SetFpexcEn(value);
++}
++
++bool Jit::AsimdDis() const {
++    return impl->AsimdDis();
++}
++
++void Jit::SetAsimdDis(bool value) {
++    impl->SetAsimdDis(value);
++}
++
++bool Jit::D32Dis() const {
++    return impl->D32Dis();
++}
++
++void Jit::SetD32Dis(bool value) {
++    impl->SetD32Dis(value);
++}
++
++bool Jit::TrapThumb() const {
++    return impl->TrapThumb();
++}
++
++void Jit::SetTrapThumb(bool value) {
++    impl->SetTrapThumb(value);
++}
++
++std::uint64_t Jit::CurrentRunTicks() const {
++    return impl->CurrentRunTicks();
 +}
 +
  void Jit::ClearExclusiveState() {
@@ -672,11 +878,11 @@
      static_assert((FPSCR_MODE_MASK & 0xFFFF0000) == FPSCR_MODE_MASK);
  
 -    upper_location_descriptor &= 0x0000FFFF;
-+    upper_location_descriptor &= 0x4000FFFF;
++    upper_location_descriptor &= 0xF800FFFF;
      upper_location_descriptor |= FPSCR & FPSCR_MODE_MASK;
  
      fpsr_nzcv = FPSCR & FPSCR_NZCV_MASK;
-@@ -205,4 +205,16 @@
+@@ -205,4 +205,52 @@
      }
  }
  
@@ -689,6 +895,42 @@
 +        upper_location_descriptor |= A32::LocationDescriptor::FPEXC_EN_MASK;
 +    } else {
 +        upper_location_descriptor &= ~A32::LocationDescriptor::FPEXC_EN_MASK;
++    }
++}
++
++bool A32JitState::AsimdDis() const {
++    return (upper_location_descriptor & A32::LocationDescriptor::ASIMD_DIS_MASK) != 0;
++}
++
++void A32JitState::SetAsimdDis(bool value) {
++    if (value) {
++        upper_location_descriptor |= A32::LocationDescriptor::ASIMD_DIS_MASK;
++    } else {
++        upper_location_descriptor &= ~A32::LocationDescriptor::ASIMD_DIS_MASK;
++    }
++}
++
++bool A32JitState::D32Dis() const {
++    return (upper_location_descriptor & A32::LocationDescriptor::D32_DIS_MASK) != 0;
++}
++
++void A32JitState::SetD32Dis(bool value) {
++    if (value) {
++        upper_location_descriptor |= A32::LocationDescriptor::D32_DIS_MASK;
++    } else {
++        upper_location_descriptor &= ~A32::LocationDescriptor::D32_DIS_MASK;
++    }
++}
++
++bool A32JitState::TrapThumb() const {
++    return (upper_location_descriptor & A32::LocationDescriptor::TRAP_THUMB_MASK) != 0;
++}
++
++void A32JitState::SetTrapThumb(bool value) {
++    if (value) {
++        upper_location_descriptor |= A32::LocationDescriptor::TRAP_THUMB_MASK;
++    } else {
++        upper_location_descriptor &= ~A32::LocationDescriptor::TRAP_THUMB_MASK;
 +    }
 +}
 +
@@ -715,12 +957,19 @@
      static constexpr size_t RSBPtrMask = RSBSize - 1;
      u32 rsb_ptr = 0;
      std::array<u64, RSBSize> rsb_location_descriptors;
-@@ -57,6 +59,8 @@
+@@ -57,6 +59,15 @@
      u32 fpsr_nzcv = 0;
      u32 Fpscr() const;
      void SetFpscr(u32 FPSCR);
 +    bool FpexcEn() const;
 +    void SetFpexcEn(bool value);
++    bool AsimdDis() const;
++    void SetAsimdDis(bool value);
++    bool D32Dis() const;
++    void SetD32Dis(bool value);
++    bool TrapThumb() const;
++    void SetTrapThumb(bool value);
++    const volatile s64* active_cycles_frame = nullptr;
  
      u64 GetUniqueHash() const noexcept {
          return (static_cast<u64>(upper_location_descriptor) << 32) | (static_cast<u64>(Reg[15]));
@@ -746,7 +995,7 @@
      jmp(rbx);
  
      align();
-@@ -387,7 +398,17 @@
+@@ -387,15 +398,27 @@
      return_from_run_code[FORCE_RETURN] = getCurr<const void*>();
      L(return_to_caller);
  
@@ -765,6 +1014,17 @@
      // fallthrough
  
      return_from_run_code[MXCSR_ALREADY_EXITED | FORCE_RETURN] = getCurr<const void*>();
+     L(return_to_caller_mxcsr_already_exited);
+
+     if (cb.enable_cycle_counting) {
+         cb.AddTicks->EmitCall(*this, [this](RegList param) {
+-            mov(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
++            mov(rax, qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)]);
++            mov(param[0], rax);
+             sub(param[0], qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)]);
++            mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], rax);
+         });
+     }
 --- a/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 +++ b/dynarmic/backend/x64/emit_x64_memory.cpp.inc
 @@ -90,20 +90,33 @@
@@ -1022,54 +1282,61 @@
  }  // namespace Dynarmic::A32
 --- a/dynarmic/frontend/A32/a32_location_descriptor.h
 +++ b/dynarmic/frontend/A32/a32_location_descriptor.h
-@@ -30,12 +30,14 @@
+@@ -30,12 +30,18 @@
      // Indicates bits that should be preserved within descriptors.
      static constexpr u32 CPSR_MODE_MASK = 0x0600FE20;
      static constexpr u32 FPSCR_MODE_MASK = 0x07F70000;
++    static constexpr u32 ASIMD_DIS_MASK = 0x08000000;
++    static constexpr u32 TRAP_THUMB_MASK = 0x10000000;
++    static constexpr u32 D32_DIS_MASK = 0x20000000;
 +    static constexpr u32 FPEXC_EN_MASK = 0x40000000;
++    static constexpr u32 EXTRA_FLAGS_MASK = 0x78000000;
  
 -    LocationDescriptor(u32 arm_pc, PSR cpsr, FPSCR fpscr, bool single_stepping = false)
-+    LocationDescriptor(u32 arm_pc, PSR cpsr, FPSCR fpscr, bool single_stepping = false, bool fpexc_en = true)
++    LocationDescriptor(u32 arm_pc, PSR cpsr, FPSCR fpscr, bool single_stepping = false, u32 extra_flags = FPEXC_EN_MASK)
              : arm_pc(arm_pc)
              , cpsr(cpsr.Value() & CPSR_MODE_MASK)
              , fpscr(fpscr.Value() & FPSCR_MODE_MASK)
 -            , single_stepping(single_stepping) {}
 +            , single_stepping(single_stepping)
-+            , fpexc_en(fpexc_en) {}
++            , extra_flags(extra_flags & EXTRA_FLAGS_MASK) {}
  
      explicit LocationDescriptor(const IR::LocationDescriptor& o) {
          arm_pc = static_cast<u32>(o.Value());
-@@ -44,6 +46,7 @@
+@@ -44,6 +50,7 @@
          fpscr = (o.Value() >> 32) & FPSCR_MODE_MASK;
          cpsr.IT(ITState{static_cast<u8>(o.Value() >> 40)});
          single_stepping = (o.Value() >> 32) & 4;
-+        fpexc_en = ((o.Value() >> 32) & FPEXC_EN_MASK) != 0;
++        extra_flags = static_cast<u32>(o.Value() >> 32) & EXTRA_FLAGS_MASK;
      }
  
      u32 PC() const { return arm_pc; }
-@@ -55,9 +58,10 @@
+@@ -55,9 +62,13 @@
      A32::FPSCR FPSCR() const { return fpscr; }
  
      bool SingleStepping() const { return single_stepping; }
-+    bool FpexcEn() const { return fpexc_en; }
++    bool FpexcEn() const { return (extra_flags & FPEXC_EN_MASK) != 0; }
++    bool AsimdDis() const { return (extra_flags & ASIMD_DIS_MASK) != 0; }
++    bool D32Dis() const { return (extra_flags & D32_DIS_MASK) != 0; }
++    bool TrapThumb() const { return (extra_flags & TRAP_THUMB_MASK) != 0; }
  
      bool operator==(const LocationDescriptor& o) const {
 -        return std::tie(arm_pc, cpsr, fpscr, single_stepping) == std::tie(o.arm_pc, o.cpsr, o.fpscr, o.single_stepping);
-+        return std::tie(arm_pc, cpsr, fpscr, single_stepping, fpexc_en) == std::tie(o.arm_pc, o.cpsr, o.fpscr, o.single_stepping, o.fpexc_en);
++        return std::tie(arm_pc, cpsr, fpscr, single_stepping, extra_flags) == std::tie(o.arm_pc, o.cpsr, o.fpscr, o.single_stepping, o.extra_flags);
      }
  
      bool operator!=(const LocationDescriptor& o) const {
-@@ -65,36 +69,36 @@
+@@ -65,36 +76,36 @@
      }
  
      LocationDescriptor SetPC(u32 new_arm_pc) const {
 -        return LocationDescriptor(new_arm_pc, cpsr, fpscr, single_stepping);
-+        return LocationDescriptor(new_arm_pc, cpsr, fpscr, single_stepping, fpexc_en);
++        return LocationDescriptor(new_arm_pc, cpsr, fpscr, single_stepping, extra_flags);
      }
  
      LocationDescriptor AdvancePC(int amount) const {
 -        return LocationDescriptor(static_cast<u32>(arm_pc + amount), cpsr, fpscr, single_stepping);
-+        return LocationDescriptor(static_cast<u32>(arm_pc + amount), cpsr, fpscr, single_stepping, fpexc_en);
++        return LocationDescriptor(static_cast<u32>(arm_pc + amount), cpsr, fpscr, single_stepping, extra_flags);
      }
  
      LocationDescriptor SetTFlag(bool new_tflag) const {
@@ -1077,7 +1344,7 @@
          new_cpsr.T(new_tflag);
  
 -        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping);
-+        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping, fpexc_en);
++        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping, extra_flags);
      }
  
      LocationDescriptor SetEFlag(bool new_eflag) const {
@@ -1085,12 +1352,12 @@
          new_cpsr.E(new_eflag);
  
 -        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping);
-+        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping, fpexc_en);
++        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping, extra_flags);
      }
  
      LocationDescriptor SetFPSCR(u32 new_fpscr) const {
 -        return LocationDescriptor(arm_pc, cpsr, A32::FPSCR{new_fpscr & FPSCR_MODE_MASK}, single_stepping);
-+        return LocationDescriptor(arm_pc, cpsr, A32::FPSCR{new_fpscr & FPSCR_MODE_MASK}, single_stepping, fpexc_en);
++        return LocationDescriptor(arm_pc, cpsr, A32::FPSCR{new_fpscr & FPSCR_MODE_MASK}, single_stepping, extra_flags);
      }
  
      LocationDescriptor SetIT(ITState new_it) const {
@@ -1098,40 +1365,108 @@
          new_cpsr.IT(new_it);
  
 -        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping);
-+        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping, fpexc_en);
++        return LocationDescriptor(arm_pc, new_cpsr, fpscr, single_stepping, extra_flags);
      }
  
      LocationDescriptor AdvanceIT() const {
-@@ -102,7 +106,11 @@
+@@ -102,7 +113,11 @@
      }
  
      LocationDescriptor SetSingleStepping(bool new_single_stepping) const {
 -        return LocationDescriptor(arm_pc, cpsr, fpscr, new_single_stepping);
-+        return LocationDescriptor(arm_pc, cpsr, fpscr, new_single_stepping, fpexc_en);
++        return LocationDescriptor(arm_pc, cpsr, fpscr, new_single_stepping, extra_flags);
 +    }
 +
 +    LocationDescriptor SetFpexcEn(bool new_fpexc_en) const {
-+        return LocationDescriptor(arm_pc, cpsr, fpscr, single_stepping, new_fpexc_en);
++        return LocationDescriptor(arm_pc, cpsr, fpscr, single_stepping, new_fpexc_en ? (extra_flags | FPEXC_EN_MASK) : (extra_flags & ~FPEXC_EN_MASK));
      }
  
      u64 UniqueHash() const noexcept {
-@@ -114,7 +122,8 @@
+@@ -114,7 +129,8 @@
          const u64 e_u64 = cpsr.E() ? 2 : 0;
          const u64 single_stepping_u64 = single_stepping ? 4 : 0;
          const u64 it_u64 = u64(cpsr.IT().Value()) << 8;
 -        const u64 upper = (fpscr_u64 | t_u64 | e_u64 | single_stepping_u64 | it_u64) << 32;
-+        const u64 fpexc_en_u64 = fpexc_en ? FPEXC_EN_MASK : 0;
-+        const u64 upper = (fpscr_u64 | t_u64 | e_u64 | single_stepping_u64 | it_u64 | fpexc_en_u64) << 32;
++        const u64 extra_u64 = static_cast<u64>(extra_flags);
++        const u64 upper = (fpscr_u64 | t_u64 | e_u64 | single_stepping_u64 | it_u64 | extra_u64) << 32;
          return pc_u64 | upper;
      }
  
-@@ -127,6 +136,7 @@
+@@ -127,6 +143,75 @@
      PSR cpsr;          ///< Current program status register.
      A32::FPSCR fpscr;  ///< Floating point status control register.
      bool single_stepping;
-+    bool fpexc_en;
++    u32 extra_flags;
  };
  
++inline bool VfpInstructionIsAsimd(u32 insn) noexcept {
++    // ASIMD scalar/element core transfers & VDUP decoded inside vfp.inc:
++    // [27:24]==1110, [11:8]==1011, bit4==1
++    if ((insn & 0x0F000F10u) == 0x0E000B10u) {
++        if ((insn & (1u << 23)) != 0u) return true; // VDUP (from core)
++        if ((insn & (1u << 22)) != 0u) return true; // VMOV i8
++        if ((insn & (1u << 5)) != 0u) return true;  // VMOV i16
++    }
++    return false;
++}
++
++inline bool VfpInstructionUsesD16ToD31(u32 insn) noexcept {
++    const u32 top3 = (insn >> 25) & 7u;
++    const u32 cp = (insn >> 8) & 0xFu;
++    if (top3 == 0b111u) {
++        if ((insn & (1u << 24)) != 0u) return false;
++        if ((insn & (1u << 4)) != 0u) {
++            // Core <-> VFP move (f64 / scalar / VDUP): cp == 1011, D/N is bit 7
++            return (cp == 0xBu) && ((insn & (1u << 7)) != 0u);
++        }
++        const bool D = ((insn >> 22) & 1u) != 0u;
++        const bool N = ((insn >> 7) & 1u) != 0u;
++        const bool M = ((insn >> 5) & 1u) != 0u;
++        const u32 opc1 = (insn >> 20) & 0xBu; // bits 23, 21, 20
++        if (opc1 != 0xBu) {
++            // Three-register VFP data processing: Dd/Dn/Dm iff cp == 1011 (sz=1)
++            return (cp == 0xBu) && (D || N || M);
++        }
++        // Other VFP data processing (bit23=1, bit21=1, bit20=1)
++        const u32 opc2 = (insn >> 16) & 0xFu;
++        if (opc2 == 7u && ((insn >> 6) & 3u) == 3u) {
++            // VCVT (f32 <-> f64): sz=1 -> f64->f32 (Dm=M); sz=0 -> f32->f64 (Dd=D)
++            return (cp == 0xBu) ? M : D;
++        }
++        if (cp != 0xBu) return false;
++        if (opc2 == 0u || opc2 == 1u || opc2 == 4u || opc2 == 6u || opc2 == 7u) {
++            if ((insn & (1u << 6)) == 0u) return D; // VMOV imm
++            return D || M;
++        }
++        if (opc2 == 5u || opc2 == 8u || opc2 == 0xAu || opc2 == 0xBu || opc2 == 0xEu || opc2 == 0xFu) {
++            // VCMP_zero (5), VCVT_from_int (8), VCVT_from_fixed (A/B), VCVT_to_fixed (E/F)
++            return D;
++        }
++        if (opc2 == 0xCu || opc2 == 0xDu) {
++            // VCVT_to_u32 / VCVT_to_s32: Dm -> Sd
++            return M;
++        }
++        return D || M;
++    }
++    if (top3 == 0b110u) {
++        if (cp != 0xBu) return false;
++        if ((insn & 0x0FE00010u) == 0x0C400010u) {
++            // 2-core <-> f64 move: M is bit 5
++            return ((insn >> 5) & 1u) != 0u;
++        }
++        // VLDR/VSTR/VPUSH/VPOP/VLDM/VSTM (double precision)
++        const bool D = ((insn >> 22) & 1u) != 0u;
++        if (D) return true;
++        const bool P = ((insn >> 24) & 1u) != 0u;
++        const bool W = ((insn >> 21) & 1u) != 0u;
++        if (P && !W) return false; // VLDR/VSTR single reg Dd (D==0 => D0..D15)
++        const u32 vd = (insn >> 12) & 0xFu;
++        const u32 regs = (insn & 0xFFu) >> 1;
++        return (vd + regs) > 16u;
++    }
++    return false;
++}
++
  /**
 --- a/dynarmic/frontend/A32/translate/impl/a32_translate_impl.cpp
 +++ b/dynarmic/frontend/A32/translate/impl/a32_translate_impl.cpp
@@ -1772,12 +2107,16 @@
  using ExtensionFunction = IR::U32 (IREmitter::*)(const IR::U8&);
 --- a/dynarmic/frontend/A32/translate/translate_arm.cpp
 +++ b/dynarmic/frontend/A32/translate/translate_arm.cpp
-@@ -42,9 +42,20 @@
+@@ -42,9 +42,24 @@
              ticks_for_instruction = tcb->GetTicksForCode(false, arm_pc, *arm_instruction);
  
              if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(*arm_instruction)) {
 -                should_continue = vfp_decoder->get().call(visitor, *arm_instruction);
-+                if (!visitor.ir.current_location.FpexcEn()) {
++                const auto& loc = visitor.ir.current_location;
++                const bool vfp_trapped = !loc.FpexcEn()
++                    || (loc.AsimdDis() && VfpInstructionIsAsimd(*arm_instruction))
++                    || (loc.D32Dis() && VfpInstructionUsesD16ToD31(*arm_instruction));
++                if (vfp_trapped) {
 +                    const u32 cond_bits = *arm_instruction >> 28;
 +                    if (cond_bits == 0xFu || visitor.ArmConditionPassed(static_cast<Cond>(cond_bits))) {
 +                        should_continue = visitor.UndefinedInstruction();
@@ -1787,7 +2126,7 @@
 +                }
              } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(*arm_instruction)) {
 -                should_continue = asimd_decoder->get().call(visitor, *arm_instruction);
-+                if (!visitor.ir.current_location.FpexcEn()) {
++                if (!visitor.ir.current_location.FpexcEn() || visitor.ir.current_location.AsimdDis()) {
 +                    should_continue = visitor.UndefinedInstruction();
 +                } else {
 +                    should_continue = asimd_decoder->get().call(visitor, *arm_instruction);
@@ -1795,12 +2134,16 @@
              } else if (const auto decoder = DecodeArm<TranslatorVisitor>(*arm_instruction)) {
                  should_continue = decoder->get().call(visitor, *arm_instruction);
              } else {
-@@ -93,9 +104,20 @@
+@@ -93,9 +108,24 @@
      const u64 ticks_for_instruction = 1;
  
      if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(arm_instruction)) {
 -        should_continue = vfp_decoder->get().call(visitor, arm_instruction);
-+        if (!visitor.ir.current_location.FpexcEn()) {
++        const auto& loc = visitor.ir.current_location;
++        const bool vfp_trapped = !loc.FpexcEn()
++            || (loc.AsimdDis() && VfpInstructionIsAsimd(arm_instruction))
++            || (loc.D32Dis() && VfpInstructionUsesD16ToD31(arm_instruction));
++        if (vfp_trapped) {
 +            const u32 cond_bits = arm_instruction >> 28;
 +            if (cond_bits == 0xFu || visitor.ArmConditionPassed(static_cast<Cond>(cond_bits))) {
 +                should_continue = visitor.UndefinedInstruction();
@@ -1810,7 +2153,7 @@
 +        }
      } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(arm_instruction)) {
 -        should_continue = asimd_decoder->get().call(visitor, arm_instruction);
-+        if (!visitor.ir.current_location.FpexcEn()) {
++        if (!visitor.ir.current_location.FpexcEn() || visitor.ir.current_location.AsimdDis()) {
 +            should_continue = visitor.UndefinedInstruction();
 +        } else {
 +            should_continue = asimd_decoder->get().call(visitor, arm_instruction);
@@ -1820,19 +2163,36 @@
      } else {
 --- a/dynarmic/frontend/A32/translate/translate_thumb.cpp
 +++ b/dynarmic/frontend/A32/translate/translate_thumb.cpp
-@@ -134,9 +134,17 @@
+@@ -124,19 +124,33 @@
+             tcb->PreCodeTranslationHook(true, arm_pc, visitor.ir);
+             ticks_for_instruction = tcb->GetTicksForCode(true, arm_pc, thumb_instruction);
+ 
+-            if (IsUnconditionalInstruction(is_thumb_16, thumb_instruction) || visitor.ThumbConditionPassed()) {
++            if (visitor.ir.current_location.TrapThumb()) {
++                should_continue = visitor.UndefinedInstruction();
++            } else if (IsUnconditionalInstruction(is_thumb_16, thumb_instruction) || visitor.ThumbConditionPassed()) {
+                 if (is_thumb_16) {
+                     if (const auto decoder = DecodeThumb16<TranslatorVisitor>(static_cast<u16>(thumb_instruction))) {
+                         should_continue = decoder->get().call(visitor, static_cast<u16>(thumb_instruction));
+                     } else {
+                         should_continue = visitor.thumb16_UDF();
+                     }
                  } else {
                      if (MaybeVFPOrASIMDInstruction(thumb_instruction)) {
                          if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(thumb_instruction)) {
 -                            should_continue = vfp_decoder->get().call(visitor, thumb_instruction);
-+                            if (!visitor.ir.current_location.FpexcEn()) {
++                            const auto& loc = visitor.ir.current_location;
++                            const bool vfp_trapped = !loc.FpexcEn()
++                                || (loc.AsimdDis() && VfpInstructionIsAsimd(thumb_instruction))
++                                || (loc.D32Dis() && VfpInstructionUsesD16ToD31(thumb_instruction));
++                            if (vfp_trapped) {
 +                                should_continue = visitor.UndefinedInstruction();
 +                            } else {
 +                                should_continue = vfp_decoder->get().call(visitor, thumb_instruction);
 +                            }
                          } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(ConvertASIMDInstruction(thumb_instruction))) {
 -                            should_continue = asimd_decoder->get().call(visitor, ConvertASIMDInstruction(thumb_instruction));
-+                            if (!visitor.ir.current_location.FpexcEn()) {
++                            if (!visitor.ir.current_location.FpexcEn() || visitor.ir.current_location.AsimdDis()) {
 +                                should_continue = visitor.UndefinedInstruction();
 +                            } else {
 +                                should_continue = asimd_decoder->get().call(visitor, ConvertASIMDInstruction(thumb_instruction));
@@ -1840,19 +2200,23 @@
                          } else if (const auto decoder = DecodeThumb32<TranslatorVisitor>(thumb_instruction)) {
                              should_continue = decoder->get().call(visitor, thumb_instruction);
                          } else {
-@@ -200,9 +208,17 @@
+@@ -200,9 +214,21 @@
          thumb_instruction = mcl::bit::swap_halves_32(thumb_instruction);
          if (MaybeVFPOrASIMDInstruction(thumb_instruction)) {
              if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(thumb_instruction)) {
 -                should_continue = vfp_decoder->get().call(visitor, thumb_instruction);
-+                if (!visitor.ir.current_location.FpexcEn()) {
++                const auto& loc = visitor.ir.current_location;
++                const bool vfp_trapped = !loc.FpexcEn()
++                    || (loc.AsimdDis() && VfpInstructionIsAsimd(thumb_instruction))
++                    || (loc.D32Dis() && VfpInstructionUsesD16ToD31(thumb_instruction));
++                if (vfp_trapped) {
 +                    should_continue = visitor.UndefinedInstruction();
 +                } else {
 +                    should_continue = vfp_decoder->get().call(visitor, thumb_instruction);
 +                }
              } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(ConvertASIMDInstruction(thumb_instruction))) {
 -                should_continue = asimd_decoder->get().call(visitor, ConvertASIMDInstruction(thumb_instruction));
-+                if (!visitor.ir.current_location.FpexcEn()) {
++                if (!visitor.ir.current_location.FpexcEn() || visitor.ir.current_location.AsimdDis()) {
 +                    should_continue = visitor.UndefinedInstruction();
 +                } else {
 +                    should_continue = asimd_decoder->get().call(visitor, ConvertASIMDInstruction(thumb_instruction));
@@ -1862,13 +2226,24 @@
              } else {
 --- a/dynarmic/interface/A32/a32.h
 +++ b/dynarmic/interface/A32/a32.h
-@@ -78,6 +78,10 @@
+@@ -78,6 +78,21 @@
      std::uint32_t Fpscr() const;
      void SetFpscr(std::uint32_t value);
  
 +    /// View and modify effective VFP/ASIMD enable state (FPEXC.EN & CPACR).
 +    bool FpexcEn() const;
 +    void SetFpexcEn(bool value);
++
++    /// View and modify ASIMD/NEON disable, D16-D31 disable, and Thumb trap flags.
++    bool AsimdDis() const;
++    void SetAsimdDis(bool value);
++    bool D32Dis() const;
++    void SetD32Dis(bool value);
++    bool TrapThumb() const;
++    void SetTrapThumb(bool value);
++
++    /// Returns cycles already executed in the active Run()/Step() frame without exiting JIT.
++    std::uint64_t CurrentRunTicks() const;
 +
      /// Clears exclusive state for this core.
      void ClearExclusiveState();

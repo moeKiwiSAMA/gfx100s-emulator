@@ -15,15 +15,16 @@ COMMON_CFLAGS="-O3 -std=c11 -Wall -Wextra -Werror -fvisibility=hidden"
 
 build_linux() {
     mkdir -p "${OUT_LINUX}"
-    echo "[isp-simd] Building Linux x86_64 libfuji_isp_simd.so ..."
-    gcc ${COMMON_CFLAGS} -msse2 -fPIC -shared -pthread \
+    echo "[isp-simd] Building Linux x86_64 libfuji_isp_simd.so (with hand-written AVX2 ASM kernels) ..."
+    gcc ${COMMON_CFLAGS} -mavx2 -mfma -mbmi2 -fPIC -shared -pthread \
         -o "${OUT_LINUX}/libfuji_isp_simd.so" \
         "${SCRIPT_DIR}/fuji_isp_simd.c" \
+        "${SCRIPT_DIR}/fuji_isp_avx2_asm.S" \
         -lm
     ls -lh "${OUT_LINUX}/libfuji_isp_simd.so"
 
     echo "[isp-simd] Building and running Linux C parity & benchmark self-test ..."
-    gcc -O3 -std=c11 -Wall -Wextra -Werror -pthread \
+    gcc -O3 -mavx2 -mfma -mbmi2 -std=c11 -Wall -Wextra -Werror -pthread \
         -I"${SCRIPT_DIR}" \
         -o "${OUT_LINUX}/test_isp_simd" \
         "${SCRIPT_DIR}/test_isp_simd.c" \

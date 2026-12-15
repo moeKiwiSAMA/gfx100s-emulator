@@ -112,4 +112,59 @@ class ExposureBayerScalerTest {
         scaler.copy(srcB, cachedB, 1.5, 64, 14, sourceGeneration = 8L)
         assertContentEquals(directB.array(), cachedB.array())
     }
+
+    @Test
+    fun nativeSimdEvScalerMatchesJvmBitForBitAndBenchmarks1024x576() {
+        val pixels = 1024 * 576
+        val src = ByteArray(pixels * 2)
+        for (i in 0 until pixels) {
+            val s = (i * 197 + 13) and 0x3FFF
+            src[i * 2] = (s and 0xFF).toByte()
+            src[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
+        val jvmScaler = ExposureBayerScaler()
+        val nativeScaler = ExposureBayerScaler()
+        val jvmDst = ByteBuffer.allocate(src.size)
+        val nativeDst = ByteBuffer.allocate(src.size)
+        val ratios = doubleArrayOf(0.5, 0.71, 0.84, 1.19, 1.41, 2.0, 2.83, 4.0)
+
+        // Verify bit-exact parity across all EV ratios
+        for (r in ratios) {
+            jvmDst.clear()
+            nativeDst.clear()
+            NativeBayerScalerBridge.forceDisabled = true
+            try {
+                jvmScaler.copy(src, jvmDst, r, 512, 14)
+            } finally {
+                NativeBayerScalerBridge.forceDisabled = false
+            }
+            nativeScaler.copy(src, nativeDst, r, 512, 14)
+            assertContentEquals(jvmDst.array(), nativeDst.array(), "EV ratio=$r mismatch")
+        }
+
+        // Benchmark EV sweep (varying ratio each frame, simulating real AF/AE convergence)
+        val iters = 40
+        NativeBayerScalerBridge.forceDisabled = true
+        val jvmMs = try {
+            repeat(5) { idx -> jvmDst.clear(); jvmScaler.copy(src, jvmDst, ratios[idx % ratios.size], 512, 14) }
+            val t0 = System.nanoTime()
+            repeat(iters) { idx -> jvmDst.clear(); jvmScaler.copy(src, jvmDst, ratios[idx % ratios.size], 512, 14) }
+            (System.nanoTime() - t0) / 1e6 / iters
+        } finally {
+            NativeBayerScalerBridge.forceDisabled = false
+        }
+        val nativeMs = if (NativeBayerScalerBridge.isAvailable) {
+            repeat(5) { idx -> nativeDst.clear(); nativeScaler.copy(src, nativeDst, ratios[idx % ratios.size], 512, 14) }
+            val t0 = System.nanoTime()
+            repeat(iters) { idx -> nativeDst.clear(); nativeScaler.copy(src, nativeDst, ratios[idx % ratios.size], 512, 14) }
+            (System.nanoTime() - t0) / 1e6 / iters
+        } else {
+            jvmMs
+        }
+        println(
+            "[BENCH-A2-EV-SCALER 1024x576] nativeAvailable=${NativeBayerScalerBridge.isAvailable} " +
+                "JVM_LUT=${"%.3f".format(jvmMs)} ms -> Native_SIMD=${"%.3f".format(nativeMs)} ms " +
+                "(${"%.2f".format(jvmMs / nativeMs.coerceAtLeast(1e-6))}x)"
+        )
+    }
 }

@@ -2,7 +2,7 @@
 
 Generated from `catalog/flash/gfx100s-213.yaml` by `:address-catalog:compileCatalog`. Do not edit.
 
-Dictionary `gfx100s-213-flash-layout-v1` / Catalog `gfx100s-213-discovery-v1` / SHA256 `5d6ecd83e7b04b96b06f47d66327b917e6ae5e87775176bdcc4e2e7b60971213`. Firmware `gfx100s-213` / `ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12`.
+Dictionary `gfx100s-213-flash-layout-v1` / Catalog `gfx100s-213-discovery-v1` / SHA256 `9736f2968440cdf2ceb38fb358b8fc5d3f9df468ce744edb41b01178d6615e70`. Firmware `gfx100s-213` / `ea997915ac5accc79699392b47909bb29506f66ec8d571e5804dd1fb0408fd12`.
 
 - **Total NOR Flash size**: `0x4000000` (64 MiB)
 - **Erase block size**: `0x20000` (128 KiB)
@@ -72,12 +72,14 @@ Dictionary `gfx100s-213-flash-layout-v1` / Catalog `gfx100s-213-discovery-v1` / 
 | --- | --- | --- | ---: | --- | --- | --- | --- | --- |
 | `bank13.lens_dir_header` | `dat-bank13-read508` | `+0x0` | 3 | `bytes` | `SOURCE` | no | runtime/DAT | Registered-lens directory slot cursors and count (0..10 slots backed by part-12). |
 | `bank13.lens_dir_magic` | `dat-bank13-read508` | `+0x4` | 4 | `u32le` | `SOURCE` | no | `f923c1ab` | Little-endian 0xABC123F9 magic validating part-13 registered-lens directory. |
+| `bank14.internal_serial_prefix` | `blank-ff-experiment` | `+0x40` | 16 | `ascii` | `HYPOTHESIS` | yes | `454d5520313030303030303120202020` | Synthetic deterministic MakerNote 0x0010 internal serial prefix ('EMU 10000001    '; zero personal camera data). |
 | `bank14.loader_flags_d8` | `blank-ff-experiment` | `+0xd8` | 1 | `u8` | `SOURCE` | no | `80` | Bank-14 loader status/flag byte set to 0x80 during bank-14 initialization. |
 | `bank14.hardware_id_prefix` | `blank-ff-experiment` | `+0x100` | 6 | `bytes` | `DAT` | no | `cb0480ff0203` | Official DAT body/board identifier header bytes for GFX100S. |
 | `bank14.factory_serial_placeholder` | `blank-ff-experiment` | `+0x11b` | 30 | `ascii` | `DAT` | no | `353933353336333333343331303030303030303030303030303030303030` | Public DAT factory placeholder serial string shipped in GXUP0004.DAT (contains zero personal camera data). |
 | `bank14.dcf_prefix_table` | `blank-ff-experiment` | `+0x146` | 17 | `ascii` | `DAT` | no | `5f46554a4944534346424c4f475f445346` | Default DCF folder/filename prefix constants (_FUJI / DSCF / BLOG / _DSF). |
 | `bank14.exif_model` | `blank-ff-experiment` | `+0x15c` | 7 | `ascii` | `DAT` | no | `47465831303053` | EXIF camera model string ('GFX100S'). |
 | `bank14.exif_make` | `blank-ff-experiment` | `+0x16f` | 8 | `ascii` | `DAT` | no | `46554a4946494c4d` | EXIF camera manufacturer string ('FUJIFILM'). |
+| `bank14.body_serial_number` | `blank-ff-experiment` | `+0x180` | 10 | `ascii` | `HYPOTHESIS` | yes | `31413030303030310000` | Synthetic deterministic EXIF 0xA431 BodySerialNumber ('1A000001'; zero personal camera data). |
 | `bank14.platform_tag_spx4` | `blank-ff-experiment` | `+0x1c7` | 4 | `ascii` | `DAT` | no | `53505834` | SoC platform identifier tag ('SPX4'). |
 | `bank14.header_magic` | `blank-ff-experiment` | `+0x200` | 2 | `u16le` | `SOURCE` | no | `55aa` | Little-endian 0xAA55 magic validating bank-14 calibration image. |
 | `bank14.loader_version_tag` | `blank-ff-experiment` | `+0x204` | 2 | `bytes` | `SOURCE` | no | `0194` | Bank-14 calibration schema/version bytes written at boot (0x01, 0x94). |

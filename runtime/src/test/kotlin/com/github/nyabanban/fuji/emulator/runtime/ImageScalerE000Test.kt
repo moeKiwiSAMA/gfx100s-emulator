@@ -974,4 +974,142 @@ class ImageScalerE000Test {
         assertEquals(Triple(40, 200, 100), readUyvyPixel(out, 8, 8, dstStride))
         assertEquals(Triple(240, 110, 160), readUyvyPixel(out, 36, 28, dstStride))
     }
+
+    @Test
+    fun e104IdleStatusUsesRealSiliconBit28NotUniResz1Bits31To29() {
+        val scaler = ImageScalerE000(ImageScalerE000.PROFILE)
+        // Initial: both E100 bit 28 and E104 bit 28 clear -> E10C idle = 0x01000100
+        assertEquals(0x01000100L, scaler.access(0xfff7e10cL, false, 0L)?.first)
+        // Setting bits 31:29 ONLY on UniResz0 0xE104 (0xE0000000) must NOT clear E10C bit 24
+        // (bits 31:29 belong to UniResz1 0x0E0 per fuji-spx4-still.c:4393)
+        scaler.access(0xfff7e104L, true, 0xe000_0022L)
+        assertEquals(0x01000100L, scaler.access(0xfff7e10cL, false, 0L)?.first)
+        // Setting BIT(28) (0x10000000) clears E10C bit 24
+        scaler.access(0xfff7e104L, true, 0x1000_0022L)
+        assertEquals(0x00000100L, scaler.access(0xfff7e10cL, false, 0L)?.first)
+        // Clearing BIT(28) restores E10C bit 24
+        scaler.access(0xfff7e104L, true, 0x0000_0022L)
+        assertEquals(0x01000100L, scaler.access(0xfff7e10cL, false, 0L)?.first)
+    }
+
+    @Test
+    fun uniResz0SupportsNv12ScalingAndY0l2ToNv12AndCrossFormatsWithoutCrash() {
+        val dma = MockDmaMemory()
+        val srcYAddr = 0x2000_0000L
+        val srcUvAddr = 0x2010_0000L
+        val dstYAddr = 0x2100_0000L
+        val dstUvAddr = 0x2110_0000L
+        val srcW = 64
+        val srcH = 48
+        val dstW = 32
+        val dstH = 24
+        dma.map(srcYAddr, srcW * srcH)
+        dma.map(srcUvAddr, srcW * (srcH / 2))
+        dma.map(dstYAddr, dstW * dstH)
+        dma.map(dstUvAddr, dstW * (dstH / 2))
+
+        val sY = dma.bytes(srcYAddr)
+        val sUv = dma.bytes(srcUvAddr)
+        for (y in 0 until srcH) {
+            for (x in 0 until srcW) {
+                sY[y * srcW + x] = (20 + (x * 2) + y).toByte()
+            }
+        }
+        for (y in 0 until srcH / 2) {
+            for (x in 0 until srcW step 2) {
+                sUv[y * srcW + x] = (64 + x).toByte()
+                sUv[y * srcW + x + 1] = (180 - y * 2).toByte()
+            }
+        }
+
+        fun runNv12Job(): Pair<ByteArray, ByteArray> {
+            val scaler = ImageScalerE000(ImageScalerE000.IRQ132_PROFILE)
+            fun w(off: Int, v: Long) = scaler.access(0xfff7e000L + off, true, v)
+            w(0x08, 0x122L) // NV12 -> NV12
+            w(0x0c, ((srcH - 1L) shl 16) or (srcW - 1L))
+            w(0x10, 0L)
+            w(0x14, ((srcH - 1L) shl 16) or (srcW - 1L))
+            w(0x18, ((dstH - 1L) shl 16) or (dstW - 1L))
+            w(0xc0, 0L); w(0xc4, srcYAddr)
+            w(0xc8, 0L); w(0xcc, srcUvAddr)
+            w(0xd0, srcW.toLong())
+            w(0xd4, 0L); w(0xd8, dstYAddr)
+            w(0xdc, 0L); w(0xe0, dstUvAddr)
+            w(0xe4, dstW.toLong())
+            w(0x04, 1L)
+            var irq = false
+            scaler.beforeInstruction(ImageScalerE000.COMPLETION_DELAY_TICKS, dma) { irq = true }
+            assertTrue(irq)
+            return dma.bytes(dstYAddr).copyOf() to dma.bytes(dstUvAddr).copyOf()
+        }
+
+        val prevDisabled = NativeRuntimeSimdBridge.forceDisabled
+        val (nativeY, nativeUv) = try {
+            NativeRuntimeSimdBridge.forceDisabled = false
+            runNv12Job()
+        } finally {
+            NativeRuntimeSimdBridge.forceDisabled = prevDisabled
+        }
+        val (kotlinY, kotlinUv) = try {
+            NativeRuntimeSimdBridge.forceDisabled = true
+            runNv12Job()
+        } finally {
+            NativeRuntimeSimdBridge.forceDisabled = prevDisabled
+        }
+        assertContentEquals(kotlinY, nativeY, "NV12->NV12 AVX2 ASM Y must match Kotlin scalar fallback bit-for-bit")
+        assertContentEquals(kotlinUv, nativeUv, "NV12->NV12 AVX2 ASM UV must match Kotlin scalar fallback bit-for-bit")
+        assertEquals(20, nativeY[0].toInt() and 0xff)
+        assertEquals(64, nativeUv[0].toInt() and 0xff)
+        assertEquals(180, nativeUv[1].toInt() and 0xff)
+
+        // Y0L2 -> NV12 (E008=0x123) 1:1 unpack
+        val tileAddr = 0x2200_0000L
+        val tileStride = (dstW / 2) * 8
+        dma.map(tileAddr, (dstH / 2) * tileStride)
+        val tb = ByteBuffer.wrap(dma.bytes(tileAddr)).order(ByteOrder.LITTLE_ENDIAN)
+        for (tr in 0 until dstH / 2) {
+            for (tc in 0 until dstW / 2) {
+                val y00 = (16 + tc * 4 + tr) and 0xff
+                val y01 = (32 + tc * 4 + tr) and 0xff
+                val y10 = (48 + tc * 4 + tr) and 0xff
+                val y11 = (64 + tc * 4 + tr) and 0xff
+                val cb = (90 + tc) and 0xff
+                val cr = (160 - tr) and 0xff
+                tb.putInt(tr * tileStride + tc * 8, (y00 shl 2) or (cb shl 12) or (y01 shl 22))
+                tb.putInt(tr * tileStride + tc * 8 + 4, (y10 shl 2) or (cr shl 12) or (y11 shl 22))
+            }
+        }
+        val y0l2Scaler = ImageScalerE000(ImageScalerE000.IRQ132_PROFILE)
+        fun w2(off: Int, v: Long) = y0l2Scaler.access(0xfff7e000L + off, true, v)
+        w2(0x08, 0x123L) // Y0L2 -> NV12
+        w2(0x0c, ((dstH - 1L) shl 16) or (dstW - 1L))
+        w2(0x14, ((dstH - 1L) shl 16) or (dstW - 1L))
+        w2(0x18, ((dstH - 1L) shl 16) or (dstW - 1L))
+        w2(0xc4, tileAddr); w2(0xd0, tileStride.toLong())
+        w2(0xd8, dstYAddr); w2(0xe0, dstUvAddr); w2(0xe4, dstW.toLong())
+        w2(0x04, 1L)
+        y0l2Scaler.beforeInstruction(ImageScalerE000.COMPLETION_DELAY_TICKS, dma) {}
+        assertEquals(16, dma.bytes(dstYAddr)[0].toInt() and 0xff)
+        assertEquals(32, dma.bytes(dstYAddr)[1].toInt() and 0xff)
+        assertEquals(48, dma.bytes(dstYAddr)[dstW].toInt() and 0xff)
+        assertEquals(64, dma.bytes(dstYAddr)[dstW + 1].toInt() and 0xff)
+        assertEquals(90, dma.bytes(dstUvAddr)[0].toInt() and 0xff)
+        assertEquals(160, dma.bytes(dstUvAddr)[1].toInt() and 0xff)
+
+        // NV12 -> YYUV422 (E008=0x102)
+        val yyuvDstAddr = 0x2300_0000L
+        dma.map(yyuvDstAddr, dstH * dstW * 2)
+        val crossScaler = ImageScalerE000(ImageScalerE000.IRQ132_PROFILE)
+        fun w3(off: Int, v: Long) = crossScaler.access(0xfff7e000L + off, true, v)
+        w3(0x08, 0x102L) // NV12 -> YYUV422
+        w3(0x0c, ((dstH - 1L) shl 16) or (dstW - 1L))
+        w3(0x14, ((dstH - 1L) shl 16) or (dstW - 1L))
+        w3(0x18, ((dstH - 1L) shl 16) or (dstW - 1L))
+        w3(0xc4, dstYAddr); w3(0xcc, dstUvAddr); w3(0xd0, dstW.toLong())
+        w3(0xd8, yyuvDstAddr); w3(0xe4, (dstW * 2).toLong())
+        w3(0x04, 1L)
+        crossScaler.beforeInstruction(ImageScalerE000.COMPLETION_DELAY_TICKS, dma) {}
+        assertEquals(Triple(16, 90, 160), readUyvyPixel(dma.bytes(yyuvDstAddr), 0, 0, dstW * 2))
+        assertEquals(Triple(32, 90, 160), readUyvyPixel(dma.bytes(yyuvDstAddr), 1, 0, dstW * 2))
+    }
 }

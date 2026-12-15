@@ -13,15 +13,17 @@ import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.logging.Logger
 
 /**
  * ARM Mali-V61 H.265/H.264 Hardware Video Processing Unit (`0xFFE00000..0xFFE002FF`, GIC IRQ 138).
  *
- * Register layout, L1->L2 MMU, and MVE v2.4 6-ring Host<->RASC protocol verified against GFX100S 2.13 `section4.bin`:
+ * Register layout, L1->L2 MMU, and MVE v2.4 6-ring Host<->RASC protocol verified against GFX100S 2.13 `section4.bin`
+ * and live retail GFX100S SPX4 silicon (`fuji-spx4-vpu.c:531,568`):
  * - Global bank `+0x00..+0x50` (`0x01207334..0x01207504`, `0x01208D00..0x01208E74`):
  *   - `+0x00 VERSION`: `0x56610002` (Mali-V61 proto v2.4, RO)
  *   - `+0x04 ENABLE`: scheduler enable (`0` on reset, R/W; polled `0` by `h265_DisableScheduler` at `0x0120734C`)
- *   - `+0x08 NCORES`: `0x00010000` (RO)
+ *   - `+0x08 NCORES`: `0x00040000` (4 cores on real SPX4 silicon, RO)
  *   - `+0x0C NLSID`: `4` (RO)
  *   - `+0x10 CORELSID`: reset sets `0x0000FFFF` (polled by `h265_SoftReset` at `0x012074C0`)
  *   - `+0x14 JOBQUEUE`: reset sets `0x0F0F0F0F` (4 empty LSID slots, `0x012073B4..0x01207478`)
@@ -45,8 +47,10 @@ internal class MaliV61VpuEngine(
     private val dmaMemoryProvider: () -> DmaMemory? = { null },
     private val onVideoFramePeriodChanged: ((Long?) -> Unit)? = null,
     private val stageProbeProvider: () -> PipelineStageProbe = { PipelineStageProbe.NOOP },
+    private val strictSiliconPowerGate: Boolean = false,
 ) {
     companion object {
+        private val LOG = Logger.getLogger(MaliV61VpuEngine::class.java.name)
         const val CLOCK_HZ = 54_000_000L
         // Revisit the one-shot decoder independently of the streaming frame period.
         private const val PLAYBACK_POLL_TICKS = CLOCK_HZ / 1_000L
@@ -65,10 +69,28 @@ internal class MaliV61VpuEngine(
         }
 
         const val VERSION_WORD = 0x5661_0002L // Mali-V61 proto v2.4
-        const val NCORES_WORD = 0x0001_0000L
+        const val NCORES_WORD = 0x0004_0000L  // Real SPX4 4-core Mali-V61 (fuji-spx4-vpu.c:531,568)
+        const val NCORES_COUNT = 4
         const val NLSIDS_WORD = 0x0000_0004L
         const val CORELSID_IDLE = 0x0000_FFFFL
         const val JOBQUEUE_EMPTY = 0x0F0F_0F0FL
+
+        // Real-silicon power/clock/reset gate registers for Mali-V61 (PD10, grp 56):
+        // PLL1800 clk[18] (0xFF70184C BIT(8)) -> PD10 (0xFFF42000 BIT(10)) ->
+        // interleaved CLK_8 (0xFFF48320 b0->b1) & RST_6 (0xFF70F018 b0:1->b2).
+        const val PLL1800_CLK18_ADDR = 0xFF70_184CL
+        const val PLL1800_CLK18_ENABLE_BIT = 1L shl 8
+        const val PLL1800_CLK18_STOCK_VALUE = 0x0000_0103L
+        const val PD10_CTRL_ADDR = 0xFFF4_2000L
+        const val PD10_BIT = 1L shl 10
+        const val CLK_8_ADDR = 0xFFF4_8320L
+        const val CLK_8_B0 = 1L shl 0
+        const val CLK_8_B1 = 1L shl 1
+        const val CLK_8_MASK = 0x3L
+        const val RST_6_ADDR = 0xFF70_F018L
+        const val RST_6_B0_1 = 0x3L
+        const val RST_6_B2 = 1L shl 2
+        const val RST_6_MASK = 0x7L
 
         private const val GLOBAL_WORDS = 21 // 0x00..0x50 inclusive (21 u32 words)
         private val UNAVAILABLE_PCM = MvePcmSource { _, _, _ -> false }
@@ -199,6 +221,8 @@ internal class MaliV61VpuEngine(
         var samplePoolCursor = 0
         val avcRefPool = arrayOfNulls<AvcReferenceFrame>(2)
         var avcRefPoolCursor = 0
+        val hevcRefPool = arrayOfNulls<HevcReferenceFrame>(2)
+        var hevcRefPoolCursor = 0
 
         var needsSequenceNegotiation = true
         var awaitingOutputFlush = false
@@ -267,6 +291,7 @@ internal class MaliV61VpuEngine(
         val encodedNal: ByteArray?,
         val encodedLen: Int,
         val nextAvc: AvcReferenceFrame?,
+        val nextHevc: HevcReferenceFrame? = null,
         val alreadyWrittenToGuestRam: Boolean = false,
     )
 
@@ -293,6 +318,111 @@ internal class MaliV61VpuEngine(
     private var asyncEncodeCommit: PendingAsyncH264Commit? = null
     private var asyncEncodeLsid: Int = -1
     private var asyncEncodeDeadlineTick: Long = 0L
+
+    // Real-silicon power/clock/reset gate state tracker (PLL1800 clk[18] -> PD10 -> interleaved CLK_8 & RST_6)
+    private var pll1800Clk18Value: Long = 0L
+    private var pll1800Clk18Enabled: Boolean = false
+    private var pd10Powered: Boolean = false
+    private var clk8Bits: Long = 0L
+    private var rst6Bits: Long = 0L
+    private val gateViolations = ArrayList<String>()
+
+    private fun recordGateViolation(msg: String) {
+        gateViolations.add(msg)
+        LOG.warning("[Mali-V61 silicon-gate] $msg")
+    }
+
+    /** Observe PLL1800 clk[18] (`0xFF70184C`, stock `0x103`, `BIT(8)` enable). */
+    fun onPll1800Clk18Write(value: Long) {
+        val nextEnabled = (value and PLL1800_CLK18_ENABLE_BIT) != 0L
+        if (!nextEnabled && (pd10Powered || clk8Bits != 0L || rst6Bits != 0L)) {
+            recordGateViolation(
+                "PLL1800 clk[18] (0xFF70184C) BIT(8) cleared while VPU active " +
+                    "(pd10=$pd10Powered clk8=0x${clk8Bits.toString(16)} rst6=0x${rst6Bits.toString(16)})",
+            )
+        }
+        pll1800Clk18Value = value and 0xFFFF_FFFFL
+        pll1800Clk18Enabled = nextEnabled
+    }
+
+    /** Observe `soc-keyed-io` PD10 (`0xFFF42000`, `BIT(10)`) power-domain state transition. */
+    fun onPowerDomain10Changed(powered: Boolean) {
+        if (powered && !pll1800Clk18Enabled) {
+            recordGateViolation("PD10 (0xFFF42000 BIT(10)) powered ON before PLL1800 clk[18] (0xFF70184C BIT(8))")
+        }
+        if (!powered && (clk8Bits != 0L || rst6Bits != 0L)) {
+            recordGateViolation(
+                "PD10 powered OFF before gating CLK_8/RST_6 " +
+                    "(clk8=0x${clk8Bits.toString(16)} rst6=0x${rst6Bits.toString(16)})",
+            )
+        }
+        pd10Powered = powered
+    }
+
+    /** Observe `CLK_8` (`0xFFF48320`, reset-deassert `b0 -> b1` before corresponding `RST_6` bus clock bits). */
+    fun onClk8ResetRegWrite(value: Long) {
+        val next = value and CLK_8_MASK
+        val rising = next and clk8Bits.inv()
+        if (rising != 0L) {
+            if (!pll1800Clk18Enabled) {
+                recordGateViolation("CLK_8 (0xFFF48320=0x${next.toString(16)}) deasserted before PLL1800 clk[18] BIT(8)")
+            }
+            if (!pd10Powered) {
+                recordGateViolation("CLK_8 (0xFFF48320=0x${next.toString(16)}) deasserted while PD10 is OFF")
+            }
+            if ((rising and CLK_8_B1) != 0L && (next and CLK_8_B0) == 0L) {
+                recordGateViolation("CLK_8 (0xFFF48320) b1 set without b0 active")
+            }
+        }
+        clk8Bits = next
+    }
+
+    /** Observe `RST_6` (`0xFF70F018`, bus clock enable `b0:1 -> b2`, strictly after `CLK_8` `b0 -> b1`). */
+    fun onRst6BusRegWrite(value: Long) {
+        val next = value and RST_6_MASK
+        val rising = next and rst6Bits.inv()
+        if (rising != 0L) {
+            if (!pd10Powered) {
+                recordGateViolation("RST_6 (0xFF70F018=0x${next.toString(16)}) enabled while PD10 is OFF")
+            }
+            if ((rising and RST_6_B0_1) != 0L && (clk8Bits and CLK_8_B0) == 0L) {
+                recordGateViolation("RST_6 (0xFF70F018) b0:1 enabled before CLK_8 (0xFFF48320) b0")
+            }
+            if ((rising and RST_6_B2) != 0L) {
+                if ((clk8Bits and CLK_8_MASK) != CLK_8_MASK) {
+                    recordGateViolation("RST_6 (0xFF70F018) b2 enabled before CLK_8 (0xFFF48320) b0:1")
+                }
+                if ((next and RST_6_B0_1) != RST_6_B0_1) {
+                    recordGateViolation("RST_6 (0xFF70F018) b2 enabled without b0:1 active")
+                }
+            }
+        }
+        rst6Bits = next
+    }
+
+    fun isPowerGateReady(): Boolean =
+        pll1800Clk18Enabled && pd10Powered &&
+            (clk8Bits and CLK_8_MASK) == CLK_8_MASK &&
+            (rst6Bits and RST_6_MASK) == RST_6_MASK
+
+    fun powerGateSequenceValid(): Boolean = isPowerGateReady() && gateViolations.isEmpty()
+
+    fun powerGateViolations(): List<String> = gateViolations.toList()
+
+    fun clearPowerGateViolations() {
+        gateViolations.clear()
+    }
+
+    private fun checkSiliconPowerGate(op: String, offset: Long) {
+        if (!strictSiliconPowerGate) return
+        if (!isPowerGateReady()) {
+            val msg = "$PORT_ID strict silicon abort: $op at +0x${offset.toString(16)} while gated " +
+                "(pll1800Clk18=$pll1800Clk18Enabled pd10=$pd10Powered " +
+                "clk8=0x${clk8Bits.toString(16)} rst6=0x${rst6Bits.toString(16)})"
+            recordGateViolation(msg)
+            throw IllegalStateException(msg)
+        }
+    }
 
     private fun awaitAsyncEncode(commitToRings: Boolean = true) {
         val job = asyncEncodeJob ?: return
@@ -339,7 +469,7 @@ internal class MaliV61VpuEngine(
         val emptyEos = c.yPlaneVa == 0L && (c.fw[4] and FRAME_FLAG_EOS) != 0
         if (stored) {
             session.avcReference = result?.nextAvc
-            session.hevcReference = null
+            session.hevcReference = result?.nextHevc
             session.framesSinceIdr = c.pictureOrder + 1
             if (c.frameBudget > 0) session.rateCredit = (c.budget - writeLen).coerceIn(0, c.frameBudget * (session.pFrames + 1L))
         } else {
@@ -373,10 +503,14 @@ internal class MaliV61VpuEngine(
 
     private fun tryStartAsyncNativeH264(lsid: Int, mem: DirectGuestRamPort, l1Base: Long, rings: DoorbellRings): Boolean {
         val session = sessions[lsid]
-        if (!session.running || session.decoder != null || !NativeIspSimdBridge.isMveH264Available) return false
+        if (!session.running || session.decoder != null) return false
         if (session.pendingFrames.isEmpty() || session.pendingBitstreams.isEmpty()) return false
         val isHevc = !session.sawH264BitDepthOpt && (session.hevcHeadersEmitted || session.pendingHeaders.size >= 3)
-        if (isHevc) return false
+        if (isHevc) {
+            if (!NativeIspSimdBridge.isMveHevcAvailable) return false
+        } else {
+            if (!NativeIspSimdBridge.isMveH264Available) return false
+        }
         val framePeek = session.pendingFrames.first()
         val fw = framePeek.rawWords
         val width = (fw[16] and 0xFFFF).takeIf { it in 16..4096 } ?: ((fw[5] ushr 16) and 0xFFFF).coerceIn(16, 4096)
@@ -395,16 +529,29 @@ internal class MaliV61VpuEngine(
             return false
         }
 
-        // Consume one (frame, bitstream) pair on Owner thread and emit SPS/PPS headers if needed.
+        // Consume one (frame, bitstream) pair on Owner thread and emit SPS/PPS (or VPS/SPS/PPS) headers if needed.
         session.pendingFrames.removeFirst()
         val outBit = session.pendingBitstreams.removeFirst()
         val bw = outBit.rawWords
         var headersValid = !session.retryHeaders
         if (!session.headersEmitted && session.pendingHeaders.isNotEmpty()) {
-            val headers = listOf(
-                MaliV61BitstreamEncoder.buildH264Sps(width, height, session.fpsQ16, fullRange = true, colour = session.colour),
-                MaliV61BitstreamEncoder.buildH264Pps(),
-            )
+            val headers = if (isHevc) {
+                val bitDepth10 = true
+                session.hevcPcmEnabled = session.rateControlMode == 1 || session.rateControlMode == 3
+                listOf(
+                    MaliV61BitstreamEncoder.buildH265Vps(bitDepth10),
+                    MaliV61BitstreamEncoder.buildH265Sps(
+                        width, height, bitDepth10, session.fpsQ16,
+                        fullRange = true, pcmEnabled = session.hevcPcmEnabled, colour = session.colour,
+                    ),
+                    MaliV61BitstreamEncoder.buildH265Pps(),
+                )
+            } else {
+                listOf(
+                    MaliV61BitstreamEncoder.buildH264Sps(width, height, session.fpsQ16, fullRange = true, colour = session.colour),
+                    MaliV61BitstreamEncoder.buildH264Pps(),
+                )
+            }
             val emptyWords = EMPTY_WORDS
             headersValid = session.pendingHeaders.size >= headers.size
             var hIdx = 0
@@ -425,13 +572,14 @@ internal class MaliV61VpuEngine(
             }
             session.headersEmitted = headersValid
             session.retryHeaders = !headersValid
-            session.hevcHeadersEmitted = false
+            session.hevcHeadersEmitted = isHevc
         }
 
         val allocLen = bw[5].toUInt().toLong()
-        val previousAvc = session.avcReference?.takeIf { it.width == width && it.height == height }
+        val previousAvc = session.avcReference?.takeIf { !isHevc && it.width == width && it.height == height }
+        val previousHevc = session.hevcReference?.takeIf { isHevc && it.width == width && it.height == height }
         val forcedIdr = (fw[4] and 0xc00) != 0
-        val keyframe = forcedIdr || session.framesSinceIdr > session.pFrames || previousAvc == null
+        val keyframe = forcedIdr || session.framesSinceIdr > session.pFrames || (previousAvc == null && previousHevc == null)
         val pictureOrder = if (keyframe) 0 else session.framesSinceIdr
         val periodTicks = framePeriodTicksForFpsQ16(session.fpsQ16)
         val frameBudget = if (session.rateControlMode == 0) 0L else session.targetBitrate * periodTicks / (8L * CLOCK_HZ)
@@ -441,6 +589,7 @@ internal class MaliV61VpuEngine(
         val encodedFramesSnapshot = session.encodedFrames
         val pFramesSnapshot = session.pFrames
         val rateControlModeSnapshot = session.rateControlMode
+        val hevcPcmEnabledSnapshot = session.hevcPcmEnabled
         val pagePtrsRef = nativePagePtrs
         val dstVaForAsync = bw[8].toLong() and 0xFFFF_FFFFL
         val dstRunCount = if (headersValid && allocLen > 0L && NativeIspSimdBridge.isMveWriteRunsAvailable) {
@@ -473,19 +622,101 @@ internal class MaliV61VpuEngine(
         }
         asyncEncodeDeadlineTick = now + deadlineTicks
         pendingTicks[lsid] = now + ASYNC_ENCODE_POLL_TICKS
-        val sampleTarget = acquireReusableBlockSamples(session, width, height, previousAvc)
+        val sampleTarget = acquireReusableBlockSamples(session, width, height, previousAvc, previousHevc)
         val ispTicket = com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.currentIspTicket()
         val e000Ticket = com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.currentScalerE000Ticket()
         asyncEncodeJob = ASYNC_VPU_EXECUTOR.submit<AsyncH264Result> {
-            if (!headersValid || allocLen <= 0L) return@submit AsyncH264Result(null, 0, null)
+            if (!headersValid || allocLen <= 0L) return@submit AsyncH264Result(null, 0, null, null)
             com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitScalerE000Ticket(e000Ticket)
             com.github.nyabanban.fuji.emulator.api.AsyncPipelineFences.awaitIspTicket(ispTicket)
             val samples = sampleMacroblocksY0l2Native(pagePtrsRef, resolvedPages, y0l2VaBaseOff, width, height, stride, sampleTarget)
-                ?: return@submit AsyncH264Result(null, 0, null)
+                ?: return@submit AsyncH264Result(null, 0, null, null)
             var nextAvc: AvcReferenceFrame? = null
+            var nextHevc: HevcReferenceFrame? = null
             fun runNative(detail: ByteArray?): Int {
-                val hasPcm = targetBytes > 0 && detail != null
+                val totalMbs = ((width + 15) / 16) * ((height + 15) / 16)
                 val keepRef = pFramesSnapshot > 0
+                if (isHevc) {
+                    val prev = previousHevc.takeUnless { keyframe }
+                    val hasY0l2Pcm = hevcPcmEnabledSnapshot && targetBytes > 0 && detail != null
+                    val frame = if (keepRef || hevcPcmEnabledSnapshot) {
+                        acquireReusableHevcRef(
+                            session = session,
+                            width = width,
+                            height = height,
+                            y = samples.y,
+                            cb = samples.cb,
+                            cr = samples.cr,
+                            fineLuma = detail,
+                            bitDepth10 = true,
+                            keepReference = keepRef,
+                            withPcm = hevcPcmEnabledSnapshot,
+                            previousRef = prev,
+                        )
+                    } else null
+                    nextHevc = frame?.takeIf { keepRef }
+                    var pcmSlabCap = if (frame?.pcmOffsets != null) {
+                        val prevPcmBlocks = (prev?.pcmSlabUsed ?: 0) / HevcReferenceFrame.PCM_BLOCK_SHORTS
+                        val estBlocks = minOf(totalMbs, maxOf(64, prevPcmBlocks + targetBytes / 480 + 256))
+                        frame.ensurePcmSlabCapacity(estBlocks * HevcReferenceFrame.PCM_BLOCK_SHORTS).size
+                    } else 0
+                    var nalCap = maxOf(
+                        nativeNalScratch.size,
+                        maxOf(targetBytes + 8192, totalMbs * 64 + 4096),
+                    )
+                    if (nativeNalScratch.size < nalCap) nativeNalScratch = ByteArray(nalCap)
+                    val cfg = nativeHevcCfg
+                    cfg[0] = width
+                    cfg[1] = height
+                    cfg[2] = pictureOrder
+                    cfg[3] = 1 // bitDepth10
+                    cfg[4] = if (prev != null) 1 else 0
+                    cfg[5] = targetBytes
+                    cfg[6] = if (rateControlModeSnapshot == 3) 1 else 0
+                    cfg[7] = if (hevcPcmEnabledSnapshot) 1 else 0
+                    cfg[8] = if (hasY0l2Pcm) resolvedPages else 0
+                    cfg[9] = y0l2VaBaseOff
+                    cfg[10] = stride
+                    repeat(3) {
+                        cfg[11] = pcmSlabCap
+                        cfg[12] = nativeNalScratch.size
+                        nativePcmUsedOut[0] = 0
+                        val rc = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                            cfg = cfg,
+                            mbY = samples.y,
+                            mbCb = samples.cb,
+                            mbCr = samples.cr,
+                            fineLuma = detail,
+                            prevY = prev?.y,
+                            prevCb = prev?.cb,
+                            prevCr = prev?.cr,
+                            prevFine = prev?.fineLuma,
+                            prevBorders = prev?.borders,
+                            prevPcmOffsets = prev?.pcmOffsets,
+                            prevPcmSlab = prev?.pcmSlab,
+                            curBorders = frame?.borders,
+                            curPcmOffsets = frame?.pcmOffsets,
+                            curPcmSlab = frame?.pcmSlab,
+                            outCurPcmUsed = nativePcmUsedOut,
+                            y0l2PagePtrs = if (hasY0l2Pcm) pagePtrsRef else null,
+                            outNal = nativeNalScratch,
+                        )
+                        if (rc > 0) {
+                            frame?.pcmSlabUsed = nativePcmUsedOut[0]
+                            return rc
+                        } else if (rc == -2) {
+                            nalCap = maxOf(nativeNalScratch.size * 2, totalMbs * 600 + 4096)
+                            nativeNalScratch = ByteArray(nalCap)
+                        } else if (rc == -3 && frame?.pcmOffsets != null) {
+                            pcmSlabCap = totalMbs * HevcReferenceFrame.PCM_BLOCK_SHORTS
+                            frame.ensurePcmSlabCapacity(pcmSlabCap)
+                        } else {
+                            return -1
+                        }
+                    }
+                    return -1
+                }
+                val hasPcm = targetBytes > 0 && detail != null
                 val prev = previousAvc.takeUnless { keyframe }
                 val frame = if (keepRef || hasPcm) {
                     acquireReusableAvcRef(
@@ -502,7 +733,6 @@ internal class MaliV61VpuEngine(
                     )
                 } else null
                 nextAvc = frame?.takeIf { keepRef }
-                val totalMbs = ((width + 15) / 16) * ((height + 15) / 16)
                 var pcmSlabCap = if (frame?.pcmOffsets != null) {
                     val prevPcmBlocks = (prev?.pcmSlabUsed ?: 0) / AvcReferenceFrame.PCM_BLOCK_BYTES
                     val estBlocks = minOf(totalMbs, maxOf(64, prevPcmBlocks + targetBytes / 380 + 256))
@@ -577,10 +807,11 @@ internal class MaliV61VpuEngine(
                     encodedNal = if (wroteOffOwner) null else nativeNalScratch,
                     encodedLen = finalLen,
                     nextAvc = nextAvc,
+                    nextHevc = nextHevc,
                     alreadyWrittenToGuestRam = wroteOffOwner,
                 )
             } else {
-                AsyncH264Result(null, 0, nextAvc)
+                AsyncH264Result(null, 0, nextAvc, nextHevc)
             }
         }
         return true
@@ -596,6 +827,7 @@ internal class MaliV61VpuEngine(
     private var nativeDstRunLens = IntArray(64)
     private var nativeNalScratch = ByteArray(0)
     private val nativeH264Cfg = IntArray(12)
+    private val nativeHevcCfg = IntArray(13)
     private val nativePcmUsedOut = IntArray(1)
     // Per-doorbell direct-mapped 256-entry MVE VA->PA + direct MemorySegment TLB (cleared per doorbell).
     private var tlbL1Base = -1L
@@ -1160,7 +1392,7 @@ internal class MaliV61VpuEngine(
                     val picturesBefore = decoder.acceptedPictures
                     val accepted = if (payload[7] == 0 && eos) true else {
                         val compressed = readDecodeInput(mem, l1Base, payload)
-                        compressed != null && decoder.submit(compressed)
+                        compressed != null && decoder.submit(compressed, takeOwnership = true)
                     }
                     if (accepted && (!eos || decoder.finishInput())) {
                         if (decoder.acceptedPictures > picturesBefore) session.decodeTags.addLast(tag)
@@ -1264,7 +1496,14 @@ internal class MaliV61VpuEngine(
             session.decodeWaitStartNanos = 0L
             session.decodeSurfaces.removeFirst()
             val tag = session.decodeTags.removeFirst()
-            if (decoded == null || !writeDecodedSurface(mem, l1Base, surface, width, height, decoded)) {
+            val surfaceWritten = if (decoded == null) false else {
+                try {
+                    writeDecodedSurface(mem, l1Base, surface, width, height, decoded)
+                } finally {
+                    decoder.recycleFrame(decoded)
+                }
+            }
+            if (!surfaceWritten) {
                 decodeErrorCount++
                 surface[4] = surface[4] or DECODE_FRAME_CORRUPT
                 surface[5] = 0
@@ -1417,7 +1656,8 @@ internal class MaliV61VpuEngine(
             val budget = if (frameBudget > 0) (frameBudget + session.rateCredit).coerceAtLeast(0L) else Long.MAX_VALUE
             val targetBytes = if (frameBudget > 0) minOf(budget, frameBudget * 2, allocLen).toInt() else 0
             val useNativeH264 = !isHevc && y0l2NativePageCount > 0 && samples != null && NativeIspSimdBridge.isMveH264Available
-            val pcm = if (!useNativeH264 && targetBytes > 0 && samples != null) {
+            val useNativeHevc = isHevc && y0l2NativePageCount > 0 && samples != null && NativeIspSimdBridge.isMveHevcAvailable
+            val pcm = if (!useNativeH264 && !useNativeHevc && targetBytes > 0 && samples != null) {
                 val stripBytes = maxOf(((width + 1) / 2) * 8 * 8, width * 16 + ((width + 1) / 2) * 16)
                 if (pcmStrip.capacity() < stripBytes) pcmStrip = ByteBuffer.allocate(stripBytes)
                 MvePcmTileSource(width, height, stride, formatWord == 0x121, yPlaneVa, uvPlaneVa, pcmStrip) { address, bytes ->
@@ -1508,13 +1748,105 @@ internal class MaliV61VpuEngine(
                 }
                 return null
             }
+            fun encodeNativeHevc(detail: ByteArray?): ByteArray? {
+                val keepRef = session.pFrames > 0
+                val prev = previousHevc.takeUnless { keyframe }
+                val hasY0l2Pcm = session.hevcPcmEnabled && targetBytes > 0 && detail != null
+                val frame = if (keepRef || session.hevcPcmEnabled) {
+                    acquireReusableHevcRef(
+                        session = session,
+                        width = width,
+                        height = height,
+                        y = samples?.y,
+                        cb = samples?.cb,
+                        cr = samples?.cr,
+                        fineLuma = detail,
+                        bitDepth10 = true,
+                        keepReference = keepRef,
+                        withPcm = session.hevcPcmEnabled,
+                        previousRef = prev,
+                    )
+                } else null
+                nextHevc = frame?.takeIf { keepRef }
+                val totalMbs = ((width + 15) / 16) * ((height + 15) / 16)
+                var pcmSlabCap = if (frame?.pcmOffsets != null) {
+                    val prevPcmBlocks = (prev?.pcmSlabUsed ?: 0) / HevcReferenceFrame.PCM_BLOCK_SHORTS
+                    val estBlocks = minOf(totalMbs, maxOf(64, prevPcmBlocks + targetBytes / 480 + 256))
+                    frame.ensurePcmSlabCapacity(estBlocks * HevcReferenceFrame.PCM_BLOCK_SHORTS).size
+                } else 0
+                var nalCap = maxOf(
+                    nativeNalScratch.size,
+                    maxOf(targetBytes + 8192, totalMbs * 64 + 4096),
+                )
+                if (nativeNalScratch.size < nalCap) nativeNalScratch = ByteArray(nalCap)
+                val cfg = nativeHevcCfg
+                cfg[0] = width
+                cfg[1] = height
+                cfg[2] = pictureOrder
+                cfg[3] = 1 // bitDepth10
+                cfg[4] = if (prev != null) 1 else 0
+                cfg[5] = targetBytes
+                cfg[6] = if (session.rateControlMode == 3) 1 else 0
+                cfg[7] = if (session.hevcPcmEnabled) 1 else 0
+                cfg[8] = if (hasY0l2Pcm) y0l2NativePageCount else 0
+                cfg[9] = y0l2NativeVaBaseOff
+                cfg[10] = stride
+                repeat(3) {
+                    cfg[11] = pcmSlabCap
+                    cfg[12] = nativeNalScratch.size
+                    nativePcmUsedOut[0] = 0
+                    val rc = NativeIspSimdBridge.mveEncodeHevcSliceY0l2(
+                        cfg = cfg,
+                        mbY = samples?.y,
+                        mbCb = samples?.cb,
+                        mbCr = samples?.cr,
+                        fineLuma = detail,
+                        prevY = prev?.y,
+                        prevCb = prev?.cb,
+                        prevCr = prev?.cr,
+                        prevFine = prev?.fineLuma,
+                        prevBorders = prev?.borders,
+                        prevPcmOffsets = prev?.pcmOffsets,
+                        prevPcmSlab = prev?.pcmSlab,
+                        curBorders = frame?.borders,
+                        curPcmOffsets = frame?.pcmOffsets,
+                        curPcmSlab = frame?.pcmSlab,
+                        outCurPcmUsed = nativePcmUsedOut,
+                        y0l2PagePtrs = if (hasY0l2Pcm) nativePagePtrs else null,
+                        outNal = nativeNalScratch,
+                    )
+                    if (rc > 0) {
+                        frame?.pcmSlabUsed = nativePcmUsedOut[0]
+                        return nativeNalScratch.copyOf(rc)
+                    } else if (rc == -2) {
+                        nalCap = maxOf(nativeNalScratch.size * 2, totalMbs * 600 + 4096)
+                        nativeNalScratch = ByteArray(nalCap)
+                    } else if (rc == -3 && frame?.pcmOffsets != null) {
+                        pcmSlabCap = totalMbs * HevcReferenceFrame.PCM_BLOCK_SHORTS
+                        frame.ensurePcmSlabCapacity(pcmSlabCap)
+                    } else {
+                        return null
+                    }
+                }
+                return null
+            }
             fun encode(detail: ByteArray?): ByteArray {
                 if (isHevc) {
+                    if (useNativeHevc) {
+                        encodeNativeHevc(detail)?.let { return it }
+                    }
                     val frame = HevcReferenceFrame(width, height, samples?.y, samples?.cb, samples?.cr, detail,
                         bitDepth10 = true, keepReference = session.pFrames > 0)
                     nextHevc = frame.takeIf { session.pFrames > 0 }
                     // Once advertised by the SPS, every eligible CU carries pcm_flag even on a lower-detail retry.
-                    val availablePcm = if (session.hevcPcmEnabled) pcm.takeIf { detail != null } ?: UNAVAILABLE_PCM else null
+                    val fallbackPcm = pcm ?: if (targetBytes > 0 && samples != null) {
+                        val stripBytes = maxOf(((width + 1) / 2) * 8 * 8, width * 16 + ((width + 1) / 2) * 16)
+                        if (pcmStrip.capacity() < stripBytes) pcmStrip = ByteBuffer.allocate(stripBytes)
+                        MvePcmTileSource(width, height, stride, formatWord == 0x121, yPlaneVa, uvPlaneVa, pcmStrip) { address, bytes ->
+                            readMveSpan(mem, l1Base, address, bytes)
+                        }
+                    } else null
+                    val availablePcm = if (session.hevcPcmEnabled) fallbackPcm.takeIf { detail != null } ?: UNAVAILABLE_PCM else null
                     return MaliV61BitstreamEncoder.buildH265Picture(frame, previousHevc.takeUnless { keyframe }, pictureOrder,
                         availablePcm, targetBytes, constantRate = session.rateControlMode == 3)
                 }
@@ -1851,6 +2183,7 @@ internal class MaliV61VpuEngine(
         width: Int,
         height: Int,
         previousRef: AvcReferenceFrame?,
+        previousHevcRef: HevcReferenceFrame? = null,
     ): BlockSamples {
         val mbW = (width + 15) / 16
         val mbH = (height + 15) / 16
@@ -1866,7 +2199,9 @@ internal class MaliV61VpuEngine(
                 existing.cr.size == total &&
                 existing.luma4x4?.size == detailLen &&
                 existing.y !== previousRef?.y &&
-                existing.y !== session.avcReference?.y
+                existing.y !== session.avcReference?.y &&
+                existing.y !== previousHevcRef?.y &&
+                existing.y !== session.hevcReference?.y
             ) {
                 session.samplePoolCursor = (idx + 1) and 1
                 return existing
@@ -1875,6 +2210,48 @@ internal class MaliV61VpuEngine(
         val slotIdx = session.samplePoolCursor and 1
         session.samplePoolCursor = (slotIdx + 1) and 1
         val fresh = BlockSamples(ByteArray(total), ByteArray(total), ByteArray(total), ByteArray(detailLen))
+        pool[slotIdx] = fresh
+        return fresh
+    }
+
+    private fun acquireReusableHevcRef(
+        session: LsidSession,
+        width: Int,
+        height: Int,
+        y: ByteArray?,
+        cb: ByteArray?,
+        cr: ByteArray?,
+        fineLuma: ByteArray?,
+        bitDepth10: Boolean,
+        keepReference: Boolean,
+        withPcm: Boolean,
+        previousRef: HevcReferenceFrame?,
+    ): HevcReferenceFrame {
+        val pool = session.hevcRefPool
+        for (attempt in 0 until pool.size) {
+            val idx = (session.hevcRefPoolCursor + attempt) and 1
+            val existing = pool[idx]
+            if (existing != null &&
+                existing.width == width &&
+                existing.height == height &&
+                existing.bitDepth10 == bitDepth10 &&
+                existing !== previousRef &&
+                existing !== session.hevcReference
+            ) {
+                existing.rebind(y, cb, cr, fineLuma, keepReference, withPcm)
+                session.hevcRefPoolCursor = (idx + 1) and 1
+                return existing
+            }
+        }
+        val slotIdx = (0..1).firstOrNull { i ->
+            val idx = (session.hevcRefPoolCursor + i) and 1
+            val existing = pool[idx]
+            existing !== previousRef && existing !== session.hevcReference
+        }?.let { (session.hevcRefPoolCursor + it) and 1 } ?: (session.hevcRefPoolCursor and 1)
+        session.hevcRefPoolCursor = (slotIdx + 1) and 1
+        val fresh = HevcReferenceFrame(width, height, y, cb, cr, fineLuma, bitDepth10, keepReference).also {
+            it.ensureNativeBuffers(keepReference, withPcm)
+        }
         pool[slotIdx] = fresh
         return fresh
     }
@@ -2152,6 +2529,7 @@ internal class MaliV61VpuEngine(
             require(size == 4 && offset in 0L until WINDOW_SIZE && offset % 4L == 0L) {
                 "$PORT_ID requires aligned 32-bit access within [0, 0x300): off=0x${offset.toString(16)} size=$size"
             }
+            checkSiliconPowerGate("read", offset)
             val off = offset.toInt()
             return when {
                 off <= OFF_RESET -> when (off) {
@@ -2179,6 +2557,7 @@ internal class MaliV61VpuEngine(
                 "$PORT_ID requires aligned 32-bit access within [0, 0x300): off=0x${offset.toString(16)} size=$size"
             }
             require(value in 0L..0xFFFF_FFFFL) { "$PORT_ID write value outside u32: $value" }
+            checkSiliconPowerGate("write", offset)
             val off = offset.toInt()
             when {
                 off <= OFF_RESET -> when (off) {
@@ -2290,11 +2669,15 @@ internal class MaliV61VpuEngine(
         awaitAsyncEncode()
         return linkedMapOf(
             "version" to VERSION_WORD,
+            "ncores" to NCORES_WORD,
+            "nlsids" to NLSIDS_WORD,
             "enable" to globalWords[OFF_ENABLE / 4],
             "coreLsid" to globalWords[OFF_CORELSID / 4],
             "jobQueue" to globalWords[OFF_JOBQUEUE / 4],
             "irqVeMask" to computeIrqVeMask(),
             "irqAsserted" to irqAsserted,
+            "powerGateReady" to isPowerGateReady(),
+            "powerGateViolations" to gateViolations.toList(),
             "resetCount" to resetCount,
             "doorbellCount" to doorbellCount,
             "completionCount" to completionCount,
